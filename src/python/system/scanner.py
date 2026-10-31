@@ -2,6 +2,7 @@
 
 import logging
 import os
+import stat
 import time
 from typing import Callable, List, Optional, Protocol
 from datetime import datetime, timezone
@@ -423,6 +424,20 @@ class SystemScanner:
             The SystemFile object
         """
         entry_stat = entry.stat()
+        # Preserve a no-follow witness while the temporary name still exists.
+        # A later sibling lookup is safe only if it is this same regular file.
+        temp_witness = None
+        suffix = self.__lftp_temp_file_suffix
+        if suffix and entry.path.endswith(suffix) and os.path.basename(entry.path) != suffix:
+            try:
+                before = os.lstat(entry.path)
+                if stat.S_ISREG(before.st_mode) and stat.S_ISREG(entry_stat.st_mode) and \
+                        (before.st_dev, before.st_ino, before.st_size) == \
+                        (entry_stat.st_dev, entry_stat.st_ino, entry_stat.st_size) and \
+                        before.st_ino > 0:
+                    temp_witness = before
+            except (OSError, AttributeError):
+                pass
         if entry.is_dir():
             sub_children = self.__create_children(entry.path)
             name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
@@ -523,6 +538,33 @@ class SystemScanner:
             if self.__lftp_temp_file_suffix is not None and \
                     entry.path.endswith(self.__lftp_temp_file_suffix) and \
                     parsed_size is None:
+                # LFTP may rename the same temp inode to its ordinary sibling
+                # between the cached entry stat and sidecar read. Re-scan only
+                # that exact regular inode; a different file, symlink or size
+                # is not evidence of this rename. Its mtime may change at
+                # completion and comes from the fresh sibling stat.
+                if temp_witness is not None:
+                    sibling = entry.path[:-len(self.__lftp_temp_file_suffix)]
+                    try:
+                        try:
+                            os.lstat(entry.path)
+                        except FileNotFoundError:
+                            sibling_stat = os.lstat(sibling)
+                            identity = lambda value: (value.st_dev, value.st_ino, value.st_size)
+                            if stat.S_ISREG(sibling_stat.st_mode) and identity(sibling_stat) == identity(temp_witness):
+                                # Reject a recreated temp path and a sibling
+                                # changed during the identity check.
+                                try:
+                                    os.lstat(entry.path)
+                                except FileNotFoundError:
+                                    confirmed = os.lstat(sibling)
+                                    if stat.S_ISREG(confirmed.st_mode) and identity(confirmed) == identity(temp_witness):
+                                        return self.__create_system_file(PseudoDirEntry(
+                                            name=os.path.basename(sibling), path=sibling,
+                                            is_dir=False, stat=confirmed,
+                                        ))
+                    except (OSError, AttributeError):
+                        pass
                 # Temp files can be sparse or preallocated before LFTP writes
                 # the status sidecar, so do not trust the raw on-disk size.
                 file_size = 0

@@ -675,6 +675,80 @@ class TestSystemScanner(unittest.TestCase):
         self.assertEqual("partial.mkv", partial_mkv.name)
         self.assertEqual(0, partial_mkv.size)
 
+    @unittest.skipIf(os.name == "nt", "requires native no-follow inode metadata")
+    def test_lftp_temp_rename_requires_same_regular_unchanged_inode(self):
+        for case in ("rename", "mtime_change", "foreign", "symlink", "missing", "truncated",
+                     "growing", "temp_symlink", "temp_still_present", "sibling_checkpoint"):
+            with self.subTest(case=case):
+                directory = os.path.join(TestSystemScanner.temp_dir, case)
+                os.mkdir(directory)
+                temp_path = os.path.join(directory, "item.lftp")
+                sibling = os.path.join(directory, "item")
+                sidecar = temp_path + ".lftp-pget-status"
+                if case == "temp_symlink":
+                    held = os.path.join(directory, "held")
+                    with open(held, "wb") as handle:
+                        handle.write(b"x" * 100)
+                    os.symlink(held, temp_path)
+                else:
+                    with open(temp_path, "wb") as handle:
+                        handle.write(b"x" * 100)
+                with open(sidecar, "w", encoding="utf-8") as handle:
+                    handle.write("size=100\n0.pos=100\n")
+                scanner = SystemScanner(directory)
+                scanner.set_lftp_temp_suffix(".lftp")
+                original_isfile = os.path.isfile
+                def during_sidecar(path):
+                    if path != sidecar:
+                        return original_isfile(path)
+                    before = os.stat(temp_path)
+                    os.unlink(sidecar)
+                    if case == "missing":
+                        os.unlink(temp_path)
+                    elif case == "foreign":
+                        os.rename(temp_path, os.path.join(directory, "held"))
+                        with open(sibling, "wb") as handle:
+                            handle.write(b"x" * 100)
+                        os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    elif case == "symlink":
+                        held = os.path.join(directory, "held")
+                        os.rename(temp_path, held)
+                        os.symlink(held, sibling)
+                    elif case == "temp_still_present":
+                        os.link(temp_path, sibling)
+                    else:
+                        os.rename(temp_path, sibling)
+                        if case == "truncated":
+                            with open(sibling, "wb") as handle:
+                                handle.write(b"x")
+                        elif case == "growing":
+                            with open(sibling, "ab") as handle:
+                                handle.write(b"x")
+                        elif case == "mtime_change":
+                            os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns + 10_000_000_000))
+                        elif case == "sibling_checkpoint":
+                            with open(sibling + ".lftp-pget-status", "w", encoding="utf-8") as handle:
+                                handle.write("size=100\n0.pos=0\n")
+                    return False
+                with patch("system.scanner.os.path.isfile", side_effect=during_sidecar):
+                    item = scanner.scan_single("item")
+                self.assertEqual(100 if case in ("rename", "mtime_change") else 0, item.size)
+                if case == "mtime_change":
+                    self.assertEqual(os.lstat(sibling).st_mtime_ns, item.mtime_ns)
+                self.assertEqual(case == "sibling_checkpoint", item.status_sidecar_ready)
+
+    def test_lftp_temp_valid_zero_checkpoint_remains_zero(self):
+        temp_path = os.path.join(TestSystemScanner.temp_dir, "item.lftp")
+        with open(temp_path, "wb") as handle:
+            handle.write(b"x" * 100)
+        with open(temp_path + ".lftp-pget-status", "w", encoding="utf-8") as handle:
+            handle.write("size=100\n0.pos=0\n")
+        scanner = SystemScanner(TestSystemScanner.temp_dir)
+        scanner.set_lftp_temp_suffix(".lftp")
+        item = scanner.scan_single("item")
+        self.assertEqual(0, item.size)
+        self.assertTrue(item.status_sidecar_ready)
+
     def test_scan_lftp_partial_file_with_oversize_status_is_conservative(self):
         tempdir = TestSystemScanner.temp_dir
         path = os.path.join(tempdir, "partial.mkv")
