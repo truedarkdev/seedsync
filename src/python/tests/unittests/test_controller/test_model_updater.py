@@ -135,6 +135,139 @@ def _load_breadcrumb_spool_capture_modules():
 
 
 class TestModelUpdater(unittest.TestCase):
+    def test_private_status_join_persists_actual_update_and_preserves_routing(self):
+        import controller.model_updater as updater_module
+
+        outcomes = []
+        for mode in ("disabled", "enabled", "failing"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+                root = SystemFile("sample-root", 1)
+                root.path_pair_id = "pair-a"
+                builder = ModelBuilder()
+                builder.set_remote_files([root])
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, model_builder=builder, model=Model(),
+                )
+                controller._Controller__work_state_lock = RLock()
+                controller._Controller__stop_resume_trace_cycle_id = 7
+                controller._take_lftp_status_poll_correlation = MagicMock(side_effect=[
+                    "lftp-poll:0123456789abcdef", "lftp-poll:fedcba9876543210",
+                ])
+                status = LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING,
+                                       "sample-root", "")
+                status.path_pair_id = "pair-a"
+                status.total_transfer_state = LftpJobStatus.TransferState(1, 2, 50, 1, 1)
+                controller._Controller__lftp.status.return_value = [status]
+                target = ModelFile.build_file_id("sample-root", "pair-a")
+                env = {"SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory if mode != "failing" else directory + "/missing",
+                       "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target}
+                if mode == "disabled":
+                    env = {"SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": "", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": ""}
+                with patch.dict(os.environ, env):
+                    updater = ModelUpdater(controller)
+                    updater.update()
+                    controller._Controller__lftp.status.return_value = []
+                    controller._Controller__next_lftp_status_poll_at = None
+                    updater.update()
+                outcomes.append((set(controller._Controller__pending_completion_file_names),
+                                 set(controller._Controller__model.get_file_ids())))
+                paths = list(Path(directory).glob("status-join-*.jsonl"))
+                if mode != "enabled":
+                    self.assertEqual([], paths)
+                    continue
+                self.assertEqual(1, len(paths))
+                raw = paths[0].read_text(encoding="utf-8")
+                self.assertNotIn("sample-root", raw)
+                self.assertNotIn("pair-a", raw)
+                records = [json.loads(line) for line in raw.splitlines()]
+                self.assertEqual(list(range(len(records))), [r["sequence"] for r in records])
+                intake = [r for r in records if r["phase"] == "status_intake"]
+                self.assertEqual(status.job_correlation, intake[0]["raw"][0]["job"])
+                self.assertEqual("running", intake[0]["filtered"][0]["state"])
+                self.assertEqual([], intake[-1]["raw"])
+                pending = next(r for r in records if r["phase"] == "completion_decision" and r["decision"] == "pending")
+                self.assertEqual("lftp-poll:fedcba9876543210", pending["poll"])
+                self.assertEqual(intake[-1]["poll"], pending["poll"])
+                self.assertEqual(intake[-1]["epoch"], pending["epoch"])
+                candidate = next(r for r in records if r["phase"] == "model_candidate")
+                publication = next(r for r in records if r["phase"] == "model_live_publication")
+                self.assertEqual(intake[0]["poll"], candidate["poll"])
+                self.assertEqual(candidate["poll"], publication["poll"])
+                self.assertTrue(publication["live"]["present"])
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertEqual(outcomes[0], outcomes[2])
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+    def test_private_status_join_payload_failure_marks_stream_and_preserves_publication(self):
+        import controller.model_updater as updater_module
+
+        outcomes = []
+        for fail in (False, True):
+            with tempfile.TemporaryDirectory() as directory:
+                updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+                root = SystemFile("sample-root", 1)
+                root.path_pair_id = "pair-a"
+                builder = ModelBuilder()
+                builder.set_remote_files([root])
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, model_builder=builder, model=Model(),
+                )
+                controller._Controller__work_state_lock = RLock()
+                controller._Controller__stop_resume_trace_cycle_id = 7
+                target = ModelFile.build_file_id("sample-root", "pair-a")
+                with patch.dict(os.environ, {"SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory,
+                                             "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target}), \
+                        patch.object(updater_module, "_private_status_join_model",
+                                     side_effect=RuntimeError("private diagnostic detail") if fail else None,
+                                     wraps=None if fail else updater_module._private_status_join_model):
+                    ModelUpdater(controller).update()
+                outcomes.append(set(controller._Controller__model.get_file_ids()))
+                path = next(Path(directory).glob("status-join-*.jsonl"))
+                raw = path.read_text(encoding="utf-8")
+                records = [json.loads(line) for line in raw.splitlines()]
+                if fail:
+                    self.assertEqual("capture_incomplete", records[-1]["phase"])
+                    self.assertEqual("model_candidate", records[-1]["failed_phase"])
+                    self.assertNotIn("private diagnostic detail", raw)
+                    controller.logger.warning.assert_called_with(
+                        "Private status join capture incomplete; producer record failed",
+                    )
+                else:
+                    self.assertIn("model_live_publication", [r["phase"] for r in records])
+        self.assertEqual(outcomes[0], outcomes[1])
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+    def test_private_status_join_cap_and_explicit_stop(self):
+        import controller.model_updater as updater_module
+
+        entry = ("sample-stopped.mkv", "pair-a", "Pair A")
+        target = ModelFile.build_file_id(entry[0], entry[1])
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory,
+                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+        }), patch.object(updater_module, "_PRIVATE_STATUS_JOIN_LIMIT", 1024):
+            updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+            controller = self._make_lftp_completion_controller({entry})
+            controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
+            controller._Controller__is_explicitly_stopped.return_value = True
+            ModelUpdater(controller)._handle_lftp_completion_detection(
+                [], True, lftp_status_poll_authoritative=True,
+                lftp_status_snapshot_fresh=True, lftp_status_poll_healthy=True,
+                lftp_status_source="fresh_healthy",
+            )
+            self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+            controller._Controller__local_scan_process.force_scan.assert_not_called()
+            for _ in range(20):
+                updater_module._private_status_join(controller, target, "test", {})
+            path = next(Path(directory).glob("status-join-*.jsonl"))
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual("explicit_stop", records[0]["reason"])
+            self.assertEqual("capture_limit", records[-1]["phase"])
+            self.assertTrue(records[-1]["later_events_omitted"])
+            self.assertLessEqual(path.stat().st_size, 1024)
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
     def test_local_scan_tick_details_distinguishes_current_result_states(self):
         same_generation_progress = ScannerResult(
             datetime.now(), [], generation=7, is_progress=True, is_scan_final=False,

@@ -12,6 +12,8 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -89,6 +91,86 @@ from .model_builder import ModelBuilder
 from .scan import ScannerProcess, ScannerResult
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token
 from .validate import ValidateProcess
+
+
+# This private, opt-in stream is separate from the lossy breadcrumb queue.
+# A full file-id selector is required; no paths or raw selector are persisted.
+_PRIVATE_STATUS_JOIN_LOCK = Lock()
+_PRIVATE_STATUS_JOIN_STATE: dict[str, object] = {}
+_PRIVATE_STATUS_JOIN_LIMIT = 2 * 1024 * 1024
+
+
+def _private_status_join_target() -> Optional[str]:
+    directory = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR")
+    target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
+    return target if directory and target else None
+
+
+def _private_status_join(controller: object, target: str, phase: str, details: dict[str, object]) -> None:
+    """Write bounded path-free diagnostic records; failures never affect the update."""
+    try:
+        if target != _private_status_join_target():
+            return
+        with _PRIVATE_STATUS_JOIN_LOCK:
+            state = _PRIVATE_STATUS_JOIN_STATE
+            if state.get("pid") != os.getpid():
+                state.clear()
+                state.update(pid=os.getpid(), count=0, size=0, stopped=False)
+            if state["stopped"]:
+                return
+            if "path" not in state:
+                path = os.path.join(os.environ["SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"],
+                                    "status-join-{}.jsonl".format(secrets.token_hex(12)))
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
+                state["path"] = path
+            record = {"schema": "seedsync.private-status-join.v1", "sequence": state["count"],
+                      "monotonic_ns": str(time.monotonic_ns()), "wall_ns": str(time.time_ns()),
+                      "target_ref": opaque_trace_correlation(target), "phase": phase, **details}
+            data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            if int(state["size"]) + len(data) > _PRIVATE_STATUS_JOIN_LIMIT - 512:
+                data = (json.dumps({"schema": "seedsync.private-status-join.v1", "phase": "capture_limit",
+                                    "sequence": state["count"], "later_events_omitted": True}) + "\n").encode("utf-8")
+                state["stopped"] = True
+            with open(cast(str, state["path"]), "ab") as stream:
+                stream.write(data)
+                stream.flush()
+            state["size"] = int(state["size"]) + len(data)
+            state["count"] = int(state["count"]) + 1
+    except Exception:
+        # A missing or incomplete stream is not evidence of a complete window.
+        try:
+            _PRIVATE_STATUS_JOIN_STATE["stopped"] = True
+            controller.logger.warning("Private status join capture failed; coverage is incomplete")
+        except Exception:
+            pass
+
+
+def _private_status_join_incomplete(controller: object, target: str, phase: str) -> None:
+    """End the stream when a producer cannot construct a required record."""
+    try:
+        _private_status_join(controller, target, "capture_incomplete", {"failed_phase": phase})
+        with _PRIVATE_STATUS_JOIN_LOCK:
+            _PRIVATE_STATUS_JOIN_STATE["stopped"] = True
+    except Exception:
+        pass
+    try:
+        controller.logger.warning("Private status join capture incomplete; producer record failed")
+    except Exception:
+        pass
+
+
+def _private_status_join_model(model: object, target: str) -> dict[str, object]:
+    try:
+        item = model.get_file(target)
+        state = getattr(item, "state", None)
+        return {"present": True, "state": getattr(state, "name", "unknown"),
+                "pair_ref": opaque_trace_correlation(getattr(item, "path_pair_id", None)),
+                "version": getattr(model, "version", None)}
+    except ModelError:
+        return {"present": False}
+    except Exception:
+        return {"present": None}
 
 if TYPE_CHECKING:
     from .controller import Controller
@@ -7232,6 +7314,22 @@ class ModelUpdater(_ControllerCoreAccess):
                 reason: str,
                 local_scan_forced: bool,
         ) -> None:
+            private_target = _private_status_join_target()
+            if private_target:
+                try:
+                    name, pair_id, _ = entry
+                    file_id = ModelFile.build_file_id(name, pair_id)
+                    if file_id == private_target:
+                        _private_status_join(controller, file_id, "completion_decision", {
+                            "poll": poll_correlation, "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
+                            "pair_ref": opaque_trace_correlation(pair_id), "decision": decision,
+                            "reason": reason, "previous_active": entry in previous_downloading_file_names,
+                            "current_active": entry in current_downloading_file_names_set,
+                            "poll_authoritative": poll_authoritative, "poll_fresh": poll_snapshot_fresh,
+                            "poll_healthy": poll_healthy, "poll_source": poll_source,
+                        })
+                except Exception:
+                    _private_status_join_incomplete(controller, private_target, "completion_decision")
             # Gate before file-id/correlation and payload work. The existing
             # completion.gate helper owns opaque correlation, bounded dedupe,
             # and tracer-failure isolation.
@@ -8941,6 +9039,33 @@ class ModelUpdater(_ControllerCoreAccess):
         # pending-dispatch augmentation can add synthetic queued statuses.
         post_filter_lftp_statuses = lftp_statuses
         post_filter_lftp_status_count = len(post_filter_lftp_statuses)
+
+        private_target = _private_status_join_target()
+        if private_target:
+            try:
+                def private_rows(statuses: Sequence[object]) -> list[dict[str, object]]:
+                    rows: list[dict[str, object]] = []
+                    for status in statuses:
+                        if getattr(status, "file_id", None) != private_target:
+                            continue
+                        job = getattr(status, "job_correlation", None)
+                        rows.append({"job": job if isinstance(job, str) and len(job) == 25 and
+                                     job.startswith("lftp-job:") and all(c in "0123456789abcdef" for c in job[9:]) else None,
+                                     "state": "running" if status.state == LftpJobStatus.State.RUNNING else
+                                     "queued" if status.state == LftpJobStatus.State.QUEUED else "unknown"})
+                    return rows[:32]
+                _private_status_join(controller, private_target, "status_intake", {
+                    "poll": lftp_status_poll_correlation,
+                    "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
+                    "source": lftp_status_source, "fresh": bool(lftp_status_snapshot_fresh),
+                    "healthy": bool(lftp_status_poll_healthy),
+                    "previous": private_rows(pre_poll_lftp_statuses),
+                    "raw": private_rows(raw_lftp_statuses), "filtered": private_rows(post_filter_lftp_statuses),
+                    "rows_capped": any(sum(getattr(s, "file_id", None) == private_target for s in group) > 32
+                                       for group in (pre_poll_lftp_statuses, raw_lftp_statuses, post_filter_lftp_statuses)),
+                })
+            except Exception:
+                _private_status_join_incomplete(controller, private_target, "status_intake")
 
         _record_lftp_status_membership_transition(
             controller, pre_poll_lftp_statuses, raw_lftp_statuses,
@@ -13782,6 +13907,17 @@ class ModelUpdater(_ControllerCoreAccess):
                 except Exception:
                     lifecycle_join_kwargs = {}
             candidate_recorder = getattr(model_builder, "record_lifecycle_candidate_publication", None)
+            if full_build_triggered and private_target:
+                try:
+                    _private_status_join(controller, private_target, "model_candidate", {
+                        "poll": lftp_status_poll_correlation,
+                        "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
+                        "build_kind": lifecycle_publication_build_kind,
+                        "candidate": _private_status_join_model(new_model, private_target),
+                        "live": _private_status_join_model(controller._Controller__model, private_target),
+                    })
+                except Exception:
+                    _private_status_join_incomplete(controller, private_target, "model_candidate")
             if full_build_triggered and callable(candidate_recorder):
                 try:
                     recorded_ids = candidate_recorder(
@@ -14026,6 +14162,18 @@ class ModelUpdater(_ControllerCoreAccess):
                     **direct_publish_timing,
                 },
             )
+        if full_build_triggered and private_target:
+            try:
+                _private_status_join(controller, private_target, "model_live_publication", {
+                    "poll": lftp_status_poll_correlation,
+                    "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
+                    "adoption": "pair" if authoritative_pair_delta_applied else
+                                "full" if global_full_build_triggered else "not_adopted",
+                    "candidate": _private_status_join_model(new_model, private_target),
+                    "live": _private_status_join_model(controller._Controller__model, private_target),
+                })
+            except Exception:
+                _private_status_join_incomplete(controller, private_target, "model_live_publication")
         if full_build_triggered and lifecycle_publication_subject_ids:
             live_recorder = getattr(model_builder, "record_lifecycle_live_publication", None)
             if callable(live_recorder):
