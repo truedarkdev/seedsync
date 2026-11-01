@@ -43,7 +43,7 @@ from .scan import (
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .validate import ValidateProcess
-from .model_updater import ModelUpdater
+from .model_updater import ModelUpdater, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
 from .model_builder import ModelBuilder
 from .memory_monitor import ControllerMemoryMonitor
 from .ownership_census import (
@@ -8263,6 +8263,17 @@ class Controller:
             and os.path.lexists(claimed_source) \
             and isinstance(sidecar_path, str) and os.path.lexists(sidecar_path)
 
+    @staticmethod
+    def __private_terminal_nofollow(path: str) -> dict[str, object]:
+        try:
+            value = os.lstat(path)
+            return {"present": True, "device": str(value.st_dev), "inode": str(value.st_ino),
+                    "mode": stat.S_IFMT(value.st_mode), "size": value.st_size}
+        except FileNotFoundError:
+            return {"present": False}
+        except OSError:
+            return {"present": None}
+
     def __move_from_staging(
             self,
             name: str,
@@ -8272,6 +8283,62 @@ class Controller:
             automatic_move_boundary: Optional[object] = None,
             *, retirement_journal_enabled: bool = True,
     ) -> MoveFromStagingResult:
+        selected = _private_terminal_target()
+        target = None
+        capture = False
+        operation = None
+        try:
+            target = ModelFile.build_file_id(name, path_pair_id) if selected is not None else None
+            capture = selected is not None and selected[0] == target
+            operation = secrets.token_hex(8) if capture else None
+        except Exception:
+            if selected is not None:
+                _private_status_join_incomplete(self, selected[0], "terminal_move_begin")
+        if capture:
+            try:
+                caller = sys._getframe(1).f_code.co_name
+                owner = caller if caller in {"run_reserved_automatic_move", "_update_once_impl", "_finalize_staging_child",
+                                             "__queue_collision_preflight", "__process_commands_impl"} else "other"
+                _private_terminal_emit(self, target, "move_begin", {
+                    "operation": operation, "owner": owner,
+                    "automatic_boundary": automatic_move_boundary is not None,
+                    "collision_proof": require_collision_proof,
+                })
+            except Exception:
+                _private_status_join_incomplete(self, target, "terminal_move_begin")
+        result = None
+        returned = False
+        terminal_paths: list[str] = []
+        try:
+            result = self.__move_from_staging_impl(
+                name, path_pair_id, require_collision_proof, anchored_paths, automatic_move_boundary,
+                retirement_journal_enabled=retirement_journal_enabled, terminal_operation=operation,
+                terminal_paths=terminal_paths,
+            )
+            returned = True
+            return result
+        finally:
+            if capture:
+                try:
+                    _private_terminal_emit(self, target, "move_result", {
+                        "operation": operation, "result": getattr(result, "name", None),
+                        "exception": not returned,
+                        "source": self.__private_terminal_nofollow(terminal_paths[0]) if len(terminal_paths) == 2 else None,
+                        "destination": self.__private_terminal_nofollow(terminal_paths[1]) if len(terminal_paths) == 2 else None,
+                    })
+                except Exception:
+                    _private_status_join_incomplete(self, target, "terminal_move_result")
+
+    def __move_from_staging_impl(
+            self,
+            name: str,
+            path_pair_id: Optional[str] = None,
+            require_collision_proof: bool = False,
+            anchored_paths: Optional[Tuple[str, str, str, str]] = None,
+            automatic_move_boundary: Optional[object] = None,
+            *, retirement_journal_enabled: bool = True, terminal_operation: Optional[str] = None,
+            terminal_paths: Optional[list[str]] = None,
+    ) -> MoveFromStagingResult:
         if anchored_paths is None:
             resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
             if resolved is None:
@@ -8279,6 +8346,18 @@ class Controller:
             staging_path, final_path, src, dst = resolved
         else:
             staging_path, final_path, src, dst = anchored_paths
+
+        if terminal_operation is not None:
+            try:
+                if terminal_paths is not None:
+                    terminal_paths.extend((src, dst))
+                _private_terminal_emit(self, ModelFile.build_file_id(name, path_pair_id), "move_identity_before", {
+                    "operation": terminal_operation, "source": self.__private_terminal_nofollow(src),
+                    "destination": self.__private_terminal_nofollow(dst),
+                })
+            except Exception:
+                _private_status_join_incomplete(self, ModelFile.build_file_id(name, path_pair_id),
+                                                "terminal_move_identity_before")
 
         trace_file_id = ModelFile.build_file_id(name, path_pair_id)
         required_collision_sources = None

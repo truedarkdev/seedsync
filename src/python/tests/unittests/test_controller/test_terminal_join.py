@@ -1,0 +1,221 @@
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from controller import ModelBuilder
+from controller.model_updater import ModelUpdater
+from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult
+import controller.model_updater as updater_module
+from model import ModelFile
+from lftp import LftpJobStatus
+from system.scanner import SystemScanner
+from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
+from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _UpdaterFixture
+from web.serialize.serialize_model import SerializeModel
+
+
+def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
+    outcomes = []
+    for mode in ("disabled", "enabled", "failing", "unselected", "producer_failure"):
+        base = tmp_path / mode
+        final, stage, remote, capture = (base / value for value in ("final", "stage", "remote", "capture"))
+        for folder in (final, stage, remote, capture):
+            folder.mkdir(parents=True)
+        leaf, pair = "sample.bin", "pair-a"
+        (remote / leaf).write_bytes(b"r" * 128)
+        (final / leaf).write_bytes(b"l" * 128)
+        file_id = ModelFile.build_file_id(leaf, pair)
+        target = ModelFile.build_file_id(leaf, "pair-b") if mode == "unselected" else file_id
+        env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
+               "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+               "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture / "missing" if mode == "failing" else capture)}
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        with patch.dict(os.environ, env), patch.object(
+                updater_module, "_private_terminal_emit",
+                side_effect=OSError("synthetic failure") if mode == "producer_failure" else None,
+                wraps=None if mode == "producer_failure" else updater_module._private_terminal_emit,
+        ):
+            local_scanner = LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)
+            local = MultiPathLocalScanner([local_scanner])
+            remote_file = SystemScanner(str(remote)).scan_single(leaf)
+            remote_file.path_pair_id = pair
+            builder = ModelBuilder()
+            builder.set_remote_files([remote_file])
+            builder.set_local_files(local.scan())
+            builder.set_downloaded_files({file_id})
+            builder.set_downloaded_timestamps({file_id: 1.0})
+            builder.set_unknown_local_path_pair_ids(set())
+            model = builder.build_model()
+            assert model.published_file(file_id).state == ModelFile.State.DOWNLOADED
+            controller, _ = _UpdaterFixture()._make_progressive_update_controller(
+                None, local_scan=None, model_builder=builder, model=model)
+            item_pair = SimpleNamespace(id=pair, name="Pair", local_path=str(final), remote_path=str(remote))
+            controller._Controller__path_pairs_by_id = {pair: item_pair}
+            controller._Controller__get_path_pair = lambda value: item_pair if value == pair else None
+            controller._Controller__reconciled_local_path_pair_ids = {pair}
+            controller._Controller__reconciled_remote_path_pair_ids = {pair}
+            controller._Controller__persist.downloaded_file_names = {file_id}
+            controller._Controller__persist.downloaded_timestamps = {file_id: 1.0}
+            processes = {}
+
+            def publish(side, files):
+                process = processes.setdefault(side, ScannerProcess(SimpleNamespace(), 0, False))
+                with process.root_scan_admission_lock:
+                    generation = process._ScannerProcess__admit_scan_generation_locked(None)
+                result = ScannerResult(datetime.now(), files, generation=generation,
+                    session_token=process.session_token, scanned_path_pair_ids={pair},
+                    completed_path_pair_ids={pair}, is_scan_final=True, is_full_snapshot=True,
+                    full_snapshot_path_pair_ids={pair}, scan_started_at=datetime.now())
+                process._ScannerProcess__publish_result(result)
+                setattr(controller, "_Controller__{}_scan_process".format(side), process)
+
+            states = []
+            serialized_states = []
+            hidden = final / ".fuse_hidden0000000000000001"
+            (final / leaf).rename(hidden)
+            for step in ("hidden", "restored", "deleted"):
+                if step == "restored":
+                    hidden.rename(final / leaf)
+                elif step == "deleted":
+                    (final / leaf).unlink()
+                publish("local", local.scan())
+                publish("remote", [remote_file])
+                ModelUpdater(controller).update()
+                published = controller._Controller__model.published_file(file_id)
+                states.append(published.state.name)
+                serialized_states.append(SerializeModel._SerializeModel__model_file_to_json_dict(published)["state"])
+            outcomes.append(states)
+        paths = list(capture.glob("status-join-*.jsonl"))
+        if mode == "enabled":
+            assert len(paths) == 1
+            raw = paths[0].read_text(encoding="utf-8")
+            assert leaf not in raw and pair not in raw and str(base) not in raw
+            records = [json.loads(line) for line in raw.splitlines()]
+            assert [row["sequence"] for row in records] == list(range(len(records)))
+            phases = [row["phase"] for row in records]
+            assert "terminal_local_scan_intake" in phases
+            assert "terminal_local_adoption" in phases
+            assert "terminal_builder_persist" in phases
+            assert "terminal_publication" in phases
+            scans = [row for row in records if row["phase"] == "terminal_local_scan_intake"]
+            assert [row["generation"] for row in scans] == [1, 2, 3]
+            assert [row["root_count"] for row in scans] == [0, 1, 0]
+            assert all(row["producer_physical_identity"] == "not_captured" for row in scans)
+            decisions = [row for row in records if row["phase"] == "terminal_builder_persist"]
+            assert any(row["downloaded_marker"] and not row["unknown_local"] and
+                       row["post_state"] == "DELETED" for row in decisions)
+            publications = [row for row in records if row["phase"] == "terminal_publication"]
+            assert [row["serialized_state"] for row in publications] == serialized_states
+        elif mode == "failing":
+            assert not paths
+        elif mode == "disabled":
+            assert not any(row["phase"].startswith("terminal_") for path in paths
+                           for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()))
+        elif mode == "producer_failure":
+            assert len(paths) == 1
+            rows = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
+            assert rows[-1]["phase"] == "capture_incomplete"
+        else:
+            assert not any("terminal_builder_persist" == row["phase"] for path in paths
+                           for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()))
+    assert all(states == outcomes[0] for states in outcomes)
+    assert outcomes[0] == ["DELETED", "DOWNLOADED", "DELETED"]
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
+    pair, leaf = "pair-a", "sample.bin"
+    target = ModelFile.build_file_id(leaf, pair)
+    final, stage, capture = (tmp_path / name for name in ("final", "stage", "capture"))
+    for folder in (final, stage, capture):
+        folder.mkdir()
+    (final / leaf).write_bytes(b"x" * 128)
+    env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+           "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture)}
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env):
+        scanner = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)])
+        remote = SystemScanner(str(final)).scan_single(leaf)
+        remote.path_pair_id = pair
+        builder = ModelBuilder()
+        builder.set_remote_files([remote])
+        model = builder.build_model()
+        controller, _ = _UpdaterFixture()._make_progressive_update_controller(
+            None, local_scan=None, model_builder=builder, model=model)
+        path_pair = SimpleNamespace(id=pair, name="Pair", local_path=str(final), remote_path=str(final))
+        controller._Controller__path_pairs_by_id = {pair: path_pair}
+        controller._Controller__get_path_pair = lambda value: path_pair if value == pair else None
+        local_process = ScannerProcess(SimpleNamespace(), 0, False)
+        controller._Controller__local_scan_process = local_process
+
+        def publish_scan():
+            with local_process.root_scan_admission_lock:
+                generation = local_process._ScannerProcess__admit_scan_generation_locked(None)
+            result = ScannerResult(datetime.now(), scanner.scan(), generation=generation,
+                session_token=local_process.session_token, scanned_path_pair_ids={pair},
+                completed_path_pair_ids={pair}, is_scan_final=True, is_full_snapshot=True,
+                full_snapshot_path_pair_ids={pair}, scan_started_at=datetime.now())
+            local_process._ScannerProcess__publish_result(result)
+
+        status = LftpJobStatus(7, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, leaf, "")
+        status.path_pair_id = pair
+        status.total_transfer_state = LftpJobStatus.TransferState(20, 128, 20, 1, 1)
+        controller._Controller__lftp.status.return_value = [status]
+        updater = ModelUpdater(controller)
+        publish_scan()
+        updater.update()
+        # 9,000 real intake/update calls represent fifteen minutes at the
+        # configured 100 ms active cadence, without waiting wall-clock time.
+        for _ in range(9000):
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+        publish_scan()
+        controller._Controller__next_lftp_status_poll_at = datetime.min
+        updater.update()
+
+        move_fixture = _ControllerFixture()
+        move_fixture.setUp()
+        move_stage, move_final = tmp_path / "move-stage", tmp_path / "move-final"
+        move_stage.mkdir(); move_final.mkdir()
+        src, dst = move_stage / leaf, move_final / leaf
+        src.write_bytes(b"payload")
+        result = move_fixture.controller._Controller__move_from_staging(
+            leaf, pair, anchored_paths=(str(move_stage), str(move_final), str(src), str(dst)),
+            retirement_journal_enabled=False)
+        assert result.name == "COMPLETED"
+
+    path = next(capture.glob("status-join-*.jsonl"))
+    assert 2 * 1024 * 1024 < path.stat().st_size < 32 * 1024 * 1024
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    statuses = [row for row in rows if row["phase"] == "status_intake"]
+    assert len(statuses) >= 9000
+    assert sum(row["fresh"] and bool(row["raw"]) for row in statuses) >= 9000
+    scans = [row for row in rows if row["phase"] == "terminal_local_scan_intake"]
+    assert [row["generation"] for row in scans] == [1, 2]
+    assert any(row["phase"] == "terminal_publication" and row["sequence"] > scans[-1]["sequence"] for row in rows)
+    assert any(row["phase"] == "terminal_move_result" and row["sequence"] > scans[-1]["sequence"] for row in rows)
+    assert not any(row["phase"] in {"capture_limit", "capture_incomplete"} for row in rows)
+    print("sustained_terminal_join_bytes={} status_ticks={} scan_generations={}".format(
+        path.stat().st_size, len(statuses), [row["generation"] for row in scans]))
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+def test_terminal_join_limit_reports_exhaustion(tmp_path):
+    target = ModelFile.build_file_id("sample.bin", "pair-a")
+    env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+           "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
+    owner = SimpleNamespace(logger=__import__("logging").getLogger("terminal-test"))
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    assert updater_module._PRIVATE_STATUS_JOIN_LIMIT == 2 * 1024 * 1024
+    assert updater_module._PRIVATE_TERMINAL_JOIN_LIMIT == 32 * 1024 * 1024
+    with patch.dict(os.environ, env), patch.object(updater_module, "_PRIVATE_TERMINAL_JOIN_LIMIT", 1024):
+        for _ in range(20):
+            updater_module._private_terminal_emit(owner, target, "test", {})
+    path = next(tmp_path.glob("status-join-*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["phase"] == "capture_limit" and rows[-1]["later_events_omitted"] is True
+    assert path.stat().st_size <= 1024
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()

@@ -9336,6 +9336,8 @@ class ModelBuilder:
         downloaded_marker_present = model_file.file_id in (self.__downloaded_files or set())
         final_move_marker_present = model_file.file_id in self.__final_move_succeeded_files
         lifecycle_subject = downloaded_marker_present or final_move_marker_present
+        terminal_trace = os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1"
+        terminal_pre_state = getattr(model_file.state, "name", None) if terminal_trace else None
         if lifecycle_subject:
             self.__record_lifecycle_persist_breadcrumb("persist_authority_before", model_file, {
                 "local_present": local is not None,
@@ -9348,6 +9350,29 @@ class ModelBuilder:
                 "fence": "none",
             })
         self.__check_persist_authority(model_file, incomplete_children)
+        if terminal_trace:
+            try:
+                from .model_updater import _private_terminal_emit, _private_terminal_target, _private_status_join_incomplete
+                selected = _private_terminal_target()
+                if selected is not None and model_file.file_id == selected[0]:
+                    _private_terminal_emit(self, selected[0], "builder_persist", {
+                        "local_present": local is not None,
+                        "local_size": model_file.local_size,
+                        "remote_present": self.__remote_file(model_file.file_id) is not None,
+                        "unknown_local": model_file.path_pair_id in self.__unknown_local_path_pair_ids,
+                        "downloaded_marker": downloaded_marker_present,
+                        "downloaded_marker_matches": self.__downloaded_files is not None and
+                            self.__model_file_matches_persisted_name(model_file, self.__downloaded_files),
+                        "final_move_marker": final_move_marker_present,
+                        "pre_state": terminal_pre_state,
+                        "post_state": getattr(model_file.state, "name", None),
+                    })
+            except Exception:
+                try:
+                    if selected is not None:
+                        _private_status_join_incomplete(self, selected[0], "terminal_builder_persist")
+                except Exception:
+                    pass
         if lifecycle_subject:
             self.__record_lifecycle_persist_breadcrumb("persist_authority_after", model_file, {
                 "state_category": self.__state_category(model_file),

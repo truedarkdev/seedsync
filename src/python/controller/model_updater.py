@@ -19,7 +19,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from itertools import islice
 from types import SimpleNamespace
-from threading import Lock, RLock
+from threading import Lock, RLock, get_ident
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
@@ -98,12 +98,68 @@ from .validate import ValidateProcess
 _PRIVATE_STATUS_JOIN_LOCK = Lock()
 _PRIVATE_STATUS_JOIN_STATE: dict[str, object] = {}
 _PRIVATE_STATUS_JOIN_LIMIT = 2 * 1024 * 1024
+_PRIVATE_TERMINAL_JOIN_LIMIT = 32 * 1024 * 1024
 
 
 def _private_status_join_target() -> Optional[str]:
     directory = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR")
     target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
     return target if directory and target else None
+
+
+def _private_terminal_target() -> Optional[tuple[str, str, str]]:
+    """Select one exact pair/root for the opt-in terminal join."""
+    if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1":
+        return None
+    target = _private_status_join_target()
+    try:
+        parts = json.loads(target) if target else None
+        if isinstance(parts, list) and len(parts) == 2 and all(type(x) is str and x for x in parts) and \
+                ModelFile.build_file_id(parts[1], parts[0]) == target:
+            return target, parts[0], parts[1]
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _private_terminal_emit(owner: object, target: str, phase: str, details: dict[str, object]) -> None:
+    try:
+        selected = _private_terminal_target()
+        if selected is not None and selected[0] == target:
+            _private_status_join(owner, target, "terminal_" + phase,
+                                 {"thread": str(get_ident()), **details})
+    except Exception:
+        _private_status_join_incomplete(owner, target, "terminal_" + phase)
+
+
+def _private_terminal_scan(owner: object, scan: object) -> None:
+    selected = _private_terminal_target()
+    if selected is None or scan is None:
+        return
+    target, pair, _name = selected
+    try:
+        if pair not in getattr(scan, "scanned_path_pair_ids", set()) and \
+                pair not in getattr(scan, "unknown_path_pair_ids", set()):
+            return
+        matches = [item for item in scan.files if isinstance(item, SystemFile) and
+                   ModelFile.build_file_id(item.name, item.path_pair_id) == target]
+        root = matches[0] if len(matches) == 1 else None
+        _private_terminal_emit(owner, target, "local_scan_intake", {
+            "scan_session": trace_session_digest(getattr(scan, "session_token", None)),
+            "generation": getattr(scan, "generation", None),
+            "scan_started_at": str(getattr(scan, "scan_started_at", None)),
+            "failed": getattr(scan, "failed", None),
+            "final": getattr(scan, "is_scan_final", None),
+            "progress": getattr(scan, "is_progress", None),
+            "pair_scanned": pair in getattr(scan, "scanned_path_pair_ids", set()),
+            "pair_completed": pair in getattr(scan, "completed_path_pair_ids", set()),
+            "pair_unknown": pair in getattr(scan, "unknown_path_pair_ids", set()),
+            "root_count": len(matches), "root_size": getattr(root, "size", None),
+            "root_is_dir": getattr(root, "is_dir", None),
+            "producer_physical_identity": "not_captured",
+        })
+    except Exception:
+        _private_status_join_incomplete(owner, target, "terminal_local_scan_intake")
 
 
 def _private_status_join(controller: object, target: str, phase: str, details: dict[str, object]) -> None:
@@ -128,7 +184,8 @@ def _private_status_join(controller: object, target: str, phase: str, details: d
                       "monotonic_ns": str(time.monotonic_ns()), "wall_ns": str(time.time_ns()),
                       "target_ref": opaque_trace_correlation(target), "phase": phase, **details}
             data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-            if int(state["size"]) + len(data) > _PRIVATE_STATUS_JOIN_LIMIT - 512:
+            limit = _PRIVATE_TERMINAL_JOIN_LIMIT if _private_terminal_target() is not None else _PRIVATE_STATUS_JOIN_LIMIT
+            if int(state["size"]) + len(data) > limit - 512:
                 data = (json.dumps({"schema": "seedsync.private-status-join.v1", "phase": "capture_limit",
                                     "sequence": state["count"], "later_events_omitted": True}) + "\n").encode("utf-8")
                 state["stopped"] = True
@@ -226,6 +283,31 @@ def _record_selected_root_scan_join(
         selected_root_targets: object = (),
 ) -> None:
     """Join an accepted scan's opaque session identity to selected roots, boundedly."""
+    selected = _private_terminal_target()
+    selected_pair_scanned = False
+    if selected is not None and side == "local" and accepted_local_roots is not None:
+        try:
+            selected_pair_scanned = selected[1] in getattr(scan, "scanned_path_pair_ids", set())
+        except Exception:
+            _private_status_join_incomplete(controller, selected[0], "terminal_local_adoption")
+    if selected_pair_scanned and selected is not None:
+        try:
+            target = selected[0]
+            if isinstance(accepted_local_roots, dict):
+                present = target in accepted_local_roots
+            elif isinstance(accepted_local_roots, (list, tuple, set, frozenset)):
+                present = any(isinstance(item, SystemFile) and
+                              ModelFile.build_file_id(item.name, item.path_pair_id) == target
+                              for item in accepted_local_roots)
+            else:
+                present = None
+            _private_terminal_emit(controller, target, "local_adoption", {
+                "mode": local_scan_mode, "root_present": present,
+                "generation": getattr(scan, "generation", None),
+                "scan_session": trace_session_digest(getattr(scan, "session_token", None)),
+            })
+        except Exception:
+            _private_status_join_incomplete(controller, selected[0], "terminal_local_adoption")
     try:
         if not _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
             return
@@ -8319,6 +8401,7 @@ class ModelUpdater(_ControllerCoreAccess):
         # digest (see _sync_remote_scan_root_fingerprint_hints).
         latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
         latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
+        _private_terminal_scan(controller, latest_local_scan)
         _sync_remote_scan_root_fingerprint_hints(controller)
         latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
         progressive_mode = bool(getattr(controller, "_Controller__progressive_joint_mode", False)) or \
@@ -14342,6 +14425,40 @@ class ModelUpdater(_ControllerCoreAccess):
                     **direct_publish_timing,
                 },
             )
+        terminal_selected = _private_terminal_target()
+        if terminal_selected is not None:
+            terminal_target, terminal_pair, _terminal_name = terminal_selected
+            try:
+                from web.serialize.serialize_model import SerializeModel
+                published = controller._Controller__model.published_file(terminal_target)
+                state = getattr(published, "state", None)
+                serialized_state = SerializeModel._SerializeModel__VALUES_FILE_STATE.get(state) if state is not None else None
+                pending = controller._Controller__pending_completion_file_names
+                reservations = getattr(controller, "_Controller__move_attempt_reservations", set())
+                _private_terminal_emit(controller, terminal_target, "publication", {
+                    "build_kind": lifecycle_publication_build_kind,
+                    "full": full_build_triggered, "pair_adopted": authoritative_pair_delta_applied,
+                    "progressive_applied": progressive_delta_applied,
+                    "active_applied": active_transfer_delta_applied,
+                    "local_scan_arrived": latest_local_scan is not None,
+                    "local_generation": getattr(latest_local_scan, "generation", None),
+                    "local_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
+                    "unknown_local": terminal_pair in model_builder.unknown_local_path_pair_ids_snapshot(),
+                    "live": _private_status_join_model(controller._Controller__model, terminal_target),
+                    "published_present": published is not None,
+                    "published_state": getattr(state, "name", None),
+                    "serialized_state": serialized_state,
+                    "serialized_state_basis": "serializer_state_mapping",
+                    "published_local_size": getattr(published, "local_size", None),
+                    "published_coverage": getattr(published, "complete_local_coverage", None),
+                    "pending_completion": any(ModelFile.build_file_id(name, pair_id) == terminal_target
+                                              for name, pair_id, _ in pending),
+                    "move_reserved": terminal_target in reservations,
+                })
+            except ModelError:
+                _private_terminal_emit(controller, terminal_target, "publication", {"published_present": False})
+            except Exception:
+                _private_status_join_incomplete(controller, terminal_target, "terminal_publication")
         if full_build_triggered and private_target:
             try:
                 _private_status_join(controller, private_target, "model_live_publication", {

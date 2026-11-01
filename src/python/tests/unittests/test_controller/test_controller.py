@@ -20694,6 +20694,62 @@ class TestController(unittest.TestCase):
 
         move.assert_not_called()
 
+    def test_private_terminal_join_move_preserves_actual_result(self):
+        import controller.model_updater as updater_module
+        results = []
+        for mode in ("disabled", "enabled", "failing", "unselected", "producer_failure"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+                stage = os.path.join(directory, "stage")
+                final = os.path.join(directory, "final")
+                capture = os.path.join(directory, "capture")
+                os.makedirs(stage); os.makedirs(final); os.makedirs(capture)
+                src = os.path.join(stage, "sample.bin")
+                dst = os.path.join(final, "sample.bin")
+                with open(src, "wb") as stream:
+                    stream.write(b"data")
+                target = ModelFile.build_file_id("sample.bin", "other" if mode == "unselected" else "pair-a")
+                env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
+                       "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+                       "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": os.path.join(capture, "missing") if mode == "failing" else capture}
+                with patch.dict(os.environ, env), patch.object(
+                        Controller, "_Controller__private_terminal_nofollow",
+                        side_effect=OSError("synthetic failure") if mode == "producer_failure" else None,
+                        wraps=None if mode == "producer_failure" else Controller._Controller__private_terminal_nofollow,
+                ):
+                    result = self.controller._Controller__move_from_staging(
+                        "sample.bin", "pair-a", anchored_paths=(stage, final, src, dst),
+                        retirement_journal_enabled=False,
+                    )
+                results.append(result)
+                self.assertTrue(os.path.isfile(dst))
+                paths = list(Path(capture).glob("status-join-*.jsonl"))
+                if mode == "enabled":
+                    self.assertEqual(1, len(paths))
+                    raw = paths[0].read_text(encoding="utf-8")
+                    self.assertNotIn("sample.bin", raw)
+                    self.assertNotIn("pair-a", raw)
+                    self.assertNotIn(directory, raw)
+                    rows = [json.loads(line) for line in raw.splitlines()]
+                    terminal = [row for row in rows if row["phase"].startswith("terminal_move_")]
+                    self.assertEqual(["terminal_move_begin", "terminal_move_identity_before", "terminal_move_result"],
+                                     [row["phase"] for row in terminal])
+                    self.assertEqual(1, len({row["operation"] for row in terminal}))
+                    self.assertTrue(terminal[1]["source"]["present"])
+                    self.assertFalse(terminal[1]["destination"]["present"])
+                    self.assertEqual("COMPLETED", terminal[-1]["result"])
+                    self.assertFalse(terminal[-1]["source"]["present"])
+                    self.assertTrue(terminal[-1]["destination"]["present"])
+                    self.assertEqual(terminal[1]["source"]["inode"], terminal[-1]["destination"]["inode"])
+                elif mode == "producer_failure":
+                    self.assertEqual(1, len(paths))
+                    rows = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual("capture_incomplete", rows[-1]["phase"])
+                else:
+                    self.assertEqual([], paths)
+        self.assertEqual([Controller.MoveFromStagingResult.COMPLETED] * 5, results)
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_move_from_staging_logs_target_archive_trace(self, move):
         self.controller._Controller__target_archive_trace_file_id = "movie.mkv"
