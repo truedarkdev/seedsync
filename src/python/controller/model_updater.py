@@ -126,8 +126,16 @@ def _private_terminal_emit(owner: object, target: str, phase: str, details: dict
     try:
         selected = _private_terminal_target()
         if selected is not None and selected[0] == target:
+            def decimal_sizes(value: object) -> object:
+                if isinstance(value, dict):
+                    return {key: str(item) if isinstance(key, str) and
+                            (key == "size" or key.endswith("_size")) and type(item) is int
+                            else decimal_sizes(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [decimal_sizes(item) for item in value]
+                return value
             _private_status_join(owner, target, "terminal_" + phase,
-                                 {"thread": str(get_ident()), **details})
+                                 {"thread": str(get_ident()), **cast(dict[str, object], decimal_sizes(details))})
     except Exception:
         _private_status_join_incomplete(owner, target, "terminal_" + phase)
 
@@ -154,7 +162,7 @@ def _private_terminal_scan(owner: object, scan: object) -> None:
             "pair_scanned": pair in getattr(scan, "scanned_path_pair_ids", set()),
             "pair_completed": pair in getattr(scan, "completed_path_pair_ids", set()),
             "pair_unknown": pair in getattr(scan, "unknown_path_pair_ids", set()),
-            "root_count": len(matches), "root_size": getattr(root, "size", None),
+            "root_count": len(matches), "root_size": str(root.size) if root is not None and type(root.size) is int else None,
             "root_is_dir": getattr(root, "is_dir", None),
             "producer_physical_identity": "not_captured",
         })
@@ -3762,6 +3770,7 @@ class _ProgressiveScanAccumulator:
             scan_marker_trace_enabled: bool = False,
             scan_marker_session_reset: bool = False,
             root_shape_trace_enabled: bool = False,
+            terminal_observer: Optional[Callable] = None,
     ) -> Optional[ScannerResult]:
         self.__last_touched_keys = set()
         self.__last_final_comparison_proven_pairs = set()
@@ -3797,6 +3806,13 @@ class _ProgressiveScanAccumulator:
                 events, scan_marker_session_reset,
             )
         if self.__session_token is not None:
+            if terminal_observer is not None:
+                for event in events:
+                    if getattr(event, "session_token", None) != self.__session_token:
+                        try:
+                            terminal_observer(event, None, "session_rejected", None)
+                        except Exception:
+                            pass
             events = [
                 event for event in events
                 if getattr(event, "session_token", None) == self.__session_token
@@ -3994,7 +4010,17 @@ class _ProgressiveScanAccumulator:
                     root_shape_trace["protected_root_count"] += len(protected_root_names)
                 if generation < previous_generation:
                     event_stale_rejected = True
+                    if terminal_observer is not None:
+                        try:
+                            terminal_observer(event, pair_id, "stale_rejected", protected_root_names)
+                        except Exception:
+                            pass
                     continue
+                if terminal_observer is not None:
+                    try:
+                        terminal_observer(event, pair_id, "admitted", protected_root_names)
+                    except Exception:
+                        pass
                 if generation > previous_generation:
                     self.__active_generation[pair_id] = generation
                     full_snapshot_completed.discard(pair_id)
@@ -5129,12 +5155,18 @@ def _ensure_progressive_scan_state(
         def record_fence_diagnostic(pair_id, root_name, details):
             payload = dict(details)
             message = payload.pop("message", "confirmed_delete_fence_disposition")
-            updater._record_completion_gate_breadcrumb(
-                ModelFile.build_file_id(root_name, pair_id), message, payload,
-            )
+            file_id = ModelFile.build_file_id(root_name, pair_id)
+            if updater._completion_gate_trace_enabled():
+                updater._record_completion_gate_breadcrumb(file_id, message, payload)
+            selected = _private_terminal_target()
+            if selected is not None and selected[0] == file_id:
+                safe = dict(payload)
+                if type(safe.get("root_size")) is int:
+                    safe["root_size"] = str(safe["root_size"])
+                _private_terminal_emit(controller, file_id, "fence", {"kind": message, **safe})
 
         accumulator.set_fence_diagnostic_callbacks(
-            updater._completion_gate_trace_enabled,
+            lambda: updater._completion_gate_trace_enabled() or _private_terminal_target() is not None,
             record_fence_diagnostic,
         )
     if bind_current_session and isinstance(
@@ -5221,12 +5253,37 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
                 phase="accumulator_ingress",
                 flow_id="scan-accumulator:{}".format(side),
             )
+        terminal_selected = _private_terminal_target() if side == "local" else None
+        def terminal_observer(event: ScannerResult, pair_id: Optional[str], decision: str,
+                              protected: Optional[set[str]]) -> None:
+            if terminal_selected is None:
+                return
+            target, selected_pair, selected_name = terminal_selected
+            event_pairs = getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())
+            if pair_id is not None and pair_id != selected_pair or pair_id is None and selected_pair not in event_pairs:
+                return
+            source = getattr(event, "diagnostic_terminal_source", None)
+            matching = [item for item in event.files if isinstance(item, SystemFile) and
+                        item.path_pair_id == selected_pair and item.name == selected_name]
+            if source is None and not matching and not event.is_scan_final and selected_pair not in event.completed_path_pair_ids:
+                return
+            _private_terminal_emit(controller, target, "scan_event", {
+                "decision": decision, "scan_session": trace_session_digest(event.session_token),
+                "generation": event.generation, "final": event.is_scan_final,
+                "progress": event.is_progress, "failed": event.failed,
+                "pair_completed": selected_pair in event.completed_path_pair_ids,
+                "root_count": len(matching),
+                "root_size": str(matching[0].size) if len(matching) == 1 and type(matching[0].size) is int else None,
+                "root_protected": selected_name in protected if protected is not None else None,
+                "source": source,
+            })
         result = accumulator.apply(
             events,
             configured_path_pair_ids,
             scan_marker_trace_enabled=scan_marker_trace_enabled,
             scan_marker_session_reset=session_changed,
             root_shape_trace_enabled=root_shape_trace_enabled,
+            terminal_observer=terminal_observer if terminal_selected is not None else None,
         )
         if root_shape_trace_enabled and events:
             result_files = list(getattr(result, "files", ())) if result is not None else []

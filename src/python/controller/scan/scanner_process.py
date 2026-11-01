@@ -1,7 +1,9 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 import copy
+import json
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 import multiprocessing
@@ -298,7 +300,8 @@ class ScannerResult:
                      dict[str | None, dict[str, tuple[bool, bool]]]
                  ] = None,
                  scan_started_at: Optional[datetime] = None,
-                 failure_origin: Optional[dict[str, object]] = None):
+                 failure_origin: Optional[dict[str, object]] = None,
+                 diagnostic_terminal_source: Optional[dict[str, object]] = None):
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
@@ -331,6 +334,24 @@ class ScannerResult:
             else root_scan_outcomes_by_pair
         self.scan_started_at = scan_started_at
         self.failure_origin = failure_origin
+        self.diagnostic_terminal_source = diagnostic_terminal_source
+
+
+def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
+                                  root_names: Optional[set[str]], complete: bool) -> Optional[dict[str, object]]:
+    """Attach selected-pair producer evidence to this result, never to a child sink."""
+    if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
+        return None
+    try:
+        parts = json.loads(os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID", ""))
+        if not isinstance(parts, list) or len(parts) != 2 or pair_id != parts[0]:
+            return None
+        if root_names is None and not complete and not any(item.name == parts[1] for item in files):
+            return None
+        getter = getattr(scanner, "private_terminal_source", None)
+        return getter(pair_id) if callable(getter) else None
+    except Exception:
+        return {"outcome": "capture_failed"}
 
 
 class _ScannerQueueReleaseMarker:
@@ -646,6 +667,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             root_scan_outcomes_by_pair={path_pair_id: dict(root_scan_outcomes)}
             if root_scan_outcomes else None,
             scan_started_at=scan_started_at,
+            diagnostic_terminal_source=_terminal_source_for_progress(scanner, path_pair_id, files, root_names, complete),
         )
         if result_via_control:
             send_control_message(("result", progress_result))
@@ -1159,6 +1181,8 @@ class ScannerProcess:
                 root_scan_outcomes_by_pair={path_pair_id: dict(root_scan_outcomes)}
                 if root_scan_outcomes else None,
                 scan_started_at=scan_started_at,
+                diagnostic_terminal_source=_terminal_source_for_progress(
+                    self.__scanner, path_pair_id, files, root_names, complete),
             ))
             if complete:
                 self.__publish_result(ScannerResult(

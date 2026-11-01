@@ -2,6 +2,9 @@
 
 import logging
 import os
+import json
+import stat
+import time
 from typing import List, Optional
 
 from .scanner_process import IScanner, ScannerError, ScanProgressCallback
@@ -63,6 +66,89 @@ class LocalScanner(IScanner):
         self.__progress_callback: Optional[ScanProgressCallback] = None
         self.__performance_diagnostics = performance_diagnostics
         self.__breadcrumb_trace: object = None
+        self.__terminal_manifest: dict[str, dict[str, object]] = {}
+
+    def __terminal_manifest_observer(self, role: str):
+        """Capture bounded hidden witnesses while the ordinary manifest is enumerated."""
+        state: dict[str, object] = {"hidden_candidates": [], "candidates_omitted": False,
+                                    "candidate_outcome": "manifest_enumeration", "bytes": 0,
+                                    "attempts": 0, "exhausted": False}
+        self.__terminal_manifest[role] = state
+
+        def observe(entry) -> None:
+            try:
+                if not entry.name.startswith(".fuse_hidden"):
+                    return
+                candidates = state["hidden_candidates"]
+                assert isinstance(candidates, list)
+                if state["exhausted"] or int(state["attempts"]) >= 4:
+                    state["candidates_omitted"] = True
+                    return
+                state["attempts"] = int(state["attempts"]) + 1
+                before_wall_ns = time.time_ns()
+                before_monotonic_ns = time.monotonic_ns()
+                value = entry.stat(follow_symlinks=False)
+                after_monotonic_ns = time.monotonic_ns()
+                after_wall_ns = time.time_ns()
+                candidate = {"present": True, "device": str(value.st_dev), "inode": str(value.st_ino),
+                             "mode": stat.S_IFMT(value.st_mode), "size": str(value.st_size),
+                             "before_wall_ns": str(before_wall_ns), "after_wall_ns": str(after_wall_ns),
+                             "before_monotonic_ns": str(before_monotonic_ns),
+                             "after_monotonic_ns": str(after_monotonic_ns)}
+                length = len(json.dumps(candidate, separators=(",", ":")).encode("utf-8"))
+                if int(state["bytes"]) + length > 1024:
+                    state["candidates_omitted"] = True
+                    state["exhausted"] = True
+                    return
+                candidates.append(candidate)
+                state["bytes"] = int(state["bytes"]) + length
+            except Exception:
+                state["candidate_outcome"] = "manifest_observation_failed"
+                state["candidates_omitted"] = True
+        return observe
+
+    def private_terminal_source(self, path_pair_id: Optional[str]) -> Optional[dict[str, object]]:
+        """Capture only the configured root and its exact sidecars, without following links."""
+        if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
+            return None
+        try:
+            target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
+            parts = json.loads(target) if target else None
+            if not isinstance(parts, list) or len(parts) != 2 or not all(type(x) is str and x for x in parts):
+                return None
+            pair, name = parts
+            if pair != path_pair_id or pair != self.__path_pair_id or ModelFile.build_file_id(name, pair) != target:
+                return None
+            if name in (".", "..") or os.path.basename(name) != name or "/" in name or "\\" in name:
+                return {"outcome": "invalid_target"}
+
+            def identity(path: str) -> dict[str, object]:
+                try:
+                    value = os.lstat(path)
+                    return {"present": True, "device": str(value.st_dev), "inode": str(value.st_ino),
+                            "mode": stat.S_IFMT(value.st_mode), "size": str(value.st_size)}
+                except FileNotFoundError:
+                    return {"present": False}
+                except OSError:
+                    return {"present": None, "error": "stat_failed"}
+
+            def location(root: Optional[str], role: str) -> dict[str, object]:
+                if not isinstance(root, str) or not root:
+                    return {"configured": False}
+                path = os.path.join(root, name)
+                manifest = self.__terminal_manifest.get(role)
+                return {"configured": True, "target": identity(path),
+                        "temporary": identity(path + Constants.LFTP_TEMP_FILE_SUFFIX),
+                        "status": identity(path + ".lftp-pget-status"),
+                        "identity_timing": "progress_callback_resample_after_manifest",
+                        "hidden_candidates": list(manifest["hidden_candidates"]) if manifest is not None else [],
+                        "candidates_omitted": manifest["candidates_omitted"] if manifest is not None else True,
+                        "candidate_outcome": manifest["candidate_outcome"] if manifest is not None else "not_observed"}
+
+            return {"outcome": "captured", "final": location(self.__local_path, "final"),
+                    "staging": location(self.__staging_path, "staging"), "candidate_scope": "top_level_manifest"}
+        except Exception:
+            return {"outcome": "capture_failed"}
 
     def set_breadcrumb_trace(self, breadcrumb_trace: object) -> None:
         """Forward the worker-local emitter to all owned system scanners."""
@@ -332,20 +418,41 @@ class LocalScanner(IScanner):
         resulting tree, exclusions, staging merge, or managed-marker rules.
         """
         assert self.__progress_callback is not None
+        self.__terminal_manifest = {}
+        capture_manifest = False
+        try:
+            target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
+            parts = json.loads(target) if target else None
+            capture_manifest = os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1" and \
+                bool(os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR")) and \
+                isinstance(parts, list) and len(parts) == 2 and all(type(x) is str and x for x in parts) and \
+                parts[0] == self.__path_pair_id and ModelFile.build_file_id(parts[1], parts[0]) == target
+        except Exception:
+            pass
+        def manifest_names(scanner: SystemScanner, role: str) -> List[str]:
+            if not capture_manifest:
+                return scanner.root_names()
+            try:
+                observer = self.__terminal_manifest_observer(role)
+            except Exception:
+                self.__terminal_manifest[role] = {"hidden_candidates": [], "candidates_omitted": True,
+                                                  "candidate_outcome": "manifest_observer_failed"}
+                return scanner.root_names()
+            return scanner.root_names(observer)
         try:
             self.__scanner.reset_scan_errors()
             if self.__staging_scanner is not None:
                 self.__staging_scanner.reset_scan_errors()
             filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
             try:
-                root_names = set(self.__scanner.root_names())
+                root_names = set(manifest_names(self.__scanner, "final"))
             finally:
                 self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
             staging_names: set[str] = set()
             if self.__staging_scanner is not None:
                 filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
                 try:
-                    staging_names = set(self.__staging_scanner.root_names())
+                    staging_names = set(manifest_names(self.__staging_scanner, "staging"))
                 finally:
                     self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
             exclude_name = self.__get_nested_staging_name()

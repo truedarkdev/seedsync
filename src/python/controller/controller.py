@@ -8268,7 +8268,7 @@ class Controller:
         try:
             value = os.lstat(path)
             return {"present": True, "device": str(value.st_dev), "inode": str(value.st_ino),
-                    "mode": stat.S_IFMT(value.st_mode), "size": value.st_size}
+                    "mode": stat.S_IFMT(value.st_mode), "size": str(value.st_size)}
         except FileNotFoundError:
             return {"present": False}
         except OSError:

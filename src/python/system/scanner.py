@@ -297,7 +297,7 @@ class SystemScanner:
         """Whether recursive enumeration of one top-level root was incomplete."""
         return root_name in self.__scan_root_errors
 
-    def root_names(self) -> List[str]:
+    def root_names(self, diagnostic_observer: Optional[Callable] = None) -> List[str]:
         """Return the filtered top-level manifest without scanning subtrees."""
         if not os.path.exists(self.path_to_scan):
             raise SystemScannerError("Path does not exist: {}".format(self.path_to_scan))
@@ -306,6 +306,11 @@ class SystemScanner:
 
         names: set[str] = set()
         for entry in os.scandir(self.path_to_scan):
+            if diagnostic_observer is not None:
+                try:
+                    diagnostic_observer(entry)
+                except Exception:
+                    pass
             if entry.is_symlink() and entry.is_dir():
                 continue
             if self.__excluded(entry.name):
