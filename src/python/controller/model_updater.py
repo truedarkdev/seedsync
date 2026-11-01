@@ -1038,6 +1038,28 @@ class _PendingCompletionPublication:
     retired_at: Optional[datetime] = field(default=None, compare=False)
 
 
+@dataclass
+class _MalformedStatusRecheck:
+    """Observation-only continuation for one previously accepted LFTP job."""
+    job_identity: tuple[int, str]
+    lifecycle_epoch: int
+    publication_epoch: int
+    scanner_session: str
+    requested_at: datetime
+    cache_expires_at: datetime
+    scan_generation: int
+    proof_generation: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class _FreshLftpOwnershipWitness:
+    job_identity: tuple[int, str]
+    lifecycle_epoch: int
+    publication_epoch: int
+    scanner_session: str
+    cache_expires_at: datetime
+
+
 def _breadcrumb_effectively_enabled(
         breadcrumb_trace: object, category: str, level: str = "info",
 ) -> bool:
@@ -5353,6 +5375,11 @@ class ModelUpdater(_ControllerCoreAccess):
             tuple[str, int, int, int, bool]
         ] = None
         self.__publication_retry_pending = False
+        self.__malformed_status_rechecks: dict[str, _MalformedStatusRecheck] = {}
+        self.__active_scan_observed_session: Optional[str] = None
+        self.__active_scan_observed_generation = -1
+        self.__fresh_lftp_ownership_witnesses: dict[str, _FreshLftpOwnershipWitness] = {}
+        self.__pending_fresh_lftp_ownership_witnesses: Optional[dict[str, _FreshLftpOwnershipWitness]] = None
         breadcrumb_trace = getattr(
             getattr(self._controller, "_Controller__context", None),
             "breadcrumb_trace", None,
@@ -7617,6 +7644,141 @@ class ModelUpdater(_ControllerCoreAccess):
         controller._Controller__prev_downloading_file_names = current_downloading_file_names_set
         return deferred_snapshot_eviction
 
+    def _reconcile_malformed_status_rechecks(
+            self, previous_statuses: Sequence[LftpJobStatus], raw_statuses: Sequence[LftpJobStatus],
+            previous_marker_ids: set[str], latest_scan: object, status_source: str,
+            fresh_healthy: bool,
+    ) -> dict[str, LftpJobStatus]:
+        """Keep only a previously accepted job's ownership while rechecking its checkpoint."""
+        controller = self._controller
+        markers = controller._Controller__malformed_status_only_file_ids
+        scanner = controller._Controller__active_scan_process
+        session = getattr(scanner, "session_token", None)
+        generation = getattr(scanner, "generation", None)
+        if session != self.__active_scan_observed_session:
+            self.__active_scan_observed_session = session
+            self.__active_scan_observed_generation = -1
+        ordered_scan = isinstance(latest_scan, ScannerResult) and \
+            type(session) is str and bool(session) and latest_scan.session_token == session and \
+            type(generation) is int and generation >= 0 and \
+            type(latest_scan.generation) is int and \
+            latest_scan.generation > 0 and \
+            self.__active_scan_observed_generation < latest_scan.generation <= generation
+        if ordered_scan:
+            self.__active_scan_observed_generation = latest_scan.generation
+        if not markers and not self.__malformed_status_rechecks:
+            return {}
+        publication_epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
+        lifecycle_epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+        now = datetime.now()
+        cache_expires = getattr(controller, "_Controller__lftp_status_cache_expires_at", None)
+        retry_active = getattr(controller, "_Controller__lftp_status_poll_retry_active", False)
+        if not isinstance(lifecycle_epochs, dict) or type(publication_epoch) is not int:
+            self.__malformed_status_rechecks.clear()
+            return {}
+        def identity(status: object) -> Optional[tuple[int, str]]:
+            if not isinstance(status, LftpJobStatus) or status.state != LftpJobStatus.State.RUNNING or \
+                    status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET) or \
+                    type(status.id) is not int or status.id < 0:
+                return None
+            return status.id, status.type.value
+        raw_by_id: dict[str, list[LftpJobStatus]] = {}
+        for status in raw_statuses:
+            raw_by_id.setdefault(status.file_id, []).append(status)
+        previous_by_id: dict[str, list[LftpJobStatus]] = {}
+        for status in previous_statuses:
+            previous_by_id.setdefault(status.file_id, []).append(status)
+        prior_active_ids = {
+            ModelFile.build_file_id(name, pair_id)
+            for name, pair_id, _ in controller._Controller__prev_downloading_file_names
+        }
+        valid_scan = ordered_scan and latest_scan.failed is False and \
+            isinstance(latest_scan.scan_started_at, datetime) and latest_scan.scan_started_at.tzinfo is None and \
+            latest_scan.scan_started_at <= now
+        valid_cache_deadline = isinstance(cache_expires, datetime) and cache_expires.tzinfo is None and cache_expires > now
+        cached_first_marker = status_source in {"cached_inflight", "cached_retry"} and retry_active is False
+        if (fresh_healthy or cached_first_marker) and valid_scan and valid_cache_deadline:
+            for file_id in markers - previous_marker_ids:
+                rows = raw_by_id.get(file_id, [])
+                prior = previous_by_id.get(file_id, [])
+                if len(rows) != 1 or len(prior) != 1 or file_id not in prior_active_ids:
+                    continue
+                owner = identity(rows[0])
+                epoch = lifecycle_epochs.get(file_id, 0)
+                if owner is None or owner != identity(prior[0]) or type(epoch) is not int:
+                    continue
+                if not fresh_healthy:
+                    witness = self.__fresh_lftp_ownership_witnesses.get(file_id)
+                    if witness is None or witness.job_identity != owner or witness.lifecycle_epoch != epoch or \
+                            witness.publication_epoch != publication_epoch or witness.scanner_session != session or \
+                            witness.cache_expires_at != cache_expires:
+                        continue
+                try:
+                    if controller._Controller__is_explicitly_stopped(rows[0].name, rows[0].path_pair_id):
+                        continue
+                except Exception:
+                    continue
+                self.__malformed_status_rechecks[file_id] = _MalformedStatusRecheck(
+                    owner, epoch, publication_epoch, session, now, cache_expires, latest_scan.generation,
+                )
+        ownership_only: dict[str, LftpJobStatus] = {}
+        for file_id, check in list(self.__malformed_status_rechecks.items()):
+            rows = raw_by_id.get(file_id, [])
+            epoch = lifecycle_epochs.get(file_id, 0)
+            if file_id not in markers or session != check.scanner_session or epoch != check.lifecycle_epoch or \
+                    publication_epoch != check.publication_epoch:
+                self.__malformed_status_rechecks.pop(file_id, None)
+                continue
+            if status_source in {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_empty", "cached_error"} or \
+                    retry_active is True:
+                self.__malformed_status_rechecks.pop(file_id, None)
+                continue
+            if fresh_healthy and (len(rows) != 1 or identity(rows[0]) != check.job_identity):
+                self.__malformed_status_rechecks.pop(file_id, None)
+                continue
+            if len(rows) != 1 or identity(rows[0]) != check.job_identity:
+                continue
+            status = rows[0]
+            try:
+                if controller._Controller__is_explicitly_stopped(status.name, status.path_pair_id):
+                    self.__malformed_status_rechecks.pop(file_id, None)
+                    continue
+            except Exception:
+                self.__malformed_status_rechecks.pop(file_id, None)
+                continue
+            if fresh_healthy and valid_cache_deadline:
+                check.cache_expires_at = cache_expires
+            cached_continuity = status_source in {"cached_retry", "cached_inflight"} and \
+                retry_active is False and valid_cache_deadline and cache_expires == check.cache_expires_at
+            if not fresh_healthy and not cached_continuity:
+                self.__malformed_status_rechecks.pop(file_id, None)
+                continue
+            if ordered_scan and latest_scan.generation > check.scan_generation:
+                # Empty, failed, malformed and stale observations are never
+                # evidence that the checkpoint recovered.
+                check.proof_generation = None
+                if valid_scan and latest_scan.scan_started_at > check.requested_at and \
+                        file_id not in latest_scan.malformed_status_only_file_ids and any(
+                            isinstance(item, SystemFile) and
+                            ModelFile.build_file_id(item.name, item.path_pair_id) == file_id and
+                            item.status_sidecar_ready is True for item in latest_scan.files):
+                    check.proof_generation = latest_scan.generation
+            elif latest_scan is not None and not ordered_scan:
+                check.proof_generation = None
+            if fresh_healthy and check.proof_generation is not None:
+                markers.discard(file_id)
+                self.__malformed_status_rechecks.pop(file_id, None)
+                continue
+            if fresh_healthy or cached_continuity:
+                # Construct a new row: neither raw counters nor child records
+                # from the suspect checkpoint are given to Builder or Model.
+                replacement = LftpJobStatus(status.id, status.type, status.state, status.name, "",
+                                            status.remote_path, status.local_path)
+                replacement.path_pair_id = status.path_pair_id
+                replacement.path_pair_name = status.path_pair_name
+                ownership_only[file_id] = replacement
+        return ownership_only
+
     def _force_active_scan_for_stoppability(
         self,
         active_file_names: list[tuple[str, Optional[str], Optional[str]]],
@@ -7724,6 +7886,7 @@ class ModelUpdater(_ControllerCoreAccess):
     def update(self) -> None:
         """Run one model refresh bracketed by the optional trace cycle."""
         controller = self._controller
+        self.__pending_fresh_lftp_ownership_witnesses = None
         child_candidate_trace_enabled = self.__child_finalization_candidate_trace_is_enabled()
         child_candidate_events: list[
             tuple[dict[str, object], Optional[str], Optional[str]]
@@ -7907,6 +8070,12 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                         raise release_error
         finally:
+            if update_succeeded:
+                if self.__pending_fresh_lftp_ownership_witnesses is not None:
+                    self.__fresh_lftp_ownership_witnesses = self.__pending_fresh_lftp_ownership_witnesses
+            else:
+                self.__fresh_lftp_ownership_witnesses.clear()
+            self.__pending_fresh_lftp_ownership_witnesses = None
             if work_state_lock_released and child_candidate_events:
                 self.__flush_child_finalization_candidate_events(child_candidate_events)
             # Keep the no-rebuild case observable and finish only after all
@@ -9030,10 +9199,21 @@ class ModelUpdater(_ControllerCoreAccess):
         if raw_duplicate_status_file_ids and callable(evict_ambiguous_status_snapshots):
             evict_ambiguous_status_snapshots(raw_duplicate_status_file_ids)
         active_status_file_ids = {status.file_id for status in lftp_statuses}
-        controller._Controller__malformed_status_only_file_ids.intersection_update(active_status_file_ids)
+        # Only a fresh healthy snapshot can prove a marked job disappeared.
+        # An empty error or an in-flight poll is not a lifecycle transition.
+        if lftp_status_snapshot_completed and lftp_status_snapshot_fresh and lftp_status_poll_healthy and \
+                lftp_status_source == "fresh_healthy":
+            controller._Controller__malformed_status_only_file_ids.intersection_update(active_status_file_ids)
+        ownership_only_statuses = self._reconcile_malformed_status_rechecks(
+            pre_poll_lftp_statuses, raw_lftp_statuses, previous_malformed_status_only_file_ids,
+            latest_active_scan, lftp_status_source, bool(lftp_status_snapshot_completed and
+                                     lftp_status_snapshot_fresh and lftp_status_poll_healthy and
+                                     lftp_status_source == "fresh_healthy"),
+        )
         lftp_statuses = [
-            status for status in lftp_statuses
-            if status.file_id not in controller._Controller__malformed_status_only_file_ids
+            ownership_only_statuses.get(status.file_id, status) for status in lftp_statuses
+            if status.file_id not in controller._Controller__malformed_status_only_file_ids or
+            status.file_id in ownership_only_statuses
         ]
         # Keep this authoritative post-filter intake count before display-only
         # pending-dispatch augmentation can add synthetic queued statuses.
@@ -15209,5 +15389,38 @@ class ModelUpdater(_ControllerCoreAccess):
             current_display_floors = persisted_floors_getter()
             if isinstance(current_display_floors, dict):
                 controller._Controller__persist.display_progress_floors = current_display_floors
+        if lftp_status_snapshot_completed and lftp_status_snapshot_fresh and lftp_status_poll_healthy and \
+                lftp_status_source == "fresh_healthy":
+            # Commit this witness only after the complete update succeeds.
+            # Cached reads can reuse it but cannot create or extend it.
+            witnesses: dict[str, _FreshLftpOwnershipWitness] = {}
+            session = getattr(controller._Controller__active_scan_process, "session_token", None)
+            current_epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
+            epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+            expiry = getattr(controller, "_Controller__lftp_status_cache_expires_at", None)
+            accepted_ids = {ModelFile.build_file_id(name, pair_id)
+                            for name, pair_id, _ in controller._Controller__prev_downloading_file_names}
+            if type(session) is str and session and type(current_epoch) is int and \
+                    current_epoch == lftp_status_publication_epoch and isinstance(epochs, dict) and \
+                    isinstance(expiry, datetime) and expiry.tzinfo is None and expiry > datetime.now():
+                for status in post_filter_lftp_statuses:
+                    file_id = status.file_id
+                    lifecycle_epoch = epochs.get(file_id, 0)
+                    if file_id not in accepted_ids or file_id in controller._Controller__malformed_status_only_file_ids or \
+                            raw_status_id_counts.get(file_id) != 1 or status.state != LftpJobStatus.State.RUNNING or \
+                            status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET) or \
+                            type(status.id) is not int or status.id < 0 or type(lifecycle_epoch) is not int:
+                        continue
+                    try:
+                        if controller._Controller__is_explicitly_stopped(status.name, status.path_pair_id):
+                            continue
+                    except Exception:
+                        continue
+                    witnesses[file_id] = _FreshLftpOwnershipWitness(
+                        (status.id, status.type.value), lifecycle_epoch, current_epoch, session, expiry,
+                    )
+            self.__pending_fresh_lftp_ownership_witnesses = witnesses
+        elif lftp_status_source in {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_empty", "cached_error"}:
+            self.__pending_fresh_lftp_ownership_witnesses = {}
         return full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
             active_transfer_delta_applied

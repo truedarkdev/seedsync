@@ -135,6 +135,388 @@ def _load_breadcrumb_spool_capture_modules():
 
 
 class TestModelUpdater(unittest.TestCase):
+    def test_malformed_first_marker_during_inflight_uses_prior_fresh_witness(self):
+        from controller.scan import ActiveScanner
+
+        with tempfile.TemporaryDirectory() as directory:
+            scanner = ActiveScanner(directory, use_temp_file=True)
+            self.addCleanup(scanner.close)
+            process = ScannerProcess(scanner, 0, False)
+            builder = ModelBuilder()
+            builder.set_remote_files([SystemFile("sample.bin", 100, False)])
+            model = builder.build_model()
+            controller, _ = self._make_progressive_update_controller(
+                None, local_scan=None, model_builder=builder, model=model,
+            )
+            controller._Controller__active_scan_process = process
+            controller._Controller__set_active_scanner_files = lambda entries: scanner.set_active_files(
+                [name for name, _pair, _pair_name in entries],
+            )
+            controller._Controller__move_from_staging = MagicMock()
+            first = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+            first.total_transfer_state = LftpJobStatus.TransferState(20, 100, 20, 1, 1)
+            controller._Controller__lftp.status.return_value = [first]
+            controller._Controller__lftp_status_cache_max_age_seconds = 30
+            updater = ModelUpdater(controller)
+            updater.update()
+            file_id = first.file_id
+            self.assertEqual(20, model.published_file(file_id).transferred_size)
+            deadline = controller._Controller__lftp_status_cache_expires_at
+            sidecar = Path(directory) / "sample.bin.lftp.lftp-pget-status"
+            sidecar.write_text("size=-2\n0.pos=0\n", encoding="utf-8")
+
+            def publish_scan():
+                with process.root_scan_admission_lock:
+                    generation = process._ScannerProcess__admit_scan_generation_locked(None)
+                started = datetime.now()
+                files = scanner.scan()
+                result = ScannerResult(datetime.now(), files,
+                    malformed_status_only_file_ids=scanner.pop_malformed_status_only_file_ids(),
+                    generation=generation, session_token=process.session_token, scan_started_at=started)
+                process._ScannerProcess__publish_result(result)
+                return result
+
+            self.assertEqual([file_id], publish_scan().malformed_status_only_file_ids)
+            with process.root_scan_admission_lock:
+                process._ScannerProcess__admit_scan_generation_locked(None)
+            time.sleep(3.25)
+            controller._get_lftp_status_snapshot = lambda: None
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
+            self.assertEqual(deadline, controller._Controller__lftp_status_cache_expires_at)
+            self.assertEqual(ModelFile.State.DOWNLOADING, model.get_file(file_id).state)
+            self.assertEqual(20, model.published_file(file_id).transferred_size)
+            self.assertEqual((None, None, None, None, None), builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
+            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertEqual((20, 100, 20, 1, 1), first.total_transfer_state)
+            controller._Controller__move_from_staging.assert_not_called()
+
+            del controller._get_lftp_status_snapshot
+            suspect = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+            suspect.total_transfer_state = LftpJobStatus.TransferState(99, 100, 99, 9, 9)
+            controller._Controller__lftp.status.return_value = [suspect]
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            self.assertEqual((None, None, None, None, None), builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
+            self.assertEqual(20, model.published_file(file_id).transferred_size)
+            self.assertEqual((99, 100, 99, 9, 9), suspect.total_transfer_state)
+            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+
+            (Path(directory) / "sample.bin.lftp").write_bytes(b"x" * 20)
+            sidecar.write_text("size=100\n0.pos=20\n", encoding="utf-8")
+            self.assertTrue(publish_scan().files[0].status_sidecar_ready)
+            time.sleep(3.25)
+            controller._get_lftp_status_snapshot = lambda: None
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
+            with process.root_scan_admission_lock:
+                process._ScannerProcess__admit_scan_generation_locked(None)
+            time.sleep(3.25)
+            del controller._get_lftp_status_snapshot
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            self.assertNotIn(file_id, controller._Controller__malformed_status_only_file_ids)
+            self.assertEqual(suspect.total_transfer_state, builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
+            controller._Controller__move_from_staging.assert_not_called()
+
+    def test_malformed_first_inflight_marker_rejects_unbound_or_invalid_prior_witness(self):
+        from controller.scan import ActiveScanner
+
+        for case in ("expired", "unhealthy", "stop", "replacement", "orphan"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                scanner = ActiveScanner(directory, use_temp_file=True)
+                try:
+                    process = ScannerProcess(scanner, 0, False)
+                    builder = ModelBuilder()
+                    builder.set_remote_files([SystemFile("sample.bin", 100, False)])
+                    model = builder.build_model()
+                    controller, _ = self._make_progressive_update_controller(
+                        None, local_scan=None, model_builder=builder, model=model,
+                    )
+                    controller._Controller__active_scan_process = process
+                    controller._Controller__set_active_scanner_files = lambda entries: scanner.set_active_files(
+                        [name for name, _pair, _pair_name in entries],
+                    )
+                    status = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+                    status.total_transfer_state = LftpJobStatus.TransferState(20, 100, 20, 1, 1)
+                    controller._Controller__lftp.status.return_value = [status]
+                    updater = ModelUpdater(controller)
+                    if case == "orphan":
+                        # Cached-looking inputs and a name-only prior set do
+                        # not create an accepted fresh ownership witness.
+                        scanner.set_active_files(["sample.bin"])
+                        controller._Controller__last_lftp_statuses = [status]
+                        controller._Controller__prev_downloading_file_names = {("sample.bin", None, None)}
+                        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=3)
+                    else:
+                        updater.update()
+                    (Path(directory) / "sample.bin.lftp.lftp-pget-status").write_text("size=-2\n0.pos=0\n", encoding="utf-8")
+                    with process.root_scan_admission_lock:
+                        generation = process._ScannerProcess__admit_scan_generation_locked(None)
+                    started = datetime.now()
+                    files = scanner.scan()
+                    result = ScannerResult(datetime.now(), files,
+                        malformed_status_only_file_ids=scanner.pop_malformed_status_only_file_ids(),
+                        generation=generation, session_token=process.session_token, scan_started_at=started)
+                    process._ScannerProcess__publish_result(result)
+                    if case == "expired":
+                        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                    elif case == "unhealthy":
+                        controller._Controller__lftp_status_poll_retry_active = True
+                    elif case == "stop":
+                        controller._Controller__is_explicitly_stopped.return_value = True
+                    elif case == "replacement":
+                        replacement = LftpJobStatus(8, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+                        controller._Controller__last_lftp_statuses = [replacement]
+                    controller._get_lftp_status_snapshot = lambda: None
+                    controller._Controller__next_lftp_status_poll_at = datetime.min
+                    updater.update()
+                    self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
+                    self.assertNotIn("sample.bin", builder._ModelBuilder__lftp_statuses)
+                    self.assertNotIn("sample.bin", updater._ModelUpdater__malformed_status_rechecks)
+                finally:
+                    scanner.close()
+
+    def test_malformed_marker_rechecks_owned_job_without_using_suspect_counters(self):
+        from controller.scan import ActiveScanner
+
+        with tempfile.TemporaryDirectory() as directory:
+            scanner = ActiveScanner(directory, use_temp_file=True)
+            self.addCleanup(scanner.close)
+            active_process = ScannerProcess(scanner, 0, False)
+            builder = ModelBuilder()
+            remote = SystemFile("sample.bin", 100, False)
+            builder.set_remote_files([remote])
+            model = builder.build_model()
+            controller, _ = self._make_progressive_update_controller(
+                None, local_scan=None, model_builder=builder, model=model,
+            )
+            controller._Controller__active_scan_process = active_process
+            controller._Controller__move_from_staging = MagicMock()
+            controller._Controller__set_active_scanner_files = lambda entries: scanner.set_active_files(
+                [name for name, _pair, _pair_name in entries],
+            )
+            status = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+            status.total_transfer_state = LftpJobStatus.TransferState(20, 100, 20, 1, 1)
+            status.add_active_file_transfer_state("suspect-child", LftpJobStatus.TransferState(99, 100, 99, 1, 1))
+            controller._Controller__lftp.status.return_value = [status]
+            updater = ModelUpdater(controller)
+            updater.update()
+            self.assertIn(("sample.bin", None, None), controller._Controller__prev_downloading_file_names)
+            self.assertEqual(20, model.published_file(status.file_id).transferred_size)
+            suspect = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+            suspect.total_transfer_state = LftpJobStatus.TransferState(99, 100, 99, 9, 9)
+            suspect.add_active_file_transfer_state("suspect-child", LftpJobStatus.TransferState(99, 100, 99, 9, 9))
+            controller._Controller__lftp.status.return_value = [suspect]
+            sidecar = Path(directory) / "sample.bin.lftp.lftp-pget-status"
+            sidecar.write_text("size=-2\n0.pos=0\n", encoding="utf-8")
+
+            def produce_scan():
+                with active_process.root_scan_admission_lock:
+                    generation = active_process._ScannerProcess__admit_scan_generation_locked(None)
+                started = datetime.now()
+                files = scanner.scan()
+                malformed = scanner.pop_malformed_status_only_file_ids()
+                result = ScannerResult(datetime.now(), files, malformed_status_only_file_ids=malformed,
+                                       generation=generation, session_token=active_process.session_token, scan_started_at=started)
+                active_process._ScannerProcess__publish_result(result)
+                return result
+
+            marker = produce_scan()
+            self.assertEqual(["sample.bin"], marker.malformed_status_only_file_ids)
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            file_id = ModelFile.build_file_id("sample.bin", None)
+            self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
+            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+            sanitized = builder._ModelBuilder__lftp_statuses[file_id]
+            self.assertIsNot(sanitized, suspect)
+            self.assertEqual((None, None, None, None, None), sanitized.total_transfer_state)
+            self.assertEqual([], sanitized.get_active_file_transfer_states())
+            self.assertEqual((20, 100, 20, 1, 1), status.total_transfer_state)
+            self.assertEqual((99, 100, 99, 9, 9), suspect.total_transfer_state)
+            self.assertEqual(20, model.published_file(file_id).transferred_size)
+            controller._Controller__move_from_staging.assert_not_called()
+            self.assertEqual(ModelFile.State.DOWNLOADING, model.get_file(file_id).state)
+
+            # An asynchronous poll and then a normal cached tick reuse only
+            # the admitted ownership and never extend its original cache TTL.
+            deadline = controller._Controller__lftp_status_cache_expires_at
+            controller._get_lftp_status_snapshot = lambda: None
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            self.assertEqual(ModelFile.State.DOWNLOADING, model.get_file(file_id).state)
+            self.assertEqual(20, model.published_file(file_id).transferred_size)
+            self.assertEqual((None, None, None, None, None), builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
+            self.assertEqual(deadline, controller._Controller__lftp_status_cache_expires_at)
+            del controller._get_lftp_status_snapshot
+            controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=1)
+            updater.update()
+            self.assertEqual(ModelFile.State.DOWNLOADING, model.get_file(file_id).state)
+            self.assertEqual(20, model.published_file(file_id).transferred_size)
+            self.assertEqual(deadline, controller._Controller__lftp_status_cache_expires_at)
+
+            (Path(directory) / "sample.bin.lftp").write_bytes(b"x" * 20)
+            sidecar.write_text("size=100\n0.pos=20\n", encoding="utf-8")
+            positive = produce_scan()
+            self.assertEqual(1, len(positive.files))
+            self.assertTrue(positive.files[0].status_sidecar_ready)
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            updater.update()
+            self.assertNotIn(file_id, controller._Controller__malformed_status_only_file_ids)
+            self.assertEqual(suspect.total_transfer_state,
+                             builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
+            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+
+    def test_malformed_recheck_requires_bound_fresh_positive_evidence(self):
+        for case in ("positive", "orphan", "wrong_session", "failed", "empty", "invalid_sidecar",
+                     "conflicting_marker", "wrong_root", "stale", "future", "old_generation", "future_generation", "duplicate", "new_job", "stop", "lifecycle_epoch",
+                     "publication_epoch", "expired", "expired_then_fresh", "unhealthy", "cached_then_fresh", "cached_then_failed"):
+            with self.subTest(case=case):
+                controller, _ = self._make_progressive_update_controller(None)
+                controller._Controller__active_scan_process = SimpleNamespace(session_token="scan-session", generation=1)
+                controller._Controller__progress_publication_epoch = 3
+                controller._Controller__transfer_lifecycle_epochs = {"sample.bin": 4}
+                controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=10)
+                controller._Controller__prev_downloading_file_names = {("sample.bin", None, None)}
+                controller._Controller__malformed_status_only_file_ids = {"sample.bin"}
+                status = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+                status.total_transfer_state = LftpJobStatus.TransferState(20, 100, 20, 1, 1)
+                updater = ModelUpdater(controller)
+                marker = ScannerResult(datetime.now(), [], malformed_status_only_file_ids=["sample.bin"],
+                    generation=1, session_token="scan-session", scan_started_at=datetime.now())
+                if case == "orphan":
+                    controller._Controller__prev_downloading_file_names.clear()
+                admitted = updater._reconcile_malformed_status_rechecks([status], [status], set(), marker,
+                                                                         "fresh_healthy", True)
+                if case == "orphan":
+                    self.assertEqual({}, admitted)
+                    self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
+                    continue
+                self.assertEqual((None, None, None, None, None), admitted["sample.bin"].total_transfer_state)
+                check = updater._ModelUpdater__malformed_status_rechecks["sample.bin"]
+                check.requested_at = datetime.now() - timedelta(seconds=1)
+                payload = SystemFile("sample.bin" if case != "wrong_root" else "other.bin", 20, False)
+                payload.status_sidecar_ready = case != "invalid_sidecar"
+                started = check.requested_at - timedelta(seconds=1) if case == "stale" else \
+                    datetime.now() + timedelta(seconds=1) if case == "future" else datetime.now()
+                controller._Controller__active_scan_process.generation = 2
+                scan = ScannerResult(datetime.now(), [] if case == "empty" else [payload],
+                    generation=1 if case == "old_generation" else 3 if case == "future_generation" else 2,
+                    failed=case == "failed", session_token="other" if case == "wrong_session" else "scan-session",
+                    malformed_status_only_file_ids=["sample.bin"] if case == "conflicting_marker" else [],
+                    scan_started_at=started)
+                rows = [status]
+                if case == "duplicate":
+                    rows.append(status)
+                if case == "new_job":
+                    rows = [LftpJobStatus(8, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")]
+                if case == "stop":
+                    controller._Controller__is_explicitly_stopped.return_value = True
+                if case == "lifecycle_epoch":
+                    controller._Controller__transfer_lifecycle_epochs["sample.bin"] = 5
+                if case == "publication_epoch":
+                    controller._Controller__progress_publication_epoch = 4
+                if case in ("expired", "expired_then_fresh"):
+                    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                source = "cached_unhealthy" if case == "unhealthy" else "cached_inflight" if case in ("expired", "expired_then_fresh", "cached_then_fresh", "cached_then_failed") else "fresh_healthy"
+                fresh = source == "fresh_healthy"
+                result = updater._reconcile_malformed_status_rechecks([status], rows, {"sample.bin"}, scan, source, fresh)
+                if case in ("cached_then_fresh", "cached_then_failed"):
+                    self.assertIn("sample.bin", result)
+                    self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
+                    if case == "cached_then_failed":
+                        controller._Controller__active_scan_process.generation = 3
+                        failed_scan = ScannerResult(datetime.now(), [], failed=True, generation=3,
+                            session_token="scan-session", scan_started_at=datetime.now())
+                        updater._reconcile_malformed_status_rechecks([status], [status], {"sample.bin"},
+                                                                     failed_scan, "cached_inflight", False)
+                    result = updater._reconcile_malformed_status_rechecks([status], [status], {"sample.bin"}, None,
+                                                                          "fresh_healthy", True)
+                if case == "expired_then_fresh":
+                    controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=10)
+                    result = updater._reconcile_malformed_status_rechecks([status], [status], {"sample.bin"}, scan,
+                                                                          "fresh_healthy", True)
+                if case in ("positive", "cached_then_fresh"):
+                    self.assertEqual({}, result)
+                    self.assertNotIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
+                else:
+                    self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
+                    if case in ("duplicate", "new_job", "stop", "lifecycle_epoch", "publication_epoch", "expired", "expired_then_fresh", "unhealthy"):
+                        self.assertEqual({}, result)
+
+    def test_malformed_owned_job_witness_ends_at_real_lifecycle_boundaries(self):
+        from controller.scan import ActiveScanner
+
+        for case in ("expired", "unhealthy", "error", "stop", "new_job", "absent", "updater_restart"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                scanner = ActiveScanner(directory, use_temp_file=True)
+                try:
+                    process = ScannerProcess(scanner, 0, False)
+                    builder = ModelBuilder()
+                    builder.set_remote_files([SystemFile("sample.bin", 100, False)])
+                    controller, _ = self._make_progressive_update_controller(
+                        None, local_scan=None, model_builder=builder, model=builder.build_model(),
+                    )
+                    controller._Controller__active_scan_process = process
+                    controller._Controller__set_active_scanner_files = lambda entries: scanner.set_active_files(
+                        [name for name, _pair, _pair_name in entries],
+                    )
+                    controller._Controller__move_from_staging = MagicMock()
+                    status = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+                    status.total_transfer_state = LftpJobStatus.TransferState(20, 100, 20, 1, 1)
+                    controller._Controller__lftp.status.return_value = [status]
+                    updater = ModelUpdater(controller)
+                    updater.update()
+                    (Path(directory) / "sample.bin.lftp.lftp-pget-status").write_text("size=-2\n0.pos=0\n", encoding="utf-8")
+                    with process.root_scan_admission_lock:
+                        generation = process._ScannerProcess__admit_scan_generation_locked(None)
+                    started = datetime.now()
+                    scanned = scanner.scan()
+                    result = ScannerResult(datetime.now(), scanned,
+                        malformed_status_only_file_ids=scanner.pop_malformed_status_only_file_ids(),
+                        generation=generation, session_token=process.session_token, scan_started_at=started)
+                    process._ScannerProcess__publish_result(result)
+                    controller._Controller__next_lftp_status_poll_at = datetime.min
+                    updater.update()
+                    file_id = status.file_id
+                    self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
+                    self.assertIn(file_id, builder._ModelBuilder__lftp_statuses)
+                    if case == "expired":
+                        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                        controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=1)
+                    else:
+                        controller._Controller__next_lftp_status_poll_at = datetime.min
+                    if case == "unhealthy":
+                        controller._Controller__lftp.last_status_poll_healthy = False
+                    elif case == "error":
+                        def fail_snapshot():
+                            raise LftpError("test failure")
+                        controller._get_lftp_status_snapshot = fail_snapshot
+                    elif case == "stop":
+                        controller._Controller__is_explicitly_stopped.return_value = True
+                    elif case == "new_job":
+                        replacement = LftpJobStatus(8, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+                        replacement.total_transfer_state = LftpJobStatus.TransferState(99, 100, 99, 1, 1)
+                        controller._Controller__lftp.status.return_value = [replacement]
+                    elif case == "absent":
+                        controller._Controller__lftp.status.return_value = []
+                    elif case == "updater_restart":
+                        updater = ModelUpdater(controller)
+                    updater.update()
+                    self.assertNotIn(file_id, builder._ModelBuilder__lftp_statuses)
+                    if case == "absent":
+                        self.assertNotIn(file_id, controller._Controller__malformed_status_only_file_ids)
+                    else:
+                        self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
+                    if case in ("expired", "unhealthy", "error", "new_job"):
+                        self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+                    controller._Controller__move_from_staging.assert_not_called()
+                finally:
+                    scanner.close()
+
     def test_private_status_join_persists_actual_update_and_preserves_routing(self):
         import controller.model_updater as updater_module
 
