@@ -323,6 +323,14 @@ safe_chown() {
     local label="$1"
     shift
 
+    # chown follows a command-line symlink by default; inspect the same target.
+    # A failed stat must retain the existing best-effort chown behavior.
+    local owner
+    if [ "$#" -eq 1 ] && owner="$(stat -Lc '%u:%g' -- "$1" 2>/dev/null)" \
+        && [ "$owner" = "$USER_ID:$GROUP_ID" ]; then
+        return 0
+    fi
+
     if chown "$USER_ID:$GROUP_ID" "$@" 2>/dev/null; then
         echo "Updated ownership: $label" >&2
     else
