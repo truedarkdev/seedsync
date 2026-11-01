@@ -42,9 +42,11 @@ export class ModelFileService {
     private _recordVersions = Immutable.Map<string, number>();
     private _lastGoodRecords = Immutable.Map<string, ModelFile>();
     private _lastGoodVersions = Immutable.Map<string, number>();
+    private _hasLastGood = false;
     private _pendingRecords = Immutable.Map<string, PendingRecord>();
     private _pendingRemoved = Immutable.Map<string, number>();
     private _syncing = false;
+    private _recoveryExhausted = false;
     private _recoveryAttempts = 0;
     private _retryTimer: any = null;
 
@@ -82,9 +84,11 @@ export class ModelFileService {
         this._recordVersions = Immutable.Map();
         this._lastGoodRecords = Immutable.Map();
         this._lastGoodVersions = Immutable.Map();
+        this._hasLastGood = false;
         this._pendingRecords = Immutable.Map();
         this._pendingRemoved = Immutable.Map();
         this._syncing = false;
+        this._recoveryExhausted = false;
         this._files.next(Immutable.Map());
         this._visibleStateCounts.next({});
     }
@@ -188,6 +192,7 @@ export class ModelFileService {
             this._request?.unsubscribe();
             this._request = null;
             this._syncing = true;
+            this._recoveryExhausted = false;
             this._records = this._recordsFrom(page.records, this._version(page));
             this._pendingRecords = Immutable.Map();
             this._pendingRemoved = Immutable.Map();
@@ -228,22 +233,41 @@ export class ModelFileService {
 
     private _finishSync(): void {
         this._syncing = false;
+        this._recoveryExhausted = false;
         this._applyPendingPatches();
         this._lastGoodRecords = this._records;
         this._lastGoodVersions = this._recordVersions;
+        this._hasLastGood = true;
         this._recoveryAttempts = 0;
         this._publish();
     }
 
     private _scheduleRecovery(error: any, scopeId: string, generation: number): void {
         if (generation !== this._generation || scopeId !== this._scopeId) { return; }
-        this._syncing = false;
-        this._records = this._lastGoodRecords;
-        this._recordVersions = this._lastGoodVersions;
-        this._pendingRecords = Immutable.Map();
-        this._pendingRemoved = Immutable.Map();
-        this._publish();
+        // Keep the in-progress generation and its visible overlay until a new
+        // stream page or reset supplies fresh authority. It is not a completed
+        // inventory and is discarded when the stream restarts.
+        if (!this._syncing) {
+            this._records = this._lastGoodRecords;
+            this._recordVersions = this._lastGoodVersions;
+            this._pendingRecords = Immutable.Map();
+            this._pendingRemoved = Immutable.Map();
+            this._publish();
+        }
         if (this._recoveryAttempts >= 1) {
+            if (this._syncing) {
+                let visible = this._files.value;
+                const eligible = visible.keySeq().toSet().union(this._pendingRecords.keySeq().toSet())
+                    .union(this._pendingRemoved.keySeq().toSet());
+                this._applyPendingPatches();
+                eligible.forEach(id => {
+                    const current = this._records.get(id);
+                    if (current != null) { visible = visible.set(id, current); }
+                    else if (this._recordVersions.has(id)) { visible = visible.remove(id); }
+                });
+                this._recoveryExhausted = true;
+                this._files.next(visible);
+            }
             this._logger.warn("Unable to refresh scoped model roots", error);
             return;
         }
@@ -262,12 +286,18 @@ export class ModelFileService {
             if (!Array.isArray(patch.records) || !Array.isArray(patch.removed_file_ids)) {
                 throw new Error("Scoped model patch is missing records or removed_file_ids");
             }
+            if (this._recoveryExhausted) {
+                this._applyExhaustedPatch(patch.records, patch.removed_file_ids, this._version(patch));
+                return;
+            }
             if (this._syncing) {
                 const version = this._version(patch);
                 patch.records.forEach(record => this._queueRecordPatch(record, version));
                 patch.removed_file_ids.forEach(id => this._queueRemovalPatch(id, version));
                 if (this._pendingRecords.size + this._pendingRemoved.size > ModelFileService.MAX_PENDING_PATCHES) {
                     this._restartStream();
+                } else if (this._pageSize === 0 || this._hasLastGood) {
+                    this._publish();
                 }
                 return;
             }
@@ -314,6 +344,21 @@ export class ModelFileService {
             }
         });
     }
+    private _applyExhaustedPatch(records: any[], removedIds: any[], version: number): void {
+        let visible = this._files.value;
+        records.forEach(record => {
+            const file = ModelFile.fromJson({...record});
+            const id = ModelFileService.key(file);
+            if ((this._recordVersions.get(id) || -1) <= version) { visible = visible.set(id, file); }
+        });
+        removedIds.forEach(id => {
+            if (typeof id === "string" && (this._recordVersions.get(id) || -1) <= version) {
+                visible = visible.remove(id);
+            }
+        });
+        this._applyPatch(records, removedIds, version);
+        this._files.next(visible);
+    }
     private _recordsFrom(records: any[], version: number): Immutable.Map<string, ModelFile> {
         let result = Immutable.Map<string, ModelFile>();
         this._recordVersions = Immutable.Map();
@@ -337,7 +382,35 @@ export class ModelFileService {
         }
     }
     private _version(payload: any): number { return typeof payload?.model_version === "number" ? payload.model_version : 0; }
-    private _publish(): void { this._files.next(this._records); }
+    private _publish(): void {
+        if (this._syncing && this._hasLastGood) { this._publishPendingOverlay(this._lastGoodRecords, this._recordVersions); }
+        else if (this._syncing) { this._publishPendingOverlay(this._records, this._recordVersions); }
+        else { this._files.next(this._records); }
+    }
+    // A patch may update an already visible root while the inventory continues
+    // loading. Keep the queue for the final merge and do not add unseen roots.
+    private _publishPendingOverlay(records: Immutable.Map<string, ModelFile>, versions: Immutable.Map<string, number>): void {
+        let visible = records;
+        // Only replace roots already in the visible inventory; newer pages in
+        // this generation take precedence over the prior complete snapshot.
+        if (this._hasLastGood) {
+            records.forEach((file, id) => {
+                const current = this._records.get(id);
+                if (current != null) { visible = visible.set(id, current); }
+            });
+        }
+        this._pendingRecords.forEach((pending, id) => {
+            if (visible.has(id) && (versions.get(id) || -1) <= pending.version) {
+                visible = visible.set(id, pending.file);
+            }
+        });
+        this._pendingRemoved.forEach((version, id) => {
+            const pending = this._pendingRecords.get(id);
+            const currentVersion = Math.max(versions.get(id) || -1, pending?.version ?? -1);
+            if (currentVersion <= version) { visible = visible.remove(id); }
+        });
+        this._files.next(visible);
+    }
 
     private _attachPageExitListeners(): void {
         if (this._pageExitListenersAttached || typeof window === "undefined") { return; }
@@ -391,6 +464,7 @@ export class ModelFileService {
         this._request = null;
         if (this._retryTimer != null) { clearTimeout(this._retryTimer); this._retryTimer = null; }
         this._syncing = false;
+        this._recoveryExhausted = false;
         this._pendingRecords = Immutable.Map();
         this._pendingRemoved = Immutable.Map();
         this._eventSource?.close();

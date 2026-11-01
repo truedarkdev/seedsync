@@ -1139,6 +1139,90 @@ describe("Testing model file service", () => {
         httpMock.verify();
     }));
 
+    [false, true].forEach(complete => {
+        it("accepts additions and removals after final continuation failure with " +
+            (complete ? "a prior complete inventory" : "an initial partial inventory"), fakeAsync(() => {
+            const first = new FakeEventSource();
+            const retry = new FakeEventSource();
+            const factory = spyOn(ModelEventSourceFactory, "create").and.returnValues(<any>first, <any>retry);
+            let files: Immutable.Map<string, ModelFile> = null;
+            modelFileService.files.subscribe(value => files = value);
+            modelFileService.activateScope("movies");
+            const root = {file_id: "root", name: "root", state: "downloading", children: []};
+            if (complete) {
+                first.emit("model-page", JSON.stringify({model_version: 1, records: [root], next_cursor: null}));
+            }
+            first.emit("model-page", JSON.stringify({model_version: 2, records: [root], next_cursor: "first"}));
+            httpMock.expectOne(req => req.params.get("cursor") === "first")
+                .flush({}, {status: 503, statusText: "Unavailable"});
+            tick(250);
+            retry.emit("model-page", JSON.stringify({model_version: 3, records: [root], next_cursor: "second"}));
+            retry.emit("model-patch", JSON.stringify({model_version: 4, records: [
+                {...root, name: "updated"}
+            ], removed_file_ids: []}));
+            expect(files.get("root").name).toBe("updated");
+            httpMock.expectOne(req => req.params.get("cursor") === "second")
+                .flush({}, {status: 503, statusText: "Unavailable"});
+            expect(files.get("root").name).toBe("updated");
+            retry.emit("model-patch", JSON.stringify({model_version: 5, records: [
+                {file_id: "new", name: "new", state: "queued", children: []}
+            ], removed_file_ids: ["root"]}));
+            expect(files.has("root")).toBe(false);
+            expect(files.has("new")).toBe(true);
+            retry.emit("model-patch", JSON.stringify({model_version: 4, records: [root], removed_file_ids: ["new"]}));
+            expect(files.has("root")).toBe(false);
+            expect(files.has("new")).toBe(true);
+            expect((<any>modelFileService)._hasLastGood).toBe(complete);
+            tick(500);
+            expect(factory.calls.count()).toBe(2);
+            modelFileService.deactivateScope();
+            httpMock.verify();
+        }));
+
+        it("publishes queued additions and removals at final failure with " +
+            (complete ? "a prior complete inventory" : "an initial partial inventory"), fakeAsync(() => {
+            const first = new FakeEventSource();
+            const retry = new FakeEventSource();
+            spyOn(ModelEventSourceFactory, "create").and.returnValues(<any>first, <any>retry);
+            let files: Immutable.Map<string, ModelFile> = null;
+            modelFileService.files.subscribe(value => files = value);
+            modelFileService.activateScope("movies");
+            const root = {file_id: "root", name: "root", state: "downloading", children: []};
+            const removed = {file_id: "removed", name: "removed", state: "queued", children: []};
+            if (complete) {
+                first.emit("model-page", JSON.stringify({model_version: 1, records: [root, removed], next_cursor: null}));
+            }
+            first.emit("model-page", JSON.stringify({model_version: 2, records: [root, removed], next_cursor: "first"}));
+            httpMock.expectOne(req => req.params.get("cursor") === "first")
+                .flush({}, {status: 503, statusText: "Unavailable"});
+            tick(250);
+            retry.emit("model-page", JSON.stringify({model_version: 3, records: [root, removed], next_cursor: "middle"}));
+            modelFileService.setPageSize(25);
+            httpMock.expectOne(req => req.params.get("cursor") === "middle").flush({model_version: 3, records: [
+                {file_id: "snapshot-only", name: "snapshot-only", state: "queued", children: []}
+            ], next_cursor: "last"});
+            retry.emit("model-patch", JSON.stringify({model_version: 4, records: [
+                {file_id: "transient", name: "transient", state: "queued", children: []},
+                {file_id: "added", name: "added", state: "queued", children: []}
+            ], removed_file_ids: ["root", "removed"]}));
+            retry.emit("model-patch", JSON.stringify({model_version: 5, records: [
+                {...root, name: "restored"}
+            ], removed_file_ids: ["transient"]}));
+            retry.emit("model-patch", JSON.stringify({model_version: 4, records: [], removed_file_ids: ["root"]}));
+            expect(files.has("added")).toBe(false);
+            httpMock.expectOne(req => req.params.get("cursor") === "last")
+                .flush({}, {status: 503, statusText: "Unavailable"});
+            expect(files.get("root").name).toBe("restored");
+            expect(files.has("removed")).toBe(false);
+            expect(files.has("added")).toBe(true);
+            expect(files.has("transient")).toBe(false);
+            expect(files.has("snapshot-only")).toBe(false);
+            expect((<any>modelFileService)._hasLastGood).toBe(complete);
+            modelFileService.deactivateScope();
+            httpMock.verify();
+        }));
+    });
+
     it("stops after the bounded retry budget for persistently malformed initial pages", fakeAsync(() => {
         const first = new FakeEventSource();
         const second = new FakeEventSource();
@@ -1184,6 +1268,95 @@ describe("Testing model file service", () => {
         let files: Immutable.Map<string, ModelFile> = null;
         modelFileService.files.subscribe(value => files = value);
         expect(files.get("root").name).toBe("newer page");
+        httpMock.verify();
+    });
+
+    it("shows a delivered update while a continuation remains pending without adding unseen roots", () => {
+        const stream = new FakeEventSource();
+        spyOn(ModelEventSourceFactory, "create").and.returnValue(<any>stream);
+        let files: Immutable.Map<string, ModelFile> = null;
+        modelFileService.files.subscribe(value => files = value);
+        modelFileService.activateScope("movies");
+        stream.emit("model-page", JSON.stringify({model_version: 1, records: [
+            {file_id: "root", name: "old", state: "downloading", children: []}
+        ], next_cursor: "first"}));
+        const first = httpMock.expectOne(req => req.params.get("cursor") === "first");
+        stream.emit("model-invalidate", JSON.stringify({model_version: 3, records: [
+            {file_id: "root", name: "updated", state: "downloaded", children: []},
+            {file_id: "unseen", name: "unseen", state: "queued", children: []}
+        ], removed_file_ids: []}));
+        expect(files.get("root").name).toBe("updated");
+        expect(files.has("unseen")).toBe(false);
+        first.flush({model_version: 2, records: [
+            {file_id: "other", name: "other", state: "queued", children: []}
+        ], next_cursor: "second"});
+        const second = httpMock.expectOne(req => req.params.get("cursor") === "second");
+        expect(files.get("root").name).toBe("updated");
+        expect(files.has("unseen")).toBe(false);
+        second.flush({model_version: 2, records: [], next_cursor: null});
+        expect(files.get("root").name).toBe("updated");
+        expect(files.has("other")).toBe(true);
+        expect(files.has("unseen")).toBe(true);
+        modelFileService.deactivateScope();
+        httpMock.verify();
+    });
+
+    it("retains a completed inventory during a stalled refresh and accepts the retry stream's authority", fakeAsync(() => {
+        const first = new FakeEventSource();
+        const retry = new FakeEventSource();
+        spyOn(ModelEventSourceFactory, "create").and.returnValues(<any>first, <any>retry);
+        let files: Immutable.Map<string, ModelFile> = null;
+        modelFileService.files.subscribe(value => files = value);
+        modelFileService.activateScope("movies");
+        first.emit("model-page", JSON.stringify({model_version: 1, records: [
+            {file_id: "root", name: "old", state: "downloading", children: []}, {file_id: "other", name: "other", state: "queued", children: []}
+        ], next_cursor: null}));
+        first.emit("model-page", JSON.stringify({model_version: 2, records: [
+            {file_id: "root", name: "partial", state: "downloading", children: []}
+        ], next_cursor: "stalled"}));
+        const request = httpMock.expectOne(req => req.params.get("cursor") === "stalled");
+        first.emit("model-patch", JSON.stringify({model_version: 3, records: [
+            {file_id: "root", name: "updated", state: "downloaded", children: []}
+        ], removed_file_ids: []}));
+        expect(files.get("root").name).toBe("updated");
+        expect(files.has("other")).toBe(true);
+        request.flush({}, {status: 503, statusText: "Unavailable"});
+        tick(250);
+        retry.emit("model-page", JSON.stringify({model_version: 1, records: [
+            {file_id: "root", name: "new epoch", state: "downloading", children: []}
+        ], next_cursor: null}));
+        expect(files.get("root").name).toBe("new epoch");
+        expect(files.has("other")).toBe(false);
+        modelFileService.deactivateScope();
+        httpMock.verify();
+    }));
+
+    it("shows the newest continuation record for an existing root ahead of an older pending patch", () => {
+        const stream = new FakeEventSource();
+        spyOn(ModelEventSourceFactory, "create").and.returnValue(<any>stream);
+        let files: Immutable.Map<string, ModelFile> = null;
+        modelFileService.files.subscribe(value => files = value);
+        modelFileService.activateScope("movies");
+        stream.emit("model-page", JSON.stringify({model_version: 1, records: [
+            {file_id: "root", name: "last good", state: "downloading", children: []},
+            {file_id: "other", name: "other", state: "queued", children: []}
+        ], next_cursor: null}));
+        stream.emit("model-page", JSON.stringify({model_version: 2, records: [], next_cursor: "first"}));
+        stream.emit("model-patch", JSON.stringify({model_version: 3, records: [
+            {file_id: "root", name: "patch", state: "downloaded", children: []}
+        ], removed_file_ids: []}));
+        expect(files.get("root").name).toBe("patch");
+        httpMock.expectOne(req => req.params.get("cursor") === "first").flush({model_version: 4, records: [
+            {file_id: "root", name: "newer page", state: "queued", children: []},
+            {file_id: "unseen", name: "unseen", state: "queued", children: []}
+        ], next_cursor: "second"});
+        expect(files.get("root").name).toBe("newer page");
+        expect(files.has("other")).toBe(true);
+        expect(files.has("unseen")).toBe(false);
+        httpMock.expectOne(req => req.params.get("cursor") === "second").flush({model_version: 4, records: [], next_cursor: null});
+        expect(files.get("root").name).toBe("newer page");
+        expect(files.has("unseen")).toBe(true);
+        modelFileService.deactivateScope();
         httpMock.verify();
     });
 
