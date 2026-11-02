@@ -3,7 +3,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from controller import ModelBuilder
 from controller.model_updater import ModelUpdater
@@ -218,4 +218,131 @@ def test_terminal_join_limit_reports_exhaustion(tmp_path):
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert rows[-1]["phase"] == "capture_limit" and rows[-1]["later_events_omitted"] is True
     assert path.stat().st_size <= 1024
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_path):
+    pair, name = "pair-b", "pending.bin"
+    target = ModelFile.build_file_id(name, pair)
+    outcomes = []
+    for mode in ("disabled", "enabled", "failing", "unselected"):
+        directory = tmp_path / mode
+        directory.mkdir()
+        selected = ModelFile.build_file_id(name, "pair-other") if mode == "unselected" else target
+        env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
+               "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": selected,
+               "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(directory / "missing" if mode == "failing" else directory)}
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        controller = _UpdaterFixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+        controller._Controller__reconciled_remote_path_pair_ids.clear()
+        builder = controller._Controller__model_builder
+        builder.has_verified_complete_staging_remote_identity = MagicMock(
+            wraps=builder.has_verified_complete_staging_remote_identity)
+        builder.has_complete_local_coverage = MagicMock(wraps=builder.has_complete_local_coverage)
+        order = []
+        controller._reserve_move_attempt.side_effect = lambda *_: order.append("reserve") or True
+        controller._Controller__move_from_staging.side_effect = lambda *_: (
+            order.append("move") or controller.MoveFromStagingResult.COMPLETED)
+        controller._record_download_completion.side_effect = lambda *_: order.append("complete")
+        controller._release_move_attempt.side_effect = lambda *_: order.append("release")
+        updater = ModelUpdater(controller)
+        with patch.dict(os.environ, env), patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            updater.update()
+            first_moves = controller._Controller__move_from_staging.call_count
+            controller._Controller__reconciled_remote_path_pair_ids.add(pair)
+            updater.update()
+            outcomes.append((first_moves, controller._Controller__move_from_staging.call_count,
+                             bool(controller._Controller__pending_completion_file_names), tuple(order),
+                             builder.has_verified_complete_staging_remote_identity.call_count,
+                             builder.has_complete_local_coverage.call_count))
+        paths = list(directory.glob("status-join-*.jsonl"))
+        if mode == "enabled":
+            rows = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
+            assert [row["sequence"] for row in rows] == list(range(len(rows)))
+            reports = [row for row in rows if row["phase"] == "terminal_pending_outcome"]
+            assert any(any(event["reason"] == "remote_scope_unreconciled" for event in row["events"])
+                       for row in reports)
+            assert any(any(event["reason"] == "staging_authorized" for event in row["events"])
+                       for row in reports)
+            assert any(any(event["reason"] == "move_completed" for event in row["events"])
+                       for row in reports)
+            assert pair not in json.dumps(reports) and name not in json.dumps(reports)
+        elif mode == "unselected":
+            rows = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
+            assert not any(row.get("authority_visited") or row.get("move_visited") for row in rows
+                           if row["phase"] == "terminal_pending_outcome")
+    assert all(outcome == outcomes[0] for outcome in outcomes)
+    assert outcomes[0][:4] == (0, 1, False, ("reserve", "move", "complete", "release"))
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
+    pair, name = "pair-a", "pending-root"
+    target = ModelFile.build_file_id(name, pair)
+    controller, _ = _UpdaterFixture()._make_progressive_update_controller(None, local_scan=None)
+    controller._Controller__pending_completion_file_names = {(name, pair, None)}
+    env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+           "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env):
+        ModelUpdater(controller).update()
+        ModelUpdater(controller).update()
+    rows = [json.loads(line) for path in tmp_path.glob("status-join-*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+    reports = [row for row in rows if row["phase"] == "terminal_pending_outcome"]
+    assert len(reports) == 1
+    report = reports[0]
+    assert report["pending_present"] is True
+    assert report["full_build"] is False
+    assert report["candidate_visited"] is False
+    assert report["authority_visited"] is False
+    assert report["move_visited"] is False
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+def test_pending_join_deduplicates_and_reports_capture_limit(tmp_path):
+    target = ModelFile.build_file_id("pending", "pair")
+    controller, _ = _UpdaterFixture()._make_progressive_update_controller(None, local_scan=None)
+    env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+           "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env), patch.object(updater_module, "_PRIVATE_TERMINAL_JOIN_LIMIT", 1400):
+        for poll in range(8):
+            updater_module._private_pending_join_emit(controller, target, "pending_outcome",
+                                                       {"poll": str(poll), "state": "unchanged"})
+        for value in range(30):
+            updater_module._private_pending_join_emit(controller, target, "pending_outcome",
+                                                       {"poll": str(value), "state": str(value)})
+    rows = [json.loads(line) for path in tmp_path.glob("status-join-*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+    assert sum(row.get("state") == "unchanged" for row in rows) == 1
+    assert rows[-1]["phase"] == "capture_limit"
+    assert rows[-1]["later_events_omitted"] is True
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+def test_selected_pending_join_records_diff_prepublication_deferral(tmp_path):
+    from system.scanner import SystemFile
+    pair, name = "pair-b", "pending.bin"
+    target = ModelFile.build_file_id(name, pair)
+    controller = _UpdaterFixture()._make_v092_pending_completion_controller(complete=False, path_pair_id=pair)
+    controller._Controller__reconciled_remote_path_pair_ids.clear()
+    local = SystemFile(name, 10, False, is_staging=True, mtime_ns=1)
+    local.path_pair_id = pair
+    controller._Controller__model_builder.set_local_files([local])
+    controller._Controller__model_builder.request_rebuild()
+    env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+           "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
+    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env):
+        ModelUpdater(controller).update()
+    rows = [json.loads(line) for path in tmp_path.glob("status-join-*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()]
+    report = next(row for row in rows if row["phase"] == "terminal_pending_outcome")
+    assert report["diff_visited"] is True
+    assert report["authority_visited"] is True
+    assert any(event["reason"] == "remote_scope_unreconciled" for event in report["events"])
+    assert any(event["reason"] == "completion_authority_missing" for event in report["events"])
+    assert report["move_visited"] is False
+    controller._Controller__move_from_staging.assert_not_called()
     updater_module._PRIVATE_STATUS_JOIN_STATE.clear()

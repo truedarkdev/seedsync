@@ -140,6 +140,32 @@ def _private_terminal_emit(owner: object, target: str, phase: str, details: dict
         _private_status_join_incomplete(owner, target, "terminal_" + phase)
 
 
+def _private_pending_join_emit(owner: object, target: str, phase: str, details: dict[str, object]) -> None:
+    """Deduplicate unchanged selected pending snapshots without changing routing."""
+    try:
+        if _private_terminal_target() is None:
+            return
+        fingerprint = json.dumps({key: value for key, value in details.items() if key != "poll"},
+                                 sort_keys=True, separators=(",", ":"))
+        with _PRIVATE_STATUS_JOIN_LOCK:
+            state = _PRIVATE_STATUS_JOIN_STATE
+            if state.get("pid") != os.getpid():
+                state.clear()
+                state.update(pid=os.getpid(), count=0, size=0, stopped=False)
+            if state.get("pending_join_target") != target:
+                state["pending_join_target"] = target
+                state["pending_join_last"] = {}
+            previous = state.setdefault("pending_join_last", {})
+            key = phase
+            if isinstance(previous, dict) and previous.get(key) == fingerprint:
+                return
+            if isinstance(previous, dict):
+                previous[key] = fingerprint
+        _private_terminal_emit(owner, target, phase, details)
+    except Exception:
+        _private_status_join_incomplete(owner, target, "terminal_" + phase)
+
+
 def _private_terminal_scan(owner: object, scan: object) -> None:
     selected = _private_terminal_target()
     if selected is None or scan is None:
@@ -12057,6 +12083,84 @@ class ModelUpdater(_ControllerCoreAccess):
             not authoritative_pair_delta_applied and not defer_nonfresh_active_only_inputs and \
             not active_progress_overlay_applied
         )
+        selected_pending = _private_terminal_target()
+        selected_pending_id = selected_pending[0] if selected_pending is not None else None
+        selected_pending_join: Optional[dict[str, object]] = None
+        if selected_pending is not None:
+            try:
+                selected_id, selected_pair, selected_name = selected_pending
+                remote_process = getattr(controller, "_Controller__remote_scan_process", None)
+                accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+                fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", None)
+                selected_fences = fences.get((selected_pair, selected_name), {}) if isinstance(fences, dict) else None
+                fence_entries = []
+                if isinstance(selected_fences, dict):
+                    for entry in selected_fences.values():
+                        if len(fence_entries) == 32:
+                            break
+                        fence_entries.append(entry)
+                fence_states = sorted({entry[1] for entry in fence_entries
+                                       if isinstance(entry, tuple) and len(entry) == 3 and
+                                       entry[1] in ("pending", "committed", "confirmed_delete")})
+                selected_pending_join = {
+                    "poll": lftp_status_poll_correlation,
+                    "pending_present": any(ModelFile.build_file_id(name, pair) == selected_id
+                                           for name, pair, _ in controller._Controller__pending_completion_file_names),
+                    "full_build": full_build_triggered,
+                    "candidate_scope": "global" if authoritative_pair_build is None else
+                        "selected" if authoritative_pair_build.path_pair_id == selected_pair else "other_pair",
+                    "local_reconciled": selected_pair in reconciled_local_path_pair_ids,
+                    "remote_reconciled": selected_pair in reconciled_remote_path_pair_ids,
+                    "local_session": trace_session_digest(local_scan_session),
+                    "local_session_known": isinstance(local_scan_session, str) and bool(local_scan_session),
+                    "local_generation": local_scan_generation if type(local_scan_generation) is int else None,
+                    "remote_session": trace_session_digest(getattr(remote_process, "session_token", None)),
+                    "remote_session_known": isinstance(getattr(remote_process, "session_token", None), str)
+                        and bool(getattr(remote_process, "session_token", None)),
+                    "remote_generation": getattr(remote_process, "generation", None)
+                        if type(getattr(remote_process, "generation", None)) is int else None,
+                    "local_scan_known": latest_local_scan is not None,
+                    "remote_scan_known": latest_remote_scan is not None,
+                    "local_scan_unknown": selected_pair in getattr(latest_local_scan, "unknown_path_pair_ids", set())
+                        if latest_local_scan is not None else None,
+                    "remote_scan_unknown": selected_pair in getattr(latest_remote_scan, "unknown_path_pair_ids", set())
+                        if latest_remote_scan is not None else None,
+                    "poll_healthy": lftp_status_poll_healthy,
+                    "poll_fresh": lftp_status_snapshot_fresh,
+                    "idle_authoritative": bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False)),
+                    "active_exact_owner": selected_id in active_lftp_status_file_ids,
+                    "active_unscoped_owner": selected_name in active_unscoped_lftp_status_names,
+                    "fence_known": isinstance(selected_fences, dict),
+                    "fence_count": len(selected_fences) if isinstance(selected_fences, dict) else None,
+                    "fence_states": fence_states,
+                    "fence_states_truncated": len(selected_fences) > 32 if isinstance(selected_fences, dict) else None,
+                    "diff_visited": False, "candidate_visited": False, "pre_admitted": False,
+                    "authority_visited": False, "move_visited": False,
+                    "events": [], "events_truncated": False,
+                }
+                _private_pending_join_emit(controller, selected_id, "pending_scope", selected_pending_join)
+            except Exception:
+                _private_status_join_incomplete(controller, selected_id, "terminal_pending_scope")
+                selected_pending_join = None
+
+        def selected_pending_event(file_id: str, stage: str, decision: str, reason: str,
+                                   proof_source: str, move_result: str = "not_attempted") -> None:
+            try:
+                if selected_pending_join is None or file_id != selected_pending_id:
+                    return
+                events = selected_pending_join["events"]
+                if not isinstance(events, list):
+                    raise ValueError("invalid pending event state")
+                event = {"stage": stage, "decision": decision, "reason": reason,
+                         "proof_source": proof_source, "move_result": move_result}
+                if event not in events:
+                    if len(events) < 16:
+                        events.append(event)
+                    else:
+                        selected_pending_join["events_truncated"] = True
+            except Exception:
+                _private_status_join_incomplete(controller, file_id, "terminal_pending_event")
+
         completion_trace_enabled = self._completion_gate_trace_enabled()
         completion_transition_warning_enabled = self._completion_gate_trace_enabled("warning")
         if not full_build_triggered and completion_trace_enabled:
@@ -12462,6 +12566,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     file_id: str, stage: str, decision: str, reason: str,
                     proof_source: str, move_result: str = "not_attempted",
             ) -> None:
+                selected_pending_event(file_id, stage, decision, reason, proof_source, move_result)
                 try:
                     if not self._completion_gate_trace_enabled():
                         return
@@ -12485,8 +12590,6 @@ class ModelUpdater(_ControllerCoreAccess):
 
             def record_pending_completion_move_result(file_id: str, move_result: object) -> None:
                 try:
-                    if not self._completion_gate_trace_enabled():
-                        return
                     move_result_name = getattr(move_result, "name", "unknown").lower()
                     move_result_values = {
                         "completed": ("result", "move_completed", "completed"),
@@ -12539,64 +12642,71 @@ class ModelUpdater(_ControllerCoreAccess):
                 particular, a legacy (``None``) scope is not a wildcard: both
                 sides must have reconciled that exact legacy scope.
                 """
+                if selected_pending_join is not None and file_id == selected_pending_id:
+                    selected_pending_join["authority_visited"] = True
+                def record_authority(stage: str, decision: str, reason: str, proof: str) -> None:
+                    if trace_pending_decision:
+                        record_pending_completion_move_decision(file_id, stage, decision, reason, proof)
+                    else:
+                        selected_pending_event(file_id, stage, decision, reason, proof)
                 try:
                     pending_file = new_model.get_file(file_id)
                 except ModelError:
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "model_missing", "model_lookup",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "model_missing", "model_lookup",
                         )
                     return False
                 path_pair_id = pending_file.path_pair_id
                 if path_pair_id not in reconciled_local_path_pair_ids and \
                         not pending_root_local_scope_available(file_id, pending_file):
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "local_scope_unreconciled",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "local_scope_unreconciled",
                             "local_scan_scope",
                         )
                     return False
                 if path_pair_id not in reconciled_remote_path_pair_ids:
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "remote_scope_unreconciled",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "remote_scope_unreconciled",
                             "remote_scan_scope",
                         )
                     return False
                 if not lftp_status_poll_healthy:
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "poll_unhealthy", "lftp_status",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "poll_unhealthy", "lftp_status",
                         )
                     return False
                 if not bool(getattr(
                         controller, "_Controller__lftp_idle_status_authoritative", False
                 )):
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "idle_unauthoritative",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "idle_unauthoritative",
                             "lftp_status",
                         )
                     return False
                 if file_id in active_lftp_status_file_ids:
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "active_exact_owner",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "active_exact_owner",
                             "lftp_status",
                         )
                     return False
                 if path_pair_id is not None and \
                         pending_file.name in active_unscoped_lftp_status_names:
                     pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "active_unscoped_owner",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "active_unscoped_owner",
                             "lftp_status",
                         )
                     return False
@@ -12612,21 +12722,23 @@ class ModelUpdater(_ControllerCoreAccess):
                 # the move itself validates exact roots/Final/claim under its
                 # ordinary reservation and mutation guard.
                 if file_id in retirement_recovery_ids:
+                    selected_pending_event(file_id, "authority", "allowed", "retirement_journal", "retirement_recovery")
                     return True
                 if not candidate_verified_staging_identity(file_id):
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "staging_identity_unverified",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "staging_identity_unverified",
                             "staging_remote_identity",
                         )
                     return False
                 if not candidate_complete_local_coverage(file_id):
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(
-                            file_id, "authority", "skipped", "local_coverage_incomplete",
+                    if trace_pending_decision or file_id == selected_pending_id:
+                        record_authority(
+                            "authority", "skipped", "local_coverage_incomplete",
                             "complete_local_coverage",
                         )
                     return False
+                selected_pending_event(file_id, "authority", "allowed", "staging_authorized", "staging_remote_identity")
                 return True
 
             def candidate_has_actionable_unrelated_retry(file_id: str) -> bool:
@@ -12881,6 +12993,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         file: ModelFile, reason: str,
                 ) -> None:
                     prepublication_deferred_file_ids.add(file.file_id)
+                    selected_pending_event(file.file_id, "candidate", "deferred", reason, "prepublication")
                     if completion_trace_enabled:
                         try:
                             self._record_completion_gate_breadcrumb(
@@ -12919,6 +13032,8 @@ class ModelUpdater(_ControllerCoreAccess):
                         file: ModelFile, trace_completion_gate: bool = False,
                         trace_pending_decision: bool = False,
                 ):
+                    if selected_pending_join is not None and file.file_id == selected_pending_id:
+                        selected_pending_join["move_visited"] = True
                     reserve_move = getattr(controller, "_reserve_move_attempt", None)
                     release_move = getattr(controller, "_release_move_attempt", None)
                     move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
@@ -12940,6 +13055,8 @@ class ModelUpdater(_ControllerCoreAccess):
                                 file.file_id, "move", "skipped", "move_boundary_unavailable",
                                 "move_reservation",
                             )
+                        elif file.file_id == selected_pending_id:
+                            selected_pending_event(file.file_id, "move", "skipped", "move_boundary_unavailable", "move_reservation")
                         return None
                     already_reserved = file.file_id in pre_reserved_move_file_ids
                     if not already_reserved and not reserve_move(file.file_id):
@@ -12954,6 +13071,8 @@ class ModelUpdater(_ControllerCoreAccess):
                                 file.file_id, "move", "skipped", "move_reservation_unavailable",
                                 "move_reservation",
                             )
+                        elif file.file_id == selected_pending_id:
+                            selected_pending_event(file.file_id, "move", "skipped", "move_reservation_unavailable", "move_reservation")
                         return None
                     pre_reserved_move_file_ids.discard(file.file_id)
                     pre_admitted_completion_file_ids.discard(file.file_id)
@@ -12986,7 +13105,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 file.name,
                                 file.path_pair_id,
                             )
-                        if trace_pending_decision:
+                        if trace_pending_decision or file.file_id == selected_pending_id:
                             record_pending_completion_move_result(file.file_id, move_result)
                         if trace_completion_gate:
                             self._record_completion_gate_breadcrumb(
@@ -13474,6 +13593,10 @@ class ModelUpdater(_ControllerCoreAccess):
                                 pending_completion_publication_file_ids(),
                             )
 
+                    if selected_pending_join is not None and isinstance(new_file, ModelFile) and \
+                            new_file.file_id == selected_pending_id:
+                        selected_pending_join["diff_visited"] = True
+
                     # A pending completion may arrive as a terminal model diff
                     # before the normal completion block below.  Admit and
                     # reserve that exact root before listeners can observe it;
@@ -13536,6 +13659,8 @@ class ModelUpdater(_ControllerCoreAccess):
                                     continue
                                 pre_reserved_move_file_ids.add(new_file.file_id)
                                 pre_admitted_completion_file_ids.add(new_file.file_id)
+                                if selected_pending_join is not None and new_file.file_id == selected_pending_id:
+                                    selected_pending_join["pre_admitted"] = True
                                 new_file.final_move_pending = True
 
                     if diff.change == ModelDiff.Change.ADDED:
@@ -13891,7 +14016,12 @@ class ModelUpdater(_ControllerCoreAccess):
                 # identity instead of relying on incidental scan changes.
                 for file_name, path_pair_id, _ in list(controller._Controller__pending_completion_file_names):
                     file_id = ModelFile.build_file_id(file_name, path_pair_id)
+                    if selected_pending_join is not None and file_id == selected_pending_id:
+                        selected_pending_join["candidate_visited"] = True
+                        selected_pending_join["pre_admitted"] = bool(selected_pending_join["pre_admitted"]) or \
+                            file_id in pre_admitted_completion_file_ids
                     if file_id in prepublication_deferred_file_ids:
+                        selected_pending_event(file_id, "candidate", "skipped", "prepublication_deferred", "candidate_scope")
                         continue
                     if not candidate_lifecycle_allows(file_id):
                         failure_count = persist.move_failure_counts.get(file_id, 0)
@@ -14482,6 +14612,16 @@ class ModelUpdater(_ControllerCoreAccess):
                     **direct_publish_timing,
                 },
             )
+        if selected_pending_join is not None and selected_pending_id is not None:
+            try:
+                selected_pending_join["pending_after"] = any(
+                    ModelFile.build_file_id(name, pair) == selected_pending_id
+                    for name, pair, _ in controller._Controller__pending_completion_file_names)
+                selected_pending_join["move_reserved"] = selected_pending_id in getattr(
+                    controller, "_Controller__move_attempt_reservations", set())
+                _private_pending_join_emit(controller, selected_pending_id, "pending_outcome", selected_pending_join)
+            except Exception:
+                _private_status_join_incomplete(controller, selected_pending_id, "terminal_pending_outcome")
         terminal_selected = _private_terminal_target()
         if terminal_selected is not None:
             terminal_target, terminal_pair, _terminal_name = terminal_selected
