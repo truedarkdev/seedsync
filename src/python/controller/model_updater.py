@@ -3227,6 +3227,8 @@ class _ProgressiveScanAccumulator:
         self.__active_generation: dict[Optional[str], int] = {}
         self.__failed_pairs: set[tuple[int, Optional[str]]] = set()
         self.__authoritative_by_pair: dict[Optional[str], dict[str, Optional[SystemFile]]] = {}
+        # Accepted regular-root evidence binds timing to the exact admitted object.
+        self.__regular_root_observations: dict[tuple[Optional[str], str], tuple[SystemFile, str, int, datetime]] = {}
         self.__root_scan_outcomes_by_pair: dict[
             Optional[str], tuple[int, dict[str, tuple[tuple[bool, bool], Optional[datetime]]]]
         ] = {}
@@ -3404,6 +3406,7 @@ class _ProgressiveScanAccumulator:
         self.__recoverable_incomplete_pairs.clear()
         self.__authoritative_by_pair.clear()
         self.__root_scan_outcomes_by_pair.clear()
+        self.__regular_root_observations.clear()
         self.__completed_pairs.clear()
         self.__committed_root_fingerprints.clear()
         self.__session_has_progressive_evidence = False
@@ -3474,6 +3477,7 @@ class _ProgressiveScanAccumulator:
         self.__next_move_invalidation_token += 1
         token = self.__next_move_invalidation_token
         key = (path_pair_id, root_name)
+        self.__regular_root_observations.pop(key, None)
         self.__move_invalidations_by_root.setdefault(key, {})[token] = (generation, "pending", None)
         self.__record_move_root_lifecycle(key, "created", generation)
         return token
@@ -3514,6 +3518,7 @@ class _ProgressiveScanAccumulator:
             return False
         self.set_session_token(session_token)
         key = (path_pair_id, root_name)
+        self.__regular_root_observations.pop(key, None)
         entries = self.__move_invalidations_by_root.setdefault(key, {})
         for token, (captured_generation, status, _) in entries.items():
             if status == "confirmed_delete":
@@ -4032,6 +4037,8 @@ class _ProgressiveScanAccumulator:
                                 )
                         except Exception:
                             pass
+                for protected_name in protected_root_names:
+                    self.__regular_root_observations.pop((pair_id, protected_name), None)
                 if root_shape_trace is not None:
                     root_shape_trace["protected_root_count"] += len(protected_root_names)
                 if generation < previous_generation:
@@ -4068,6 +4075,9 @@ class _ProgressiveScanAccumulator:
                     self.__failed_pairs.discard((generation, pair_id))
                     self.__authoritative_by_pair.pop(pair_id, None)
                     self.__root_scan_outcomes_by_pair.pop(pair_id, None)
+                    self.__regular_root_observations = {
+                        key: proof for key, proof in self.__regular_root_observations.items() if key[0] != pair_id
+                    }
                     if root_shape_trace_enabled:
                         diagnostic_root_outcomes[pair_id] = {}
                     diagnostic_root_outcomes_omitted.discard(pair_id)
@@ -4230,6 +4240,8 @@ class _ProgressiveScanAccumulator:
                         drain_terminal_path_pair_ids.add(pair_id)
                         error_message = "Remote unchanged-root fingerprint did not match committed authority"
                         continue
+                observed_maps = getattr(event, "regular_root_observed_at_by_pair", {})
+                observed_pair = observed_maps.get(pair_id, {}) if isinstance(observed_maps, dict) else {}
                 for file in event.files:
                     file_pair = self.__pair_for_file(file, event)
                     if file_pair != pair_id and len(ids) > 1:
@@ -4241,6 +4253,18 @@ class _ProgressiveScanAccumulator:
                         if full_snapshot else working.get(file.name)
                     )
                     working[file.name] = file
+                    # This event's outcome and time belong only to this admitted
+                    # object. Protected or earlier-generation objects never inherit it.
+                    root_key = (pair_id, file.name)
+                    self.__regular_root_observations.pop(root_key, None)
+                    observed_at = observed_pair.get(file.name) if isinstance(observed_pair, dict) else None
+                    if isinstance(file, SystemFile) and not file.is_dir and not event.failed and \
+                            isinstance(pair_outcomes, dict) and pair_outcomes.get(file.name) == (True, True) and \
+                            isinstance(observed_at, datetime) and isinstance(self.__session_token, str) and \
+                            not self.__move_invalidations_by_root.get(root_key):
+                        self.__regular_root_observations[root_key] = (
+                            file, self.__session_token, generation, observed_at,
+                        )
                     root_evidence = self.__root_scan_outcomes_by_pair.get(pair_id)
                     root_outcome_and_start = root_evidence[1].get(file.name) if root_evidence is not None and \
                         root_evidence[0] == generation else None
@@ -4503,6 +4527,24 @@ class _ProgressiveScanAccumulator:
                         current_root, self.__session_token, generation,
                     )
         return sources
+
+    def current_regular_root_observation(
+            self, pair_id: Optional[str], root_name: str, session: object, generation: object,
+    ) -> Optional[tuple[SystemFile, datetime]]:
+        """Return only a current, unfenced observation bound to its admitted object."""
+        key = (pair_id, root_name)
+        proof = self.__regular_root_observations.get(key)
+        if not isinstance(proof, tuple) or len(proof) != 4 or \
+                not isinstance(session, str) or not session or type(generation) is not int or \
+                session != self.__session_token or generation != self.__active_generation.get(pair_id) or \
+                proof[1] != session or proof[2] != generation or self.__move_invalidations_by_root.get(key):
+            return None
+        root, _, _, started_at = proof
+        if not isinstance(root, SystemFile) or root.is_dir or root.name != root_name or \
+                root.path_pair_id != pair_id or not isinstance(started_at, datetime) or \
+                self.__authoritative_by_pair.get(pair_id, {}).get(root_name) is not root:
+            return None
+        return root, started_at
 
     def current_root_scan_source_started_at(
             self, path_pair_id: Optional[str], root_name: str,
@@ -10828,7 +10870,7 @@ class ModelUpdater(_ControllerCoreAccess):
             if pending_file.path_pair_id not in reconciled_remote_path_pair_ids:
                 return False
             try:
-                if pending_file.is_dir is not True or pending_file.full_path != pending_file.name or \
+                if pending_file.full_path != pending_file.name or \
                         ModelFile.build_file_id(pending_file.full_path, pending_file.path_pair_id) != file_id:
                     return False
                 process = getattr(controller, "_Controller__local_scan_process", None)
@@ -10836,6 +10878,27 @@ class ModelUpdater(_ControllerCoreAccess):
                 generation = getattr(process, "generation", None)
                 if type(session) is not str or not session or type(generation) is not int or generation < 0:
                     return False
+                if pending_file.is_dir is not True:
+                    publications = getattr(controller, "_Controller__pending_completion_publications", {})
+                    publication = publications.get(file_id) if isinstance(publications, dict) else None
+                    identity = self._pending_completion_provenance_identity(controller, file_id)
+                    if not isinstance(publication, _PendingCompletionPublication) or \
+                            not isinstance(publication.retired_at, datetime) or identity is None or \
+                            identity != publication.job_identity or identity[1] != "pget":
+                        return False
+                    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+                    if not isinstance(accumulator, _ProgressiveScanAccumulator):
+                        return False
+                    observed = accumulator.current_regular_root_observation(
+                        pending_file.path_pair_id, pending_file.name, session, generation,
+                    )
+                    if observed is None:
+                        return False
+                    root, observed_at = observed
+                    if _datetime_strictly_after(observed_at, publication.retired_at) is not True or \
+                            root.status_sidecar_ready or root.has_staging_collision:
+                        return False
+                    return model_builder.has_current_regular_local_root_source(file_id, root) is True
                 checker = getattr(model_builder, "has_current_local_root_scan_proof", None)
                 return callable(checker) and checker(file_id, session, generation) is True
             except Exception:

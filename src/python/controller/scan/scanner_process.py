@@ -301,7 +301,8 @@ class ScannerResult:
                  ] = None,
                  scan_started_at: Optional[datetime] = None,
                  failure_origin: Optional[dict[str, object]] = None,
-                 diagnostic_terminal_source: Optional[dict[str, object]] = None):
+                 diagnostic_terminal_source: Optional[dict[str, object]] = None,
+                 regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None):
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
@@ -335,6 +336,7 @@ class ScannerResult:
         self.scan_started_at = scan_started_at
         self.failure_origin = failure_origin
         self.diagnostic_terminal_source = diagnostic_terminal_source
+        self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
 
 
 def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
@@ -620,6 +622,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
     progress_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
     unchanged_root_fingerprints_by_pair: dict[Optional[str], dict[str, str]] = {}
     root_scan_outcomes_by_pair: dict[Optional[str], dict[str, tuple[bool, bool]]] = {}
+    regular_root_observed_at_by_pair: dict[Optional[str], dict[str, datetime]] = {}
     control_send_lock = threading.Lock()
 
     def send_control_message(message: object) -> None:
@@ -633,7 +636,8 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
     def publish_progress(files: List[SystemFile], path_pair_id: Optional[str], path_pair_name: Optional[str],
                          root_names: Optional[set[str]], complete: bool,
                          unchanged_root_fingerprints: Optional[dict[str, str]] = None,
-                         root_scan_outcomes: Optional[dict[str, tuple[bool, bool]]] = None) -> None:
+                         root_scan_outcomes: Optional[dict[str, tuple[bool, bool]]] = None,
+                         regular_root_observed_at: Optional[dict[str, datetime]] = None) -> None:
         nonlocal progress_emitted
         progress_emitted = True
         for system_file in files:
@@ -651,6 +655,8 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             unchanged_root_fingerprints_by_pair.setdefault(path_pair_id, {}).update(unchanged_root_fingerprints)
         if root_scan_outcomes:
             root_scan_outcomes_by_pair.setdefault(path_pair_id, {}).update(root_scan_outcomes)
+        if regular_root_observed_at:
+            regular_root_observed_at_by_pair.setdefault(path_pair_id, {}).update(regular_root_observed_at)
         progress_result = ScannerResult(
             datetime.now(),
             files,
@@ -666,6 +672,8 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                                                  if unchanged_root_fingerprints else None),
             root_scan_outcomes_by_pair={path_pair_id: dict(root_scan_outcomes)}
             if root_scan_outcomes else None,
+            regular_root_observed_at_by_pair={path_pair_id: dict(regular_root_observed_at)}
+            if regular_root_observed_at else None,
             scan_started_at=scan_started_at,
             diagnostic_terminal_source=_terminal_source_for_progress(scanner, path_pair_id, files, root_names, complete),
         )
@@ -686,6 +694,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 session_token=session_token,
                 unchanged_root_fingerprints=unchanged_root_fingerprints_by_pair.get(path_pair_id),
                 unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
+                regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                 root_scan_outcomes_by_pair={
                     pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
                 },
@@ -725,6 +734,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 is_targeted_scan=scan_target_path_pair_ids is not None,
                 session_token=session_token,
                 unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
+                regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                 root_scan_outcomes_by_pair={
                     pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
                 },
@@ -781,6 +791,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 # worker.  The accumulator still requires the corresponding
                 # root object in an admitted progress event before it can use
                 # any outcome, so dropped progress cannot create authority.
+                regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                 root_scan_outcomes_by_pair={
                     pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
                 },
@@ -1143,11 +1154,13 @@ class ScannerProcess:
         progress_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
         unchanged_root_fingerprints_by_pair: dict[Optional[str], dict[str, str]] = {}
         root_scan_outcomes_by_pair: dict[Optional[str], dict[str, tuple[bool, bool]]] = {}
+        regular_root_observed_at_by_pair: dict[Optional[str], dict[str, datetime]] = {}
 
         def publish_progress(files: List[SystemFile], path_pair_id: Optional[str], path_pair_name: Optional[str],
                              root_names: Optional[set[str]], complete: bool,
                              unchanged_root_fingerprints: Optional[dict[str, str]] = None,
-                             root_scan_outcomes: Optional[dict[str, tuple[bool, bool]]] = None) -> None:
+                             root_scan_outcomes: Optional[dict[str, tuple[bool, bool]]] = None,
+                             regular_root_observed_at: Optional[dict[str, datetime]] = None) -> None:
             nonlocal progress_emitted
             progress_emitted = True
             for system_file in files:
@@ -1158,6 +1171,8 @@ class ScannerProcess:
                 unchanged_root_fingerprints_by_pair.setdefault(path_pair_id, {}).update(unchanged_root_fingerprints)
             if root_scan_outcomes:
                 root_scan_outcomes_by_pair.setdefault(path_pair_id, {}).update(root_scan_outcomes)
+            if regular_root_observed_at:
+                regular_root_observed_at_by_pair.setdefault(path_pair_id, {}).update(regular_root_observed_at)
             if _scanner_side(self.__scanner) in ("local", "remote") and files:
                 _record_root_shape_breadcrumb(
                     self.__breadcrumb_trace, files, complete, "unknown", "scanner_process",
@@ -1180,6 +1195,8 @@ class ScannerProcess:
                                                      if unchanged_root_fingerprints else None),
                 root_scan_outcomes_by_pair={path_pair_id: dict(root_scan_outcomes)}
                 if root_scan_outcomes else None,
+                regular_root_observed_at_by_pair={path_pair_id: dict(regular_root_observed_at)}
+                if regular_root_observed_at else None,
                 scan_started_at=scan_started_at,
                 diagnostic_terminal_source=_terminal_source_for_progress(
                     self.__scanner, path_pair_id, files, root_names, complete),
@@ -1196,6 +1213,7 @@ class ScannerProcess:
                     session_token=self.__session_token,
                     unchanged_root_fingerprints=unchanged_root_fingerprints_by_pair.get(path_pair_id),
                     unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
+                    regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                     root_scan_outcomes_by_pair={
                         pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
                     },
@@ -1218,6 +1236,7 @@ class ScannerProcess:
                                     is_targeted_scan=scan_target_path_pair_ids is not None,
                                     session_token=self.__session_token,
                                     unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
+                                    regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                                     root_scan_outcomes_by_pair={
                                         pair_id: dict(outcomes)
                                         for pair_id, outcomes in root_scan_outcomes_by_pair.items()
@@ -1276,6 +1295,7 @@ class ScannerProcess:
                                    is_targeted_scan=scan_target_path_pair_ids is not None,
                                    session_token=self.__session_token,
                                    recoverable_failure_path_pair_ids=failed_ids or {None},
+                                   regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                                    root_scan_outcomes_by_pair={
                                        pair_id: dict(outcomes)
                                        for pair_id, outcomes in root_scan_outcomes_by_pair.items()

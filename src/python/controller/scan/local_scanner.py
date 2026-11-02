@@ -5,6 +5,7 @@ import os
 import json
 import stat
 import time
+from datetime import datetime
 from typing import List, Optional
 
 from .scanner_process import IScanner, ScannerError, ScanProgressCallback
@@ -470,7 +471,30 @@ class LocalScanner(IScanner):
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, set(all_names), False)
             finally:
                 self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
+            def absent(path: str) -> bool:
+                try:
+                    os.lstat(path)
+                    return False
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    return False
+
             for root_name in all_names:
+                # Root-specific freshness precedes both Final and Staging reads.
+                root_observed_at = datetime.now()
+                regular_witness = None
+                if root_name in staging_names and root_name not in root_names and \
+                        self.__staging_scanner is not None and self.__staging_path is not None:
+                    try:
+                        witness = os.lstat(os.path.join(self.__staging_path, root_name))
+                        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                        if stat.S_ISREG(witness.st_mode) and not getattr(witness, "st_file_attributes", 0) & reparse and \
+                                absent(os.path.join(self.__staging_path, root_name) + ".lftp-pget-status") and \
+                                absent(os.path.join(self.__staging_path, root_name) + Constants.LFTP_TEMP_FILE_SUFFIX):
+                            regular_witness = witness
+                    except OSError:
+                        pass
                 result: Optional[SystemFile] = None
                 final_root_complete = True
                 staging_root_complete = self.__staging_path is None or self.__staging_scanner is not None
@@ -542,11 +566,25 @@ class LocalScanner(IScanner):
                         aggregate_results.append(result)
                     finally:
                         self.__finish_stage(DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
+                    regular_observation = None
+                    if regular_witness is not None and not result.is_dir and result.is_staging and \
+                            not result.status_sidecar_ready and not result.has_staging_collision:
+                        try:
+                            after = os.lstat(os.path.join(self.__staging_path, root_name))
+                            identity = lambda value: (value.st_dev, value.st_ino, value.st_mode,
+                                                      value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+                            if identity(after) == identity(regular_witness) and \
+                                    absent(os.path.join(self.__staging_path, root_name) + ".lftp-pget-status") and \
+                                    absent(os.path.join(self.__staging_path, root_name) + Constants.LFTP_TEMP_FILE_SUFFIX):
+                                regular_observation = {root_name: root_observed_at}
+                        except OSError:
+                            pass
                     progress_started = self.__begin_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
                     try:
                         self.__progress_callback(
                             [result], self.__path_pair_id, self.__path_pair_name, None, False, None,
                             {root_name: (final_root_complete, staging_root_complete)},
+                            regular_observation,
                         )
                     finally:
                         self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)

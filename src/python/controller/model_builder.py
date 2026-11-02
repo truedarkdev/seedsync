@@ -2976,8 +2976,6 @@ class ModelBuilder:
 
         bound_proofs: dict[str, tuple[str, int, SystemFile]] = {}
         for file_id, (scanned_root, session_token, generation) in accepted.items():
-            if not scanned_root.is_dir:
-                continue
             adopted_root = self.__local_file(file_id)
             if isinstance(adopted_root, SystemFile) and adopted_root == scanned_root and adopted_root is not scanned_root:
                 # Equal scan contents preserve semantic caches, but the proof
@@ -3039,6 +3037,11 @@ class ModelBuilder:
                 {pair_id: committed_local.get(pair_id, {}) for pair_id in changed_pair_ids},
                 "root_scan_proof_adoption",
             )
+
+    def has_current_regular_local_root_source(self, file_id: str, expected_source: SystemFile) -> bool:
+        """Check the exact adopted regular source; grants no directory/Queue proof."""
+        return isinstance(expected_source, SystemFile) and not expected_source.is_dir and \
+            self.__local_file(file_id) is expected_source
 
     def has_current_local_root_scan_proof(
             self, file_id: str, session_token: object, generation: object,
