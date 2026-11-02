@@ -127,7 +127,7 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
 
 
 def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
-    pair, leaf = "pair-a", "sample.bin"
+    pair, leaf = "pair-b", "pending.bin"
     target = ModelFile.build_file_id(leaf, pair)
     final, stage, capture = (tmp_path / name for name in ("final", "stage", "capture"))
     for folder in (final, stage, capture):
@@ -137,6 +137,12 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture)}
     updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
+        from tests.unittests.test_controller.test_regular_root_proof import (
+            test_regular_root_moves_while_unrelated_sibling_is_scanning as produce_regular_lineage,
+        )
+        begin = tmp_path / "begin"; begin.mkdir()
+        produce_regular_lineage(begin)
+        beginning_end_sequence = int(updater_module._PRIVATE_STATUS_JOIN_STATE["count"])
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)])
         remote = SystemScanner(str(final)).scan_single(leaf)
         remote.path_pair_id = pair
@@ -172,6 +178,9 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
         for _ in range(9000):
             controller._Controller__next_lftp_status_poll_at = datetime.min
             updater.update()
+        late_start_sequence = int(updater_module._PRIVATE_STATUS_JOIN_STATE["count"])
+        late = tmp_path / "late"; late.mkdir()
+        produce_regular_lineage(late)
         publish_scan()
         controller._Controller__next_lftp_status_poll_at = datetime.min
         updater.update()
@@ -193,11 +202,27 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
     statuses = [row for row in rows if row["phase"] == "status_intake"]
     assert len(statuses) >= 9000
     assert sum(row["fresh"] and bool(row["raw"]) for row in statuses) >= 9000
-    scans = [row for row in rows if row["phase"] == "terminal_local_scan_intake"]
+    from common.breadcrumb_trace import trace_session_digest
+    scans = [row for row in rows if row["phase"] == "terminal_local_scan_intake" and
+             row.get("scan_session") == trace_session_digest(local_process.session_token)]
     assert [row["generation"] for row in scans] == [1, 2]
     assert any(row["phase"] == "terminal_publication" and row["sequence"] > scans[-1]["sequence"] for row in rows)
     assert any(row["phase"] == "terminal_move_result" and row["sequence"] > scans[-1]["sequence"] for row in rows)
     assert not any(row["phase"] in {"capture_limit", "capture_incomplete"} for row in rows)
+    for segment in (rows[:beginning_end_sequence], rows[late_start_sequence:]):
+        witness_rows = [row for row in segment if row["phase"] == "terminal_scan_event" and
+                        isinstance(row.get("source"), dict) and
+                        isinstance(row["source"].get("regular_lineage"), dict) and
+                        row["source"]["regular_lineage"].get("witness_accepted") is True]
+        assert witness_rows
+        assert all(row["source"]["producer_lineage"]["order_basis"] == "producer_native_time"
+                   for row in witness_rows)
+        assert any(row["phase"] == "terminal_regular_admission" and row["proof_present"] is True and
+                   row["proof_matches_authoritative_object"] is True for row in segment)
+        assert any(row["phase"] == "terminal_regular_builder" and row["builder_object_match"] is True
+                   for row in segment)
+        assert any(row["phase"] == "terminal_regular_gate" and row["reason"] == "accepted" and
+                   row["builder_object_match"] is True for row in segment)
     print("sustained_terminal_join_bytes={} status_ticks={} scan_generations={}".format(
         path.stat().st_size, len(statuses), [row["generation"] for row in scans]))
     updater_module._PRIVATE_STATUS_JOIN_STATE.clear()

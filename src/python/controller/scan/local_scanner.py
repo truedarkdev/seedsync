@@ -68,6 +68,7 @@ class LocalScanner(IScanner):
         self.__performance_diagnostics = performance_diagnostics
         self.__breadcrumb_trace: object = None
         self.__terminal_manifest: dict[str, dict[str, object]] = {}
+        self.__terminal_regular_lineage: Optional[dict[str, object]] = None
 
     def __terminal_manifest_observer(self, role: str):
         """Capture bounded hidden witnesses while the ordinary manifest is enumerated."""
@@ -147,9 +148,25 @@ class LocalScanner(IScanner):
                         "candidate_outcome": manifest["candidate_outcome"] if manifest is not None else "not_observed"}
 
             return {"outcome": "captured", "final": location(self.__local_path, "final"),
-                    "staging": location(self.__staging_path, "staging"), "candidate_scope": "top_level_manifest"}
+                    "staging": location(self.__staging_path, "staging"), "candidate_scope": "top_level_manifest",
+                    "regular_lineage": dict(self.__terminal_regular_lineage)
+                        if self.__terminal_regular_lineage is not None else {"state": "not_visited"}}
         except Exception:
             return {"outcome": "capture_failed"}
+
+    def private_terminal_regular_lineage(self, path_pair_id: Optional[str]) -> Optional[dict[str, object]]:
+        """Read worker-local selected evidence without additional filesystem access."""
+        try:
+            parts = json.loads(os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID", ""))
+            if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or \
+                    not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR") or \
+                    not isinstance(parts, list) or len(parts) != 2 or parts[0] != path_pair_id or \
+                    parts[0] != self.__path_pair_id:
+                return None
+            return dict(self.__terminal_regular_lineage) if self.__terminal_regular_lineage is not None \
+                else {"state": "not_visited"}
+        except Exception:
+            return {"state": "lineage_unavailable"}
 
     def set_breadcrumb_trace(self, breadcrumb_trace: object) -> None:
         """Forward the worker-local emitter to all owned system scanners."""
@@ -420,6 +437,16 @@ class LocalScanner(IScanner):
         """
         assert self.__progress_callback is not None
         self.__terminal_manifest = {}
+        self.__terminal_regular_lineage = None
+        diagnostic_root_active = False
+        def finish_selected_failure(kind: str) -> None:
+            try:
+                lineage = self.__terminal_regular_lineage
+                if diagnostic_root_active and lineage is not None and lineage.get("state") != "failed":
+                    lineage.update(state="failed", root_outcome=kind,
+                                   finish_wall_ns=str(time.time_ns()), finish_monotonic_ns=str(time.monotonic_ns()))
+            except Exception:
+                pass
         capture_manifest = False
         try:
             target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
@@ -471,30 +498,60 @@ class LocalScanner(IScanner):
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, set(all_names), False)
             finally:
                 self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
-            def absent(path: str) -> bool:
+            def absent(path: str, field: str) -> bool:
                 try:
                     os.lstat(path)
-                    return False
+                    outcome = "present"
                 except FileNotFoundError:
-                    return True
+                    outcome = "absent"
                 except OSError:
-                    return False
+                    outcome = "error"
+                try:
+                    if diagnostic_root_active and self.__terminal_regular_lineage is not None:
+                        self.__terminal_regular_lineage[field] = outcome
+                except Exception:
+                    pass
+                return outcome == "absent"
 
             for root_name in all_names:
+                diagnostic_root_active = bool(capture_manifest and root_name == parts[1])
                 # Root-specific freshness precedes both Final and Staging reads.
                 root_observed_at = datetime.now()
+                if capture_manifest and root_name == parts[1]:
+                    try:
+                        self.__terminal_regular_lineage = {
+                            "state": "observing", "start_wall_us": str(int(root_observed_at.timestamp() * 1_000_000)),
+                            "start_wall_resolution": "microsecond",
+                            "start_monotonic_ns": str(time.monotonic_ns()),
+                            "staging_manifest": root_name in staging_names, "final_manifest": root_name in root_names,
+                            "nofollow_regular": "not_checked", "status_before": "not_checked",
+                            "temporary_before": "not_checked", "identity_after": "not_checked",
+                            "status_after": "not_checked", "temporary_after": "not_checked",
+                            "root_outcome": "not_emitted", "witness_accepted": False,
+                        }
+                    except Exception:
+                        self.__terminal_regular_lineage = None
                 regular_witness = None
                 if root_name in staging_names and root_name not in root_names and \
                         self.__staging_scanner is not None and self.__staging_path is not None:
                     try:
                         witness = os.lstat(os.path.join(self.__staging_path, root_name))
                         reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-                        if stat.S_ISREG(witness.st_mode) and not getattr(witness, "st_file_attributes", 0) & reparse and \
-                                absent(os.path.join(self.__staging_path, root_name) + ".lftp-pget-status") and \
-                                absent(os.path.join(self.__staging_path, root_name) + Constants.LFTP_TEMP_FILE_SUFFIX):
+                        ordinary = stat.S_ISREG(witness.st_mode) and not getattr(witness, "st_file_attributes", 0) & reparse
+                        try:
+                            if diagnostic_root_active and self.__terminal_regular_lineage is not None:
+                                self.__terminal_regular_lineage["nofollow_regular"] = "yes" if ordinary else "no"
+                        except Exception:
+                            pass
+                        if ordinary and absent(os.path.join(self.__staging_path, root_name) + ".lftp-pget-status", "status_before") and \
+                                absent(os.path.join(self.__staging_path, root_name) + Constants.LFTP_TEMP_FILE_SUFFIX, "temporary_before"):
                             regular_witness = witness
                     except OSError:
-                        pass
+                        try:
+                            if diagnostic_root_active and self.__terminal_regular_lineage is not None:
+                                self.__terminal_regular_lineage["nofollow_regular"] = "error"
+                        except Exception:
+                            pass
                 result: Optional[SystemFile] = None
                 final_root_complete = True
                 staging_root_complete = self.__staging_path is None or self.__staging_scanner is not None
@@ -512,6 +569,12 @@ class LocalScanner(IScanner):
                         # check before managed-extract pruning, where None is
                         # a legitimate result for a successfully scanned root.
                         self.__record_missing_root("final")
+                        try:
+                            if capture_manifest and root_name == parts[1] and self.__terminal_regular_lineage is not None:
+                                self.__terminal_regular_lineage.update(state="failed", root_outcome="missing_final",
+                                    finish_wall_ns=str(time.time_ns()), finish_monotonic_ns=str(time.monotonic_ns()))
+                        except Exception:
+                            pass
                         raise ScannerError(
                             Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
                             failure_origin=self.__failure_origin(
@@ -537,6 +600,12 @@ class LocalScanner(IScanner):
                         # Final roots.  A vanished root must not be published
                         # as a complete authoritative absence.
                         self.__record_missing_root("staging")
+                        try:
+                            if capture_manifest and root_name == parts[1] and self.__terminal_regular_lineage is not None:
+                                self.__terminal_regular_lineage.update(state="failed", root_outcome="missing_staging",
+                                    finish_wall_ns=str(time.time_ns()), finish_monotonic_ns=str(time.monotonic_ns()))
+                        except Exception:
+                            pass
                         raise ScannerError(
                             Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
                             failure_origin=self.__failure_origin(
@@ -573,12 +642,32 @@ class LocalScanner(IScanner):
                             after = os.lstat(os.path.join(self.__staging_path, root_name))
                             identity = lambda value: (value.st_dev, value.st_ino, value.st_mode,
                                                       value.st_size, value.st_mtime_ns, value.st_ctime_ns)
-                            if identity(after) == identity(regular_witness) and \
-                                    absent(os.path.join(self.__staging_path, root_name) + ".lftp-pget-status") and \
-                                    absent(os.path.join(self.__staging_path, root_name) + Constants.LFTP_TEMP_FILE_SUFFIX):
+                            identity_matches = identity(after) == identity(regular_witness)
+                            try:
+                                if diagnostic_root_active and self.__terminal_regular_lineage is not None:
+                                    self.__terminal_regular_lineage["identity_after"] = "match" if identity_matches else "changed"
+                            except Exception:
+                                pass
+                            if identity_matches and \
+                                    absent(os.path.join(self.__staging_path, root_name) + ".lftp-pget-status", "status_after") and \
+                                    absent(os.path.join(self.__staging_path, root_name) + Constants.LFTP_TEMP_FILE_SUFFIX, "temporary_after"):
                                 regular_observation = {root_name: root_observed_at}
                         except OSError:
-                            pass
+                            try:
+                                if diagnostic_root_active and self.__terminal_regular_lineage is not None:
+                                    self.__terminal_regular_lineage["identity_after"] = "error"
+                            except Exception:
+                                pass
+                    try:
+                        if self.__terminal_regular_lineage is not None and capture_manifest and root_name == parts[1]:
+                            self.__terminal_regular_lineage.update(
+                                state="finished", root_outcome="emitted", witness_accepted=regular_observation is not None,
+                                final_complete=final_root_complete, staging_complete=staging_root_complete,
+                                sidecar_ready=result.status_sidecar_ready, collision=result.has_staging_collision,
+                                finish_wall_ns=str(time.time_ns()), finish_monotonic_ns=str(time.monotonic_ns()),
+                            )
+                    except Exception:
+                        pass
                     progress_started = self.__begin_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
                     try:
                         self.__progress_callback(
@@ -604,6 +693,7 @@ class LocalScanner(IScanner):
                 self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
             return aggregate_results
         except SystemScannerError as error:
+            finish_selected_failure("system_scanner_error")
             self.logger.exception("Caught SystemScannerError")
             raise ScannerError(
                 Localization.Error.LOCAL_SERVER_SCAN, recoverable=False,
@@ -612,6 +702,7 @@ class LocalScanner(IScanner):
                 ),
             )
         except OSError as error:
+            finish_selected_failure("filesystem_error")
             self.logger.exception("Caught local filesystem error")
             raise ScannerError(
                 Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
@@ -619,6 +710,9 @@ class LocalScanner(IScanner):
                     "filesystem_error", True, error=error,
                 ),
             )
+        except BaseException:
+            finish_selected_failure("unexpected_error")
+            raise
 
     def pop_managed_extract_file_ids(self) -> List[str]:
         managed_extract_file_ids = sorted(self.__managed_extract_file_ids)

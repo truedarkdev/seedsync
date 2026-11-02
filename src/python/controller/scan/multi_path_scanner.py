@@ -111,6 +111,12 @@ class MultiPathLocalScanner(IScanner):
             return {"outcome": "pair_ambiguous"} if matches else None
         return matches[0].private_terminal_source(path_pair_id)
 
+    def private_terminal_regular_lineage(self, path_pair_id: Optional[str]) -> Optional[dict[str, object]]:
+        matches = [scanner for scanner in self.__scanners if scanner.path_pair_id == path_pair_id]
+        if len(matches) != 1:
+            return {"state": "pair_ambiguous"} if matches else None
+        return matches[0].private_terminal_regular_lineage(path_pair_id)
+
     @overrides(IScanner)
     def set_progress_callback(self, callback: Optional[ScanProgressCallback]) -> None:
         self.__progress_callback = callback

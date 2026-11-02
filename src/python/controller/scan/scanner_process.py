@@ -340,8 +340,10 @@ class ScannerResult:
 
 
 def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
-                                  root_names: Optional[set[str]], complete: bool) -> Optional[dict[str, object]]:
-    """Attach selected-pair producer evidence to this result, never to a child sink."""
+                                  root_names: Optional[set[str]], complete: bool,
+                                  session_token: Optional[str], generation: int,
+                                  targets: Optional[set[str]]) -> Optional[dict[str, object]]:
+    """Attach selected producer facts and native emission timing to this result."""
     if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
         return None
     try:
@@ -351,7 +353,44 @@ def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], fil
         if root_names is None and not complete and not any(item.name == parts[1] for item in files):
             return None
         getter = getattr(scanner, "private_terminal_source", None)
-        return getter(pair_id) if callable(getter) else None
+        source = getter(pair_id) if callable(getter) else None
+        if not isinstance(source, dict):
+            return source
+        source["producer_lineage"] = {
+            "session": trace_session_digest(session_token), "generation": generation,
+            "request_scope": "full" if targets is None else "selected_pair" if pair_id in targets else "other_pair",
+            "emit_wall_ns": str(time.time_ns()), "emit_monotonic_ns": str(time.monotonic_ns()),
+            "order_basis": "producer_native_time", "inflight_visibility": "unavailable_until_progress_or_failure",
+        }
+        return source
+    except Exception:
+        return {"outcome": "capture_failed"}
+
+
+def _terminal_failure_lineage(scanner: IScanner, session: Optional[str], generation: int,
+                              targets: Optional[set[str]], request_started_ns: int) -> Optional[dict[str, object]]:
+    """Recover worker-local selected failure facts without probing paths."""
+    try:
+        if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
+            return None
+        parts = json.loads(os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID", ""))
+        if not isinstance(parts, list) or len(parts) != 2 or not isinstance(parts[0], str) or \
+                (targets is not None and parts[0] not in targets):
+            return None
+        getter = getattr(scanner, "private_terminal_regular_lineage", None)
+        lineage = getter(parts[0]) if callable(getter) else None
+        if not isinstance(lineage, dict):
+            return None
+        if lineage.get("state") in ("observing", "finished", "failed"):
+            started = lineage.get("start_monotonic_ns")
+            if not isinstance(started, str) or not started.isdecimal() or \
+                    type(request_started_ns) is not int or int(started) < request_started_ns:
+                return None
+        return {"outcome": "failure_lineage", "regular_lineage": lineage,
+                "producer_lineage": {"session": trace_session_digest(session), "generation": generation,
+                    "request_scope": "full" if targets is None else "selected_pair" if parts[0] in targets else "other_pair",
+                    "emit_wall_ns": str(time.time_ns()), "emit_monotonic_ns": str(time.monotonic_ns()),
+                    "order_basis": "producer_native_time", "inflight_visibility": "unavailable_until_progress_or_failure"}}
     except Exception:
         return {"outcome": "capture_failed"}
 
@@ -675,7 +714,8 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             regular_root_observed_at_by_pair={path_pair_id: dict(regular_root_observed_at)}
             if regular_root_observed_at else None,
             scan_started_at=scan_started_at,
-            diagnostic_terminal_source=_terminal_source_for_progress(scanner, path_pair_id, files, root_names, complete),
+            diagnostic_terminal_source=_terminal_source_for_progress(scanner, path_pair_id, files, root_names, complete,
+                                                                      session_token, generation, scan_target_path_pair_ids),
         )
         if result_via_control:
             send_control_message(("result", progress_result))
@@ -716,6 +756,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
         timestamp = datetime.now()
         try:
             scan_started_at = datetime.now()
+            scan_started_monotonic_ns = time.monotonic_ns()
             files = scanner.scan()
             malformed = scanner.pop_malformed_status_only_file_ids()
             managed = scanner.pop_managed_extract_file_ids()
@@ -797,6 +838,8 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 },
                 scan_started_at=scan_started_at,
                 failure_origin=_scan_failure_origin_fields(error) or None,
+                diagnostic_terminal_source=_terminal_failure_lineage(
+                    scanner, session_token, generation, scan_target_path_pair_ids, scan_started_monotonic_ns),
             )
             outcome = ("recoverable", str(error))
             _record_scan_breadcrumb(scanner, breadcrumb_trace, flow_id, "scan_failed",
@@ -1150,6 +1193,7 @@ class ScannerProcess:
             self.__inline_scan_target_path_pair_ids = scan_target_path_pair_ids
             self.__inline_scan_active.set()
         scan_started_at = datetime.now()
+        scan_started_monotonic_ns = time.monotonic_ns()
         progress_emitted = False
         progress_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
         unchanged_root_fingerprints_by_pair: dict[Optional[str], dict[str, str]] = {}
@@ -1199,7 +1243,8 @@ class ScannerProcess:
                 if regular_root_observed_at else None,
                 scan_started_at=scan_started_at,
                 diagnostic_terminal_source=_terminal_source_for_progress(
-                    self.__scanner, path_pair_id, files, root_names, complete),
+                    self.__scanner, path_pair_id, files, root_names, complete,
+                    self.__session_token, generation, scan_target_path_pair_ids),
             ))
             if complete:
                 self.__publish_result(ScannerResult(
@@ -1301,7 +1346,10 @@ class ScannerProcess:
                                        for pair_id, outcomes in root_scan_outcomes_by_pair.items()
                                    },
                                    scan_started_at=scan_started_at,
-                                   failure_origin=_scan_failure_origin_fields(error) or None)
+                                   failure_origin=_scan_failure_origin_fields(error) or None,
+                                   diagnostic_terminal_source=_terminal_failure_lineage(
+                                       self.__scanner, self.__session_token, generation, scan_target_path_pair_ids,
+                                       scan_started_monotonic_ns))
             self.__record_breadcrumb("scan_failed", lambda: {
                 "file_count": len(files), "failed": True,
                 "scanner_side": _scanner_side(self.__scanner),

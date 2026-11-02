@@ -335,10 +335,20 @@ def _record_selected_root_scan_join(
                               for item in accepted_local_roots)
             else:
                 present = None
+            regular_match = None
+            if isinstance(accepted_local_roots, dict):
+                source = accepted_local_roots.get(target)
+                builder = getattr(controller, "_Controller__model_builder", None)
+                buckets = getattr(builder, "_ModelBuilder__local_files_by_pair", None)
+                if isinstance(source, tuple) and len(source) == 3 and isinstance(source[0], SystemFile) and \
+                        not source[0].is_dir and isinstance(buckets, dict):
+                    bucket = buckets.get(selected[1], {})
+                    regular_match = bucket.get(target) is source[0] if isinstance(bucket, dict) else None
             _private_terminal_emit(controller, target, "local_adoption", {
                 "mode": local_scan_mode, "root_present": present,
                 "generation": getattr(scan, "generation", None),
                 "scan_session": trace_session_digest(getattr(scan, "session_token", None)),
+                "regular_builder_object_match": regular_match,
             })
         except Exception:
             _private_status_join_incomplete(controller, selected[0], "terminal_local_adoption")
@@ -5353,6 +5363,61 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
             root_shape_trace_enabled=root_shape_trace_enabled,
             terminal_observer=terminal_observer if terminal_selected is not None else None,
         )
+        if terminal_selected is not None:
+            try:
+                target, selected_pair, selected_name = terminal_selected
+                relevant = [event for event in events if selected_pair in (
+                    getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
+                    (isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
+                     event.diagnostic_terminal_source.get("outcome") == "failure_lineage" and
+                     isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict) and
+                     event.diagnostic_terminal_source["regular_lineage"].get("state") == "failed" and
+                     (not (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
+                      (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) == {None}) and
+                     isinstance(event.diagnostic_terminal_source.get("producer_lineage"), dict) and
+                     event.diagnostic_terminal_source["producer_lineage"].get("request_scope") in ("full", "selected_pair") and
+                     event.diagnostic_terminal_source["producer_lineage"].get("generation") == event.generation and
+                     event.diagnostic_terminal_source["producer_lineage"].get("session") ==
+                         trace_session_digest(event.session_token))]
+                if relevant:
+                    proof_map = getattr(accumulator, "_ProgressiveScanAccumulator__regular_root_observations", {})
+                    authority = getattr(accumulator, "_ProgressiveScanAccumulator__authoritative_by_pair", {})
+                    fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+                    proof = proof_map.get((selected_pair, selected_name)) if isinstance(proof_map, dict) else None
+                    root = proof[0] if isinstance(proof, tuple) and len(proof) == 4 else None
+                    event_root_present = any(isinstance(item, SystemFile) and item.path_pair_id == selected_pair
+                                             and item.name == selected_name for event in relevant for item in event.files)
+                    current = authority.get(selected_pair, {}).get(selected_name) if isinstance(authority, dict) else None
+                    proof_time = proof[3] if isinstance(proof, tuple) and len(proof) == 4 else None
+                    witness_states = [event.diagnostic_terminal_source["regular_lineage"].get("state")
+                        for event in relevant
+                        if isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
+                        isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict)]
+                    witness_source_present = bool(witness_states)
+                    witness_source_state = witness_states[-1] if witness_states else "absent"
+                    if witness_source_state not in ("finished", "failed", "observing", "not_visited"):
+                        witness_source_state = "unknown" if witness_states else "absent"
+                    _private_pending_join_emit(controller, target, "regular_admission", {
+                        "scan_session": trace_session_digest(getattr(relevant[-1], "session_token", None)),
+                        "generation": getattr(relevant[-1], "generation", None),
+                        "event_root_present": event_root_present, "proof_present": root is not None,
+                        "witness_source_present": witness_source_present,
+                        "witness_source_omitted": not witness_source_present,
+                        "witness_source_state": witness_source_state,
+                        "witness_source_incomplete": witness_source_state in ("observing", "unknown"),
+                        "proof_session": trace_session_digest(proof[1]) if root is not None else None,
+                        "proof_generation": proof[2] if root is not None else None,
+                        "proof_matches_offered_object": any(root is item for event in relevant for item in event.files)
+                            if root is not None else None,
+                        "proof_matches_authoritative_object": root is current if root else None,
+                        "proof_start_wall_us": str(int(proof_time.timestamp() * 1_000_000))
+                            if isinstance(proof_time, datetime) else None,
+                        "fence_present": bool(fences.get((selected_pair, selected_name))) if isinstance(fences, dict) else None,
+                        "event_failed": bool(getattr(relevant[-1], "failed", False)),
+                        "order_basis": "accumulator_intake",
+                    })
+            except Exception:
+                _private_status_join_incomplete(controller, terminal_selected[0], "terminal_regular_admission")
         if root_shape_trace_enabled and events:
             result_files = list(getattr(result, "files", ())) if result is not None else []
             raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
@@ -10879,26 +10944,50 @@ class ModelUpdater(_ControllerCoreAccess):
                 if type(session) is not str or not session or type(generation) is not int or generation < 0:
                     return False
                 if pending_file.is_dir is not True:
+                    def regular_gate(result: bool, reason: str, *, publication: object = None,
+                                     observed_at: object = None, builder_match: Optional[bool] = None) -> bool:
+                        try:
+                            selected = _private_terminal_target()
+                            if selected is not None and selected[0] == file_id:
+                                retired = publication.retired_at if isinstance(publication, _PendingCompletionPublication) else None
+                                _private_pending_join_emit(controller, file_id, "regular_gate", {
+                                    "poll": lftp_status_poll_correlation, "decision": "allowed" if result else "held",
+                                    "reason": reason, "session": trace_session_digest(session), "generation": generation,
+                                    "retirement_known": isinstance(retired, datetime),
+                                    "retired_wall_us": str(int(retired.timestamp() * 1_000_000))
+                                        if isinstance(retired, datetime) else None,
+                                    "observation_wall_us": str(int(observed_at.timestamp() * 1_000_000))
+                                        if isinstance(observed_at, datetime) else None,
+                                    "builder_object_match": builder_match,
+                                })
+                        except Exception:
+                            _private_status_join_incomplete(controller, file_id, "terminal_regular_gate")
+                        return result
                     publications = getattr(controller, "_Controller__pending_completion_publications", {})
                     publication = publications.get(file_id) if isinstance(publications, dict) else None
                     identity = self._pending_completion_provenance_identity(controller, file_id)
                     if not isinstance(publication, _PendingCompletionPublication) or \
                             not isinstance(publication.retired_at, datetime) or identity is None or \
                             identity != publication.job_identity or identity[1] != "pget":
-                        return False
+                        return regular_gate(False, "retirement_identity_unavailable_or_mismatch", publication=publication)
                     accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
                     if not isinstance(accumulator, _ProgressiveScanAccumulator):
-                        return False
+                        return regular_gate(False, "accumulator_unavailable", publication=publication)
                     observed = accumulator.current_regular_root_observation(
                         pending_file.path_pair_id, pending_file.name, session, generation,
                     )
                     if observed is None:
-                        return False
+                        return regular_gate(False, "current_observation_unavailable", publication=publication)
                     root, observed_at = observed
-                    if _datetime_strictly_after(observed_at, publication.retired_at) is not True or \
-                            root.status_sidecar_ready or root.has_staging_collision:
-                        return False
-                    return model_builder.has_current_regular_local_root_source(file_id, root) is True
+                    if _datetime_strictly_after(observed_at, publication.retired_at) is not True:
+                        return regular_gate(False, "observation_not_after_retirement", publication=publication,
+                                            observed_at=observed_at)
+                    if root.status_sidecar_ready or root.has_staging_collision:
+                        return regular_gate(False, "sidecar_or_collision", publication=publication,
+                                            observed_at=observed_at)
+                    builder_match = model_builder.has_current_regular_local_root_source(file_id, root) is True
+                    return regular_gate(builder_match, "accepted" if builder_match else "builder_object_mismatch",
+                                        publication=publication, observed_at=observed_at, builder_match=builder_match)
                 checker = getattr(model_builder, "has_current_local_root_scan_proof", None)
                 return callable(checker) and checker(file_id, session, generation) is True
             except Exception:
@@ -14875,6 +14964,24 @@ class ModelUpdater(_ControllerCoreAccess):
                 # Failed source adoption must not publish Queue proof or fail
                 # the ordinary model-update cycle.
                 controller.logger.debug("Ignoring local root source adoption failure", exc_info=True)
+            if progressive_mode and local_root_source_adoption_succeeded:
+                selected = _private_terminal_target()
+                if selected is not None:
+                    try:
+                        source = local_root_sources.get(selected[0])
+                        buckets = getattr(model_builder, "_ModelBuilder__local_files_by_pair", None)
+                        root = source[0] if isinstance(source, tuple) and len(source) == 3 else None
+                        bucket = buckets.get(selected[1], {}) if isinstance(buckets, dict) else None
+                        _private_pending_join_emit(controller, selected[0], "regular_builder", {
+                            "source_present": isinstance(root, SystemFile),
+                            "source_regular": not root.is_dir if isinstance(root, SystemFile) else None,
+                            "source_session": trace_session_digest(source[1]) if root is not None else None,
+                            "source_generation": source[2] if root is not None else None,
+                            "builder_object_match": bucket.get(selected[0]) is root
+                                if root is not None and isinstance(bucket, dict) else None,
+                        })
+                    except Exception:
+                        _private_status_join_incomplete(controller, selected[0], "terminal_regular_builder")
             if progressive_mode and local_root_source_adoption_succeeded and latest_local_scan is not None:
                 _record_selected_root_scan_join(
                     controller, latest_local_scan, side="local",

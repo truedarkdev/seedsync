@@ -82,6 +82,13 @@ def test_real_scanner_ipc_and_parent_admission(tmp_path, mode, execution):
     else:
         events = [row for row in actual if row['phase'] == 'terminal_scan_event']
         assert any(row['decision'] == 'admitted' and row['source'] is not None for row in events)
+        finished = [row['source'] for row in events if isinstance(row.get('source'), dict) and
+                    isinstance(row['source'].get('regular_lineage'), dict) and
+                    row['source']['regular_lineage'].get('state') == 'finished']
+        assert finished
+        assert finished[-1]['regular_lineage']['witness_accepted'] is False
+        assert finished[-1]['producer_lineage']['order_basis'] == 'producer_native_time'
+        assert finished[-1]['producer_lineage']['inflight_visibility'] == 'unavailable_until_progress_or_failure'
         source = next(row['source'] for row in events if row['source'] is not None)
         assert source['final']['target']['size'] == '7'
         assert source['final']['hidden_candidates'][0]['size'] == '6'
