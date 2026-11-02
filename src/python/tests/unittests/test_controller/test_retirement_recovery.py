@@ -463,6 +463,8 @@ class TestRetirementRecovery(unittest.TestCase):
                     original_rename = os.rename
                     with patch.object(Controller, "_Controller__rename_no_replace",
                                       side_effect=OSError(errno.EINVAL, "unsupported")), \
+                            patch.object(Controller, "_Controller__publish_regular_link",
+                                         side_effect=OSError(errno.ENOTSUP, "exercise v2 copy")), \
                             patch("controller.controller.os.open", side_effect=native_open), \
                             patch("controller.controller.os.fsync", side_effect=native_fsync), \
                             patch("controller.controller.os.rename", wraps=original_rename) as rename:
@@ -856,3 +858,287 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.assertEqual("deleting", json.loads(journal.read_text())["phase"])
                 self.assertEqual(b"verified nested payload",
                                  (destination / "nested" / "nested" / "payload").read_bytes())
+
+
+class TestRegularLinkMove(unittest.TestCase):
+    setUp = TestRetirementRecovery.setUp
+    configure = TestRetirementRecovery.configure
+
+    def test_production_move_uses_regular_link_without_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, destination = self.configure(root)
+            source.write_bytes(b"payload")
+            with patch.object(Controller, "_Controller__rename_staging_no_replace",
+                              side_effect=OSError(errno.ENOTSUP, "unsupported")), \
+                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                result = self.controller._Controller__move_from_staging("item")
+                self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+                copy.assert_not_called()
+            self.assertFalse(source.exists())
+            self.assertEqual(b"payload", destination.read_bytes())
+
+
+    def test_production_move_retains_intent_if_link_mutates_then_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, destination = self.configure(root)
+            source.write_bytes(b"payload")
+            real_link = os.link
+            def link_then_fail(src, dst, **kwargs):
+                real_link(src, dst, **kwargs)
+                raise OSError(errno.ENOTSUP, "failure after link")
+            with patch.object(Controller, "_Controller__rename_staging_no_replace",
+                              side_effect=OSError(errno.ENOTSUP, "unsupported")), \
+                    patch("controller.controller.os.link", side_effect=link_then_fail), \
+                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                self.assertEqual(Controller.MoveFromStagingResult.FAILED,
+                                 self.controller._Controller__move_from_staging("item"))
+                copy.assert_not_called()
+            self.assertEqual(b"payload", source.read_bytes())
+            self.assertEqual(b"payload", destination.read_bytes())
+            journal = next(Path(root).glob(".seedsync-retirement-*.json"))
+            self.assertEqual("intent", json.loads(journal.read_text())["phase"])
+            with patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
+                                 self.controller._Controller__move_from_staging("item"))
+                copy.assert_not_called()
+            self.assertFalse(source.exists())
+            self.assertEqual(b"payload", destination.read_bytes())
+
+
+class TestRegularLinkRecovery(unittest.TestCase):
+    """Exercise the production publication and journal recovery entrypoints."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.staging, self.final = root / "staging", root / "final"
+        self.staging.mkdir()
+        self.final.mkdir()
+        self.source, self.destination = self.staging / "item", self.final / "item"
+        self.source.write_bytes(b"payload")
+        self.journal = root / "journal.json"
+        self.roots = (str(self.staging), str(self.final))
+        self.context = ["test"]
+        self.publish = Controller._Controller__publish_staging_no_replace
+        self.recover = Controller._Controller__settle_retirement_journal
+        from controller.controller import _MoveMutationTracker
+        self.tracker = _MoveMutationTracker("test", None)
+        self.tracker.retirement_journal_path = str(self.journal)
+        self.tracker.retirement_context = self.context
+
+    def run_publish(self):
+        with patch.object(Controller, "_Controller__rename_staging_no_replace",
+                          side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            return self.publish(str(self.source), str(self.destination), self.tracker,
+                                retirement_journal_enabled=True, retirement_roots=self.roots)
+
+    def run_recover(self):
+        return self.recover(str(self.source), str(self.destination), str(self.journal),
+                            self.context, self.roots)
+
+    def test_regular_link_publishes_without_copy(self):
+        inode = self.source.stat().st_ino
+        with patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            self.run_publish()
+            copy.assert_not_called()
+        self.assertFalse(self.source.exists())
+        self.assertEqual(inode, self.destination.stat().st_ino)
+        self.assertEqual("settled", json.loads(self.journal.read_text())["phase"])
+        self.assertTrue(self.run_recover())
+
+    def test_restart_after_each_durable_phase(self):
+        original = Controller._Controller__write_retirement_journal
+        for phase in ("intent", "linked", "deleting", "settled"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
+                self.temp.cleanup()
+                self.temp = tempfile.TemporaryDirectory(dir=root)
+                rootpath = Path(self.temp.name)
+                self.staging, self.final = rootpath / "staging", rootpath / "final"
+                self.staging.mkdir(); self.final.mkdir()
+                self.source, self.destination = self.staging / "item", self.final / "item"
+                self.source.write_bytes(b"payload")
+                self.journal = rootpath / "journal.json"
+                self.roots = (str(self.staging), str(self.final))
+                self.tracker.retirement_journal_path = str(self.journal)
+                def interrupt(path, record):
+                    original(path, record)
+                    if record["phase"] == phase:
+                        raise KeyboardInterrupt()
+                with patch.object(Controller, "_Controller__write_retirement_journal", side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.run_publish()
+                if phase == "intent":
+                    self.assertIsNone(self.run_recover())
+                    self.run_publish()
+                else:
+                    self.assertTrue(self.run_recover())
+                self.assertFalse(self.source.exists())
+                self.assertEqual(b"payload", self.destination.read_bytes())
+
+    def test_replaced_source_final_or_claim_is_retained(self):
+        for replaced in ("source", "final", "claim"):
+            with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as root:
+                # Use a fresh fixture for each replacement.
+                self.temp.cleanup()
+                self.temp = tempfile.TemporaryDirectory(dir=root)
+                base = Path(self.temp.name)
+                self.staging, self.final = base / "staging", base / "final"
+                self.staging.mkdir(); self.final.mkdir()
+                self.source, self.destination = self.staging / "item", self.final / "item"
+                self.source.write_bytes(b"payload")
+                self.journal = base / "journal.json"
+                self.roots = (str(self.staging), str(self.final))
+                self.tracker.retirement_journal_path = str(self.journal)
+                phase = "deleting" if replaced == "claim" else "linked"
+                original = Controller._Controller__write_retirement_journal
+                def interrupt(path, record):
+                    original(path, record)
+                    if record["phase"] == phase:
+                        raise KeyboardInterrupt()
+                with patch.object(Controller, "_Controller__write_retirement_journal", side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.run_publish()
+                record = json.loads(self.journal.read_text())
+                target = {"source": self.source, "final": self.destination, "claim": Path(record["claim"])}[replaced]
+                target.rename(target.with_name("preserved"))
+                target.write_bytes(b"foreign")
+                self.assertFalse(self.run_recover())
+                self.assertEqual(b"foreign", target.read_bytes())
+
+    def test_unlink_failure_retains_claim_for_restart(self):
+        original = os.unlink
+        def fail_claim(path, *args, **kwargs):
+            if ".seedsync-retire-" in str(path):
+                raise OSError(errno.EIO, "unlink failed")
+            return original(path, *args, **kwargs)
+        with patch("controller.controller.os.unlink", side_effect=fail_claim):
+            with self.assertRaises(OSError):
+                self.run_publish()
+        claim = Path(json.loads(self.journal.read_text())["claim"])
+        self.assertEqual(b"payload", claim.read_bytes())
+        self.assertTrue(self.run_recover())
+
+    def test_link_error_preserves_source_and_actual_error(self):
+        with patch("controller.controller.os.link", side_effect=OSError(errno.EIO, "io error")):
+            with self.assertRaises(OSError) as failure:
+                self.run_publish()
+        self.assertEqual(errno.EIO, failure.exception.errno)
+        self.assertEqual(b"payload", self.source.read_bytes())
+        self.assertFalse(self.journal.exists())
+
+    def test_capability_fallbacks_and_collision(self):
+        real_link = os.link
+        calls = []
+        def unsupported_once(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError(errno.ENOTSUP, "unsupported link")
+            return real_link(*args, **kwargs)
+        with patch("controller.controller.os.link", side_effect=unsupported_once):
+            self.run_publish()
+        self.assertFalse(self.source.exists())
+        self.assertEqual(b"payload", self.destination.read_bytes())
+        self.assertEqual(2, json.loads(self.journal.read_text())["version"])
+
+    def test_link_mutates_then_reports_unsupported_retains_intent_without_copy(self):
+        original = os.link
+        def link_then_fail(src, dst, **kwargs):
+            original(src, dst, **kwargs)
+            raise OSError(errno.ENOTSUP, "failure after link")
+        with patch("controller.controller.os.link", side_effect=link_then_fail), \
+                patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            with self.assertRaises(OSError) as failure:
+                self.run_publish()
+            self.assertEqual(errno.ENOTSUP, failure.exception.errno)
+            copy.assert_not_called()
+        self.assertEqual(b"payload", self.source.read_bytes())
+        self.assertEqual(b"payload", self.destination.read_bytes())
+        self.assertEqual("intent", json.loads(self.journal.read_text())["phase"])
+        self.assertTrue(self.run_recover())
+        self.assertFalse(self.source.exists())
+        self.assertEqual(b"payload", self.destination.read_bytes())
+
+    def test_native_exdev_skips_link_and_copies(self):
+        with patch.object(Controller, "_Controller__rename_staging_no_replace",
+                          side_effect=OSError(errno.EXDEV, "cross-device")), \
+                patch.object(Controller, "_Controller__publish_regular_link") as link:
+            self.publish(str(self.source), str(self.destination), self.tracker,
+                         retirement_journal_enabled=True, retirement_roots=self.roots)
+            link.assert_not_called()
+        self.assertFalse(self.source.exists())
+        self.assertEqual(b"payload", self.destination.read_bytes())
+
+    def test_collision_preserves_both_files(self):
+        self.destination.write_bytes(b"foreign")
+        with self.assertRaises(FileExistsError):
+            self.run_publish()
+        self.assertEqual(b"payload", self.source.read_bytes())
+        self.assertEqual(b"foreign", self.destination.read_bytes())
+
+    def test_post_rename_capability_error_never_copies(self):
+        with patch.object(Controller, "_Controller__sync_directory_if_supported",
+                          side_effect=OSError(errno.ENOTSUP, "sync")), \
+                patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            with self.assertRaises(OSError):
+                self.publish(str(self.source), str(self.destination), self.tracker,
+                             retirement_journal_enabled=True, retirement_roots=self.roots)
+            copy.assert_not_called()
+        self.assertFalse(self.source.exists())
+        self.assertEqual(b"payload", self.destination.read_bytes())
+
+    def test_restart_after_each_filesystem_mutation(self):
+        for operation in ("link", "rename", "unlink"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as root:
+                self.temp.cleanup()
+                self.temp = tempfile.TemporaryDirectory(dir=root)
+                base = Path(self.temp.name)
+                self.staging, self.final = base / "staging", base / "final"
+                self.staging.mkdir(); self.final.mkdir()
+                self.source, self.destination = self.staging / "item", self.final / "item"
+                self.source.write_bytes(b"payload")
+                self.journal = base / "journal.json"
+                self.roots = (str(self.staging), str(self.final))
+                self.tracker.retirement_journal_path = str(self.journal)
+                original = getattr(os, operation)
+                def interrupt(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    # Ignore the journal writer's unrelated os.unlink.
+                    if operation != "unlink" or ".seedsync-retire-" in str(args[0]):
+                        raise KeyboardInterrupt()
+                    return result
+                with patch("controller.controller.os." + operation, side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.run_publish()
+                self.assertTrue(self.run_recover())
+                self.assertFalse(self.source.exists())
+                self.assertEqual(b"payload", self.destination.read_bytes())
+
+    def test_source_replacement_during_link_is_not_retired(self):
+        original = os.link
+        def replace_then_link(src, dst, **kwargs):
+            self.source.rename(self.source.with_name("original"))
+            self.source.write_bytes(b"foreign")
+            return original(src, dst, **kwargs)
+        with patch("controller.controller.os.link", side_effect=replace_then_link):
+            with self.assertRaises(OSError):
+                self.run_publish()
+        self.assertEqual(b"foreign", self.source.read_bytes())
+        self.assertEqual(b"foreign", self.destination.read_bytes())
+        self.assertFalse(self.run_recover())
+
+    def test_root_replacement_blocks_recovery(self):
+        original = Controller._Controller__write_retirement_journal
+        def interrupt(path, record):
+            original(path, record)
+            if record["phase"] == "deleting":
+                raise KeyboardInterrupt()
+        with patch.object(Controller, "_Controller__write_retirement_journal", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_publish()
+        claim = Path(json.loads(self.journal.read_text())["claim"])
+        self.staging.rename(self.staging.with_name("old-staging"))
+        self.staging.mkdir()
+        with self.assertRaises(OSError):
+            self.run_recover()
+        self.assertTrue((self.staging.with_name("old-staging") / claim.name).exists())

@@ -8875,10 +8875,13 @@ class Controller:
             if not cls.__collision_claim_sidecar_identity_matches(before, os.fstat(stream.fileno())):
                 raise OSError(errno.EAGAIN, "retirement record changed", path)
             record = json.load(stream)
-        if not isinstance(record, dict) or set(record) != {
-                "version", "source", "destination", "claim", "source_identity", "final_snapshot",
-                "root_authority", "directories", "phase", "context", "source_snapshot"} or record["version"] != 2 or \
-                record["phase"] not in ("planned", "deleting", "settled"):
+        if not isinstance(record, dict):
+            raise OSError(errno.EAGAIN, "invalid retirement record", path)
+        fields = {"version", "source", "destination", "claim", "source_identity", "final_snapshot",
+                  "root_authority", "directories", "phase", "context", "source_snapshot"}
+        valid_v2 = record.get("version") == 2 and record.get("phase") in ("planned", "deleting", "settled")
+        valid_v3 = record.get("version") == 3 and record.get("phase") in ("intent", "linked", "deleting", "settled")
+        if set(record) != fields or not (valid_v2 or valid_v3):
             raise OSError(errno.EAGAIN, "invalid retirement record", path)
         return record
 
@@ -8895,6 +8898,8 @@ class Controller:
         record = cls.__read_retirement_journal(src, journal_path)
         if record is None:
             return None
+        if record["version"] == 3:
+            return cls.__settle_regular_link(src, dst, journal_path, context, retirement_roots, record)
         source, destination = os.path.realpath(src), os.path.realpath(dst)
         claim = record["claim"]
         if record["context"] != context or record["source"] != source or record["destination"] != destination or \
@@ -8943,6 +8948,124 @@ class Controller:
         else:
             cls.__sync_retirement_directory(os.path.dirname(journal_path or cls.__retirement_journal_path(source)))
         return True
+
+    @classmethod
+    def __settle_regular_link(cls, src: str, dst: str, journal_path: Optional[str],
+                              context: Optional[list], roots: Optional[tuple[str, str]],
+                              record: dict) -> Optional[bool]:
+        """Recover only the exact same-inode regular-file publication."""
+        path = journal_path or cls.__retirement_journal_path(src)
+        source, destination, claim = record["source"], record["destination"], record["claim"]
+        if not isinstance(source, str) or not isinstance(destination, str) or not isinstance(claim, str) or \
+                source != os.path.abspath(src) or destination != os.path.abspath(dst) or \
+                record["context"] != context or os.path.dirname(claim) != os.path.dirname(source) or \
+                re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None or \
+                record["root_authority"] != cls.__retirement_roots_proof(src, dst, roots):
+            raise OSError(errno.EAGAIN, "regular link authority changed", src)
+        identity, snapshot = record["source_identity"], record["source_snapshot"]
+        if not isinstance(identity, list) or len(identity) != 3 or not stat.S_ISREG(identity[2]) or \
+                not isinstance(snapshot, str) or record["final_snapshot"] != snapshot or record["directories"] != {}:
+            raise OSError(errno.EAGAIN, "invalid regular link intent", path)
+
+        def matches(candidate: str) -> bool:
+            try:
+                return cls.__retirement_identity(candidate) == identity and \
+                    cls.__source_tree_snapshot(candidate, ignore_root_ctime=True).hex() == snapshot
+            except FileNotFoundError:
+                return False
+
+        source_exists = cls.__retirement_path_exists(src)
+        claim_exists = cls.__retirement_path_exists(claim)
+        final_exists = cls.__retirement_path_exists(dst)
+        if record["phase"] == "intent" and not final_exists and source_exists and not claim_exists and matches(src):
+            # No link happened. Removing only our intent permits a normal retry.
+            os.unlink(path)
+            cls.__sync_retirement_directory(os.path.dirname(path))
+            return None
+        if not final_exists or not matches(dst):
+            return False
+        if source_exists and claim_exists:
+            return False
+        if source_exists:
+            if record["phase"] not in ("intent", "linked") or not matches(src):
+                return False
+            if record["phase"] == "intent":
+                cls.__sync_retirement_directory(os.path.dirname(dst))
+                record["phase"] = "linked"
+                cls.__write_retirement_journal(path, record)
+            if cls.__retirement_roots_proof(src, dst, roots) != record["root_authority"] or \
+                    not matches(src) or not matches(dst) or cls.__retirement_path_exists(claim):
+                return False
+            os.rename(src, claim)
+            cls.__sync_retirement_directory(os.path.dirname(src))
+            claim_exists = True
+        if claim_exists:
+            if record["phase"] not in ("linked", "deleting") or not matches(claim):
+                return False
+            record["phase"] = "deleting"
+            cls.__write_retirement_journal(path, record)
+            if cls.__retirement_roots_proof(src, dst, roots) != record["root_authority"] or \
+                    cls.__retirement_path_exists(src) or not matches(dst) or not matches(claim):
+                return False
+            os.unlink(claim)
+            cls.__sync_retirement_directory(os.path.dirname(src))
+        elif record["phase"] != "deleting" and record["phase"] != "settled":
+            return False
+        if cls.__retirement_path_exists(src) or cls.__retirement_path_exists(claim) or \
+                cls.__retirement_roots_proof(src, dst, roots) != record["root_authority"] or not matches(dst):
+            return False
+        cls.__sync_retirement_directory(os.path.dirname(src))
+        if record["phase"] != "settled":
+            record["phase"] = "settled"
+            cls.__write_retirement_journal(path, record)
+        else:
+            cls.__sync_retirement_directory(os.path.dirname(path))
+        return True
+
+    @classmethod
+    def __publish_regular_link(cls, src: str, dst: str, journal_path: Optional[str],
+                               context: Optional[list], roots: Optional[tuple[str, str]],
+                               tracker: Optional[_MoveMutationTracker]) -> None:
+        path = journal_path or cls.__retirement_journal_path(src)
+        authority = cls.__retirement_roots_proof(src, dst, roots)
+        identity = cls.__retirement_identity(src)
+        if cls.__retirement_path_exists(dst):
+            raise FileExistsError(errno.EEXIST, "destination already exists", dst)
+        if not stat.S_ISREG(identity[2]) or cls.__retirement_path_exists(path):
+            raise OSError(errno.EAGAIN, "regular link precondition changed", src)
+        snapshot = cls.__source_tree_snapshot(src, ignore_root_ctime=True).hex()
+        claim = os.path.join(os.path.dirname(os.path.abspath(src)), ".seedsync-retire-" + secrets.token_hex(24))
+        record = {"version": 3, "source": os.path.abspath(src), "destination": os.path.abspath(dst),
+                  "claim": claim, "source_identity": identity, "source_snapshot": snapshot,
+                  "final_snapshot": snapshot, "root_authority": authority, "directories": {},
+                  "phase": "intent", "context": context}
+        cls.__write_retirement_journal(path, record)
+        try:
+            if cls.__retirement_roots_proof(src, dst, roots) != authority or \
+                    cls.__retirement_identity(src) != identity or \
+                    cls.__source_tree_snapshot(src, ignore_root_ctime=True).hex() != snapshot:
+                raise OSError(errno.EAGAIN, "regular link source changed", src)
+            os.link(src, dst, follow_symlinks=False)
+        except OSError:
+            # A failing transport is not proof that it left no link behind.
+            # Retain the intent unless the exact authority and source remain
+            # intact and both destination and claim are positively absent.
+            untouched = False
+            try:
+                untouched = cls.__retirement_roots_proof(src, dst, roots) == authority and \
+                    cls.__retirement_identity(src) == identity and \
+                    cls.__source_tree_snapshot(src, ignore_root_ctime=True).hex() == snapshot and \
+                    not cls.__retirement_path_exists(dst) and not cls.__retirement_path_exists(claim)
+            except OSError:
+                pass
+            if untouched:
+                os.unlink(path)
+                cls.__sync_retirement_directory(os.path.dirname(path))
+            raise
+        if tracker is not None:
+            tracker.mutated()
+        if cls.__settle_regular_link(src, dst, path, context, roots, record) is not True:
+            raise OSError(errno.EAGAIN, "regular link retirement pending", src)
 
     @staticmethod
     def __remove_published_source(
@@ -10861,12 +10984,15 @@ class Controller:
                     return
                 raise OSError(errno.EAGAIN, "source retirement remains pending", src)
         source_manifest = cls.__publication_tree_manifest(src)
+        native_renamed = False
+        native_error = None
         try:
             rename_source = lambda: cls.__rename_staging_no_replace(src, dst, mutation_tracker)
             if automatic_move_boundary is None:
                 rename_source()
             elif automatic_move_boundary.publish_no_replace(rename_source) is not True:
                 raise _MovePublicationDeferred()
+            native_renamed = True
             if mutation_tracker is not None:
                 mutation_tracker.mutated()
             if mutation_tracker is not None:
@@ -10910,7 +11036,8 @@ class Controller:
                 )
             return
         except OSError as error:
-            if not cls.__is_no_replace_capability_error(error):
+            native_error = error
+            if native_renamed or not cls.__is_no_replace_capability_error(error):
                 if mutation_tracker is not None:
                     mutation_tracker.record_publication(
                         "publish", "publish", "destination", error,
@@ -10931,6 +11058,20 @@ class Controller:
                     destination_path=dst,
                     temporary_created=False,
                 )
+
+        if journal_eligible and source_kind is not None and stat.S_ISREG(source_kind) and native_error is not None and native_error.errno != errno.EXDEV:
+            def publish_link() -> None:
+                cls.__publish_regular_link(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
+            try:
+                if automatic_move_boundary is None:
+                    publish_link()
+                elif automatic_move_boundary.publish_no_replace(publish_link) is not True:
+                    raise _MovePublicationDeferred()
+                return
+            except OSError as link_error:
+                if not cls.__is_no_replace_capability_error(link_error) or cls.__retirement_path_exists(
+                        journal_path or cls.__retirement_journal_path(src)):
+                    raise
 
         destination_parent = os.path.dirname(dst)
         if mutation_tracker is not None:
