@@ -24,7 +24,9 @@ from tests.unittests.test_controller.test_controller import TestController as _C
 
 @pytest.mark.parametrize("case", ["success", "temp_before", "temp_after", "direct_before", "direct_after", "replacement",
                                   "generation_reissue", "replacement_reissue", "changed_source", "cadence",
-                                  "failed_result", "empty_result", "foreign_result", "old_result", "session_change"])
+                                  "failed_result", "empty_result", "foreign_result", "old_result", "session_change",
+                                  "fence_additional", "fence_committed", "fence_delete",
+                                  "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed"])
 def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     final=tmp_path/'final'; final.mkdir()
     stage=tmp_path/'stage'; stage.mkdir()
@@ -34,8 +36,13 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     harness=_ControllerFixture(); harness.setUp(); controller=harness.controller
     fixture=_UpdaterFixture()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller.__dict__.update(fixture.__dict__)
-    for attr in ('_Controller__move_from_staging','_reserve_move_attempt','_release_move_attempt'):
+    controller._Controller__updater = ModelUpdater(controller)
+    for attr in ('_Controller__move_from_staging','_reserve_move_attempt','_release_move_attempt',
+                 '_record_download_completion', '_mark_successful_final_move_handoff',
+                 '_mark_current_process_final_publication', '_record_path_pair_reconciliation',
+                 'is_path_pair_reconciled'):
         controller.__dict__.pop(attr,None)
+    controller._Controller__persist.display_progress_floors = {}
     path_pair=PathPair('/remote',str(final),name=pair,id=pair)
     controller._Controller__path_pairs_by_id={pair:path_pair}
     controller._Controller__path_pair_staging_paths={pair:str(stage)}
@@ -64,8 +71,18 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
         if candidate=='aa-earlier.bin': entered.put('early'); assert release_early.wait(10)
         if candidate=='zz-slow.bin': entered.put('late'); assert release.wait(10)
         return original_scan(system_scanner,candidate)
+    assert isinstance(controller._Controller__updater, ModelUpdater)
+    assert controller._Controller__updater._controller is controller
     process=ScannerProcess(LocalScanner(str(final),False,staging_path=str(stage),path_pair_id=pair),60000,False)
     controller._Controller__local_scan_process=process
+    first_done=threading.Event(); continue_scan=threading.Event(); scan_events=[]
+    real_publish=process._ScannerProcess__publish_result
+    def capture_result(result):
+        scan_events.append((result.generation, result.is_scan_final, result.failed, tuple(result.completed_path_pair_ids)))
+        real_publish(result)
+        if result.is_scan_final and result.generation == 1:
+            first_done.set(); assert continue_scan.wait(15)
+    process._ScannerProcess__publish_result=capture_result
     from controller.scan.multi_path_active_scanner import MultiPathActiveScanner
     active_scanner=MultiPathActiveScanner({pair:str(stage)},use_temp_file=False)
     active_process=ScannerProcess(active_scanner,1000 if case == "cadence" else 1,False)
@@ -92,9 +109,9 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     def set_requests(requests):
         reissue["requests"].append(list(requests))
         return original_set_requests(requests)
-    def current_proof(owner, target):
+    def current_proof(owner, target, own_fence=None):
         nonlocal active_process
-        proof = original_current(owner, target)
+        proof = original_current(owner, target, own_fence)
         if proof is not None: reissue["proofs"].append(proof)
         if reissue_case and proof is not None and not reissue["triggered"]:
             reissue["triggered"] = True
@@ -137,6 +154,25 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
         return proof
     original_probe=active_module._probe_pending_regular
     original_publish=_AutomaticMoveBoundary.publish_no_replace
+    original_bind=_AutomaticMoveBoundary.bind_move_invalidation
+    fence_injected=[]
+    def bind(boundary, pair_id, root_name, generation, token):
+        if case == "fence_missing":
+            fence_injected.append(True); return
+        if case == "fence_wrong_token": token += 1
+        if case == "fence_wrong_pair": pair_id = "other-pair"
+        if case == "fence_wrong_generation": generation += 1
+        original_bind(boundary, pair_id, root_name, generation, token)
+        accumulator=controller._Controller__progressive_local_scan_state
+        if case == "fence_removed":
+            accumulator.finish_root_invalidation(pair, name, token, False)
+        elif case == "fence_additional":
+            accumulator.begin_root_invalidation(pair, name, generation)
+        elif case == "fence_committed":
+            accumulator.finish_root_invalidation(pair, name, token, True, datetime.now())
+        elif case == "fence_delete":
+            assert accumulator.confirm_local_deletion(pair, name, (), generation, process.session_token)
+        if case.startswith("fence_"): fence_injected.append(True)
     def probe(scanner, request):
         result=original_probe(scanner, request); observed.append(result); return result
     def publish(boundary, operation):
@@ -165,7 +201,8 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
                 patch.object(SystemScanner,'scan_single_if_present',block), \
                 patch.object(ModelDiffUtil,'diff_models',side_effect=observe), \
                 patch.object(active_module,'_probe_pending_regular',side_effect=probe), \
-                patch.object(_AutomaticMoveBoundary,'publish_no_replace',publish):
+                patch.object(_AutomaticMoveBoundary,'publish_no_replace',publish), \
+                patch.object(_AutomaticMoveBoundary,'bind_move_invalidation',bind):
             process.start(); assert entered.get(timeout=10)=='early'
             ModelUpdater(controller)._handle_lftp_completion_detection([],True,retired_job_identities={file_id:(1,'pget')},
                 lftp_status_poll_authoritative=True,lftp_status_snapshot_fresh=True,lftp_status_poll_healthy=True,
@@ -234,12 +271,55 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             if case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change'):
                 assert not (stage/name).exists() and (final/name).read_bytes()==b'0123456789'
             else:
+                if case.startswith("fence_"): assert fence_injected
                 if case.endswith('_after'):
                     assert boundaries and any('pending regular sidecar appeared' in str(e) for e in publication_errors)
                 expected = b'changed' if case == 'changed_source' else b'0123456789'
                 assert (stage/name).read_bytes()==expected and not (final/name).exists()
             assert pair not in controller._Controller__reconciled_local_path_pair_ids
+            if case == "success":
+                accumulator=controller._Controller__progressive_local_scan_state
+                fences=accumulator._ProgressiveScanAccumulator__move_invalidations_by_root
+                before_fences=dict(fences.get((pair,name), {}))
+                assert before_fences and any(entry[1] == "committed" for entry in before_fences.values()), before_fences
+                assert reissue["proofs"] and reissue["proofs"][-1]["pair_id"] == pair
+                before_stat=(final/name).stat()
+                assert before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
+                before_state=controller._Controller__model.get_file(file_id).state.name
+                release.set(); release_early.set()
+                assert first_done.wait(10)
+                for _ in range(8):
+                    ModelUpdater(controller).update()
+                    if not process.has_pending_results(): break
+                after_old=controller._Controller__model.get_file(file_id).state.name
+                assert before_state == after_old == "DOWNLOADED"
+                assert any(g == 1 and final and failed for g, final, failed, _ in scan_events)
+                after_old_stat=(final/name).stat()
+                assert after_old_stat.st_ino == before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
+                print("STALE_FULL_SCAN", json.dumps({"pair":pair,"before":before_state,"after":after_old,
+                      "scan_events":scan_events,"fence_before":str(before_fences),
+                      "fence_after":str(fences.get((pair,name))),"same_inode":True}))
+                (final/name).unlink()
+                assert not (final/name).exists() and not (stage/name).exists()
+                old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline and not any(g > old_generation and final and not failed
+                        for g,final,failed,_ in scan_events):
+                    time.sleep(0.02)
+                assert any(g > old_generation and final and not failed for g,final,failed,_ in scan_events), scan_events
+                for _ in range(8):
+                    ModelUpdater(controller).update()
+                    if not process.has_pending_results(): break
+                missing_file=controller._Controller__model.get_file(file_id)
+                missing_state=missing_file.state.name
+                assert missing_state in ("DEFAULT", "DELETED") and missing_file.local_size is None
+                assert pair in controller._Controller__reconciled_local_path_pair_ids
+                assert not fences.get((pair, name))
+                print("FRESH_MISSING_FINAL",json.dumps({"pair":pair,"state":missing_state,
+                      "old_generation":old_generation,"scan_events":scan_events,
+                      "fence_after":str(fences.get((pair,name)))}))
     finally:
+        continue_scan.set()
         if process.is_alive(): process.terminate();release.set();release_early.set();process.join(10)
         process.close_queues()
         if case == "cadence" and active_process.is_alive():

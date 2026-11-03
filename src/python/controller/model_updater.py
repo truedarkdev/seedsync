@@ -1192,7 +1192,9 @@ def _pending_regular_retirement_current(controller: object, file_id: str, record
     return current_final == final_root and current_staging == staging_root
 
 
-def _pending_regular_proof_current(controller: object, file_id: str) -> Optional[dict[str, object]]:
+def _pending_regular_proof_current(
+        controller: object, file_id: str, own_fence: Optional[tuple[object, str, int, int]] = None,
+) -> Optional[dict[str, object]]:
     records = getattr(controller, "_Controller__pending_regular_retirements", {})
     proofs = getattr(controller, "_Controller__pending_regular_proofs", {})
     if not isinstance(records, dict) or not isinstance(proofs, dict):
@@ -1204,6 +1206,16 @@ def _pending_regular_proof_current(controller: object, file_id: str) -> Optional
     root = proof.get("root")
     accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
     fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+    if not isinstance(fences, dict):
+        return None
+    entries = fences.get((record[2], record[1]))
+    if own_fence is not None:
+        pair_id, root_name, generation, token = own_fence
+        if (pair_id, root_name) != (record[2], record[1]) or type(generation) is not int or \
+                type(token) is not int or entries != {token: (generation, "pending", None)}:
+            return None
+    elif entries:
+        return None
     if proof.get("job") != record[3] or proof.get("retired_at") != record[4] or \
             proof.get("lifecycle") != record[5] or proof.get("name") != record[1] or \
             proof.get("pair_id") != record[2] or proof.get("scan_session") != getattr(process, "session_token", None) or \
@@ -1212,7 +1224,6 @@ def _pending_regular_proof_current(controller: object, file_id: str) -> Optional
             _datetime_strictly_after(proof.get("started_at"), record[4]) is not True or \
             not isinstance(root, SystemFile) or root.is_dir or root.name != record[1] or \
             root.path_pair_id != record[2] or root.status_sidecar_ready or root.has_staging_collision or \
-            not isinstance(fences, dict) or fences.get((record[2], record[1])) or \
             not isinstance(proof.get("source_identity"), tuple) or len(proof["source_identity"]) != 6 or \
             not isinstance(proof.get("root_authority"), dict):
         return None
@@ -2989,6 +3000,7 @@ class _AutomaticMoveBoundary:
         self.__file = file
         self.__poll_correlation = poll_correlation
         self.__requires_pending_regular = require_pending_regular
+        self.__own_fence: Optional[tuple[object, str, int, int]] = None
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
         self.__snapshot = self.__capture_authority()
 
@@ -3061,7 +3073,7 @@ class _AutomaticMoveBoundary:
         publications = getattr(controller, "_Controller__pending_completion_publications", {})
         publication = publications.get(file_id) if isinstance(publications, dict) else None
         pending_job_identity = getattr(publication, "job_identity", None)
-        independent = _pending_regular_proof_current(controller, file_id)
+        independent = _pending_regular_proof_current(controller, file_id, self.__own_fence)
         if independent is not None:
             pending_job_identity = (pending_job_identity,
                 getattr(controller, "_Controller__pending_regular_retirements", {}).get(file_id), id(independent),
@@ -3150,6 +3162,12 @@ class _AutomaticMoveBoundary:
     def pending_regular_proof(self) -> Optional[dict[str, object]]:
         return self.__pending_regular
 
+    def bind_move_invalidation(self, pair_id: object, root_name: str, generation: int, token: int) -> None:
+        """Bind only this move's pre-mutation fence to its captured witness."""
+        if self.__own_fence is None and pair_id == self.__file.path_pair_id and \
+                root_name == self.__file.name and type(generation) is int and type(token) is int:
+            self.__own_fence = (pair_id, root_name, generation, token)
+
     def copy_private(self, operation: Callable[[], object]) -> object:
         started_ns = time.monotonic_ns()
         self.__record("copy_yield", "started")
@@ -3221,8 +3239,8 @@ class _AutomaticMoveBoundary:
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
         controller = self.__controller
         if self.__requires_pending_regular and (
-                self.__pending_regular is None or
-                _pending_regular_proof_current(controller, self.__file.file_id) is not self.__pending_regular):
+                self.__own_fence is None or self.__pending_regular is None or
+                _pending_regular_proof_current(controller, self.__file.file_id, self.__own_fence) is not self.__pending_regular):
             return False
         if self.__snapshot[-2][0] is not True:
             self.__record(

@@ -8483,6 +8483,9 @@ class Controller:
                 token = invalidate(root_name, path_pair_id, local_generation)
                 if isinstance(token, int):
                     local_root_invalidation = (root_name, token)
+                    bind_invalidation = getattr(automatic_move_boundary, "bind_move_invalidation", None)
+                    if callable(bind_invalidation):
+                        bind_invalidation(path_pair_id, root_name, local_generation, token)
             if self.__safe_existing_directory(src) and self.__safe_existing_directory(dst):
                 self.__collision_merge_deferred = False
                 if not self.__merge_staging_directory_no_replace(
