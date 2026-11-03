@@ -2,6 +2,8 @@
 
 import logging
 import copy
+import os
+import secrets
 from abc import ABC, abstractmethod
 from bisect import insort
 from dataclasses import dataclass
@@ -229,6 +231,40 @@ class Model:
             published.transferred_size = overlay.transferred_size
             published.downloading_speed = overlay.downloading_speed
             published.eta = overlay.eta
+        # One selected, diagnostic-only materialization reference.  Identity
+        # comparison at projection prevents attribution to a replacement object.
+        try:
+            selected = None
+            if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1":
+                from controller.model_updater import _private_terminal_target
+                selected = _private_terminal_target()
+            if selected is not None and selected[0] == file.file_id:
+                if not hasattr(self, "_Model__private_publication_ref"):
+                    self.__private_publication_ref = secrets.token_hex(12)
+                from common.breadcrumb_trace import opaque_trace_correlation
+                job_ref = None
+                if isinstance(identity, tuple) and len(identity) == 2 and \
+                        type(identity[0]) is int and isinstance(identity[1], str):
+                    job_ref = "lftp-job:" + opaque_trace_correlation(
+                        "lftp.job.v1|{}|{}".format(identity[0], identity[1]))
+                self.__private_selected_publication = (published, {
+                    "model_ref": self.__private_publication_ref,
+                    "materialization_ref": secrets.token_hex(12),
+                    "process_ref": opaque_trace_correlation("model-api-completion-process"),
+                    "source": "overlay" if overlay is not None else "base",
+                    "job": job_ref,
+                    "job_source": identity_source if job_ref is not None else "unavailable",
+                    "lifecycle_epoch": self.__active_progress_overlay_lifecycle_epochs.get(file.file_id),
+                    "base_state": getattr(file.state, "name", None),
+                    "effective_state": getattr(published.state, "name", None),
+                    "base_progress": file.download_progress,
+                    "base_transferred_size": file.transferred_size,
+                    "effective_progress": published.download_progress,
+                    "effective_transferred_size": published.transferred_size,
+                    "caller": caller,
+                })
+        except Exception:
+            pass
         if isinstance(identity, tuple) and len(identity) == 2 and \
                 type(identity[0]) is int and identity[0] >= 0 and \
                 isinstance(identity[1], str) and identity[1]:
@@ -322,6 +358,17 @@ class Model:
                 except Exception:
                     pass
         return published
+
+    def private_selected_publication(self, file_id: str) -> Optional[dict[str, object]]:
+        """Diagnostic materialization facts for the exact published object."""
+        try:
+            item = getattr(self, "_Model__private_selected_publication", None)
+            if isinstance(item, tuple) and len(item) == 2 and \
+                    self.__published_files_by_id.get(file_id) is item[0]:
+                return dict(item[1])
+        except Exception:
+            pass
+        return None
 
     def published_file(self, file_id: str) -> Optional[ModelFile]:
         """Return the model-owned effective root published at its last revision.

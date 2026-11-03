@@ -5895,6 +5895,11 @@ class Controller:
         without rescanning the selected scope.
         """
         expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
+        try:
+            selected = _private_terminal_target()
+        except Exception:
+            selected = None
+        diagnostic = None
         with self.__model_lock:
             root_ids: set[str] = set()
             for file_id in file_ids:
@@ -5914,14 +5919,32 @@ class Controller:
                     continue
                 if root.path_pair_id == expected_path_pair_id:
                     records.append(self._model_file_page_record_with_overlay(root))
+                    if selected is not None and root_id == selected[0]:
+                        try:
+                            source = self.__model.private_selected_publication(root_id)
+                            diagnostic = {"source": source or {"source": "omitted"},
+                                          "projection_ref": secrets.token_hex(12)}
+                        except Exception:
+                            diagnostic = None
                 else:
                     removed_root_ids.append(root_id)
-            return {
+            result = {
                 "model_version": self.__model.scope_version(expected_path_pair_id),
                 "_global_model_version": self.__model.version,
                 "records": records,
                 "removed_file_ids": removed_root_ids,
             }
+            if diagnostic is not None:
+                result["_private_projection_ref"] = diagnostic["projection_ref"]
+        if diagnostic is not None and selected is not None:
+            try:
+                _private_terminal_emit(self, selected[0], "scoped_projection", {
+                    **diagnostic, "scope_version": result["model_version"],
+                    "global_version": result["_global_model_version"],
+                })
+            except Exception:
+                pass
+        return result
 
     def get_model_scope_version_snapshot(self, scope_id: str) -> dict[str, int]:
         """Capture scoped and global versions atomically for an SSE reset."""

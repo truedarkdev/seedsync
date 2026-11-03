@@ -33,7 +33,7 @@ from tests.unittests.test_controller.test_controller import TestController as _C
                                   "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
                                   "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
                                   "source_partial_final", "source_postmove_config", "source_postmove_lifecycle"])
-def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
+def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diagnostic_mode="enabled"):
     final=tmp_path/'final'; final.mkdir()
     stage=tmp_path/'stage'; stage.mkdir()
     for name in ('aa-earlier.bin','pending.bin','zz-slow.bin'):
@@ -111,6 +111,8 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     capture=tmp_path/'capture'; capture.mkdir()
     env={'SEEDSYNC_PRIVATE_TERMINAL_JOIN':'1','SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID':file_id,
          'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR':str(capture)}
+    if diagnostic_mode == "disabled": env['SEEDSYNC_PRIVATE_TERMINAL_JOIN'] = '0'
+    if diagnostic_mode == "failing": env['SEEDSYNC_PRIVATE_STATUS_JOIN_DIR'] = str(capture/'missing')
     candidates=[]; original_diff=ModelDiffUtil.diff_models
     def observe(before,after):
         result=original_diff(before,after)
@@ -333,6 +335,12 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
                     assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
                 assert final_stat.st_size == 10 and (final/name).read_bytes() == b'0123456789'
                 assert not (stage/name).exists()
+                rows = [json.loads(line) for path in capture.glob('status-join-*.jsonl')
+                        for line in path.read_text(encoding='utf-8').splitlines()]
+                assert any(row.get('phase') == 'terminal_completion_proof_path' and row.get('path') == 'journal'
+                           for row in rows)
+                assert any(row.get('phase') == 'terminal_completion_move_boundary' and
+                           row.get('require_pending_regular') is False for row in rows)
                 return
             if reissue_case:
                 assert reissue["triggered"]
@@ -373,7 +381,17 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             rows=[json.loads(line) for path in capture.glob('status-join-*.jsonl')
                   for line in path.read_text(encoding='utf-8').splitlines()]
             outcomes=[row for row in rows if row.get('phase')=='terminal_pending_outcome']
-            if source_case or case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change'):
+            if diagnostic_mode == 'enabled' and case in ('success', 'source_ordinary'):
+                expected = 'independent' if case == 'success' else 'ordinary'
+                decisions = [row for row in rows if row.get('phase') == 'terminal_completion_proof_path' and
+                             row.get('path') == expected]
+                assert decisions
+                assert any(row.get('phase') == 'terminal_completion_move_boundary' and
+                           row.get('require_pending_regular') is (case == 'success') for row in rows)
+                if case == 'success':
+                    assert any(row['retirement_present'] and row['job'] and row['lifecycle'] == 0 and
+                               row['proof_current'] and row['proof_generation'] is not None for row in decisions)
+            if diagnostic_mode == 'enabled' and (source_case or case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change')):
                 assert any(row.get('authority_visited') is True for row in outcomes), (candidates,outcomes)
                 assert any(event.get('stage') == 'authority' and event.get('decision') == 'allowed'
                        for row in outcomes for event in row.get('events', [])), outcomes
@@ -580,6 +598,11 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             active_process.terminate(); active_process.join(10)
         active_process.close_queues()
         active_scanner.close()
+
+
+@pytest.mark.parametrize("mode", ["disabled", "failing"])
+def test_completion_path_diagnostics_do_not_change_move(tmp_path, mode):
+    test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, "success", mode)
 
 
 def test_regular_link_journal_recovery_retains_verified_destination_metadata(tmp_path):

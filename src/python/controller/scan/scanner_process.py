@@ -303,7 +303,8 @@ class ScannerResult:
                  failure_origin: Optional[dict[str, object]] = None,
                  diagnostic_terminal_source: Optional[dict[str, object]] = None,
                  regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None,
-                 pending_regular_proofs: Optional[dict[str, dict[str, object]]] = None):
+                 pending_regular_proofs: Optional[dict[str, dict[str, object]]] = None,
+                 diagnostic_sidecar: Optional[dict[str, object]] = None):
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
@@ -339,6 +340,7 @@ class ScannerResult:
         self.diagnostic_terminal_source = diagnostic_terminal_source
         self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
         self.pending_regular_proofs = pending_regular_proofs or {}
+        self.diagnostic_sidecar = diagnostic_sidecar
 
 
 def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
@@ -765,6 +767,11 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 pending_regular_proofs = pending_proof_reader() if callable(pending_proof_reader) else {}
             except Exception:
                 pending_regular_proofs = {}
+            try:
+                reader = getattr(scanner, "pop_private_sidecar_observation", None)
+                diagnostic_sidecar = reader() if callable(reader) else None
+            except Exception:
+                diagnostic_sidecar = {"state": "omitted"}
             malformed = scanner.pop_malformed_status_only_file_ids()
             managed = scanner.pop_managed_extract_file_ids()
             scanned_ids = scanner.scanned_path_pair_ids()
@@ -788,6 +795,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 },
                 scan_started_at=scan_started_at,
                 pending_regular_proofs=pending_regular_proofs if isinstance(pending_regular_proofs, dict) else None,
+                diagnostic_sidecar=diagnostic_sidecar if isinstance(diagnostic_sidecar, dict) else None,
                 duration_aggregates=duration_recorder.snapshot(),
                 duration_aggregate_token=(session_token, generation, performance_diagnostics_generation),
             )
@@ -1280,6 +1288,11 @@ class ScannerProcess:
                 pending_regular_proofs = pending_proof_reader() if callable(pending_proof_reader) else {}
             except Exception:
                 pending_regular_proofs = {}
+            try:
+                reader = getattr(self.__scanner, "pop_private_sidecar_observation", None)
+                diagnostic_sidecar = reader() if callable(reader) else None
+            except Exception:
+                diagnostic_sidecar = {"state": "omitted"}
             malformed = self.__scanner.pop_malformed_status_only_file_ids()
             managed = self.__scanner.pop_managed_extract_file_ids()
             self.__last_recoverable_error_message = None
@@ -1294,6 +1307,7 @@ class ScannerProcess:
                                     is_targeted_scan=scan_target_path_pair_ids is not None,
                                     session_token=self.__session_token,
                                     pending_regular_proofs=pending_regular_proofs if isinstance(pending_regular_proofs, dict) else None,
+                                    diagnostic_sidecar=diagnostic_sidecar if isinstance(diagnostic_sidecar, dict) else None,
                                     unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
                                     regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                                     root_scan_outcomes_by_pair={

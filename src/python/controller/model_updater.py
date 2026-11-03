@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -8862,6 +8863,26 @@ class ModelUpdater(_ControllerCoreAccess):
         _private_terminal_scan(controller, latest_local_scan)
         _sync_remote_scan_root_fingerprint_hints(controller)
         latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
+        try:
+            selected = _private_terminal_target()
+        except Exception:
+            selected = None
+        if selected is not None and latest_active_scan is not None:
+            try:
+                sidecar = getattr(latest_active_scan, "diagnostic_sidecar", None)
+                expected = hashlib.sha256(selected[0].encode("utf-8")).hexdigest()
+                if isinstance(sidecar, dict) and sidecar.get("selector_digest") == expected:
+                    sidecar = {key: value for key, value in sidecar.items() if key != "selector_digest"}
+                else:
+                    sidecar = {"state": "omitted_or_selector_changed"}
+                _private_pending_join_emit(controller, selected[0], "active_sidecar", {
+                    "scan_session": trace_session_digest(getattr(latest_active_scan, "session_token", None)),
+                    "generation": getattr(latest_active_scan, "generation", None),
+                    "failed": bool(getattr(latest_active_scan, "failed", False)),
+                    "observation": sidecar,
+                })
+            except Exception:
+                _private_status_join_incomplete(controller, selected[0], "terminal_active_sidecar")
         progressive_mode = bool(getattr(controller, "_Controller__progressive_joint_mode", False)) or \
             bool(getattr(latest_remote_scan, "is_progress", False)) or \
             bool(getattr(latest_local_scan, "is_progress", False))
@@ -9770,13 +9791,31 @@ class ModelUpdater(_ControllerCoreAccess):
                         if getattr(status, "file_id", None) != private_target:
                             continue
                         job = getattr(status, "job_correlation", None)
+                        transfer = getattr(status, "total_transfer_state", None)
+                        def number(name: str) -> Optional[int]:
+                            value = getattr(transfer, name, None)
+                            return value if type(value) is int else None
+                        presence = getattr(status, "record_field_presence", {})
+                        shape = getattr(status, "record_shape", "none")
+                        kind = getattr(getattr(status, "type", None), "value", None)
                         rows.append({"job": job if isinstance(job, str) and len(job) == 25 and
                                      job.startswith("lftp-job:") and all(c in "0123456789abcdef" for c in job[9:]) else None,
                                      "state": "running" if status.state == LftpJobStatus.State.RUNNING else
-                                     "queued" if status.state == LftpJobStatus.State.QUEUED else "unknown"})
+                                     "queued" if status.state == LftpJobStatus.State.QUEUED else "unknown",
+                                     "job_type": kind if kind in ("get", "pget", "mirror") else "unknown",
+                                     "record_shape": shape if shape in ("at", "got", "none") else "unknown",
+                                     "field_presence": {key: presence.get(key) is True for key in
+                                                        ("bytes", "percent", "speed", "eta")}
+                                     if isinstance(presence, dict) else None,
+                                     "parsed_local_size": str(number("size_local")) if number("size_local") is not None else None,
+                                     "parsed_remote_size": str(number("size_remote")) if number("size_remote") is not None else None,
+                                     "parsed_percent": number("percent_local"),
+                                     "parsed_speed": number("speed"), "parsed_eta": number("eta")})
                     return rows[:32]
                 _private_status_join(controller, private_target, "status_intake", {
                     "poll": lftp_status_poll_correlation,
+                    "poll_timing": "intake_only", "job_process_pid": "unavailable",
+                    "job_exit": "unavailable",
                     "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
                     "source": lftp_status_source, "fresh": bool(lftp_status_snapshot_fresh),
                     "healthy": bool(lftp_status_poll_healthy),
@@ -12340,6 +12379,17 @@ class ModelUpdater(_ControllerCoreAccess):
                 active_progress_overlay_applied = False
                 overlay_admission_outcome = "exception"
                 deferred_rejected_overlay_clear = True
+        if private_target:
+            try:
+                selected_overlay = direct_published_overlays.get(private_target)
+                _private_pending_join_emit(controller, private_target, "overlay_admission", {
+                    "poll": lftp_status_poll_correlation, "outcome": overlay_admission_outcome,
+                    "selected_accepted": selected_overlay is not None,
+                    "progress": getattr(selected_overlay, "download_progress", None),
+                    "transferred_size": getattr(selected_overlay, "transferred_size", None),
+                })
+            except Exception:
+                _private_status_join_incomplete(controller, private_target, "terminal_overlay_admission")
         if _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             _record_progress_lineage(
                 controller, lftp_status_poll_correlation, "active_progress_overlay_admission",
@@ -13119,6 +13169,46 @@ class ModelUpdater(_ControllerCoreAccess):
 
             independent_authorized_ids: set[str] = set()
 
+            def selected_completion_proof_path(file_id: str, path: str,
+                                               evaluated_proof: object = None) -> None:
+                """Describe the selected branch using existing evaluated evidence only."""
+                if selected_pending_join is None or file_id != selected_pending_id:
+                    return
+                try:
+                    record = retirements.get(file_id) if isinstance(retirements, dict) else None
+                    record = record if isinstance(record, tuple) and len(record) == 9 else None
+                    proof = evaluated_proof if isinstance(evaluated_proof, dict) else None
+                    stored = stored_proofs.get(file_id) if isinstance(stored_proofs, dict) else None
+                    requests = getattr(controller, "_Controller__pending_regular_request_key", None)
+                    job = record[3] if record is not None else None
+                    job_ref = None
+                    if isinstance(job, tuple) and len(job) == 2 and type(job[0]) is int and \
+                            isinstance(job[1], str):
+                        job_ref = "lftp-job:" + opaque_trace_correlation(
+                            "lftp.job.v1|{}|{}".format(job[0], job[1]))
+                    process = getattr(controller, "_Controller__active_scan_process", None)
+                    _private_pending_join_emit(controller, file_id, "completion_proof_path", {
+                        "path": path, "poll": lftp_status_poll_correlation,
+                        "retirement_present": record is not None,
+                        "retired_at": record[4].isoformat() if record is not None and
+                            isinstance(record[4], datetime) else None,
+                        "job": job_ref,
+                        "lifecycle": record[5] if record is not None and type(record[5]) is int else None,
+                        "request_present": (record in requests) if record is not None and
+                            isinstance(requests, tuple) else None,
+                        "stored_proof_present": isinstance(stored, dict),
+                        "proof_evaluated": path != "journal",
+                        "proof_current": proof is not None if path != "journal" else None,
+                        "proof_session": trace_session_digest(proof.get("scan_session")) if proof else None,
+                        "proof_generation": proof.get("scan_generation") if proof and
+                            type(proof.get("scan_generation")) is int else None,
+                        "active_session": trace_session_digest(getattr(process, "session_token", None)),
+                        "active_generation": getattr(process, "generation", None) if
+                            type(getattr(process, "generation", None)) is int else None,
+                    })
+                except Exception:
+                    _private_status_join_incomplete(controller, file_id, "terminal_completion_proof_path")
+
             def pending_completion_move_authorized(
                     file_id: str, trace_pending_decision: bool = False,
             ) -> bool:
@@ -13223,6 +13313,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 # the move itself validates exact roots/Final/claim under its
                 # ordinary reservation and mutation guard.
                 if file_id in retirement_recovery_ids:
+                    selected_completion_proof_path(file_id, "journal")
                     selected_pending_event(file_id, "authority", "allowed", "retirement_journal", "retirement_recovery")
                     return True
                 independent = _pending_regular_proof_current(controller, file_id)
@@ -13245,6 +13336,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     return False
                 if independent_complete:
                     independent_authorized_ids.add(file_id)
+                selected_completion_proof_path(file_id, "independent" if independent_complete else "ordinary", independent)
                 selected_pending_event(file_id, "authority", "allowed", "staging_authorized", "staging_remote_identity")
                 return True
 
@@ -13598,10 +13690,19 @@ class ModelUpdater(_ControllerCoreAccess):
                             move_result = controller.MoveFromStagingResult.DEFERRED
                         elif getattr(move_callable, "__qualname__", "").endswith(
                                 "Controller.__move_from_staging"):
+                            require_pending_regular = file.file_id in independent_authorized_ids
+                            if selected_pending_join is not None and file.file_id == selected_pending_id:
+                                try:
+                                    _private_pending_join_emit(controller, file.file_id, "completion_move_boundary", {
+                                        "require_pending_regular": require_pending_regular,
+                                        "poll": lftp_status_poll_correlation,
+                                    })
+                                except Exception:
+                                    pass
                             boundary = _AutomaticMoveBoundary(
                                 self, controller, timed_model_lock, file,
                                 lftp_status_poll_correlation,
-                                require_pending_regular=file.file_id in independent_authorized_ids,
+                                require_pending_regular=require_pending_regular,
                             )
                             move_result = move_from_staging(
                                 file.name,

@@ -1,6 +1,8 @@
 # Copyright 2024, RapidCopy Contributors, All rights reserved.
 
 import logging
+import json
+import hashlib
 import multiprocessing
 import os
 import queue
@@ -116,6 +118,7 @@ class MultiPathActiveScanner(IScanner):
         self.__pending_regular_proofs: dict[str, dict[str, object]] = {}
         self.__active_files: List[Tuple[str, Optional[str], Optional[str]]] = []
         self.__malformed_status_only_file_ids: List[str] = []
+        self.__private_sidecar_observation: Optional[dict[str, object]] = None
 
     @overrides(IScanner)
     def set_base_logger(self, base_logger: logging.Logger) -> None:
@@ -141,9 +144,25 @@ class MultiPathActiveScanner(IScanner):
         proofs, self.__pending_regular_proofs = self.__pending_regular_proofs, {}
         return proofs
 
+    def pop_private_sidecar_observation(self) -> Optional[dict[str, object]]:
+        observation, self.__private_sidecar_observation = self.__private_sidecar_observation, None
+        return observation
+
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         self.__malformed_status_only_file_ids = []
+        self.__private_sidecar_observation = None
+        selected = None
+        try:
+            target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
+            parts = json.loads(target) if target and os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR") and \
+                os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1" else None
+            if isinstance(parts, list) and len(parts) == 2 and all(type(x) is str and x for x in parts) and \
+                    ModelFile.build_file_id(parts[1], parts[0]) == target:
+                selected = (parts[0], parts[1])
+                self.__private_sidecar_observation = {"state": "not_visited"}
+        except Exception:
+            pass
         try:
             # A freshly enqueued multiprocessing item can lag briefly behind
             # put() while the feeder thread publishes it to the pipe.
@@ -198,6 +217,11 @@ class MultiPathActiveScanner(IScanner):
                 )
                 continue
             try:
+                if selected == (path_pair_id, file_name):
+                    try:
+                        scanner.begin_private_sidecar_observation(file_name)
+                    except Exception:
+                        pass
                 system_file = scanner.scan_single(file_name)
                 system_file.path_pair_id = path_pair_id
                 system_file.path_pair_name = path_pair_name
@@ -211,6 +235,16 @@ class MultiPathActiveScanner(IScanner):
                         ModelFile.build_file_id(file_name, path_pair_id)
                     )
                 self.logger.warning(str(ex))
+            finally:
+                if selected == (path_pair_id, file_name):
+                    try:
+                        observation = scanner.pop_private_sidecar_observation()
+                        self.__private_sidecar_observation = observation or {"state": "not_observed"}
+                    except Exception:
+                        self.__private_sidecar_observation = {"state": "omitted"}
+        if selected is not None and self.__private_sidecar_observation is not None:
+            self.__private_sidecar_observation["selector_digest"] = hashlib.sha256(
+                ModelFile.build_file_id(selected[1], selected[0]).encode("utf-8")).hexdigest()
         return results
 
     def pop_malformed_status_only_file_ids(self) -> List[str]:

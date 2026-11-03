@@ -202,6 +202,14 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
     statuses = [row for row in rows if row["phase"] == "status_intake"]
     assert len(statuses) >= 9000
     assert sum(row["fresh"] and bool(row["raw"]) for row in statuses) >= 9000
+    assert all("record_shape" in row["raw"][0] and "parsed_percent" in row["raw"][0]
+               for row in statuses if row["raw"])
+    assert any(row["raw"][0]["parsed_local_size"] == "20" and
+               row["raw"][0]["parsed_remote_size"] == "128" and
+               row["raw"][0]["parsed_percent"] == 20 and
+               row["raw"][0]["job_type"] == "get" and
+               row["raw"][0]["job"].startswith("lftp-job:")
+               for row in statuses if row["raw"])
     from common.breadcrumb_trace import trace_session_digest
     scans = [row for row in rows if row["phase"] == "terminal_local_scan_intake" and
              row.get("scan_session") == trace_session_digest(local_process.session_token)]

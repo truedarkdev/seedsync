@@ -87,6 +87,13 @@ class ScopedModelListener(IModelListener):
         scope_id = path_pair_id if path_pair_id is not None else MODEL_LEGACY_SCOPE_ID
         if scope_id != self.__scope_id:
             return
+        try:
+            selected = _private_terminal_target()
+            selected_event = selected is not None and file_id == selected[0] and scope_id == selected[1]
+        except Exception:
+            selected = None
+            selected_event = False
+        boundary_wall_ns = boundary_monotonic_ns = None
         with self.__lock:
             if self.__closed:
                 return
@@ -111,8 +118,26 @@ class ScopedModelListener(IModelListener):
                 self.__reset_version = version
                 self.__reset_origin_global_version = global_version if type(global_version) is int else None
             self.__available.set()
+            if selected_event:
+                try:
+                    boundary_wall_ns, boundary_monotonic_ns = time.time_ns(), time.monotonic_ns()
+                except Exception:
+                    pass
+        try:
+            if selected_event and selected is not None:
+                _private_terminal_emit(self, selected[0], "scoped_enqueue", {
+                    "scope_version": version, "origin_global_version": global_version,
+                    "boundary_wall_ns": str(boundary_wall_ns),
+                    "boundary_monotonic_ns": str(boundary_monotonic_ns),
+                })
+        except Exception:
+            pass
 
     def take_next_event(self) -> Optional[dict[str, object]]:
+        try:
+            selected = _private_terminal_target()
+        except Exception:
+            selected = None
         with self.__lock:
             if self.__closed:
                 return None
@@ -130,6 +155,8 @@ class ScopedModelListener(IModelListener):
             if not self.__changes:
                 return None
             changes = list(self.__changes.items())
+            selected_origin = self.__global_versions.get(selected[0]) if selected is not None else None
+            selected_version = self.__changes.get(selected[0]) if selected is not None else None
             origin_global_version = max(
                 (self.__global_versions.get(file_id, -1) for file_id, _ in changes), default=-1,
             )
@@ -137,12 +164,31 @@ class ScopedModelListener(IModelListener):
             self.__global_versions.clear()
             self.__identity_bytes = 0
             self.__available.clear()
-        return {
+            boundary_wall_ns = boundary_monotonic_ns = None
+            if selected_version is not None:
+                try:
+                    boundary_wall_ns, boundary_monotonic_ns = time.time_ns(), time.monotonic_ns()
+                except Exception:
+                    pass
+        event = {
             "event": "model-invalidate",
             "model_version": max(version for _, version in changes),
             "file_ids": [file_id for file_id, _ in changes],
             "_origin_global_model_version": origin_global_version if origin_global_version >= 0 else None,
         }
+        if selected is not None and selected_version is not None:
+            event["_private_selected_origin"] = selected_origin
+            event["_private_selected_version"] = selected_version
+            try:
+                _private_terminal_emit(self, selected[0], "scoped_dequeue", {
+                    "scope_version": selected_version, "origin_global_version": selected_origin,
+                    "coalesced_count": len(changes),
+                    "boundary_wall_ns": str(boundary_wall_ns),
+                    "boundary_monotonic_ns": str(boundary_monotonic_ns),
+                })
+            except Exception:
+                pass
+        return event
 
     def wait_for_event(self, timeout: float) -> bool:
         return self.__available.wait(timeout=max(0.0, timeout))
@@ -498,6 +544,9 @@ class ModelApiHandler(IHandler):
         self, publication: str, event: str, payload: dict[str, object], version: Optional[int] = None,
         global_model_version: Optional[int] = None,
         scope_id: Optional[str] = None, lineage_model_version: Optional[int] = None,
+        private_projection_ref: Optional[str] = None,
+        private_selected_origin: Optional[int] = None,
+        private_selected_version: Optional[int] = None,
     ) -> str:
         serialization_metric = DURATION_MODEL_SUMMARY_SERIALIZATION if publication == "summary" \
             else DURATION_MODEL_SCOPED_SERIALIZATION
@@ -556,12 +605,16 @@ class ModelApiHandler(IHandler):
                     "event": event if event in {"model-page", "model-invalidate", "model-reset"} else "other",
                     "scope_version": version, "global_version": global_model_version,
                     "origin_global_version": lineage_model_version,
+                    "selected_origin_global_version": private_selected_origin,
+                    "selected_origin_scope_version": private_selected_version,
+                    "projection_ref": private_projection_ref,
                     "bytes_sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
                     "bytes_length": len(rendered.encode("utf-8")), "target_count": len(matches),
                     "target_removed": target in removed if isinstance(removed, list) else None,
                     "state": state if state in allowed_states else None,
                     "local_size": str(record["local_size"]) if record is not None and type(record.get("local_size")) is int else None,
                     "transferred_size": str(record["transferred_size"]) if record is not None and type(record.get("transferred_size")) is int else None,
+                    "download_progress": record.get("download_progress") if record is not None else None,
                 })
             except Exception:
                 _private_status_join_incomplete(self.__controller, selected[0], "terminal_scoped_sse_produced")
@@ -1023,6 +1076,9 @@ class ModelApiHandler(IHandler):
                     event = listener.take_next_event()
                     if event is not None:
                         event_name = event.pop("event")
+                        selected_origin = event.pop("_private_selected_origin", None)
+                        selected_version = event.pop("_private_selected_version", None)
+                        projection_ref = None
                         # Listener versions are captured at model mutation;
                         # page assembly below may observe a later global
                         # version. Retain this origin only for exact lineage.
@@ -1035,6 +1091,7 @@ class ModelApiHandler(IHandler):
                                 changed_ids if isinstance(changed_ids, list) else [],
                             )
                             event["records"] = updates["records"]
+                            projection_ref = updates.get("_private_projection_ref")
                             event["removed_file_ids"] = updates["removed_file_ids"]
                             event["model_version"] = updates["model_version"]
                             captured = updates.get("_global_model_version")
@@ -1052,6 +1109,9 @@ class ModelApiHandler(IHandler):
                             event_global_model_version,
                             scope_id,
                             event_origin_global_model_version if isinstance(event_origin_global_model_version, int) else None,
+                            projection_ref if isinstance(projection_ref, str) else None,
+                            selected_origin if isinstance(selected_origin, int) else None,
+                            selected_version if isinstance(selected_version, int) else None,
                         )
                         last_keepalive_at = time.monotonic()
                     elif time.monotonic() - last_keepalive_at >= self._KEEPALIVE_INTERVAL_SECONDS:

@@ -229,6 +229,39 @@ class SystemScanner:
         self.__first_scan_error: tuple[str, int | None, str | None] | None = None
         self.__breadcrumb_trace: object = None
         self.__scan_role = "system"
+        self.__private_sidecar_name: Optional[str] = None
+        self.__private_sidecar_observation: Optional[dict[str, object]] = None
+
+    def begin_private_sidecar_observation(self, name: Optional[str]) -> None:
+        self.__private_sidecar_name = name
+        self.__private_sidecar_observation = None
+
+    def pop_private_sidecar_observation(self) -> Optional[dict[str, object]]:
+        result = self.__private_sidecar_observation
+        self.__private_sidecar_name = None
+        self.__private_sidecar_observation = None
+        return result
+
+    def __record_private_sidecar(self, entry: os.DirEntry, classification: Optional[str],
+                                 shape: str, coverage: str, relation: str,
+                                 total_match: Optional[bool], parsed_size: Optional[int]) -> None:
+        try:
+            if self.__private_sidecar_name is None:
+                return
+            relative = os.path.relpath(entry.path, self.path_to_scan)
+            suffix = self.__lftp_temp_file_suffix
+            if suffix and relative.endswith(suffix):
+                relative = relative[:-len(suffix)]
+            if relative != self.__private_sidecar_name:
+                return
+            self.__private_sidecar_observation = {
+                "classification": classification or "not_classified", "shape": shape,
+                "coverage": coverage, "disk_relation": relation, "total_match": total_match,
+                "covered_size": str(parsed_size) if type(parsed_size) is int else None,
+                "wall_ns": str(time.time_ns()), "monotonic_ns": str(time.monotonic_ns()),
+            }
+        except Exception:
+            pass
 
     def set_breadcrumb_trace(self, breadcrumb_trace: object) -> None:
         """Set the worker-local sidecar breadcrumb emitter."""
@@ -515,6 +548,9 @@ class SystemScanner:
                     sidecar_shape = "absent"
             except (OSError, UnicodeError, ValueError, OverflowError):
                 sidecar_classification = "unknown"
+                self.__record_private_sidecar(entry, sidecar_classification, sidecar_shape,
+                                              parser_coverage, coverage_disk_relation,
+                                              sidecar_total_match, parsed_size)
                 _record_lftp_sidecar_breadcrumb(
                     self.__breadcrumb_trace,
                     sidecar_classification,
@@ -527,6 +563,9 @@ class SystemScanner:
                     coverage_disk_relation=coverage_disk_relation,
                 )
                 raise
+            self.__record_private_sidecar(entry, sidecar_classification, sidecar_shape,
+                                          parser_coverage, coverage_disk_relation,
+                                          sidecar_total_match, parsed_size)
             if sidecar_classification is not None:
                 _record_lftp_sidecar_breadcrumb(
                     self.__breadcrumb_trace,
