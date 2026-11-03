@@ -3549,6 +3549,14 @@ class ModelBuilder:
             ).get(file_id),
         )
 
+    def has_verified_pending_regular_source(self, file_id: str, source: SystemFile) -> bool:
+        """Apply the existing completion and identity predicates to one exact root."""
+        remote = self.__remote_file(file_id)
+        return isinstance(source, SystemFile) and not source.is_dir and \
+            ModelFile.build_file_id(source.name, source.path_pair_id) == file_id and \
+            self.__trees_have_verified_complete_staging_remote_identity(remote, source) and \
+            self.__effective_local_tree_proves_completion(remote, source)
+
     def has_verified_complete_staging_remote_identity_for_authoritative_pair(
             self, file_id: str, pair_build: _AuthoritativePairBuild,
     ) -> bool:

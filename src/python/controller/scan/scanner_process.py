@@ -302,7 +302,8 @@ class ScannerResult:
                  scan_started_at: Optional[datetime] = None,
                  failure_origin: Optional[dict[str, object]] = None,
                  diagnostic_terminal_source: Optional[dict[str, object]] = None,
-                 regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None):
+                 regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None,
+                 pending_regular_proofs: Optional[dict[str, dict[str, object]]] = None):
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
@@ -337,6 +338,7 @@ class ScannerResult:
         self.failure_origin = failure_origin
         self.diagnostic_terminal_source = diagnostic_terminal_source
         self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
+        self.pending_regular_proofs = pending_regular_proofs or {}
 
 
 def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
@@ -758,6 +760,11 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             scan_started_at = datetime.now()
             scan_started_monotonic_ns = time.monotonic_ns()
             files = scanner.scan()
+            pending_proof_reader = getattr(scanner, "pop_pending_regular_proofs", None)
+            try:
+                pending_regular_proofs = pending_proof_reader() if callable(pending_proof_reader) else {}
+            except Exception:
+                pending_regular_proofs = {}
             malformed = scanner.pop_malformed_status_only_file_ids()
             managed = scanner.pop_managed_extract_file_ids()
             scanned_ids = scanner.scanned_path_pair_ids()
@@ -780,6 +787,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                     pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
                 },
                 scan_started_at=scan_started_at,
+                pending_regular_proofs=pending_regular_proofs if isinstance(pending_regular_proofs, dict) else None,
                 duration_aggregates=duration_recorder.snapshot(),
                 duration_aggregate_token=(session_token, generation, performance_diagnostics_generation),
             )
@@ -1267,6 +1275,11 @@ class ScannerProcess:
         self.__scanner.set_progress_callback(publish_progress)
         try:
             files = self.__scanner.scan()
+            pending_proof_reader = getattr(self.__scanner, "pop_pending_regular_proofs", None)
+            try:
+                pending_regular_proofs = pending_proof_reader() if callable(pending_proof_reader) else {}
+            except Exception:
+                pending_regular_proofs = {}
             malformed = self.__scanner.pop_malformed_status_only_file_ids()
             managed = self.__scanner.pop_managed_extract_file_ids()
             self.__last_recoverable_error_message = None
@@ -1280,6 +1293,7 @@ class ScannerProcess:
                                     if progress_emitted else set(),
                                     is_targeted_scan=scan_target_path_pair_ids is not None,
                                     session_token=self.__session_token,
+                                    pending_regular_proofs=pending_regular_proofs if isinstance(pending_regular_proofs, dict) else None,
                                     unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
                                     regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
                                     root_scan_outcomes_by_pair={

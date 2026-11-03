@@ -10,6 +10,7 @@ delegates the model refresh boundary.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ from threading import Lock, RLock, get_ident
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
-from common import Context, PathPair
+from common import Constants, Context, PathPair
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from common.root_progress_trace import (
     count_bucket,
@@ -1162,6 +1163,60 @@ class _PendingCompletionPublication:
     overlay: ActiveProgressOverlay
     job_identity: Optional[tuple[int, str]]
     retired_at: Optional[datetime] = field(default=None, compare=False)
+
+
+def _pending_regular_retirement_current(controller: object, file_id: str, record: object) -> bool:
+    """Validate a transient exact-job binding against current owner/config state."""
+    if not isinstance(record, tuple) or len(record) != 9 or record[0] != file_id:
+        return False
+    _, name, pair_id, identity, retired_at, epoch, final_root, staging_root, refresh_generation = record
+    if not isinstance(name, str) or not isinstance(identity, tuple) or len(identity) != 2 or \
+            type(identity[0]) is not int or identity[0] < 0 or identity[1] != "pget" or \
+            not isinstance(retired_at, datetime) or type(epoch) is not int:
+        return False
+    pending = getattr(controller, "_Controller__pending_completion_file_names", ())
+    if not any(entry[0] == name and entry[1] == pair_id for entry in pending):
+        return False
+    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+    if not isinstance(epochs, dict) or epochs.get(file_id, 0) != epoch or \
+            getattr(controller, "_Controller__path_pair_refresh_requested", False) or \
+            getattr(controller, "_Controller__path_pair_refresh_generation", None) != refresh_generation:
+        return False
+    pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
+    staging = getattr(controller, "_Controller__path_pair_staging_paths", {})
+    pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
+    current_final = getattr(pair, "local_path", None) if pair_id is not None else \
+        getattr(controller, "_Controller__legacy_local_path", None)
+    current_staging = staging.get(pair_id) if pair_id is not None and isinstance(staging, dict) else \
+        getattr(controller, "_Controller__staging_path", None)
+    return current_final == final_root and current_staging == staging_root
+
+
+def _pending_regular_proof_current(controller: object, file_id: str) -> Optional[dict[str, object]]:
+    records = getattr(controller, "_Controller__pending_regular_retirements", {})
+    proofs = getattr(controller, "_Controller__pending_regular_proofs", {})
+    if not isinstance(records, dict) or not isinstance(proofs, dict):
+        return None
+    record, proof = records.get(file_id), proofs.get(file_id)
+    if not _pending_regular_retirement_current(controller, file_id, record) or not isinstance(proof, dict):
+        return None
+    process = getattr(controller, "_Controller__active_scan_process", None)
+    root = proof.get("root")
+    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+    fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+    if proof.get("job") != record[3] or proof.get("retired_at") != record[4] or \
+            proof.get("lifecycle") != record[5] or proof.get("name") != record[1] or \
+            proof.get("pair_id") != record[2] or proof.get("scan_session") != getattr(process, "session_token", None) or \
+            (proof.get("scan_session"), proof.get("scan_generation")) != \
+            getattr(controller, "_Controller__pending_regular_admitted_result", None) or \
+            _datetime_strictly_after(proof.get("started_at"), record[4]) is not True or \
+            not isinstance(root, SystemFile) or root.is_dir or root.name != record[1] or \
+            root.path_pair_id != record[2] or root.status_sidecar_ready or root.has_staging_collision or \
+            not isinstance(fences, dict) or fences.get((record[2], record[1])) or \
+            not isinstance(proof.get("source_identity"), tuple) or len(proof["source_identity"]) != 6 or \
+            not isinstance(proof.get("root_authority"), dict):
+        return None
+    return proof
 
 
 @dataclass
@@ -2926,13 +2981,15 @@ class _AutomaticMoveBoundary:
     def __init__(
             self, updater: "ModelUpdater", controller: object,
             timed_model_lock: _ModelUpdateTimedModelLock, file: ModelFile,
-            poll_correlation: Optional[str],
+            poll_correlation: Optional[str], *, require_pending_regular: bool = False,
     ) -> None:
         self.__updater = updater
         self.__controller = controller
         self.__timed_model_lock = timed_model_lock
         self.__file = file
         self.__poll_correlation = poll_correlation
+        self.__requires_pending_regular = require_pending_regular
+        self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
         self.__snapshot = self.__capture_authority()
 
     @staticmethod
@@ -3004,6 +3061,11 @@ class _AutomaticMoveBoundary:
         publications = getattr(controller, "_Controller__pending_completion_publications", {})
         publication = publications.get(file_id) if isinstance(publications, dict) else None
         pending_job_identity = getattr(publication, "job_identity", None)
+        independent = _pending_regular_proof_current(controller, file_id)
+        if independent is not None:
+            pending_job_identity = (pending_job_identity,
+                getattr(controller, "_Controller__pending_regular_retirements", {}).get(file_id), id(independent),
+                independent.get("source_identity"), independent.get("scan_session"), independent.get("scan_generation"))
         model = getattr(controller, "_Controller__model", None)
         published_reader = getattr(model, "published_file_with_job_identity", None)
         published_snapshot: tuple[object, ...] = (False, None, None)
@@ -3085,6 +3147,9 @@ class _AutomaticMoveBoundary:
         except Exception:
             pass
 
+    def pending_regular_proof(self) -> Optional[dict[str, object]]:
+        return self.__pending_regular
+
     def copy_private(self, operation: Callable[[], object]) -> object:
         started_ns = time.monotonic_ns()
         self.__record("copy_yield", "started")
@@ -3155,6 +3220,10 @@ class _AutomaticMoveBoundary:
 
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
         controller = self.__controller
+        if self.__requires_pending_regular and (
+                self.__pending_regular is None or
+                _pending_regular_proof_current(controller, self.__file.file_id) is not self.__pending_regular):
+            return False
         if self.__snapshot[-2][0] is not True:
             self.__record(
                 "prepublish_gate", "deferred", "stale_authority",
@@ -3202,6 +3271,16 @@ class _AutomaticMoveBoundary:
                             defer_reason = "stop_or_delete_pending"
                         else:
                             try:
+                                if self.__requires_pending_regular:
+                                    staging = self.__pending_regular["root_authority"]["staging"]["configured_path"]
+                                    source = os.path.join(staging, self.__pending_regular["name"])
+                                    for sidecar in (source + ".lftp-pget-status",
+                                                    source + Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status"):
+                                        try:
+                                            os.lstat(sidecar)
+                                        except FileNotFoundError:
+                                            continue
+                                        raise OSError(errno.EAGAIN, "pending regular sidecar appeared", sidecar)
                                 operation()
                             except BaseException as error:
                                 operation_error = error
@@ -7329,6 +7408,19 @@ class ModelUpdater(_ControllerCoreAccess):
     ) -> None:
         """Drop a retired floor when a distinct active LFTP identity returns."""
         controller = self._controller
+        retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
+        if isinstance(retirements, dict):
+            if not isinstance(statuses, (list, tuple)):
+                statuses = tuple(statuses)
+            for status in statuses:
+                if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+                    continue
+                file_id = getattr(status, "file_id", None)
+                record = retirements.get(file_id)
+                if isinstance(record, tuple) and len(record) == 9 and isinstance(record[3], tuple) and \
+                        type(status.id) is int and status.id >= record[3][0]:
+                    retirements.pop(file_id, None)
+                    getattr(controller, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
         floors = getattr(controller, "_Controller__pending_completion_progress_floors", None)
         identities = getattr(
             controller, "_Controller__pending_completion_progress_floor_identities", None,
@@ -7783,6 +7875,35 @@ class ModelUpdater(_ControllerCoreAccess):
                     local_scan_forced=True,
                 )
             controller._Controller__pending_completion_file_names.update(just_completed_file_names)
+            # Exact retired job authority is independent of whether a UI floor
+            # or overlay happened to be available at this transition.
+            retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
+            if not isinstance(retirements, dict):
+                retirements = {}
+                controller._Controller__pending_regular_retirements = retirements
+            if poll_authoritative and poll_snapshot_fresh and poll_healthy and poll_source == "fresh_healthy":
+                lifecycle_epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+                pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
+                staging_paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
+                for name, pair_id, _ in just_completed_file_names:
+                    file_id = ModelFile.build_file_id(name, pair_id)
+                    identity = (retired_job_identities or {}).get(file_id)
+                    if not isinstance(identity, tuple) or len(identity) != 2 or type(identity[0]) is not int or \
+                            identity[0] < 0 or identity[1] != "pget" or not isinstance(name, str) or \
+                            not name or name in (".", "..") or os.path.basename(name) != name or \
+                            "/" in name or "\\" in name:
+                        continue
+                    pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
+                    final_root = getattr(pair, "local_path", None) if pair_id is not None else \
+                        getattr(controller, "_Controller__legacy_local_path", None)
+                    staging_root = staging_paths.get(pair_id) if pair_id is not None and isinstance(staging_paths, dict) else \
+                        getattr(controller, "_Controller__staging_path", None)
+                    epoch = lifecycle_epochs.get(file_id, 0) if isinstance(lifecycle_epochs, dict) else None
+                    if not isinstance(final_root, str) or not final_root or not isinstance(staging_root, str) or \
+                            not staging_root or type(epoch) is not int or epoch < 0:
+                        continue
+                    retirements[file_id] = (file_id, name, pair_id, identity, datetime.now(), epoch,
+                                            final_root, staging_root, getattr(controller, "_Controller__path_pair_refresh_generation", None))
             pending_authority_rebuild_ids = getattr(
                 controller, "_Controller__pending_completion_authority_rebuild_ids", None,
             )
@@ -9987,6 +10108,57 @@ class ModelUpdater(_ControllerCoreAccess):
             lftp_status_cache_expires_at=controller._Controller__lftp_status_cache_expires_at,
         )
 
+        # Pending proof results are separate from active presentation. They
+        # are accepted only for this exact current scanner and retirement.
+        retirements = getattr(controller, "_Controller__pending_regular_retirements", {})
+        stored_proofs = getattr(controller, "_Controller__pending_regular_proofs", None)
+        if not isinstance(stored_proofs, dict):
+            stored_proofs = {}
+            controller._Controller__pending_regular_proofs = stored_proofs
+        if isinstance(retirements, dict):
+            active_process = controller._Controller__active_scan_process
+            session = getattr(active_process, "session_token", None)
+            admitted = getattr(controller, "_Controller__pending_regular_admitted_result", None)
+            if not isinstance(admitted, tuple) or len(admitted) != 2 or admitted[0] != session:
+                stored_proofs.clear()
+                admitted = (session, 0)
+                controller._Controller__pending_regular_admitted_result = admitted
+                controller._Controller__pending_regular_request_key = None
+            for stale_id in tuple(stored_proofs):
+                if _pending_regular_proof_current(controller, stale_id) is None:
+                    stored_proofs.pop(stale_id, None)
+                    controller._Controller__pending_regular_request_key = None
+            result_is_new = isinstance(latest_active_scan, ScannerResult) and \
+                isinstance(session, str) and bool(session) and latest_active_scan.session_token == session and \
+                type(latest_active_scan.generation) is int and \
+                admitted[1] < latest_active_scan.generation <= getattr(active_process, "generation", -1)
+            if result_is_new:
+                # Every consumed successor supersedes the old witness, even if
+                # the successor failed or did not observe this root.
+                stored_proofs.clear()
+                controller._Controller__pending_regular_request_key = None
+                controller._Controller__pending_regular_admitted_result = (session, latest_active_scan.generation)
+            if result_is_new and not latest_active_scan.failed:
+                incoming_proofs = getattr(latest_active_scan, "pending_regular_proofs", {})
+                if isinstance(incoming_proofs, dict):
+                    for file_id, proof in incoming_proofs.items():
+                        record = retirements.get(file_id)
+                        if not isinstance(proof, dict) or not _pending_regular_retirement_current(controller, file_id, record):
+                            continue
+                        root = proof.get("root")
+                        accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+                        fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+                        if proof.get("job") != record[3] or proof.get("retired_at") != record[4] or \
+                                proof.get("lifecycle") != record[5] or proof.get("name") != record[1] or \
+                                proof.get("pair_id") != record[2] or not isinstance(root, SystemFile) or root.is_dir or \
+                                root.name != record[1] or root.path_pair_id != record[2] or \
+                                _datetime_strictly_after(proof.get("started_at"), record[4]) is not True or \
+                                not isinstance(fences, dict) or fences.get((record[2], record[1])):
+                            continue
+                        proof["scan_session"] = latest_active_scan.session_token
+                        proof["scan_generation"] = latest_active_scan.generation
+                        stored_proofs[file_id] = proof
+
         # Update the active scanner's state.
         controller._Controller__set_active_scanner_files(
             controller._Controller__active_downloading_file_names
@@ -9997,6 +10169,30 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__active_downloading_file_names,
             latest_active_scan,
         )
+        scanner = getattr(controller, "_Controller__active_scanner", None)
+        request_setter = getattr(scanner, "set_pending_regular_requests", None)
+        if callable(request_setter) and isinstance(retirements, dict):
+            eligible = [record for file_id, record in sorted(retirements.items())
+                        if _pending_regular_retirement_current(controller, file_id, record) and
+                        file_id not in stored_proofs]
+            cursor = getattr(controller, "_Controller__pending_regular_cursor", 0)
+            if type(cursor) is not int or cursor < 0:
+                cursor = 0
+            if len(eligible) > 32 and latest_active_scan is not None:
+                cursor = (cursor + 32) % len(eligible)
+            if eligible:
+                cursor %= len(eligible)
+                requests = (eligible[cursor:] + eligible[:cursor])[:32]
+            else:
+                requests = []
+                cursor = 0
+            controller._Controller__pending_regular_cursor = cursor
+            key = tuple(requests)
+            if key != getattr(controller, "_Controller__pending_regular_request_key", None):
+                request_setter(requests)
+                controller._Controller__pending_regular_request_key = key
+                if requests:
+                    controller._Controller__active_scan_process.force_scan()
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILDER_SYNC)
         scan_adoption_trace_enabled = _controller_breadcrumb_effectively_enabled(
@@ -10944,6 +11140,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 if type(session) is not str or not session or type(generation) is not int or generation < 0:
                     return False
                 if pending_file.is_dir is not True:
+                    independent = _pending_regular_proof_current(controller, file_id)
+                    if independent is not None and model_builder.has_verified_pending_regular_source(
+                            file_id, independent["root"]) is True:
+                        return True
                     def regular_gate(result: bool, reason: str, *, publication: object = None,
                                      observed_at: object = None, builder_match: Optional[bool] = None) -> bool:
                         try:
@@ -12770,6 +12970,8 @@ class ModelUpdater(_ControllerCoreAccess):
             elif not isinstance(retirement_recovery_ids, set):
                 retirement_recovery_ids = set()
 
+            independent_authorized_ids: set[str] = set()
+
             def pending_completion_move_authorized(
                     file_id: str, trace_pending_decision: bool = False,
             ) -> bool:
@@ -12876,20 +13078,26 @@ class ModelUpdater(_ControllerCoreAccess):
                 if file_id in retirement_recovery_ids:
                     selected_pending_event(file_id, "authority", "allowed", "retirement_journal", "retirement_recovery")
                     return True
-                if not candidate_verified_staging_identity(file_id):
+                independent = _pending_regular_proof_current(controller, file_id)
+                independent_complete = authoritative_pair_build is None and independent is not None and model_builder.has_verified_pending_regular_source(
+                    file_id, independent["root"],
+                ) is True
+                if not independent_complete and not candidate_verified_staging_identity(file_id):
                     if trace_pending_decision or file_id == selected_pending_id:
                         record_authority(
                             "authority", "skipped", "staging_identity_unverified",
                             "staging_remote_identity",
                         )
                     return False
-                if not candidate_complete_local_coverage(file_id):
+                if not independent_complete and not candidate_complete_local_coverage(file_id):
                     if trace_pending_decision or file_id == selected_pending_id:
                         record_authority(
                             "authority", "skipped", "local_coverage_incomplete",
                             "complete_local_coverage",
                         )
                     return False
+                if independent_complete:
+                    independent_authorized_ids.add(file_id)
                 selected_pending_event(file_id, "authority", "allowed", "staging_authorized", "staging_remote_identity")
                 return True
 
@@ -13246,6 +13454,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             boundary = _AutomaticMoveBoundary(
                                 self, controller, timed_model_lock, file,
                                 lftp_status_poll_correlation,
+                                require_pending_regular=file.file_id in independent_authorized_ids,
                             )
                             move_result = move_from_staging(
                                 file.name,

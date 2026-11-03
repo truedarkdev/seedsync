@@ -7,6 +7,7 @@ import queue
 from typing import Dict, List, Optional, Tuple
 
 from .scanner_process import IScanner
+from .active_scanner import _probe_pending_regular
 from common import overrides, Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from model import ModelFile
@@ -109,6 +110,10 @@ class MultiPathActiveScanner(IScanner):
                 scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
         self.__active_files_queue: multiprocessing.Queue[List[Tuple[str, Optional[str], Optional[str]]]] = multiprocessing.Queue()
         self.__active_files_queue_closed = False
+        self.__pending_regular_queue = multiprocessing.Queue()
+        self.__pending_regular_enabled = False
+        self.__pending_regular_requests: list[tuple] = []
+        self.__pending_regular_proofs: dict[str, dict[str, object]] = {}
         self.__active_files: List[Tuple[str, Optional[str], Optional[str]]] = []
         self.__malformed_status_only_file_ids: List[str] = []
 
@@ -128,6 +133,14 @@ class MultiPathActiveScanner(IScanner):
         """
         self.__active_files_queue.put(files)
 
+    def set_pending_regular_requests(self, requests: list[tuple]) -> None:
+        self.__pending_regular_enabled = bool(requests)
+        self.__pending_regular_queue.put(requests)
+
+    def pop_pending_regular_proofs(self) -> dict[str, dict[str, object]]:
+        proofs, self.__pending_regular_proofs = self.__pending_regular_proofs, {}
+        return proofs
+
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         self.__malformed_status_only_file_ids = []
@@ -140,6 +153,26 @@ class MultiPathActiveScanner(IScanner):
         except queue.Empty:
             pass
 
+        self.__pending_regular_proofs = {}
+        if self.__pending_regular_enabled:
+            try:
+                self.__pending_regular_requests = self.__pending_regular_queue.get(block=True, timeout=0.01)
+                while True:
+                    self.__pending_regular_requests = self.__pending_regular_queue.get(block=False)
+            except queue.Empty:
+                pass
+        else:
+            self.__pending_regular_requests = []
+        for request in self.__pending_regular_requests[:32]:
+            if not isinstance(request, tuple) or len(request) != 9:
+                continue
+            pair_id = request[2]
+            scanner = self.__scanners.get(pair_id) if pair_id is not None else None
+            if scanner is None and pair_id is None and len(self.__scanners) == 1:
+                scanner = next(iter(self.__scanners.values()))
+            proof = _probe_pending_regular(scanner, request) if scanner is not None else None
+            if proof is not None:
+                self.__pending_regular_proofs[proof["file_id"]] = proof
         results: List[SystemFile] = []
         for file_name, path_pair_id, path_pair_name in self.__active_files:
             scanner = self.__scanners.get(path_pair_id) if path_pair_id is not None else None
@@ -190,6 +223,8 @@ class MultiPathActiveScanner(IScanner):
             return
         self.__active_files_queue.close()
         self.__active_files_queue.join_thread()
+        self.__pending_regular_queue.close()
+        self.__pending_regular_queue.join_thread()
         self.__active_files_queue_closed = True
 
     def __is_status_only_partial(

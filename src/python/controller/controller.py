@@ -3817,6 +3817,8 @@ class Controller:
         )
 
     def __advance_transfer_lifecycle(self, file_id: str) -> None:
+        getattr(self, "_Controller__pending_regular_retirements", {}).pop(file_id, None)
+        getattr(self, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
         # A lifecycle transition revokes every transient counter immediately;
         # the model diff remains the authoritative backstop for all roots.
         self.__persist.display_progress_floors.pop(file_id, None)
@@ -10967,8 +10969,16 @@ class Controller:
         """
         journal_path = getattr(mutation_tracker, "retirement_journal_path", None) if retirement_journal_enabled else None
         retirement_context = getattr(mutation_tracker, "retirement_context", None) if retirement_journal_enabled else None
+        proof_reader = getattr(automatic_move_boundary, "pending_regular_proof", None)
+        pending_regular = proof_reader() if callable(proof_reader) else None
         try:
-            source_kind = os.lstat(src).st_mode
+            source_stat = os.lstat(src)
+            source_kind = source_stat.st_mode
+            if pending_regular is not None:
+                source_identity = (source_stat.st_dev, source_stat.st_ino, source_stat.st_mode,
+                                   source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ctime_ns)
+                if not isinstance(pending_regular, dict) or pending_regular.get("source_identity") != source_identity:
+                    raise OSError(errno.EAGAIN, "pending regular source changed", src)
         except FileNotFoundError:
             # Missing public staging still requires exact journal recovery.
             source_kind = None
@@ -10978,6 +10988,8 @@ class Controller:
         root_authority = None
         if journal_eligible:
             root_authority = cls.__retirement_roots_proof(src, dst, retirement_roots)
+            if pending_regular is not None and pending_regular.get("root_authority") != root_authority:
+                raise OSError(errno.EAGAIN, "pending regular roots changed", src)
             recovered = cls.__settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots)
             if recovered is not None:
                 if recovered:
