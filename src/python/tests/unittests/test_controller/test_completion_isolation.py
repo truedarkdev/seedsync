@@ -1,5 +1,6 @@
 """Production-boundary discriminator for no-overlay pending regular completion."""
 import json
+import errno
 import os
 import queue
 import threading
@@ -9,6 +10,7 @@ from lftp import LftpJobStatus
 from datetime import datetime
 from unittest.mock import patch
 from common.path_pair import PathPair
+from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
 import controller.scan.multi_path_active_scanner as active_module
@@ -26,7 +28,11 @@ from tests.unittests.test_controller.test_controller import TestController as _C
                                   "generation_reissue", "replacement_reissue", "changed_source", "cadence",
                                   "failed_result", "empty_result", "foreign_result", "old_result", "session_change",
                                   "fence_additional", "fence_committed", "fence_delete",
-                                  "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed"])
+                                  "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed",
+                                  "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
+                                  "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
+                                  "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
+                                  "source_partial_final", "source_postmove_config", "source_postmove_lifecycle"])
 def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     final=tmp_path/'final'; final.mkdir()
     stage=tmp_path/'stage'; stage.mkdir()
@@ -54,6 +60,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     controller._Controller__path_pair_refresh_requested=False
     controller._Controller__path_pair_refresh_generation=0
     builder=controller._Controller__model_builder
+    source_case = case.startswith("source_")
+    if source_case:
+        builder.set_local_files([])
+        assert not builder._ModelBuilder__local_files_by_pair.get(pair)
     remote=[]
     for item in ('aa-earlier.bin',name,'zz-slow.bin'):
         f=SystemFile(item,10,False,mtime_ns=1); f.path_pair_id=pair; remote.append(f)
@@ -75,6 +85,14 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
     assert controller._Controller__updater._controller is controller
     process=ScannerProcess(LocalScanner(str(final),False,staging_path=str(stage),path_pair_id=pair),60000,False)
     controller._Controller__local_scan_process=process
+    real_pop = process.pop_results
+    intake = {"hold": source_case, "events": []}
+    def gated_pop(*args, **kwargs):
+        if intake["hold"]: return []
+        events = real_pop(*args, **kwargs)
+        intake["events"].extend(events)
+        return events
+    process.pop_results = gated_pop
     first_done=threading.Event(); continue_scan=threading.Event(); scan_events=[]
     real_publish=process._ScannerProcess__publish_result
     def capture_result(result):
@@ -153,6 +171,42 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             return None
         return proof
     original_probe=active_module._probe_pending_regular
+    original_rename=Controller._Controller__rename_no_replace
+    source_identity=os.lstat(stage/name)
+    rename_injections=[]
+    def rename(source, destination):
+        if case in ("source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure") and os.path.abspath(source) == os.path.abspath(stage/name) and not rename_injections:
+            rename_injections.append(True)
+            raise OSError(errno.EXDEV if case == "source_exdev" else errno.EOPNOTSUPP, "injected capability")
+        return original_rename(source, destination)
+    real_unlink=os.unlink
+    claim_failure=[]
+    def unlink(path, *args, **kwargs):
+        if case in ("source_recovery", "source_recovery_metadata_failure") and os.path.basename(path).startswith(".seedsync-retire-") and not claim_failure:
+            claim_failure.append(True)
+            raise OSError(errno.EIO, "injected interrupted claim unlink")
+        return real_unlink(path, *args, **kwargs)
+    original_capture=_MoveMutationTracker.capture_regular_destination
+    def capture_destination(tracker, path, expected):
+        if case in ("source_metadata_failure", "source_recovery_metadata_failure"):
+            with patch.object(os, "lstat", side_effect=OSError(errno.EIO, "metadata unavailable")):
+                return original_capture(tracker, path, expected)
+        return original_capture(tracker, path, expected)
+    publication_receipts=[]
+    original_record=_AutomaticMoveBoundary.record_final_publication
+    def record_publication(boundary, published, completed_at, **kwargs):
+        original_record(boundary, published, completed_at, **kwargs)
+        receipt=boundary.final_publication()
+        if receipt is not None and receipt[0].name == name and receipt[0].path_pair_id == pair:
+            assert ModelFile.build_file_id(receipt[0].name, receipt[0].path_pair_id) == file_id
+            publication_receipts.append((receipt, kwargs))
+            if case == "source_ordinary":
+                assert boundary._AutomaticMoveBoundary__requires_pending_regular is False
+                assert boundary._AutomaticMoveBoundary__pending_regular is None
+            if case == "source_postmove_config":
+                controller._Controller__path_pair_refresh_generation += 1
+            elif case == "source_postmove_lifecycle":
+                controller._Controller__advance_transfer_lifecycle(file_id)
     original_publish=_AutomaticMoveBoundary.publish_no_replace
     original_bind=_AutomaticMoveBoundary.bind_move_invalidation
     fence_injected=[]
@@ -202,9 +256,34 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
                 patch.object(ModelDiffUtil,'diff_models',side_effect=observe), \
                 patch.object(active_module,'_probe_pending_regular',side_effect=probe), \
                 patch.object(_AutomaticMoveBoundary,'publish_no_replace',publish), \
-                patch.object(_AutomaticMoveBoundary,'bind_move_invalidation',bind):
+                patch.object(_AutomaticMoveBoundary,'bind_move_invalidation',bind), \
+                patch.object(_AutomaticMoveBoundary,'record_final_publication',record_publication), \
+                patch.object(Controller, '_Controller__rename_no_replace', side_effect=rename), \
+                patch.object(os, 'unlink', side_effect=unlink), \
+                patch.object(_MoveMutationTracker, 'capture_regular_destination', capture_destination):
             process.start(); assert entered.get(timeout=10)=='early'
-            ModelUpdater(controller)._handle_lftp_completion_detection([],True,retired_job_identities={file_id:(1,'pget')},
+            if source_case:
+                running=LftpJobStatus(1,LftpJobStatus.Type.PGET,LftpJobStatus.State.RUNNING,name,"")
+                running.path_pair_id=pair
+                running.total_transfer_state=LftpJobStatus.TransferState(10,10,100,100,0)
+                controller._Controller__lftp.status.return_value=[running]
+                controller._Controller__next_lftp_status_poll_at=None
+                ModelUpdater(controller).update()
+                active_process._ScannerProcess__run_inline_scan()
+                ModelUpdater(controller).update()
+                assert builder._ModelBuilder__active_files.get(file_id) is not None
+                assert not builder._ModelBuilder__local_files_by_pair.get(pair)
+                if case == "source_ordinary":
+                    intake["hold"] = False
+                    release.set(); release_early.set(); assert first_done.wait(10)
+                    ModelUpdater(controller).update()
+                    assert pair in controller._Controller__reconciled_local_path_pair_ids
+                    assert builder.has_verified_complete_staging_remote_identity(file_id)
+                    assert not getattr(controller, "_Controller__pending_regular_retirements", {}).get(file_id)
+                controller._Controller__lftp.status.return_value=[]
+                controller._Controller__next_lftp_status_poll_at=None
+            retired = {} if case == "source_ordinary" else {file_id:(1,'pget')}
+            ModelUpdater(controller)._handle_lftp_completion_detection([],True,retired_job_identities=retired,
                 lftp_status_poll_authoritative=True,lftp_status_snapshot_fresh=True,lftp_status_poll_healthy=True,
                 lftp_status_source='fresh_healthy')
             assert (name,pair,None) in controller._Controller__pending_completion_file_names
@@ -215,15 +294,46 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             sidecar=stage/(name+('.lftp' if case.startswith('temp_') else '')+'.lftp-pget-status')
             if case.endswith('_before'): sidecar.write_bytes(b'pending')
             active_process._ScannerProcess__run_inline_scan()
+            if source_case and not observed:
+                active_process._ScannerProcess__run_inline_scan()
             assert (name, pair, None) in active_scanner._MultiPathActiveScanner__active_files
             assert active_process.has_pending_results()
-            assert observed and (observed[-1] is None if case.endswith('_before') else observed[-1] is not None)
+            if case != "source_ordinary":
+                assert observed and (observed[-1] is None if case.endswith('_before') else observed[-1] is not None)
             if case == 'replacement':
                 replacement=LftpJobStatus(2,LftpJobStatus.Type.PGET,LftpJobStatus.State.RUNNING,name,'')
                 replacement.path_pair_id=pair
                 ModelUpdater(controller)._clear_replaced_pending_completion_floors([replacement])
                 assert file_id not in controller._Controller__pending_regular_retirements
             ModelUpdater(controller).update()
+            if case in ("source_recovery", "source_recovery_metadata_failure"):
+                assert claim_failure and (final/name).exists() and not (stage/name).exists()
+                assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                intake["hold"] = False
+                release.set(); release_early.set(); assert first_done.wait(10)
+                ModelUpdater(controller).update()
+                old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline and not any(g > old_generation and final_result and not failed
+                        for g,final_result,failed,_ in scan_events): time.sleep(0.02)
+                assert any(g > old_generation and final_result and not failed for g,final_result,failed,_ in scan_events)
+                time.sleep(1.1)
+                for _ in range(4):
+                    ModelUpdater(controller).update()
+                    if file_id in controller._Controller__persist.final_move_succeeded_file_names: break
+                assert file_id in controller._Controller__persist.final_move_succeeded_file_names
+                final_stat=os.lstat(final/name)
+                if case == "source_recovery":
+                    assert publication_receipts and publication_receipts[-1][1].get("recovered") is True
+                    receipt=publication_receipts[-1][0]
+                    assert receipt[-2][:3] == (final_stat.st_dev, final_stat.st_ino, final_stat.st_mode)
+                    assert controller._Controller__transient_final_sources[file_id][-1] == receipt[-2]
+                else:
+                    assert not publication_receipts
+                    assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                assert final_stat.st_size == 10 and (final/name).read_bytes() == b'0123456789'
+                assert not (stage/name).exists()
+                return
             if reissue_case:
                 assert reissue["triggered"]
                 if case != "session_change": assert active_process.generation > reissue["old_generation"]
@@ -263,12 +373,12 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             rows=[json.loads(line) for path in capture.glob('status-join-*.jsonl')
                   for line in path.read_text(encoding='utf-8').splitlines()]
             outcomes=[row for row in rows if row.get('phase')=='terminal_pending_outcome']
-            if case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change'):
+            if source_case or case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change'):
                 assert any(row.get('authority_visited') is True for row in outcomes), (candidates,outcomes)
                 assert any(event.get('stage') == 'authority' and event.get('decision') == 'allowed'
                        for row in outcomes for event in row.get('events', [])), outcomes
             print('candidate_states=', candidates, 'pending_gates=', [row.get('events') for row in outcomes])
-            if case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change'):
+            if source_case or case in ('success', 'generation_reissue', 'replacement_reissue', 'cadence', 'session_change'):
                 assert not (stage/name).exists() and (final/name).read_bytes()==b'0123456789'
             else:
                 if case.startswith("fence_"): assert fence_injected
@@ -276,29 +386,172 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
                     assert boundaries and any('pending regular sidecar appeared' in str(e) for e in publication_errors)
                 expected = b'changed' if case == 'changed_source' else b'0123456789'
                 assert (stage/name).read_bytes()==expected and not (final/name).exists()
-            assert pair not in controller._Controller__reconciled_local_path_pair_ids
-            if case == "success":
+            if case != "source_ordinary":
+                assert pair not in controller._Controller__reconciled_local_path_pair_ids
+            if case == "success" or source_case:
                 accumulator=controller._Controller__progressive_local_scan_state
                 fences=accumulator._ProgressiveScanAccumulator__move_invalidations_by_root
                 before_fences=dict(fences.get((pair,name), {}))
                 assert before_fences and any(entry[1] == "committed" for entry in before_fences.values()), before_fences
-                assert reissue["proofs"] and reissue["proofs"][-1]["pair_id"] == pair
+                if case != "source_ordinary":
+                    assert reissue["proofs"] and reissue["proofs"][-1]["pair_id"] == pair
                 before_stat=(final/name).stat()
                 assert before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
                 before_state=controller._Controller__model.get_file(file_id).state.name
+                if source_case:
+                    retained = getattr(controller, "_Controller__transient_final_sources", {})
+                    if case in ("source_metadata_failure", "source_postmove_config", "source_postmove_lifecycle"):
+                        assert file_id not in retained
+                    else:
+                        assert file_id in retained
+                        identity = retained[file_id][-1]
+                        assert identity[:3] == (before_stat.st_dev, before_stat.st_ino, before_stat.st_mode)
+                        assert identity[3:] == (before_stat.st_size, before_stat.st_mtime_ns)
+                        if case != "source_ordinary":
+                            assert not builder.has_verified_complete_staging_remote_identity(file_id)
+                            assert not builder.has_complete_local_coverage(file_id)
+                    if case == "source_ordinary":
+                        assert publication_receipts
+                        assert controller._Controller__model.get_file(file_id).state == ModelFile.State.DOWNLOADED
+                        return
+                    if case in ("source_postmove_config", "source_postmove_lifecycle"):
+                        assert publication_receipts and (final/name).read_bytes() == b"0123456789"
+                        return
+                    if case in ("source_exdev", "source_link", "source_recovery"): assert rename_injections
+                    if case == "source_exdev": assert before_stat.st_ino != source_identity.st_ino
+                    if case == "source_link": assert os.path.samestat(before_stat, source_identity)
+                    assert intake["events"] == [] and process.has_pending_results()
+                    intake["hold"] = False
+                    ModelUpdater(controller).update()
+                    assert len(intake["events"]) == 1 and not intake["events"][0].is_scan_final
+                    assert not intake["events"][0].files and name in intake["events"][0].root_names
+                    if case in ("source_session", "source_session_missing"):
+                        replacement_process=ScannerProcess(LocalScanner(str(final),False,staging_path=str(stage),path_pair_id=pair),60000,False)
+                        replacement_process.run_init()
+                        assert replacement_process.session_token != process.session_token
+                        controller._Controller__local_scan_process=replacement_process
+                        ModelUpdater(controller).update()
+                        assert file_id in controller._Controller__transient_final_sources
+                        assert file_id in builder._ModelBuilder__transient_final_sources
+                        current=controller._Controller__model.get_file(file_id)
+                        assert current.state == ModelFile.State.DOWNLOADED and current.local_size == 10
+                        if case == "source_session_missing":
+                            (final/name).unlink()
+                            release.set(); release_early.set()
+                            replacement_process.start()
+                            deadline=time.monotonic()+10
+                            while time.monotonic()<deadline and file_id in controller._Controller__transient_final_sources:
+                                ModelUpdater(controller).update()
+                                time.sleep(0.02)
+                            assert file_id not in controller._Controller__transient_final_sources
+                            assert controller._Controller__model.get_file(file_id).local_size is None
+                            replacement_process.terminate(); replacement_process.join(10)
+                            controller._Controller__local_scan_process=process
+                            replacement_process.close_queues()
+                            return
+                        controller._Controller__local_scan_process=process
+                        replacement_process.close_queues()
+                    if case == "source_restart":
+                        from controller.model_builder import ModelBuilder
+                        restarted=ModelBuilder()
+                        assert restarted._ModelBuilder__transient_final_sources == {}
+                        restarted.set_remote_files(remote)
+                        restarted.set_downloaded_files(set(controller._Controller__persist.downloaded_file_names))
+                        fresh=SystemScanner(str(final)).scan_single_if_present(name)
+                        assert fresh is not None
+                        fresh.path_pair_id=pair
+                        restarted.set_local_files([fresh])
+                        assert restarted.build_model().get_file(file_id).local_size == 10
+                        (final/name).unlink()
+                        assert SystemScanner(str(final)).scan_single_if_present(name) is None
+                        restarted.set_local_files([])
+                        assert restarted.build_model().get_file(file_id).local_size is None
+                        return
+                    if case in ("source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict", "source_delete", "source_confirmed"):
+                        if case in ("source_owner", "source_unscoped_owner"):
+                            replacement=LftpJobStatus(2,LftpJobStatus.Type.PGET,LftpJobStatus.State.RUNNING,name,"")
+                            replacement.path_pair_id=None if case == "source_unscoped_owner" else pair
+                            ModelUpdater(controller)._clear_replaced_pending_completion_floors([replacement])
+                        elif case == "source_config":
+                            controller._Controller__path_pair_refresh_generation += 1
+                            ModelUpdater(controller).update()
+                        elif case == "source_lifecycle":
+                            controller._Controller__advance_transfer_lifecycle(file_id)
+                        elif case == "source_delete":
+                            (final/name).unlink()
+                            controller._Controller__complete_delete_local_lifecycle(file_id, pair, name, name)
+                        elif case == "source_confirmed":
+                            assert accumulator.confirm_local_deletion(pair, name, (), process.generation, process.session_token)
+                            ModelUpdater(controller).update()
+                        else:
+                            assert accumulator.begin_root_invalidation(pair, name, process.generation) is not None
+                            ModelUpdater(controller).update()
+                        assert file_id not in controller._Controller__transient_final_sources
+                        assert file_id not in builder._ModelBuilder__transient_final_sources
+                        if case == "source_delete": assert not (final/name).exists()
+                        else: assert (final/name).stat().st_ino == before_stat.st_ino
+                        return
                 release.set(); release_early.set()
                 assert first_done.wait(10)
                 for _ in range(8):
                     ModelUpdater(controller).update()
                     if not process.has_pending_results(): break
                 after_old=controller._Controller__model.get_file(file_id).state.name
-                assert before_state == after_old == "DOWNLOADED"
+                if case == "source_metadata_failure":
+                    assert before_state == "DOWNLOADED" and after_old == "DEFAULT"
+                else:
+                    assert before_state == after_old == "DOWNLOADED"
+                    current=controller._Controller__model.get_file(file_id)
+                    assert current.local_size == 10
+                    if source_case:
+                        from web.serialize.serialize_model import SerializeModel
+                        envelope=SerializeModel().model([current])
+                        row=json.loads(next(line[6:] for line in envelope.splitlines() if line.startswith("data: ")))[0]
+                        assert row["state"] == "downloaded" and row["local_present"] is True
+                        assert row["local_size"] == 10 and row["download_progress"] == 100
+                        assert row["complete_local_coverage"] is True
                 assert any(g == 1 and final and failed for g, final, failed, _ in scan_events)
                 after_old_stat=(final/name).stat()
                 assert after_old_stat.st_ino == before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
                 print("STALE_FULL_SCAN", json.dumps({"pair":pair,"before":before_state,"after":after_old,
                       "scan_events":scan_events,"fence_before":str(before_fences),
                       "fence_after":str(fences.get((pair,name))),"same_inode":True}))
+                if case == "source_partial_final":
+                    replacement_path=final/"replacement.tmp"
+                    replacement_path.write_bytes(b"new")
+                    os.replace(replacement_path, final/name)
+                    release.clear(); continue_scan.set(); process.force_scan(pair)
+                    assert entered.get(timeout=10) == "early"
+                    assert entered.get(timeout=10) == "late"
+                    ModelUpdater(controller).update()
+                    actual=builder._ModelBuilder__local_files_by_pair.get(pair, {}).get(file_id)
+                    if actual is not None:
+                        assert actual.size == 3
+                        ModelUpdater(controller).update()
+                        assert controller._Controller__model.get_file(file_id).local_size == 3
+                    else:
+                        assert file_id in controller._Controller__transient_final_sources
+                    release.set()
+                if source_case and case != "source_direct_missing":
+                    if case == "source_replaced":
+                        replacement_path=final/"replacement.tmp"
+                        replacement_path.write_bytes(b"new")
+                        os.replace(replacement_path, final/name)
+                    old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
+                    deadline=time.monotonic()+10
+                    while time.monotonic()<deadline and not any(g > old_generation and final and not failed
+                            for g,final,failed,_ in scan_events): time.sleep(0.02)
+                    assert any(g > old_generation and final and not failed for g,final,failed,_ in scan_events)
+                    for _ in range(8):
+                        ModelUpdater(controller).update()
+                        if not process.has_pending_results(): break
+                    actual=builder._ModelBuilder__local_files_by_pair.get(pair, {}).get(file_id)
+                    expected_size = 3 if case in ("source_replaced", "source_partial_final") else 10
+                    assert actual is not None and not actual.is_staging and actual.size == expected_size
+                    assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                    rendered=controller._Controller__model.get_file(file_id)
+                    assert rendered.local_size == expected_size
+                    if case not in ("source_replaced", "source_partial_final"): assert rendered.state == ModelFile.State.DOWNLOADED
                 (final/name).unlink()
                 assert not (final/name).exists() and not (stage/name).exists()
                 old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
@@ -315,6 +568,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
                 assert missing_state in ("DEFAULT", "DELETED") and missing_file.local_size is None
                 assert pair in controller._Controller__reconciled_local_path_pair_ids
                 assert not fences.get((pair, name))
+                if source_case: assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
                 print("FRESH_MISSING_FINAL",json.dumps({"pair":pair,"state":missing_state,
                       "old_generation":old_generation,"scan_events":scan_events,
                       "fence_after":str(fences.get((pair,name)))}))
@@ -326,3 +580,33 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case):
             active_process.terminate(); active_process.join(10)
         active_process.close_queues()
         active_scanner.close()
+
+
+def test_regular_link_journal_recovery_retains_verified_destination_metadata(tmp_path):
+    staging = tmp_path / "staging"; staging.mkdir()
+    final = tmp_path / "final"; final.mkdir()
+    source = staging / "pending.bin"; source.write_bytes(b"payload")
+    destination = final / "pending.bin"
+    real_unlink = os.unlink
+    rejected = []
+    def fail_first_claim(path, *args, **kwargs):
+        if os.path.basename(path).startswith(".seedsync-retire-") and not rejected:
+            rejected.append(True)
+            raise OSError(errno.EIO, "injected claim failure")
+        return real_unlink(path, *args, **kwargs)
+    tracker = _MoveMutationTracker()
+    with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")), \
+            patch.object(os, "unlink", side_effect=fail_first_claim):
+        with pytest.raises(OSError):
+            Controller._Controller__publish_staging_no_replace(
+                str(source), str(destination), tracker, retirement_journal_enabled=True,
+                retirement_roots=(str(staging), str(final)))
+    assert rejected and destination.read_bytes() == b"payload"
+    recovered = _MoveMutationTracker()
+    assert Controller._Controller__settle_retirement_journal(
+        str(source), str(destination), None, None, (str(staging), str(final)), recovered) is True
+    observed=os.lstat(destination)
+    assert recovered.published_regular_stat is not None
+    assert os.path.samestat(recovered.published_regular_stat, observed)
+    assert recovered.published_regular_stat.st_size == len(b"payload")
+    assert not source.exists()

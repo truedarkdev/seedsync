@@ -650,6 +650,24 @@ class _MoveMutationTracker:
         self.outcome = _MoveMutationOutcome.NO_MUTATION
         self.file_id = file_id
         self.breadcrumb_trace = breadcrumb_trace
+        self.published_regular_stat: Optional[os.stat_result] = None
+
+    def capture_regular_destination(self, path: str, expected: object) -> None:
+        """Retain optional metadata only for the exact verified final identity."""
+        try:
+            value = os.lstat(path)
+            identity = (value.st_dev, value.st_ino, value.st_mode)
+            if isinstance(expected, os.stat_result):
+                expected_identity = (expected.st_dev, expected.st_ino, expected.st_mode)
+                same_content_metadata = (value.st_size, value.st_mtime_ns) == (expected.st_size, expected.st_mtime_ns)
+            else:
+                expected_identity = tuple(expected)
+                same_content_metadata = True
+            if stat.S_ISREG(value.st_mode) and not getattr(value, "st_file_attributes", 0) & \
+                    getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0) and identity == expected_identity and same_content_metadata:
+                self.published_regular_stat = value
+        except Exception:
+            pass
 
     def mutated(self) -> None:
         if self.outcome == _MoveMutationOutcome.NO_MUTATION:
@@ -3819,6 +3837,15 @@ class Controller:
     def __advance_transfer_lifecycle(self, file_id: str) -> None:
         getattr(self, "_Controller__pending_regular_retirements", {}).pop(file_id, None)
         getattr(self, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
+        retained = getattr(self, "_Controller__transient_final_sources", None)
+        if isinstance(retained, dict) and file_id in retained:
+            retained.pop(file_id, None)
+            setter = getattr(getattr(self, "_Controller__model_builder", None), "set_transient_final_sources", None)
+            if callable(setter):
+                try:
+                    setter({key: item[0] for key, item in retained.items()})
+                except Exception:
+                    pass
         # A lifecycle transition revokes every transient counter immediately;
         # the model diff remains the authoritative backstop for all roots.
         self.__persist.display_progress_floors.pop(file_id, None)
@@ -8388,6 +8415,9 @@ class Controller:
                 "source_exists": os.path.exists(src),
                 "same_path": os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)),
             })
+        mutation_tracker = _MoveMutationTracker(
+            trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
+        )
         journal_path, retirement_context = None, None
         if retirement_journal_enabled:
             try:
@@ -8395,7 +8425,7 @@ class Controller:
                     name, path_pair_id, src, dst, (staging_path, final_path),
                 )
                 operation = lambda: self.__settle_retirement_journal(
-                    src, dst, journal_path, retirement_context, (staging_path, final_path),
+                    src, dst, journal_path, retirement_context, (staging_path, final_path), mutation_tracker,
                 )
                 result_holder = []
                 if automatic_move_boundary is not None and self.__retirement_path_exists(journal_path):
@@ -8407,6 +8437,36 @@ class Controller:
             except (OSError, ValueError, TypeError, KeyError):
                 return Controller.MoveFromStagingResult.DEFERRED
             if recovered is not None:
+                if recovered and mutation_tracker.published_regular_stat is not None and automatic_move_boundary is not None:
+                    # Recovery already proved the final path. Fence any scan
+                    # started before this recovered publication is observed.
+                    token = None
+                    finish = None
+                    try:
+                        updater = getattr(self, "_Controller__updater", None)
+                        generation = getattr(self.__local_scan_process, "generation", None)
+                        root_name = name.replace("\\", "/").split("/", 1)[0]
+                        begin = getattr(updater, "begin_final_move_local_root_invalidation", None)
+                        finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
+                        if callable(begin) and callable(finish) and type(generation) is int:
+                            token = begin(root_name, path_pair_id, generation)
+                            if type(token) is int:
+                                automatic_move_boundary.bind_move_invalidation(path_pair_id, root_name, generation, token)
+                                completed = datetime.now()
+                                finish(root_name, path_pair_id, token, True, completed)
+                                automatic_move_boundary.record_final_publication(
+                                    mutation_tracker.published_regular_stat, completed, recovered=True)
+                    except Exception:
+                        # Cancel only an optional fence that is still pending;
+                        # never remove one that may already have committed.
+                        try:
+                            accumulator = getattr(self, "_Controller__progressive_local_scan_state", None)
+                            fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+                            entry = fences.get((path_pair_id, root_name), {}).get(token)
+                            if type(token) is int and callable(finish) and isinstance(entry, tuple) and entry[1] == "pending":
+                                finish(root_name, path_pair_id, token, False)
+                        except Exception:
+                            pass
                 return Controller.MoveFromStagingResult.COMPLETED if recovered else Controller.MoveFromStagingResult.DEFERRED
             self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
         if not os.path.exists(src):
@@ -8460,10 +8520,6 @@ class Controller:
 
         local_root_invalidation: Optional[tuple[str, int]] = None
         move_completed_at: Optional[datetime] = None
-        mutation_tracker = _MoveMutationTracker(
-            trace_file_id,
-            getattr(self.__context, "breadcrumb_trace", None),
-        )
         mutation_tracker.retirement_journal_path = journal_path
         mutation_tracker.retirement_context = retirement_context
         try:
@@ -8533,6 +8589,12 @@ class Controller:
                         invalidated_root, path_pair_id, invalidation_token, True, move_completed_at,
                     )
                     local_root_invalidation = None
+            record_publication = getattr(automatic_move_boundary, "record_final_publication", None)
+            if callable(record_publication):
+                try:
+                    record_publication(mutation_tracker.published_regular_stat, move_completed_at)
+                except Exception:
+                    pass
             self.logger.info("Moved '%s' from staging '%s' to '%s'", name, staging_path, final_path)
             breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
             trace_enabled = _breadcrumb_effectively_enabled(breadcrumb_trace, "controller", "info")
@@ -8894,7 +8956,8 @@ class Controller:
     def __settle_retirement_journal(
             cls, src: str, dst: str, journal_path: Optional[str] = None,
             context: Optional[list] = None,
-            retirement_roots: Optional[tuple[str, str]] = None) -> Optional[bool]:
+            retirement_roots: Optional[tuple[str, str]] = None,
+            tracker: Optional[_MoveMutationTracker] = None) -> Optional[bool]:
         """Resume only an exact publication, removing owned empty directories.
 
         No recovery path unlinks a payload. A retained record also closes the
@@ -8904,7 +8967,7 @@ class Controller:
         if record is None:
             return None
         if record["version"] == 3:
-            return cls.__settle_regular_link(src, dst, journal_path, context, retirement_roots, record)
+            return cls.__settle_regular_link(src, dst, journal_path, context, retirement_roots, record, tracker)
         source, destination = os.path.realpath(src), os.path.realpath(dst)
         claim = record["claim"]
         if record["context"] != context or record["source"] != source or record["destination"] != destination or \
@@ -8957,7 +9020,7 @@ class Controller:
     @classmethod
     def __settle_regular_link(cls, src: str, dst: str, journal_path: Optional[str],
                               context: Optional[list], roots: Optional[tuple[str, str]],
-                              record: dict) -> Optional[bool]:
+                              record: dict, tracker: Optional[_MoveMutationTracker] = None) -> Optional[bool]:
         """Recover only the exact same-inode regular-file publication."""
         path = journal_path or cls.__retirement_journal_path(src)
         source, destination, claim = record["source"], record["destination"], record["claim"]
@@ -9025,6 +9088,8 @@ class Controller:
             cls.__write_retirement_journal(path, record)
         else:
             cls.__sync_retirement_directory(os.path.dirname(path))
+        if tracker is not None:
+            tracker.capture_regular_destination(dst, identity)
         return True
 
     @classmethod
@@ -9069,7 +9134,7 @@ class Controller:
             raise
         if tracker is not None:
             tracker.mutated()
-        if cls.__settle_regular_link(src, dst, path, context, roots, record) is not True:
+        if cls.__settle_regular_link(src, dst, path, context, roots, record, tracker) is not True:
             raise OSError(errno.EAGAIN, "regular link retirement pending", src)
 
     @staticmethod
@@ -10667,6 +10732,13 @@ class Controller:
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
             if cls.__publication_tree_manifest(dst) != expected_manifest:
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
+            if mutation_tracker is not None:
+                try:
+                    final_fd_stat = os.fstat(fd)
+                    mutation_tracker.capture_regular_destination(
+                        dst, final_fd_stat)
+                except Exception:
+                    pass
         except BaseException:
             # Retain a partial destination rather than unlinking a pathname
             # that an external process could have replaced after our check.
@@ -10797,6 +10869,9 @@ class Controller:
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
             if cls.__publication_tree_manifest(dst) != expected_manifest:
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
+            if mutation_tracker is not None:
+                mutation_tracker.capture_regular_destination(
+                    dst, temporary_stat)
         except OSError as error:
             if not cls.__can_copy_instead_of_link(error):
                 raise
@@ -10993,7 +11068,7 @@ class Controller:
             root_authority = cls.__retirement_roots_proof(src, dst, retirement_roots)
             if pending_regular is not None and pending_regular.get("root_authority") != root_authority:
                 raise OSError(errno.EAGAIN, "pending regular roots changed", src)
-            recovered = cls.__settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots)
+            recovered = cls.__settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
             if recovered is not None:
                 if recovered:
                     return
@@ -11049,6 +11124,8 @@ class Controller:
                     destination_path=dst,
                     temporary_created=False,
                 )
+                mutation_tracker.capture_regular_destination(
+                    dst, published_stat)
             return
         except OSError as error:
             native_error = error
@@ -11178,6 +11255,9 @@ class Controller:
                     raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
                 if cls.__publication_tree_manifest(dst) != temporary_manifest:
                     raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
+                if mutation_tracker is not None:
+                    mutation_tracker.capture_regular_destination(
+                        dst, published_stat)
                 if mutation_tracker is not None:
                     mutation_tracker.record_publication(
                         "verify", "verify", "destination",

@@ -227,6 +227,9 @@ class ModelBuilder:
         # source maps; full reconciliation deliberately flattens them at its
         # existing global-build boundary.
         self.__local_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
+        # Verified current-process final publications, used only for rendering
+        # while local scan authority catches up; never used by move proofs.
+        self.__transient_final_sources: dict[str, SystemFile] = {}
         # This is derived while authoritative local source trees are replaced.
         # It deliberately never participates in model rendering or tree
         # traversal on the web-summary path.
@@ -5725,6 +5728,13 @@ class ModelBuilder:
         if changed:
             partial.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed)
 
+    def set_transient_final_sources(self, sources: dict[str, SystemFile]) -> None:
+        if self.__transient_final_sources == sources:
+            return
+        affected = set(self.__transient_final_sources).union(sources)
+        self.__transient_final_sources = dict(sources)
+        self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=affected)
+
     def set_local_files(self, local_files: List[SystemFile]) -> None:
         started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_LOCAL_FILES)
         try:
@@ -5950,6 +5960,9 @@ class ModelBuilder:
         }
 
         partial.__local_files_by_pair = partial.__bucket_files(local_files)
+        partial.__transient_final_sources = {
+            key: source for key, source in self.__transient_final_sources.items() if key in selected_file_ids
+        }
         partial.__remote_files_by_pair = partial.__bucket_files(remote_files)
         partial.__active_files = {
             file_id: file for file_id, file in self.__active_files.items()
@@ -6125,6 +6138,10 @@ class ModelBuilder:
         partial.__target_archive_trace_last_signature = self.__target_archive_trace_last_signature
         partial.__performance_diagnostics = self.__performance_diagnostics
         partial.__local_files_by_pair = {path_pair_id: dict(next_local)}
+        partial.__transient_final_sources = {
+            key: source for key, source in self.__transient_final_sources.items()
+            if source.path_pair_id == path_pair_id and key in set(next_local).union(next_remote)
+        }
         partial.__remote_files_by_pair = {path_pair_id: dict(next_remote)}
         partial.__active_files = {
             file_id: file for file_id, file in self.__active_files.items()
@@ -7042,6 +7059,9 @@ class ModelBuilder:
             for files in (self.__local_files_by_pair.get(pair_id, {}),)
             if files
         }
+        partial.__transient_final_sources = {
+            key: source for key, source in self.__transient_final_sources.items() if key in root_file_ids
+        }
         partial.__remote_files_by_pair = {
             pair_id: {
                 file_id: file for file_id, file in files.items()
@@ -7624,6 +7644,7 @@ class ModelBuilder:
         self.__active_transfer_delta_selector_failure = None
         self.__active_transfer_delta_status_missing_match = None
         self.__local_files_by_pair.clear()
+        self.__transient_final_sources.clear()
         self.__replace_local_library_inventory({})
         self.__active_files.clear()
         self.__remote_files_by_pair.clear()
@@ -8029,6 +8050,8 @@ class ModelBuilder:
         effective_local_files = self.__build_effective_local_files(
             input_witness, local_scan_authority=local_scan_authority,
         )
+        for file_id, final_source in self.__transient_final_sources.items():
+            effective_local_files.setdefault(file_id, final_source)
         self.__cached_unresolved_staging_collision_file_ids = {
             file_id
             for file_id, local_file in effective_local_files.items()

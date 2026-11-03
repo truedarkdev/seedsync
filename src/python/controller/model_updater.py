@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -1228,6 +1229,47 @@ def _pending_regular_proof_current(
             not isinstance(proof.get("root_authority"), dict):
         return None
     return proof
+
+
+def _sync_transient_final_sources(controller: object, *, require_published: bool = True) -> None:
+    """Keep optional final presentation sources inside their exact lifecycle."""
+    records = getattr(controller, "_Controller__transient_final_sources", None)
+    builder = getattr(controller, "_Controller__model_builder", None)
+    setter = getattr(builder, "set_transient_final_sources", None)
+    if not isinstance(records, dict) or not callable(setter):
+        return
+    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+    pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
+    staging = getattr(controller, "_Controller__path_pair_staging_paths", {})
+    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+    fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+    for file_id, item in tuple(records.items()):
+        source, completed, own_fence, original_session, epoch, refresh, final_root, staging_root, identity = item
+        pair_id, name, generation, token = own_fence
+        pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
+        current_final = getattr(pair, "local_path", None) if pair_id is not None else \
+            getattr(controller, "_Controller__legacy_local_path", None)
+        current_staging = staging.get(pair_id) if pair_id is not None and isinstance(staging, dict) else \
+            getattr(controller, "_Controller__staging_path", None)
+        entries = fences.get((pair_id, name)) if isinstance(fences, dict) else None
+        # A later scan may release the fence before its pair snapshot is
+        # adopted.  Retain until a post-completion authoritative full result;
+        # a scanner session replacement alone is not physical invalidation.
+        valid_fence = not entries or entries == {token: (generation, "committed", completed)}
+        current_publications = getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
+        persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
+        if (require_published and (not isinstance(current_publications, set) or
+                                   not isinstance(persisted, set) or
+                                   file_id not in current_publications or file_id not in persisted)) or \
+                type(epoch) is not int or type(refresh) is not int or \
+                not isinstance(final_root, str) or not final_root or \
+                not isinstance(staging_root, str) or not staging_root or \
+                not isinstance(epochs, dict) or epochs.get(file_id, 0) != epoch or \
+                getattr(controller, "_Controller__path_pair_refresh_requested", False) or \
+                getattr(controller, "_Controller__path_pair_refresh_generation", None) != refresh or \
+                current_final != final_root or current_staging != staging_root or not valid_fence:
+            records.pop(file_id, None)
+    setter({file_id: item[0] for file_id, item in records.items()})
 
 
 @dataclass
@@ -3001,7 +3043,21 @@ class _AutomaticMoveBoundary:
         self.__poll_correlation = poll_correlation
         self.__requires_pending_regular = require_pending_regular
         self.__own_fence: Optional[tuple[object, str, int, int]] = None
+        self.__final_publication: Optional[tuple] = None
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
+        epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+        pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
+        paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
+        pair_id = file.path_pair_id
+        pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
+        self.__publication_binding = (
+            epochs.get(file.file_id, 0) if isinstance(epochs, dict) else None,
+            getattr(controller, "_Controller__path_pair_refresh_generation", None),
+            getattr(pair, "local_path", None) if pair_id is not None else
+                getattr(controller, "_Controller__legacy_local_path", None),
+            paths.get(pair_id) if pair_id is not None and isinstance(paths, dict) else
+                getattr(controller, "_Controller__staging_path", None),
+        )
         self.__snapshot = self.__capture_authority()
 
     @staticmethod
@@ -3167,6 +3223,43 @@ class _AutomaticMoveBoundary:
         if self.__own_fence is None and pair_id == self.__file.path_pair_id and \
                 root_name == self.__file.name and type(generation) is int and type(token) is int:
             self.__own_fence = (pair_id, root_name, generation, token)
+
+    def record_final_publication(self, published: object, completed_at: datetime, *, recovered: bool = False) -> None:
+        """Capture a verified regular destination only after its fence commits."""
+        try:
+            if self.__own_fence is None or not isinstance(published, os.stat_result) or \
+                    not stat.S_ISREG(published.st_mode):
+                return
+            if self.__requires_pending_regular and not recovered and (not isinstance(self.__pending_regular, dict) or
+                    not isinstance(self.__pending_regular.get("root"), SystemFile) or
+                    self.__pending_regular["root"].size != published.st_size or
+                    self.__pending_regular["root"].mtime_ns != published.st_mtime_ns):
+                return
+            pair_id, name, generation, token = self.__own_fence
+            accumulator = getattr(self.__controller, "_Controller__progressive_local_scan_state", None)
+            fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+            if fences.get((pair_id, name)) != {token: (generation, "committed", completed_at)}:
+                return
+            process = getattr(self.__controller, "_Controller__local_scan_process", None)
+            session = getattr(process, "session_token", None)
+            if not isinstance(session, str) or not session:
+                return
+            birth = getattr(published, "st_birthtime", published.st_ctime)
+            source = SystemFile(name, published.st_size, False,
+                                time_created=datetime.fromtimestamp(birth),
+                                time_modified=datetime.fromtimestamp(published.st_mtime),
+                                mtime_ns=published.st_mtime_ns, has_staging_origin=False)
+            source.path_pair_id = pair_id
+            source.path_pair_name = self.__file.path_pair_name
+            self.__final_publication = (source, completed_at, self.__own_fence, session,
+                                        (published.st_dev, published.st_ino, published.st_mode,
+                                         published.st_size, published.st_mtime_ns), self.__publication_binding)
+        except Exception:
+            # Optional presentation evidence must never change move outcome.
+            return
+
+    def final_publication(self) -> Optional[tuple]:
+        return self.__final_publication
 
     def copy_private(self, operation: Callable[[], object]) -> object:
         started_ns = time.monotonic_ns()
@@ -3909,6 +4002,7 @@ class _ProgressiveScanAccumulator:
             scan_marker_session_reset: bool = False,
             root_shape_trace_enabled: bool = False,
             terminal_observer: Optional[Callable] = None,
+            publication_observer: Optional[Callable] = None,
     ) -> Optional[ScannerResult]:
         self.__last_touched_keys = set()
         self.__last_final_comparison_proven_pairs = set()
@@ -4161,6 +4255,8 @@ class _ProgressiveScanAccumulator:
                         terminal_observer(event, pair_id, "admitted", protected_root_names)
                     except Exception:
                         pass
+                if publication_observer is not None:
+                    publication_observer(event, pair_id, protected_root_names)
                 if generation > previous_generation:
                     self.__active_generation[pair_id] = generation
                     full_snapshot_completed.discard(pair_id)
@@ -5452,6 +5548,26 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
                 "root_protected": selected_name in protected if protected is not None else None,
                 "source": source,
             })
+        def resolve_final_publications(event: ScannerResult, pair_id: object, protected: set[str]) -> None:
+            if side != "local" or event.failed:
+                return
+            records = getattr(controller, "_Controller__transient_final_sources", None)
+            if not isinstance(records, dict) or not records:
+                return
+            started = getattr(event, "scan_started_at", None)
+            full = bool(event.is_full_snapshot) and pair_id in event.full_snapshot_path_pair_ids and \
+                pair_id in event.completed_path_pair_ids and pair_id not in event.unknown_path_pair_ids
+            removed = False
+            for file_id, item in tuple(records.items()):
+                source, completed, own, _, _, _, _, _, _ = item
+                if own[0] != pair_id or source.name in protected or \
+                        _datetime_strictly_after(started, completed) is not True:
+                    continue
+                if full:
+                    records.pop(file_id, None); removed = True
+            if removed:
+                _sync_transient_final_sources(controller)
+
         result = accumulator.apply(
             events,
             configured_path_pair_ids,
@@ -5459,6 +5575,7 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
             scan_marker_session_reset=session_changed,
             root_shape_trace_enabled=root_shape_trace_enabled,
             terminal_observer=terminal_observer if terminal_selected is not None else None,
+            publication_observer=resolve_final_publications if side == "local" else None,
         )
         if terminal_selected is not None:
             try:
@@ -7426,10 +7543,21 @@ class ModelUpdater(_ControllerCoreAccess):
     ) -> None:
         """Drop a retired floor when a distinct active LFTP identity returns."""
         controller = self._controller
+        if not isinstance(statuses, (list, tuple)):
+            statuses = tuple(statuses)
+        retained = getattr(controller, "_Controller__transient_final_sources", None)
+        if isinstance(retained, dict):
+            owners = [status for status in statuses
+                      if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)]
+            exact_ids = {getattr(status, "file_id", None) for status in owners}
+            unscoped_names = {getattr(status, "name", None) for status in owners
+                              if getattr(status, "path_pair_id", None) is None}
+            for file_id, item in tuple(retained.items()):
+                if file_id in exact_ids or item[0].name in unscoped_names:
+                    retained.pop(file_id, None)
+            _sync_transient_final_sources(controller)
         retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
         if isinstance(retirements, dict):
-            if not isinstance(statuses, (list, tuple)):
-                statuses = tuple(statuses)
             for status in statuses:
                 if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                     continue
@@ -8728,6 +8856,7 @@ class ModelUpdater(_ControllerCoreAccess):
         # future scan.  Otherwise a queued full snapshot can advance the
         # committed authority after its successor has already received an old
         # digest (see _sync_remote_scan_root_fingerprint_hints).
+        _sync_transient_final_sources(controller)
         latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
         latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
         _private_terminal_scan(controller, latest_local_scan)
@@ -13484,6 +13613,22 @@ class ModelUpdater(_ControllerCoreAccess):
                                 file.name,
                                 file.path_pair_id,
                             )
+                        try:
+                            if move_result == controller.MoveFromStagingResult.COMPLETED and \
+                                    getattr(move_callable, "__qualname__", "").endswith("Controller.__move_from_staging"):
+                                receipt = boundary.final_publication()
+                                if receipt is not None:
+                                    source, completed, own_fence, session, identity, binding = receipt
+                                    epoch, refresh, final_root, staging_root = binding
+                                    retained = getattr(controller, "_Controller__transient_final_sources", None)
+                                    if not isinstance(retained, dict):
+                                        retained = {}; controller._Controller__transient_final_sources = retained
+                                    retained[file.file_id] = (source, completed, own_fence, session,
+                                        epoch, refresh, final_root, staging_root, identity)
+                                    _sync_transient_final_sources(controller, require_published=False)
+                        except Exception:
+                            # Presentation metadata is optional after a successful move.
+                            pass
                         if trace_pending_decision or file.file_id == selected_pending_id:
                             record_pending_completion_move_result(file.file_id, move_result)
                         if trace_completion_gate:
