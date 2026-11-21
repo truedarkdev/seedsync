@@ -2192,6 +2192,7 @@ class Controller:
             download_start_lifecycle_before: Optional[DownloadStartLifecycleEntry] = None,
             diagnostic_recorder: Optional[Callable[[str, dict[str, object]], None]] = None,
             diagnostic_admission_attempted: bool = False,
+            stop_poll_correlation: Optional[str] = None,
     ) -> bool:
         if action == "queue" and diagnostic_recorder is None and not diagnostic_admission_attempted:
             diagnostic_recorder = self.__incoming_recovery_flow_recorder(
@@ -2216,7 +2217,7 @@ class Controller:
                 diagnostic_recorder("executor_error", {"classification": "command_error"})
             return False
 
-        queue_correlation_flow_id = queue_flow_id
+        queue_correlation_flow_id = stop_poll_correlation if action == "stop" else queue_flow_id
         if diagnostic_recorder is not None:
             diagnostic_recorder("queue_admitted", {})
 
@@ -15308,23 +15309,35 @@ class Controller:
                     stopped_queue_lifecycle_ids.add(file.file_id)
                     self.__suppress_download_start_lifecycle(file.file_id)
                     operation_sequence = self.__next_lftp_operation_sequence(file.file_id)
+                    stop_poll_correlation = None
+                    try:
+                        from lftp.lftp import _lftp_private_status_frame_capture_enabled
+                        if isinstance(self.__lftp, Lftp) and _lftp_private_status_frame_capture_enabled(
+                                "lftp-poll:" + "0" * 16,
+                                getattr(self.__lftp, "_Lftp__breadcrumb_trace", None)):
+                            stop_poll_correlation = "lftp-poll:" + secrets.token_hex(8)
+                    except Exception:
+                        pass
                     def kill_lftp(
                             file_name: str = file.full_path,
                             path_pair_id: Optional[str] = file.path_pair_id,
                             remote_path: Optional[str] = remote_path,
                             local_path: Optional[str] = local_path,
+                            poll_correlation: Optional[str] = stop_poll_correlation,
                     ) -> object:
+                        trace_kwargs = {"trace_poll_correlation": poll_correlation} if poll_correlation else {}
                         return self.__lftp.kill(
                             file_name,
                             path_pair_id=path_pair_id,
                             remote_path=remote_path,
-                            local_path=local_path
+                            local_path=local_path,
+                            **trace_kwargs,
                         )
                     if self.__uses_async_lftp_owner():
                         if not self.__submit_lftp_operation(
                                 "stop", kill_lftp, file.file_id, operation_sequence,
                                 previous_pending_dispatch,
-                                lifecycle_before_stop):
+                                lifecycle_before_stop, stop_poll_correlation=stop_poll_correlation):
                             self.__persist.stopped_file_names.discard(file.file_id)
                             if previous_pending_dispatch is not None:
                                 pending_queue_dispatches[file.file_id] = previous_pending_dispatch

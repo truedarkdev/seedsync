@@ -4115,14 +4115,36 @@ class Lftp:
              name: str,
              path_pair_id: Optional[str] = None,
              remote_path: Optional[str] = None,
-             local_path: Optional[str] = None) -> bool:
+             local_path: Optional[str] = None,
+             trace_poll_correlation: Optional[str] = None) -> bool:
         """
         Kill a queued or running job
         :param name:
         :return: True if job of given name was found, False otherwise
         """
+        stop_correlation = _safe_lftp_status_poll_correlation(trace_poll_correlation)
+        used_poll_correlations: set[str] = set()
+
         def find_matching_jobs() -> tuple[List[LftpJobStatus], List[LftpJobStatus], bool]:
-            statuses = self.status()
+            correlation = None
+            try:
+                trace = getattr(self, "_Lftp__breadcrumb_trace", None)
+                if stop_correlation and _lftp_private_status_frame_capture_enabled(stop_correlation, trace):
+                    candidate = "lftp-poll:" + secrets.token_hex(8)
+                    if candidate != stop_correlation and candidate not in used_poll_correlations:
+                        correlation = candidate
+                        used_poll_correlations.add(candidate)
+                        trace.record(
+                            "lftp", "lftp_stop_poll_link",
+                            {"schema": "lftp.stop_poll_link.v1"},
+                            stage="lftp_status_poll", event_type="diagnostic",
+                            category=LFTP_STATUS_POLL_TRACE_CATEGORY, level="debug",
+                            corr_id=correlation, flow_id=stop_correlation,
+                        )
+            except Exception:
+                # Optional correlation must not affect Stop or status semantics.
+                pass
+            statuses = self.status(trace_poll_correlation=correlation) if correlation else self.status()
             if statuses is None:
                 # Parser failures come back as None; treat them as an empty
                 # snapshot so the retry loop can keep probing safely.

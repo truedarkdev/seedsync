@@ -1564,6 +1564,74 @@ class TestLftpStatusDiagnostics(unittest.TestCase):
         self.assertEqual("hard_error", lftp.last_status_parse_outcome)
         self.assertNotIn("private detail", repr(trace.snapshot()))
 
+    def test_kill_parser_failure_carries_poll_token_without_changing_result(self):
+        for token, capture_fails in ((None, False), ("lftp-poll:0123456789abcdef", False),
+                                     ("lftp-poll:0123456789abcdef", True)):
+            with self.subTest(token=token, capture_fails=capture_fails):
+                lftp = self._build_lftp()
+                lftp._Lftp__job_status_parser.parse.side_effect = LftpJobStatusParserError("private detail")
+                lftp._Lftp__job_status_parser.last_parse_outcome = "hard_error"
+                trace = BreadcrumbTraceCollector(lambda: True, max_entries=512,
+                    policy={"default": "off", "rules": {"transfer.lftp.status": "debug"}})
+                lftp.set_breadcrumb_trace(trace)
+                poll_ids = iter("{:016x}".format(i) for i in range(1, 100))
+                with patch("lftp.lftp._lftp_private_status_frame_capture_enabled", return_value=token is not None), \
+                        patch("lftp.lftp.secrets.token_hex", side_effect=lambda _: next(poll_ids)), \
+                        patch("lftp.lftp._lftp_private_status_frame_capture",
+                           side_effect=RuntimeError() if capture_fails else None) as capture, \
+                        patch("lftp.lftp.time.sleep"):
+                    with self.assertRaises(LftpJobStatusParserError):
+                        lftp.kill("private-name", trace_poll_correlation=token)
+                self.assertTrue(capture.called)
+                observed = [call.args[0] for call in capture.call_args_list]
+                if token is None:
+                    self.assertEqual({None}, set(observed))
+                else:
+                    self.assertEqual(len(observed), len(set(observed)))
+                    links = [entry for entry in trace.snapshot()["entries"]
+                             if entry["message"] == "lftp_stop_poll_link"]
+                    self.assertEqual(set(observed), {entry["corr_id"] for entry in links})
+                    self.assertTrue(all(entry["flow_id"] == token for entry in links))
+                    self.assertNotIn("private-name", repr(links))
+
+    def test_kill_retry_persists_distinct_private_frames_with_stop_links(self):
+        lftp = self._build_lftp()
+        lftp._Lftp__job_status_parser.parse.side_effect = LftpJobStatusParserError("private detail")
+        trace = BreadcrumbTraceCollector(lambda: True, max_entries=512,
+            policy={"default": "off", "rules": {"transfer.lftp.status": "debug"}})
+        lftp.set_breadcrumb_trace(trace)
+        stop = "lftp-poll:0123456789abcdef"
+        with tempfile.TemporaryDirectory() as capture_dir, \
+                patch.dict(os.environ, {"SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": capture_dir}), \
+                patch("lftp.lftp.time.sleep"):
+            with self.assertRaises(LftpJobStatusParserError):
+                lftp.kill("private-name", trace_poll_correlation=stop)
+            manifests = []
+            for directory in os.listdir(capture_dir):
+                with open(os.path.join(capture_dir, directory, "manifest.json"), encoding="utf-8") as handle:
+                    manifests.append(json.load(handle))
+            self.assertGreaterEqual(len(manifests), 2)
+            correlations = [manifest["correlation"] for manifest in manifests]
+            self.assertEqual(len(correlations), len(set(correlations)))
+            links = [entry for entry in trace.snapshot()["entries"] if entry["message"] == "lftp_stop_poll_link"]
+            self.assertTrue(set(correlations) <= {entry["corr_id"] for entry in links if entry["flow_id"] == stop})
+            self.assertNotIn("private-name", repr(links))
+
+    def test_kill_duplicate_or_failed_token_does_not_reuse_poll(self):
+        for tokens in (("1111111111111111", "1111111111111111"),
+                       ("1111111111111111", RuntimeError("diagnostic failure"))):
+            with self.subTest(tokens=tokens):
+                lftp = self._build_lftp()
+                lftp.set_breadcrumb_trace(self._trace())
+                lftp.status = MagicMock(return_value=[])
+                lftp._Lftp__last_status_poll_healthy = False
+                with patch("lftp.lftp._lftp_private_status_frame_capture_enabled", return_value=True), \
+                        patch("lftp.lftp.secrets.token_hex", side_effect=tokens), \
+                        patch("lftp.lftp.MAX_KILL_MATCH_ATTEMPTS", 2), patch("lftp.lftp.time.sleep"):
+                    self.assertFalse(lftp.kill("private-name", trace_poll_correlation="lftp-poll:0123456789abcdef"))
+                self.assertEqual("lftp-poll:1111111111111111", lftp.status.call_args_list[0].kwargs["trace_poll_correlation"])
+                self.assertEqual({}, lftp.status.call_args_list[1].kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

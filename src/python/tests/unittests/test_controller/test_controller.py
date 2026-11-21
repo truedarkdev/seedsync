@@ -1332,6 +1332,24 @@ class TestController(unittest.TestCase):
             if entry.get("category") == "transfer.lftp.executor"
         ])
 
+    def test_stop_executor_edges_share_opaque_poll_correlation(self):
+        trace = BreadcrumbTraceCollector(lambda: True, max_entries=16,
+                                         policy={"default": "off", "rules": {"transfer.lftp.executor": "debug"}})
+        self.controller._Controller__context.breadcrumb_trace = trace
+        self.controller._Controller__lftp.backend_name = "lftp"
+        executor = MagicMock()
+        executor.submit.return_value = Future()
+        self.controller._Controller__lftp_executor = executor
+        poll = "lftp-poll:0123456789abcdef"
+        self.assertTrue(self.controller._Controller__submit_lftp_operation(
+            "stop", lambda: True, "private-name", 1, stop_poll_correlation=poll))
+        self.assertTrue(executor.submit.call_args.args[0]())
+        entries = trace.snapshot()["entries"]
+        self.assertEqual({"enqueue_attempt", "enqueue_returned", "worker_enter", "worker_return"},
+                         {entry["details"]["phase"] for entry in entries})
+        self.assertTrue(all(entry["flow_id"] == poll for entry in entries))
+        self.assertNotIn("private-name", repr(entries))
+
     def test_queue_executor_info_records_actual_submit_and_worker_edges_to_durable_writer(self):
         with tempfile.TemporaryDirectory() as spool_dir:
             trace = BreadcrumbTraceCollector(
@@ -9234,6 +9252,33 @@ class TestController(unittest.TestCase):
             local_path="/local/movies/incomplete"
         )
         self.assertEqual({file.file_id}, self.controller._Controller__persist.stopped_file_names)
+
+    def test_stop_optional_capture_correlation_reaches_kill_and_executor(self):
+        from lftp import Lftp
+        for enabled, token_error in ((True, False), (False, False), (True, True)):
+            with self.subTest(enabled=enabled, token_error=token_error):
+                file = ModelFile("stop-me", False)
+                file.state = ModelFile.State.DOWNLOADING
+                file.is_stoppable = True
+                self.controller._Controller__model.get_file.return_value = file
+                backend = Lftp.__new__(Lftp)
+                backend.kill = MagicMock(return_value=True)
+                self.controller._Controller__lftp = backend
+                self.controller._Controller__persist.stopped_file_names.clear()
+                submitted = []
+                def submit(*args, **kwargs):
+                    submitted.append((args, kwargs))
+                    args[1]()
+                    return True
+                with patch("lftp.lftp._lftp_private_status_frame_capture_enabled", return_value=enabled), \
+                        patch("controller.controller.secrets.token_hex", side_effect=RuntimeError() if token_error else None,
+                              return_value="0123456789abcdef"), \
+                        patch.object(self.controller, "_Controller__submit_lftp_operation", side_effect=submit):
+                    self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
+                    self.controller._Controller__process_commands()
+                expected = "lftp-poll:0123456789abcdef" if enabled and not token_error else None
+                self.assertEqual(expected, submitted[0][1]["stop_poll_correlation"])
+                self.assertEqual(expected, backend.kill.call_args.kwargs.get("trace_poll_correlation"))
 
     def test_process_commands_stop_uses_nested_pget_paths(self):
         root = ModelFile("release", True)
