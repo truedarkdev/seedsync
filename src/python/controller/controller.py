@@ -935,6 +935,10 @@ class ModelPageCursorError(ControllerError):
     pass
 
 
+class ModelPageBusyError(ControllerError):
+    """The model page lock could not be acquired within the requested budget."""
+
+
 class _ReverseModelSortKey:
     """heapq adapter that keeps the greatest selected key at heap[0]."""
     def __init__(self, key: tuple[object, ...]):
@@ -5797,14 +5801,19 @@ class Controller:
         cursor_version: Optional[int] = None,
         cursor_sort_key: Optional[tuple[object, ...]] = None,
         parent_file_id: Optional[str] = None, sort_mode: int = 1, status_filter: Optional[str] = None,
-        name_filter: Optional[str] = None,
+        name_filter: Optional[str] = None, *, lock_timeout: Optional[float] = None,
     ) -> dict[str, object]:
         if not _model_page_snapshot_trace_enabled(self):
-            with self.__model_lock:
+            acquired = self.__model_lock.acquire() if lock_timeout is None else self.__model_lock.acquire(timeout=lock_timeout)
+            if not acquired:
+                raise ModelPageBusyError("model lock acquisition timed out")
+            try:
                 return self.__get_model_page_locked(
                     scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key,
                     parent_file_id, sort_mode, status_filter, name_filter,
                 )
+            finally:
+                self.__model_lock.release()
 
         wait_started_ns = time.monotonic_ns()
         lock_acquired_ns: Optional[int] = None
@@ -5819,7 +5828,8 @@ class Controller:
         acquired = False
         try:
             try:
-                acquired = bool(self.__model_lock.acquire())
+                acquired = bool(self.__model_lock.acquire() if lock_timeout is None else
+                                self.__model_lock.acquire(timeout=lock_timeout))
             except BaseException as error:
                 outcome = "error"
                 error_class = _model_page_snapshot_error_class(error)
@@ -5827,6 +5837,8 @@ class Controller:
             if not acquired:
                 outcome = "error"
                 error_class = "unknown"
+                if lock_timeout is not None:
+                    raise ModelPageBusyError("model lock acquisition timed out")
                 raise RuntimeError("model lock acquisition failed")
             lock_acquired_ns = time.monotonic_ns()
             snapshot_started_ns = lock_acquired_ns

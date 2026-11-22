@@ -73,6 +73,36 @@ class TestModelApi(unittest.TestCase):
             release.set()
             worker.join(2)
 
+    def test_roots_busy_then_release_preserves_pagination_and_invalid_cursor(self):
+        for name in ("Alpha", "beta"):
+            self.model.add_file(self._file(name, "pair-a"))
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_model_publication():
+            with self.controller._Controller__model_lock:
+                entered.set()
+                release.wait(2)
+
+        worker = threading.Thread(target=hold_model_publication)
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        try:
+            response = self.client.get("/server/model/v1/pairs/pair-a/roots?limit=1", status=503)
+            self.assertEqual({"error": "model_roots_busy"}, response.json)
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        first = self.client.get("/server/model/v1/pairs/pair-a/roots?limit=1").json
+        self.assertEqual(["Alpha"], [record["name"] for record in first["records"]])
+        second = self.client.get(
+            "/server/model/v1/pairs/pair-a/roots?limit=1&cursor={}".format(first["next_cursor"])
+        ).json
+        self.assertEqual(["beta"], [record["name"] for record in second["records"]])
+        invalid = self.client.get("/server/model/v1/pairs/pair-a/roots?cursor=malformed", expect_errors=True)
+        self.assertEqual(400, invalid.status_int)
+
     def test_summary_releases_model_lock_before_serialization(self):
         """JSON work must not extend the model publication critical section."""
         handler = ModelApiHandler(self.controller)

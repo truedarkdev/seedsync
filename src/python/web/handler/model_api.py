@@ -29,6 +29,7 @@ from controller import Controller
 from controller.controller import (
     MODEL_LEGACY_SCOPE_ID,
     ModelPageCursorError,
+    ModelPageBusyError,
 )
 from controller.model_updater import _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
 from model import IModelListener, ModelFile
@@ -829,6 +830,7 @@ class ModelApiHandler(IHandler):
     def __get_page(
         self, scope_id: str, parent_file_id: Optional[str], *, add_listener: Optional[ScopedModelListener] = None,
         preserve_global_model_version: bool = False, preserve_stream_authority_projection: bool = False,
+        lock_timeout: Optional[float] = None,
     ) -> dict[str, object]:
         limit = self.__read_limit()
         sort_mode, status_filter, name_filter, query_signature = self.__read_query()
@@ -841,7 +843,8 @@ class ModelApiHandler(IHandler):
         try:
             if add_listener is None:
                 page = self.__controller.get_model_page(
-                    scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key, parent_file_id, sort_mode, status_filter, name_filter
+                    scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key, parent_file_id, sort_mode, status_filter, name_filter,
+                    **({"lock_timeout": lock_timeout} if lock_timeout is not None else {})
                 )
             else:
                 page = self.__controller.get_model_page_and_add_listener(
@@ -954,7 +957,10 @@ class ModelApiHandler(IHandler):
 
     def __handle_roots(self, path_pair_id: str) -> HTTPResponse:
         scope_id = self.__validate_scope_id(path_pair_id)
-        page = self.__get_page(scope_id, None)
+        try:
+            page = self.__get_page(scope_id, None, lock_timeout=self._SUMMARY_LOCK_TIMEOUT_SECONDS)
+        except ModelPageBusyError:
+            return self.__json_response({"error": "model_roots_busy"}, status=503, scope_id=scope_id)
         response = self.__json_response(
             page, 409 if page.get("error") == "cursor_reset_required" else 400 if page.get("error") else 200,
             scope_id=scope_id,
