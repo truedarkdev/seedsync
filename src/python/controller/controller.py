@@ -2588,6 +2588,7 @@ class Controller:
             descendant_stop_markers_cleared: Optional[int] = None,
             rejection_reason: str = "none",
             message: str = "transfer_stop_transition",
+            stop_poll_correlation: Optional[str] = None,
     ) -> None:
         """Record identity-free Stop/Queue marker ordering evidence."""
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
@@ -2642,6 +2643,8 @@ class Controller:
                     if operation_correlation is not None
                     else "transfer-stop:aggregate"
                 ),
+                flow_id=(stop_poll_correlation if isinstance(stop_poll_correlation, str) and
+                         re.fullmatch(r"lftp-poll:[0-9a-f]{16}", stop_poll_correlation) else None),
                 trace_scope="flow" if operation_correlation is not None else "aggregate",
                 category=_TRANSFER_STOP_TRACE_CATEGORY,
                 level=level,
@@ -15367,6 +15370,7 @@ class Controller:
                                 operation_sequence=operation_sequence,
                                 rejection_reason="executor_unavailable",
                                 message="transfer_stop_marker_rollback",
+                                stop_poll_correlation=stop_poll_correlation,
                             )
                             _notify_failure(command, "Transfer backend is shutting down", 503, file)
                             continue
@@ -15380,6 +15384,7 @@ class Controller:
                             operation_sequence=operation_sequence,
                             rejection_reason="none",
                             message="transfer_stop_marker_transition",
+                            stop_poll_correlation=stop_poll_correlation,
                         )
                     else:
                         killed = kill_lftp()
@@ -15401,6 +15406,7 @@ class Controller:
                                 operation_sequence=operation_sequence,
                                 rejection_reason="backend_rejected",
                                 message="transfer_stop_marker_rollback",
+                                stop_poll_correlation=stop_poll_correlation,
                             )
                             _notify_failure(
                                 command,
@@ -15419,6 +15425,7 @@ class Controller:
                             operation_sequence=operation_sequence,
                             rejection_reason="none",
                             message="transfer_stop_marker_transition",
+                            stop_poll_correlation=stop_poll_correlation,
                         )
                     # Force the next model refresh to observe the post-stop lftp state
                     # instead of reusing the pre-stop running snapshot for one more cycle.

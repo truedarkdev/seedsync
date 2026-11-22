@@ -9255,8 +9255,15 @@ class TestController(unittest.TestCase):
 
     def test_stop_optional_capture_correlation_reaches_kill_and_executor(self):
         from lftp import Lftp
-        for enabled, token_error in ((True, False), (False, False), (True, True)):
-            with self.subTest(enabled=enabled, token_error=token_error):
+        for enabled, token_error, trace_mode in ((True, False, "enabled"), (False, False, "disabled"),
+                                                  (True, True, "enabled"), (True, False, "failure")):
+            with self.subTest(enabled=enabled, token_error=token_error, trace_mode=trace_mode):
+                trace = BreadcrumbTraceCollector(lambda: True, max_entries=32, policy={
+                    "default": "off", "rules": {"transfer.stop": "info" if trace_mode != "disabled" else "off"},
+                })
+                if trace_mode == "failure":
+                    trace.record = MagicMock(side_effect=RuntimeError("diagnostic failure"))
+                self.controller._Controller__context.breadcrumb_trace = trace
                 file = ModelFile("stop-me", False)
                 file.state = ModelFile.State.DOWNLOADING
                 file.is_stoppable = True
@@ -9279,6 +9286,67 @@ class TestController(unittest.TestCase):
                 expected = "lftp-poll:0123456789abcdef" if enabled and not token_error else None
                 self.assertEqual(expected, submitted[0][1]["stop_poll_correlation"])
                 self.assertEqual(expected, backend.kill.call_args.kwargs.get("trace_poll_correlation"))
+                markers = [entry for entry in trace.snapshot()["entries"]
+                           if entry.get("message") == "transfer_stop_marker_transition"]
+                if trace_mode == "enabled":
+                    self.assertEqual(1, len(markers))
+                    self.assertEqual(expected, markers[0].get("flow_id"))
+                else:
+                    self.assertEqual([], markers)
+
+    def test_stop_submit_bridge_reaches_finalized_executor_and_nested_poll(self):
+        with tempfile.TemporaryDirectory() as spool_dir:
+            trace = BreadcrumbTraceCollector(lambda: True, max_entries=128,
+                policy={"default": "off", "rules": {
+                    "transfer.stop": "info", "transfer.lftp.executor": "debug",
+                    "transfer.lftp.status": "debug",
+                }}, durable_enabled=True, durable_path=spool_dir)
+            self.controller._Controller__context.breadcrumb_trace = trace
+            file = ModelFile("private-stop-name", False)
+            file.state = ModelFile.State.DOWNLOADING
+            file.is_stoppable = True
+            self.controller._Controller__model.get_file.return_value = file
+            backend = Lftp.__new__(Lftp)
+            backend.logger = MagicMock()
+            backend._Lftp__breadcrumb_trace = trace
+            backend._Lftp__last_status_poll_healthy = True
+            backend.status = MagicMock(return_value=[])
+            self.controller._Controller__lftp = backend
+            executor = MagicMock()
+            executor.submit.return_value = Future()
+            self.controller._Controller__lftp_executor = executor
+            try:
+                with patch("lftp.lftp._lftp_private_status_frame_capture_enabled", return_value=True):
+                    self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
+                    self.controller._Controller__process_commands()
+                    result = executor.submit.call_args.args[0]()
+                    self.assertFalse(result)
+                    executor.submit.return_value.set_result(result)
+                    self.controller._Controller__drain_lftp_operations()
+                trace.close(timeout=2.0)
+                with open(os.path.join(spool_dir, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
+                    records = [json.loads(line) for line in handle if line.strip()]
+            finally:
+                trace.close(timeout=2.0)
+        bridge = next(r for r in records if r.get("message") == "transfer_stop_marker_transition")
+        executor_edges = [r for r in records if r.get("category") == "transfer.lftp.executor"]
+        link = next(r for r in records if r.get("message") == "lftp_stop_poll_link")
+        self.assertIsNotNone(bridge["details"]["operation_correlation"])
+        self.assertGreater(bridge["details"]["operation_sequence"], 0)
+        self.assertRegex(bridge["flow_id"], r"^lftp-poll:[0-9a-f]{16}$")
+        self.assertTrue(executor_edges)
+        self.assertIn("worker_return", {r["details"]["phase"] for r in executor_edges})
+        worker_edges = [r for r in executor_edges if r["details"]["phase"] != "harvest"]
+        harvest = next(r for r in executor_edges if r["details"]["phase"] == "harvest")
+        self.assertTrue(all(r["flow_id"] == bridge["flow_id"] for r in worker_edges))
+        self.assertEqual(worker_edges[0]["corr_id"], harvest["corr_id"])
+        terminal = next(r for r in records if r.get("message") == "transfer_stop_backend_outcome")
+        self.assertEqual("rejected", terminal["details"]["backend_outcome"])
+        self.assertEqual(bridge["details"]["operation_correlation"], terminal["details"]["operation_correlation"])
+        self.assertEqual(bridge["details"]["operation_sequence"], terminal["details"]["operation_sequence"])
+        self.assertEqual(bridge["flow_id"], link["flow_id"])
+        self.assertEqual(link["corr_id"], backend.status.call_args.kwargs["trace_poll_correlation"])
+        self.assertNotIn("private-stop-name", repr(records))
 
     def test_process_commands_stop_uses_nested_pget_paths(self):
         root = ModelFile("release", True)
