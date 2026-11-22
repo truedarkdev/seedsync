@@ -55,6 +55,11 @@ RUN set -eux; \
         /var/log/alternatives.log \
         /var/log/dpkg.log
 
+# Correct literal-path handling in Debian's adjacent checksum verifier. Fail
+# the build on upstream changes until the patch has been reviewed again.
+COPY src/docker/build/docker-image/patch_lftp_verify.py /tmp/patch_lftp_verify.py
+RUN python3 /tmp/patch_lftp_verify.py && rm /tmp/patch_lftp_verify.py
+
 # Keep Poetry pinned so the lockfile generation and image installs stay aligned.
 RUN pip3 install "poetry==2.3.2" \
     && poetry config virtualenvs.create false \
