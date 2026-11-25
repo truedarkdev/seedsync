@@ -380,7 +380,9 @@ class ModelBuilder:
     def __remote_file(self, file_id: str) -> Optional[SystemFile]:
         return self.__remote_files_by_pair.get(self.__file_id_path_pair_id(file_id), {}).get(file_id)
 
-    def get_remote_resume_source_identity(self, file_id: str) -> tuple[int, int] | None:
+    def get_remote_resume_source_identity(
+            self, full_path: str, path_pair_id: Optional[str],
+    ) -> tuple[int, int] | None:
         """Return the portable remote identity that can authorize file resume.
 
         The raw scanner epoch is intentionally used instead of ModelFile's
@@ -388,7 +390,26 @@ class ModelBuilder:
         precision, so a finer value would reject legitimate continuations
         while a missing raw value must fail closed.
         """
-        remote_file = self.__remote_file(file_id)
+        file_id = ModelFile.build_file_id(full_path, path_pair_id)
+        remote_file = self.__remote_files_by_pair.get(path_pair_id, {}).get(file_id)
+        if remote_file is None:
+            pair_id = path_pair_id
+            path = full_path
+            if not isinstance(path, str) or "\\" in path:
+                return None
+            parts = path.split("/")
+            if len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
+                return None
+            remote_file = self.__remote_files_by_pair.get(pair_id, {}).get(
+                ModelFile.build_file_id(parts[0], pair_id),
+            )
+            for part in parts[1:]:
+                if remote_file is None or not remote_file.is_dir:
+                    return None
+                matches = [child for child in remote_file.iter_children() if child.name == part]
+                if len(matches) != 1:
+                    return None
+                remote_file = matches[0]
         if remote_file is None or remote_file.is_dir or type(remote_file.mtime_ns) is not int:
             return None
         return remote_file.size, remote_file.mtime_ns // 1_000_000_000

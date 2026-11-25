@@ -15,7 +15,7 @@ from datetime import datetime
 from threading import RLock
 from types import SimpleNamespace
 
-from system import SystemFile
+from system import SystemFile, SystemScanner
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ActiveProgressOverlay, ModelError, ModelFile, Model
 from controller import Controller, ModelBuilder
@@ -5029,10 +5029,58 @@ class TestModelBuilder(unittest.TestCase):
         remote = SystemFile("movie.mkv", 100, False, mtime_ns=1700000000123456789)
         self.model_builder.set_remote_files([remote])
 
-        self.assertEqual((100, 1700000000), self.model_builder.get_remote_resume_source_identity("movie.mkv"))
+        self.assertEqual((100, 1700000000), self.model_builder.get_remote_resume_source_identity("movie.mkv", None))
 
         self.model_builder.set_remote_files([SystemFile("movie.mkv", 100, False)])
-        self.assertIsNone(self.model_builder.get_remote_resume_source_identity("movie.mkv"))
+        self.assertIsNone(self.model_builder.get_remote_resume_source_identity("movie.mkv", None))
+
+    def test_nested_remote_resume_identity_uses_exact_scanned_pair_and_path(self):
+        with tempfile.TemporaryDirectory() as work:
+            roots = []
+            for pair, size in (("pair-a", 3), ("pair-b", 7)):
+                base = Path(work, pair)
+                for parent, count in (("first", size), ("second", size + 1)):
+                    folder = base / "root" / parent
+                    folder.mkdir(parents=True)
+                    leaf = folder / "same.bin"
+                    leaf.write_bytes(b"x" * count)
+                    os.utime(leaf, ns=(1700000000123456789, 1700000000123456789))
+                scanned = SystemScanner(str(base)).scan()
+                self.assertEqual(1, len(scanned))
+                scanned[0].path_pair_id = pair
+                roots.extend(scanned)
+            self.model_builder.set_remote_files(roots)
+            identity = self.model_builder.get_remote_resume_source_identity
+            self.assertEqual((3, 1700000000), identity("root/first/same.bin", "pair-a"))
+            self.assertEqual((4, 1700000000), identity("root/second/same.bin", "pair-a"))
+            self.assertEqual((7, 1700000000), identity("root/first/same.bin", "pair-b"))
+            self.assertIsNone(identity("root/first/missing.bin", "pair-a"))
+            self.assertIsNone(identity("root/first/same.bin", "pair-c"))
+            self.assertIsNone(identity("root/first/../second/same.bin", "pair-a"))
+            self.assertIsNone(identity("root/first", "pair-a"))
+
+    @unittest.skipIf(os.name == "nt", "Filename requires Linux path semantics")
+    def test_resume_identity_json_shaped_unpaired_path_cannot_alias_pair(self):
+        with tempfile.TemporaryDirectory() as work:
+            unpaired = Path(work, "unpaired")
+            paired = Path(work, "paired")
+            unpaired_leaf = unpaired / '["pair-a","root' / 'leaf.bin"]'
+            paired_leaf = paired / "root" / "leaf.bin"
+            for leaf, size in ((unpaired_leaf, 3), (paired_leaf, 7)):
+                leaf.parent.mkdir(parents=True)
+                leaf.write_bytes(b"x" * size)
+                os.utime(leaf, ns=(1700000000123456789, 1700000000123456789))
+            unpaired_roots = SystemScanner(str(unpaired)).scan()
+            paired_roots = SystemScanner(str(paired)).scan()
+            paired_roots[0].path_pair_id = "pair-a"
+            self.model_builder.set_remote_files(unpaired_roots + paired_roots)
+            unpaired_path = '["pair-a","root/leaf.bin"]'
+            self.assertEqual(unpaired_path, ModelFile.build_file_id("root/leaf.bin", "pair-a"))
+            self.assertEqual((3, 1700000000),
+                             self.model_builder.get_remote_resume_source_identity(unpaired_path, None))
+            self.assertEqual((7, 1700000000),
+                             self.model_builder.get_remote_resume_source_identity("root/leaf.bin", "pair-a"))
+            self.assertIsNone(self.model_builder.get_remote_resume_source_identity("root/leaf.bin", "pair-b"))
 
     def test_active_staging_does_not_supersede_final_without_epoch_provenance(self):
         final_file = SystemFile(

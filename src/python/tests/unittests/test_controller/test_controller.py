@@ -8316,6 +8316,51 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(2, self.controller._Controller__lftp.queue.call_count)
 
+    def test_nested_queue_dispatch_retains_exact_model_identity_until_running(self):
+        model = Model()
+        root = ModelFile("root", True)
+        root.path_pair_id = "pair-a"
+        child = ModelFile("item.bin", False)
+        child.path_pair_id = "pair-a"
+        root.add_child(child)
+        sibling = ModelFile("sibling.bin", False)
+        sibling.path_pair_id = "pair-a"
+        root.add_child(sibling)
+        model.add_file(root)
+        other_root = ModelFile("root", True)
+        other_root.path_pair_id = "pair-b"
+        other_child = ModelFile("item.bin", False)
+        other_child.path_pair_id = "pair-b"
+        other_root.add_child(other_child)
+        model.add_file(other_root)
+        self.controller._Controller__model = model
+        identity = (100, 1700000000)
+        missing_id = ModelFile.build_file_id("root/missing.bin", "pair-a")
+        self.controller._Controller__persist.resume_source_identities = {}
+        self.controller._Controller__pending_queue_dispatches = {
+            item.file_id: PendingQueueDispatch(0.0, item.full_path, item.path_pair_id, False, 1, identity)
+            for item in (child, sibling, other_child)
+        }
+        self.controller._Controller__pending_queue_dispatches[missing_id] = PendingQueueDispatch(
+            0.0, "root/missing.bin", "pair-a", False, 1, identity,
+        )
+        self.controller._Controller__reconcile_queue_dispatch_pending()
+        pending = self.controller._Controller__pending_queue_dispatches
+        self.assertEqual({child.file_id, sibling.file_id, other_child.file_id}, set(pending))
+        self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
+        queued = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED,
+                               child.full_path, "/remote/root/item.bin")
+        queued.path_pair_id = "pair-a"
+        self.controller._reconcile_pending_queue_dispatches_from_fresh_status([queued])
+        self.assertEqual({child.file_id, sibling.file_id, other_child.file_id}, set(pending))
+        self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
+        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING,
+                                child.full_path, "/remote/root/item.bin")
+        running.path_pair_id = "pair-a"
+        self.controller._reconcile_pending_queue_dispatches_from_fresh_status([running])
+        self.assertEqual({sibling.file_id, other_child.file_id}, set(pending))
+        self.assertEqual({child.file_id: identity}, self.controller._Controller__persist.resume_source_identities)
+
     def test_resume_source_binding_waits_for_running_get_or_pget_status(self):
         file = ModelFile("resume.bin", False)
         self.controller._Controller__persist.resume_source_identities = {}

@@ -12523,6 +12523,28 @@ class Controller:
                 self.__model.get_file(file_id)
             except ModelError:
                 dispatch = pending[file_id]
+                # Model indexes roots only. Resolve a nested dispatch inside
+                # its exact pair/root, rather than scanning unrelated trees.
+                parts = dispatch.name.split("/")
+                current = None
+                if len(parts) > 1 and all(part not in ("", ".", "..") for part in parts) and \
+                        "\\" not in dispatch.name and \
+                        ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) == file_id:
+                    try:
+                        current = self.__model.get_file(ModelFile.build_file_id(parts[0], dispatch.path_pair_id))
+                        for part in parts[1:]:
+                            if not current.is_dir:
+                                current = None
+                                break
+                            matches = [child for child in current.iter_children() if child.name == part]
+                            if len(matches) != 1:
+                                current = None
+                                break
+                            current = matches[0]
+                    except ModelError:
+                        current = None
+                if current is not None and current.file_id == file_id:
+                    continue
                 del pending[file_id]
                 _record_fractional_queue_trace(
                     self, file_id, "queue_pending_dispatch_retired", lambda: {
@@ -14837,7 +14859,9 @@ class Controller:
                         if exclude_patterns:
                             queue_kwargs["exclude_patterns"] = exclude_patterns
                         exclusions_present = bool(exclude_patterns)
-                        source_identity = self.__model_builder.get_remote_resume_source_identity(file.file_id)
+                        source_identity = self.__model_builder.get_remote_resume_source_identity(
+                            file.full_path, file.path_pair_id,
+                        )
                         if not isinstance(source_identity, tuple) or len(source_identity) != 2 or \
                                 type(source_identity[0]) is not int or type(source_identity[1]) is not int:
                             source_identity = None
