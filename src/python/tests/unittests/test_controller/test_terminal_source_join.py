@@ -3,8 +3,11 @@ import json
 import logging
 import multiprocessing
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
+from threading import RLock
 from wsgiref.util import setup_testing_defaults
 
 import bottle
@@ -12,15 +15,238 @@ import pytest
 
 import controller.model_updater as updater
 from controller.model_updater import _pop_scan_updates
-from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
+from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from controller.scan.scanner_process import _create_scanner_worker
-from model import ModelFile
+from model import Model, ModelFile
+from controller import ModelBuilder
+from system import SystemFile
 from web.handler.model_api import ModelApiHandler
 
 
 def rows(directory):
     return [json.loads(line) for path in directory.glob('status-join-*.jsonl')
             for line in path.read_text(encoding='utf-8').splitlines()]
+
+
+@pytest.mark.parametrize('side', ['local', 'remote'])
+def test_nested_selected_tree_survives_scanner_intake(tmp_path, side):
+    final, stage, capture = (tmp_path / part for part in ('final', 'stage', 'capture'))
+    for directory in (final, stage, capture):
+        directory.mkdir()
+    pair = 'private-pair'
+    leaf = final / 'root' / 'child.bin'
+    leaf.parent.mkdir()
+    leaf.write_bytes(b'payload')
+    target = ModelFile.build_file_id('root/child.bin', pair)
+    env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env):
+        scanner = MultiPathLocalScanner([LocalScanner(str(final), True, str(stage), path_pair_id=pair)])
+        process = ScannerProcess(scanner, 0, False)
+        controller = SimpleNamespace(logger=logging.getLogger('test'),
+                                     _Controller__context=SimpleNamespace(breadcrumb_trace=None),
+                                     _Controller__path_pairs_by_id={pair: object()})
+        process.run_init()
+        process._ScannerProcess__run_inline_scan()
+        result = _pop_scan_updates(controller, side, process)
+        assert result is not None
+        updater._private_terminal_scan(controller, result, side)
+        process.close_queues()
+    records = rows(capture)
+    intake = next(row for row in records if row['phase'] == 'terminal_' + side + '_scan_intake')
+    assert intake['selected_tree']['state'] == 'present'
+    assert intake['selected_tree']['size'] == '7'
+    assert str(leaf) not in repr(records) and pair not in repr(records)
+
+
+def test_fingerprint_only_scan_does_not_claim_selected_leaf_absence(tmp_path):
+    pair = 'private-pair'
+    target = ModelFile.build_file_id('root/child.bin', pair)
+    env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(tmp_path),
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
+    scan = SimpleNamespace(files=[], scanned_path_pair_ids={pair}, unknown_path_pair_ids=set(),
+                           completed_path_pair_ids={pair}, unchanged_root_fingerprints_by_pair={pair: {'root': 'digest'}})
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env):
+        updater._private_terminal_scan(SimpleNamespace(), scan, 'remote')
+    intake = next(row for row in rows(tmp_path) if row['phase'] == 'terminal_remote_scan_intake')
+    assert intake['selected_tree'] == {'state': 'unobserved', 'reason': 'fingerprint_only'}
+
+
+def test_unknown_pair_without_root_is_not_absent(tmp_path):
+    pair = 'private-pair'
+    target = ModelFile.build_file_id('root/child.bin', pair)
+    env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(tmp_path),
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
+    scan = SimpleNamespace(files=[], scanned_path_pair_ids={pair}, unknown_path_pair_ids={pair},
+                           completed_path_pair_ids=set(), unchanged_root_fingerprints_by_pair={})
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env):
+        updater._private_terminal_scan(SimpleNamespace(), scan, 'local')
+    intake = next(row for row in rows(tmp_path) if row['phase'] == 'terminal_local_scan_intake')
+    assert intake['selected_tree']['state'] == 'unknown'
+
+
+def test_unknown_pair_missing_nested_segments_remain_unknown():
+    pair = 'private-pair'
+    root = SystemFile('root', 0, True)
+    root.path_pair_id = pair
+    non_directory = SystemFile('file', 1, False)
+    root.add_child(non_directory)
+    for path in ('root/missing/child', 'root/file/child'):
+        assert updater._private_terminal_tree_observation([root], pair, path, pair_unknown=True)['state'] == 'unknown'
+        assert updater._private_terminal_tree_observation([root], pair, path, pair_unknown=False)['state'] == 'absent'
+
+
+def test_scan_observer_failure_marks_capture_incomplete(tmp_path):
+    final, stage, capture = (tmp_path / name for name in ('final', 'stage', 'capture'))
+    for directory in (final, stage, capture):
+        directory.mkdir()
+    (final / 'root').write_bytes(b'payload')
+    pair = 'private-pair'
+    target = ModelFile.build_file_id('root', pair)
+    env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
+    with patch.dict(os.environ, env), \
+            patch.object(updater, '_private_terminal_tree_observation', side_effect=RuntimeError('synthetic')), \
+            patch.object(updater, '_private_status_join_incomplete') as incomplete:
+        scanner = MultiPathLocalScanner([LocalScanner(str(final), True, str(stage), path_pair_id=pair)])
+        process = ScannerProcess(scanner, 0, False)
+        controller = SimpleNamespace(logger=logging.getLogger('test'),
+                                     _Controller__context=SimpleNamespace(breadcrumb_trace=None),
+                                     _Controller__path_pairs_by_id={pair: object()})
+        process.run_init()
+        process._ScannerProcess__run_inline_scan()
+        assert _pop_scan_updates(controller, 'local', process) is not None
+        process.close_queues()
+    assert any(call.args[2] == 'terminal_scan_event' for call in incomplete.call_args_list)
+
+
+def test_reconciliation_observation_failure_marks_capture_incomplete(tmp_path):
+    from tests.unittests.test_controller.test_model_updater import TestModelUpdater
+    target = ModelFile.build_file_id('root', 'fixture-pair-a')
+    env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(tmp_path),
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
+    fixture = TestModelUpdater('test_joint_noop_successor_records_fresh_pair_authority_tokens')
+    with patch.dict(os.environ, env), \
+            patch.object(updater, '_private_terminal_tree_observation', side_effect=RuntimeError('synthetic')), \
+            patch.object(updater, '_private_status_join_incomplete') as incomplete:
+        fixture.test_joint_noop_successor_records_fresh_pair_authority_tokens()
+    assert any(call.args[2] == 'terminal_reconciliation' for call in incomplete.call_args_list)
+
+
+def test_remote_scanner_actual_decode_through_process_intake(tmp_path):
+    remote, capture = tmp_path / 'remote', tmp_path / 'capture'
+    (remote / 'root').mkdir(parents=True)
+    capture.mkdir()
+    (remote / 'root' / 'child.bin').write_bytes(b'payload')
+    pair = 'private-pair'
+    target = ModelFile.build_file_id('root/child.bin', pair)
+    scanfs = os.path.abspath(os.path.join(os.path.dirname(updater.__file__), '..', 'scan_fs.py'))
+    output = subprocess.check_output([sys.executable, scanfs, str(remote)])
+    env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
+           'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    with patch.dict(os.environ, env), patch('controller.scan.remote_scanner.Sshcp') as ssh:
+        ssh.return_value.shell.return_value = output
+        ssh.return_value.shell_stream = None
+        scanner = RemoteScanner('fixture', 'fixture', None, 22, str(remote), scanfs, '/tmp/scan_fs.py',
+                                path_pair_id=pair)
+        scanner._RemoteScanner__first_run = False
+        process = ScannerProcess(MultiPathRemoteScanner([scanner]), 0, False)
+        controller = SimpleNamespace(logger=logging.getLogger('test'),
+                                     _Controller__context=SimpleNamespace(breadcrumb_trace=None),
+                                     _Controller__path_pairs_by_id={pair: object()})
+        process.run_init()
+        process._ScannerProcess__run_inline_scan()
+        result = _pop_scan_updates(controller, 'remote', process)
+        assert result is not None and not result.failed
+        assert [(item.name, item.path_pair_id) for item in result.files] == [('root', pair)]
+        updater._private_terminal_scan(controller, result, 'remote')
+        process.close_queues()
+    intake = next(row for row in rows(capture) if row['phase'] == 'terminal_remote_scan_intake')
+    assert intake['selected_tree']['state'] == 'present'
+    assert intake['selected_tree']['size'] == '7'
+
+
+def test_retained_sources_distinguish_missing_local_from_remote_only_publication():
+    pair = 'private-pair'
+    selected = (ModelFile.build_file_id('root/child.bin', pair), pair, 'root/child.bin')
+    def source():
+        root = SystemFile('root', 7, True)
+        root.path_pair_id = pair
+        root.add_child(SystemFile('child.bin', 7, False))
+        return root
+    builder = ModelBuilder()
+    builder.set_remote_files([source()])
+    unrelated = SystemFile('other', 1, False)
+    unrelated.path_pair_id = pair
+    builder.set_local_files([unrelated])
+    published = ModelFile('root', True)
+    published.path_pair_id = pair
+    leaf = ModelFile('child.bin', False)
+    leaf.path_pair_id = pair
+    leaf.remote_size = 7
+    published.add_child(leaf)
+    model = Model()
+    model.add_file(published)
+    controller = SimpleNamespace(_Controller__model_lock=RLock(), _Controller__model=model,
+                                 _model_file_page_record_with_overlay=lambda item: {
+                                     'local_size': item.local_size, 'remote_size': item.remote_size})
+    missing = updater._private_terminal_retained_snapshot(controller, builder, selected)
+    assert missing['local']['state'] == 'absent'
+    assert missing['remote']['state'] == 'present'
+    assert missing['model_view']['local_size'] is None
+    builder.set_local_files([source()])
+    retained = updater._private_terminal_retained_snapshot(controller, builder, selected)
+    assert retained['local']['state'] == 'present'
+    assert retained['model_view']['local_size'] is None
+    assert retained['model_view']['remote_size'] == 7
+
+
+def test_nested_model_view_matches_actual_child_api_after_live_divergence():
+    from tests.unittests.test_web.test_handler.test_model_api import TestModelApi
+    fixture = TestModelApi()
+    fixture.setUp()
+    pair = 'pair-a'
+    root = ModelFile('root', True)
+    root.path_pair_id = pair
+    child = ModelFile('child.bin', False)
+    child.path_pair_id = pair
+    child.remote_size = 7
+    root.add_child(child)
+    fixture.model.add_file(root)
+    child.local_size = 3
+    parent_id = ModelFile.build_file_id('root', pair)
+    response = fixture.client.get('/server/model/v1/pairs/pair-a/children',
+                                  params={'parent_file_id': parent_id})
+    record = response.json['records'][0]
+    selected = (child.file_id, pair, 'root/child.bin')
+    snapshot = updater._private_terminal_retained_snapshot(fixture.controller, ModelBuilder(), selected)
+    assert snapshot['model_view']['basis'] == 'child_api_live'
+    assert snapshot['model_view']['local_size'] == record['local_size'] == 3
+    assert snapshot['model_view']['remote_size'] == record['remote_size'] == 7
+
+
+def test_root_model_view_matches_actual_roots_api_after_live_divergence():
+    from tests.unittests.test_web.test_handler.test_model_api import TestModelApi
+    fixture = TestModelApi()
+    fixture.setUp()
+    pair = 'pair-a'
+    root = ModelFile('root.bin', False)
+    root.path_pair_id = pair
+    root.remote_size = 7
+    fixture.model.add_file(root)
+    root.local_size = 3
+    record = fixture.client.get('/server/model/v1/pairs/pair-a/roots').json['records'][0]
+    snapshot = updater._private_terminal_retained_snapshot(
+        fixture.controller, ModelBuilder(), (root.file_id, pair, 'root.bin'))
+    assert snapshot['model_view']['basis'] == 'root_api_live'
+    assert snapshot['model_view']['local_size'] == record['local_size'] == 3
+    assert snapshot['model_view']['remote_size'] == record['remote_size'] == 7
 
 
 @pytest.mark.parametrize('mode', ['disabled', 'enabled', 'failure'])

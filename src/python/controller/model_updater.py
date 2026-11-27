@@ -169,19 +169,47 @@ def _private_pending_join_emit(owner: object, target: str, phase: str, details: 
         _private_status_join_incomplete(owner, target, "terminal_" + phase)
 
 
-def _private_terminal_scan(owner: object, scan: object) -> None:
+def _private_terminal_tree_observation(files: object, pair: str, path: str, *, pair_unknown: bool = False) -> dict[str, object]:
+    """Inspect only the selected already-emitted root and its leaf path."""
+    parts = path.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts) or "\\" in path:
+        return {"state": "unknown"}
+    if not isinstance(files, (list, tuple)):
+        return {"state": "unobserved"}
+    roots = [item for item in files if isinstance(item, SystemFile) and
+             item.path_pair_id == pair and item.name == parts[0]]
+    if len(roots) != 1:
+        return {"state": ("unknown" if pair_unknown else "absent") if not roots else "ambiguous", "root_count": len(roots)}
+    current = roots[0]
+    for part in parts[1:]:
+        if not current.is_dir:
+            return {"state": "unknown" if pair_unknown else "absent", "root_count": 1}
+        matches = [child for child in current.iter_children() if child.name == part]
+        if len(matches) != 1:
+            return {"state": ("unknown" if pair_unknown else "absent") if not matches else "ambiguous", "root_count": 1}
+        current = matches[0]
+    return {"state": "present", "root_count": 1, "size": current.size,
+            "is_dir": current.is_dir}
+
+
+def _private_terminal_scan(owner: object, scan: object, side: str = "local") -> None:
     selected = _private_terminal_target()
     if selected is None or scan is None:
         return
-    target, pair, _name = selected
+    target, pair, name = selected
     try:
         if pair not in getattr(scan, "scanned_path_pair_ids", set()) and \
                 pair not in getattr(scan, "unknown_path_pair_ids", set()):
             return
-        matches = [item for item in scan.files if isinstance(item, SystemFile) and
-                   ModelFile.build_file_id(item.name, item.path_pair_id) == target]
-        root = matches[0] if len(matches) == 1 else None
-        _private_terminal_emit(owner, target, "local_scan_intake", {
+        observation = _private_terminal_tree_observation(
+            scan.files, pair, name, pair_unknown=pair in getattr(scan, "unknown_path_pair_ids", set()),
+        )
+        root_name = name.split("/")[0]
+        fingerprints = getattr(scan, "unchanged_root_fingerprints_by_pair", {})
+        if observation.get("state") == "absent" and isinstance(fingerprints, dict) and \
+                root_name in fingerprints.get(pair, {}):
+            observation = {"state": "unobserved", "reason": "fingerprint_only"}
+        _private_terminal_emit(owner, target, side + "_scan_intake", {
             "scan_session": trace_session_digest(getattr(scan, "session_token", None)),
             "generation": getattr(scan, "generation", None),
             "scan_started_at": str(getattr(scan, "scan_started_at", None)),
@@ -191,12 +219,66 @@ def _private_terminal_scan(owner: object, scan: object) -> None:
             "pair_scanned": pair in getattr(scan, "scanned_path_pair_ids", set()),
             "pair_completed": pair in getattr(scan, "completed_path_pair_ids", set()),
             "pair_unknown": pair in getattr(scan, "unknown_path_pair_ids", set()),
-            "root_count": len(matches), "root_size": str(root.size) if root is not None and type(root.size) is int else None,
-            "root_is_dir": getattr(root, "is_dir", None),
+            "root_count": observation.get("root_count", 0), "root_size": observation.get("size"),
+            "root_is_dir": observation.get("is_dir"), "selected_tree": observation,
             "producer_physical_identity": "not_captured",
         })
     except Exception:
-        _private_status_join_incomplete(owner, target, "terminal_local_scan_intake")
+        _private_status_join_incomplete(owner, target, "terminal_" + side + "_scan_intake")
+
+
+def _private_terminal_retained_snapshot(controller: object, builder: object, selected: tuple[str, str, str]) -> dict[str, object]:
+    """Read retained sources and the actual root/child API model view under its lock."""
+    _target, pair, path = selected
+    parts = path.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts) or "\\" in path:
+        return {"local": {"state": "unknown"}, "remote": {"state": "unknown"},
+                "model_view": {"state": "unknown"}}
+    result: dict[str, object] = {}
+    with controller._Controller__model_lock:
+        root_id = ModelFile.build_file_id(parts[0], pair)
+        for side in ("local", "remote"):
+            buckets = getattr(builder, "_ModelBuilder__{}_files_by_pair".format(side), None)
+            if not isinstance(buckets, dict):
+                result[side] = {"state": "unknown"}
+                continue
+            bucket = buckets.get(pair)
+            if not isinstance(bucket, dict):
+                result[side] = {"state": "unknown"}
+                continue
+            root = bucket.get(root_id)
+            result[side] = _private_terminal_tree_observation([root] if root is not None else [], pair, path)
+        model = getattr(controller, "_Controller__model", None)
+        getter = getattr(model, "get_file", None)
+        page_record = getattr(controller, "_model_file_page_record_with_overlay", None)
+        if not callable(getter) or not callable(page_record):
+            result["model_view"] = {"state": "unknown"}
+        else:
+            try:
+                current = getter(root_id)
+            except ModelError:
+                current = None
+            for part in parts[1:]:
+                if current is None or not current.is_dir:
+                    current = None
+                    break
+                matches = [child for child in current.iter_children() if child.name == part]
+                if len(matches) != 1:
+                    result["model_view"] = {"state": "ambiguous" if matches else "absent"}
+                    current = None
+                    break
+                current = matches[0]
+            if current is not None:
+                record = page_record(current)
+                result["model_view"] = {"state": "unknown"} if not isinstance(record, dict) else {
+                    "state": "present", "local_size": record.get("local_size"),
+                    "remote_size": record.get("remote_size")}
+            elif "model_view" not in result:
+                result["model_view"] = {"state": "absent"}
+    view = result.get("model_view")
+    if isinstance(view, dict):
+        view["basis"] = "child_api_live" if len(parts) > 1 else "root_api_live"
+    return result
 
 
 def _private_status_join(controller: object, target: str, phase: str, details: dict[str, object]) -> None:
@@ -5525,8 +5607,8 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
                 phase="accumulator_ingress",
                 flow_id="scan-accumulator:{}".format(side),
             )
-        terminal_selected = _private_terminal_target() if side == "local" else None
-        def terminal_observer(event: ScannerResult, pair_id: Optional[str], decision: str,
+        terminal_selected = _private_terminal_target()
+        def terminal_observer_impl(event: ScannerResult, pair_id: Optional[str], decision: str,
                               protected: Optional[set[str]]) -> None:
             if terminal_selected is None:
                 return
@@ -5535,20 +5617,35 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
             if pair_id is not None and pair_id != selected_pair or pair_id is None and selected_pair not in event_pairs:
                 return
             source = getattr(event, "diagnostic_terminal_source", None)
-            matching = [item for item in event.files if isinstance(item, SystemFile) and
-                        item.path_pair_id == selected_pair and item.name == selected_name]
-            if source is None and not matching and not event.is_scan_final and selected_pair not in event.completed_path_pair_ids:
+            observation = _private_terminal_tree_observation(
+                event.files, selected_pair, selected_name,
+                pair_unknown=selected_pair in getattr(event, "unknown_path_pair_ids", set()),
+            )
+            root_name = selected_name.split("/")[0]
+            fingerprints = getattr(event, "unchanged_root_fingerprints_by_pair", {})
+            if observation.get("state") == "absent" and isinstance(fingerprints, dict) and \
+                    root_name in fingerprints.get(selected_pair, {}):
+                observation = {"state": "unobserved", "reason": "fingerprint_only"}
+            if source is None and observation.get("state") == "absent" and not event.is_scan_final and selected_pair not in event.completed_path_pair_ids:
                 return
             _private_terminal_emit(controller, target, "scan_event", {
+                "side": side, "selected_tree": observation,
                 "decision": decision, "scan_session": trace_session_digest(event.session_token),
                 "generation": event.generation, "final": event.is_scan_final,
                 "progress": event.is_progress, "failed": event.failed,
                 "pair_completed": selected_pair in event.completed_path_pair_ids,
-                "root_count": len(matching),
-                "root_size": str(matching[0].size) if len(matching) == 1 and type(matching[0].size) is int else None,
-                "root_protected": selected_name in protected if protected is not None else None,
+                "root_count": observation.get("root_count", 0),
+                "root_size": observation.get("size"),
+                "root_protected": root_name in protected if protected is not None else None,
                 "source": source,
             })
+        def terminal_observer(event: ScannerResult, pair_id: Optional[str], decision: str,
+                              protected: Optional[set[str]]) -> None:
+            try:
+                terminal_observer_impl(event, pair_id, decision, protected)
+            except Exception:
+                if terminal_selected is not None:
+                    _private_status_join_incomplete(controller, terminal_selected[0], "terminal_scan_event")
         def resolve_final_publications(event: ScannerResult, pair_id: object, protected: set[str]) -> None:
             if side != "local" or event.failed:
                 return
@@ -8860,6 +8957,7 @@ class ModelUpdater(_ControllerCoreAccess):
         _sync_transient_final_sources(controller)
         latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
         latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
+        _private_terminal_scan(controller, latest_remote_scan, "remote")
         _private_terminal_scan(controller, latest_local_scan)
         _sync_remote_scan_root_fingerprint_hints(controller)
         latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
@@ -9409,6 +9507,24 @@ class ModelUpdater(_ControllerCoreAccess):
                 )
             )
         )
+        selected = None
+        try:
+            selected = _private_terminal_target()
+            if selected is not None and progressive_scan_event_arrived:
+                _private_terminal_emit(controller, selected[0], "reconciliation", {
+                    "progressive": progressive_mode, "joint_final": joint_reconciliation_final,
+                    "publication_required": progressive_final_publication_required,
+                    "publication_allowed": progressive_joint_publication_allowed,
+                    "local_pair_unknown": selected[1] in joint_unknown_local_ids,
+                    "local_tree": _private_terminal_tree_observation(joint_local_files, selected[1], selected[2],
+                                                                      pair_unknown=selected[1] in joint_unknown_local_ids),
+                    "remote_tree": _private_terminal_tree_observation(joint_remote_files, selected[1], selected[2],
+                        pair_unknown=not isinstance(lifecycle_remote_incomplete, (set, frozenset)) or
+                        selected[1] in lifecycle_remote_incomplete),
+                })
+        except Exception:
+            if selected is not None:
+                _private_status_join_incomplete(controller, selected[0], "terminal_reconciliation")
 
         def scan_generation(result: ScannerResult) -> int:
             try:
@@ -16379,5 +16495,20 @@ class ModelUpdater(_ControllerCoreAccess):
             self.__pending_fresh_lftp_ownership_witnesses = witnesses
         elif lftp_status_source in {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_empty", "cached_error"}:
             self.__pending_fresh_lftp_ownership_witnesses = {}
+        selected = None
+        try:
+            selected = _private_terminal_target()
+            if selected is not None:
+                snapshot = _private_terminal_retained_snapshot(controller, model_builder, selected)
+                _private_terminal_emit(controller, selected[0], "retained_sources", {
+                    "local_input_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
+                    "local_input_generation": getattr(latest_local_scan, "generation", None),
+                    "remote_input_session": trace_session_digest(getattr(latest_remote_scan, "session_token", None)),
+                    "remote_input_generation": getattr(latest_remote_scan, "generation", None),
+                    **snapshot,
+                })
+        except Exception:
+            if selected is not None:
+                _private_status_join_incomplete(controller, selected[0], "terminal_retained_sources")
         return full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
             active_transfer_delta_applied

@@ -100,6 +100,9 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
             assert "terminal_local_adoption" in phases
             assert "terminal_builder_persist" in phases
             assert "terminal_publication" in phases
+            retained = [row for row in records if row["phase"] == "terminal_retained_sources"]
+            assert retained
+            assert all("local" in row and "remote" in row and "model_view" in row for row in retained)
             scans = [row for row in records if row["phase"] == "terminal_local_scan_intake"]
             assert [row["generation"] for row in scans] == [1, 2, 3]
             assert [row["root_count"] for row in scans] == [0, 1, 0]
