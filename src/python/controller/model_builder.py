@@ -5456,6 +5456,7 @@ class ModelBuilder:
     def __build_effective_local_files(
             self, input_witness: Optional[dict] = None, *,
             local_scan_authority: Optional[tuple[str, int, frozenset[Optional[str]]]] = None,
+            private_selection: Optional[dict] = None,
     ) -> Dict[str, SystemFile]:
         if not self.__active_files:
             return self.__local_files()
@@ -5463,6 +5464,8 @@ class ModelBuilder:
         effective_local_files = self.__local_files()
 
         def record_selection(file_id: str, reason: str, **guards: Optional[bool]) -> None:
+            if private_selection is not None and file_id == private_selection.get("root_id"):
+                private_selection["reason"] = reason
             if input_witness is None or file_id not in input_witness.get("priority_roots", ()):
                 return
             selected = input_witness.setdefault("selection_by_root", {})
@@ -8036,6 +8039,10 @@ class ModelBuilder:
             self, *, local_scan_session: object = None, local_scan_generation: object = None,
             reconciled_remote_path_pair_ids: object = None,
             diagnostic_target_root_ids: object = None,
+            private_selected_root_id: Optional[str] = None,
+            private_selected_callback: Optional[Callable[[
+                Optional[SystemFile], Optional[SystemFile], Optional[SystemFile], str,
+            ], None]] = None,
     ) -> Model:
         local_scan_authority = self.__normalize_current_local_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
@@ -8051,6 +8058,11 @@ class ModelBuilder:
                             remote = self.__remote_file(file_id)
                             facts = self.__input_witness_root(context, file_id, remote, local)
                             self.__record_input_root_source_witness(context, file_id, facts)
+                if private_selected_callback is not None:
+                    try:
+                        private_selected_callback(None, None, None, "cached_unknown")
+                    except Exception:
+                        pass
                 return self.__cached_model
             self.__cached_model = None
 
@@ -8068,8 +8080,11 @@ class ModelBuilder:
         # opt-in once so a disabled build does not enter per-node trace code.
         model_publication_trace_enabled = self.__is_model_publication_trace_enabled()
         input_witness = self.__input_witness_context(diagnostic_target_root_ids)
+        private_selection = None
+        if private_selected_root_id is not None and private_selected_callback is not None:
+            private_selection = {"root_id": private_selected_root_id, "reason": "retained_or_transient"}
         effective_local_files = self.__build_effective_local_files(
-            input_witness, local_scan_authority=local_scan_authority,
+            input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
         )
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
@@ -8197,6 +8212,13 @@ class ModelBuilder:
                (status and is_dir != (status.type == LftpJobStatus.Type.MIRROR)):
                 raise ModelError("Mismatch in is_dir between sources")
 
+            if private_selection is not None and private_selected_callback is not None and \
+                    file_id == private_selected_root_id:
+                try:
+                    private_selected_callback(remote, local, self.__active_files.get(file_id),
+                                              private_selection["reason"])
+                except Exception:
+                    pass
             model_file = ModelFile(name, is_dir)
             model_file.explicitly_stopped = is_stopped
             # Presentation proof requires each remote leaf; lifecycle state

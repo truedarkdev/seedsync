@@ -192,6 +192,65 @@ def _private_terminal_tree_observation(files: object, pair: str, path: str, *, p
             "is_dir": current.is_dir}
 
 
+def _private_effective_node(root: object, parts: list[str]) -> dict[str, object]:
+    """Observe one already-selected tree without exposing its path."""
+    node = root
+    if node is None:
+        return {"state": "absent"}
+    for part in parts:
+        if not getattr(node, "is_dir", False):
+            return {"state": "absent"}
+        matches = [child for child in node.iter_children() if child.name == part]
+        if len(matches) != 1:
+            return {"state": "absent" if not matches else "ambiguous"}
+        node = matches[0]
+    mtime = getattr(node, "mtime_ns", None)
+    return {"state": "present", "size": getattr(node, "size", None),
+            "mtime_ns": str(mtime) if type(mtime) is int else None,
+            "is_dir": getattr(node, "is_dir", None),
+            "staging": getattr(node, "is_staging", None),
+            "staging_origin": getattr(node, "has_staging_origin", None),
+            "collision": getattr(node, "has_staging_collision", None)}
+
+
+def _private_effective_model_node(root: object, parts: list[str], controller: object = None) -> dict[str, object]:
+    node = root
+    if node is None:
+        return {"state": "absent"}
+    for part in parts:
+        if not getattr(node, "is_dir", False):
+            return {"state": "absent"}
+        matches = [child for child in node.iter_children() if child.name == part]
+        if len(matches) != 1:
+            return {"state": "absent" if not matches else "ambiguous"}
+        node = matches[0]
+    state = getattr(node, "state", None)
+    if controller is not None:
+        page_record = getattr(controller, "_model_file_page_record_with_overlay", None)
+        if not callable(page_record):
+            return {"state": "unknown"}
+        record = page_record(node)
+        if not isinstance(record, dict):
+            return {"state": "unknown"}
+        return {"state": "present", "local_size": record.get("local_size"),
+                "remote_size": record.get("remote_size"), "basis": "child_api_live"}
+    return {"state": "present", "local_size": getattr(node, "local_size", None),
+            "remote_size": getattr(node, "remote_size", None),
+            "local_present": getattr(node, "local_present", None),
+            "model_state": getattr(state, "name", None)}
+
+
+def _private_effective_live(controller: object, root_id: str, parts: list[str]) -> dict[str, object]:
+    with controller._Controller__model_lock:
+        model = controller._Controller__model
+        try:
+            root = model.get_file(root_id)
+        except ModelError:
+            root = None
+        return {"version": getattr(model, "version", None),
+                "leaf": _private_effective_model_node(root, parts, controller)}
+
+
 def _private_terminal_scan(owner: object, scan: object, side: str = "local") -> None:
     selected = _private_terminal_target()
     if selected is None or scan is None:
@@ -12921,6 +12980,7 @@ class ModelUpdater(_ControllerCoreAccess):
         )
         lifecycle_publication_subject_ids: set[str] = set()
         lifecycle_publication_build_kind = "none"
+        private_effective_join = None
         if full_build_triggered:
             diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
             if candidate_lifecycle_triggered:
@@ -12939,10 +12999,62 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                         full_diagnostic_kwargs = {"diagnostic_target_root_ids": full_diagnostic_ids} \
                             if full_diagnostic_ids else {}
+                        try:
+                            selected_effective = _private_terminal_target()
+                            if selected_effective is not None:
+                                target, pair, path = selected_effective
+                                parts = path.split("/")
+                                if all(part not in ("", ".", "..") for part in parts) and "\\" not in path:
+                                    root_id = ModelFile.build_file_id(parts[0], pair)
+                                    private_effective_join = str(time.monotonic_ns())
+                                    effective_input = {"selection": "root_unobserved", **{
+                                        key: {"state": "unknown"} for key in
+                                        ("remote_root", "local_root", "active_root",
+                                         "remote_leaf", "local_leaf", "active_leaf")}}
+                                    def record_effective(remote, local, active, reason):
+                                        try:
+                                            unknown = reason == "cached_unknown"
+                                            effective_input.update({
+                                                "selection": reason,
+                                                "remote_root": _private_effective_node(remote, []) if not unknown else {"state": "unknown"},
+                                                "local_root": _private_effective_node(local, []) if not unknown else {"state": "unknown"},
+                                                "active_root": _private_effective_node(active, []) if not unknown else {"state": "unknown"},
+                                                "remote_leaf": _private_effective_node(remote, parts[1:]) if not unknown else {"state": "unknown"},
+                                                "local_leaf": _private_effective_node(local, parts[1:]) if not unknown else {"state": "unknown"},
+                                                "active_leaf": _private_effective_node(active, parts[1:]) if not unknown else {"state": "unknown"},
+                                            })
+                                        except Exception:
+                                            effective_input.update({"selection": "observation_failed", **{
+                                                key: {"state": "unknown"} for key in
+                                                ("remote_root", "local_root", "active_root",
+                                                 "remote_leaf", "local_leaf", "active_leaf")}})
+                                    full_diagnostic_kwargs.update(private_selected_root_id=root_id,
+                                                                  private_selected_callback=record_effective)
+                        except Exception:
+                            private_effective_join = None
                         new_model = model_builder.build_model(
                             **current_local_scan_authority_kwargs,
                             **full_diagnostic_kwargs,
                         )
+                        if private_effective_join is not None:
+                            try:
+                                try:
+                                    built_root = new_model.get_file(root_id)
+                                except ModelError:
+                                    built_root = None
+                                before_view = _private_effective_live(controller, root_id, parts[1:])
+                                _private_terminal_emit(controller, target, "effective_build", {
+                                    "join": private_effective_join, **effective_input,
+                                    "local_generation": getattr(latest_local_scan, "generation", None),
+                                    "remote_generation": getattr(latest_remote_scan, "generation", None),
+                                    "local_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
+                                    "remote_session": trace_session_digest(getattr(latest_remote_scan, "session_token", None)),
+                                    "built_version": getattr(new_model, "version", None),
+                                    "built_leaf": _private_effective_model_node(built_root, parts[1:]),
+                                    "before": before_view,
+                                })
+                            except Exception:
+                                _private_status_join_incomplete(controller, target, "terminal_effective_build")
                     except Exception:
                         retire_deferred_rejected_overlay()
                         raise
@@ -15364,6 +15476,18 @@ class ModelUpdater(_ControllerCoreAccess):
             except Exception:
                 _private_status_join_incomplete(controller, selected_pending_id, "terminal_pending_outcome")
         terminal_selected = _private_terminal_target()
+        if terminal_selected is not None and private_effective_join is not None:
+            try:
+                target, pair, path = terminal_selected
+                parts = path.split("/")
+                after_view = _private_effective_live(
+                    controller, ModelFile.build_file_id(parts[0], pair), parts[1:],
+                )
+                _private_terminal_emit(controller, target, "effective_after", {
+                    "join": private_effective_join, "after": after_view,
+                })
+            except Exception:
+                _private_status_join_incomplete(controller, terminal_selected[0], "terminal_effective_after")
         if terminal_selected is not None:
             terminal_target, terminal_pair, _terminal_name = terminal_selected
             try:

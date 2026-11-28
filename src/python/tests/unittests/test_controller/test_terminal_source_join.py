@@ -3,6 +3,7 @@ import json
 import logging
 import multiprocessing
 import os
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -540,3 +541,152 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
         raw = json.dumps(sink)
         assert name not in raw and pair not in raw and str(tmp_path) not in raw
     updater._PRIVATE_STATUS_JOIN_STATE.clear()
+
+
+@pytest.mark.parametrize("mode", ["enabled", "failure", "disabled"])
+def test_selected_effective_build_records_nested_source_and_publication(tmp_path, mode):
+    from controller import Controller
+    from common.path_pair import PathPair
+    from tests.unittests.test_controller.test_model_updater import TestModelUpdater
+    from types import MethodType
+    pair = "fixture-pair"
+    target = ModelFile.build_file_id("root/child.bin", pair)
+    final, stage, remote, capture = (tmp_path / name for name in ("final", "stage", "remote", "capture"))
+    for path in (final, stage, remote, capture):
+        path.mkdir()
+    (final / "root").mkdir()
+    (remote / "root").mkdir()
+    (final / "root" / "child.bin").write_bytes(b"payload")
+    (remote / "root" / "child.bin").write_bytes(b"payload")
+
+    scan_fs = Path(updater.__file__).resolve().parent.parent / "scan_fs.py"
+    remote_bytes = subprocess.check_output([
+        sys.executable, str(scan_fs), str(remote), "--stream", "--stream-batch-size", "64",
+    ])
+    local_scanner = MultiPathLocalScanner([
+        LocalScanner(str(final), False, str(stage), path_pair_id=pair, path_pair_name=pair),
+    ])
+    local_process = ScannerProcess(local_scanner, 0, False)
+    local_admitted = []
+    original_local_pop = local_process.pop_results
+    def pop_local(*args, **kwargs):
+        result = original_local_pop(*args, **kwargs)
+        local_admitted.extend(result)
+        return result
+    local_process.pop_results = pop_local
+
+    fixture = TestModelUpdater("test_joint_noop_successor_records_fresh_pair_authority_tokens")
+    controller = fixture._make_v092_pending_completion_controller(path_pair_id=pair)
+    builder = controller._Controller__model_builder
+    controller._Controller__path_pairs_by_id = {pair: PathPair(str(remote), str(final), name=pair, id=pair)}
+    controller._Controller__path_pair_staging_paths = {pair: str(stage)}
+    controller._Controller__reconciled_local_path_pair_ids = set()
+    controller._Controller__reconciled_remote_path_pair_ids = {pair}
+    controller._Controller__local_scan_process = local_process
+    controller._model_file_page_record = Controller._model_file_page_record
+    controller._model_file_progress_presentation = MethodType(Controller._model_file_progress_presentation, controller)
+    controller._model_file_page_record_with_overlay = MethodType(Controller._model_file_page_record_with_overlay, controller)
+    env = {
+        "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
+        "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
+        "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+    }
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    remote_process = None
+    stream_calls = []
+    try:
+        original_emit = updater._private_terminal_emit
+        def emit(owner, target_id, phase, details):
+            if mode == "failure" and phase == "effective_build":
+                raise OSError("synthetic recorder failure")
+            return original_emit(owner, target_id, phase, details)
+        with patch("controller.scan.remote_scanner.Sshcp") as ssh, patch.dict(os.environ, env), \
+                patch.object(updater, "_private_terminal_emit", side_effect=emit):
+            ssh.return_value.shell.return_value = b""
+
+            def shell_stream(command, on_chunk, *, retain_output=True):
+                assert "--stream" in command
+                assert "--stream-batch-size 64" in command
+                assert retain_output is False
+                stream_calls.append(command)
+                for offset in range(0, len(remote_bytes), 37):
+                    on_chunk(remote_bytes[offset:offset + 37])
+                return b""
+
+            ssh.return_value.shell_stream = shell_stream
+            remote_scanner = RemoteScanner("fixture", "fixture", None, 22, str(remote), str(scan_fs), "/tmp/scan_fs.py",
+                                           path_pair_id=pair, path_pair_name=pair)
+            remote_scanner._RemoteScanner__first_run = False
+            remote_process = ScannerProcess(MultiPathRemoteScanner([remote_scanner]), 0, False)
+            remote_admitted = []
+            original_remote_pop = remote_process.pop_results
+            def pop_remote(*args, **kwargs):
+                result = original_remote_pop(*args, **kwargs)
+                remote_admitted.extend(result)
+                return result
+            remote_process.pop_results = pop_remote
+            controller._Controller__remote_scan_process = remote_process
+            local_process.run_init()
+            remote_process.run_init()
+            local_process._ScannerProcess__run_inline_scan()
+            remote_process._ScannerProcess__run_inline_scan()
+            assert local_process.has_pending_results()
+            assert remote_process.has_pending_results()
+            updater.ModelUpdater(controller).update()
+            assert len(stream_calls) == 1
+    finally:
+        local_process.close_queues()
+        if remote_process is not None:
+            remote_process.close_queues()
+
+    assert local_admitted and remote_admitted
+    final_results = {"local": local_admitted[-1], "remote": remote_admitted[-1]}
+    for side, result in final_results.items():
+        assert result.is_scan_final is True
+        assert result.scanned_path_pair_ids == {pair}
+        assert result.completed_path_pair_ids == {pair}
+        assert len(result.files) == 1 and result.files[0].name == "root"
+        assert result.files[0].is_dir is True
+        assert result.files[0].size == 7
+        assert any(child.name == "child.bin" and child.size == 7 for child in result.files[0].iter_children())
+
+    records = rows(capture)
+    root_id = ModelFile.build_file_id("root", pair)
+    final_root = controller._Controller__model.get_file(root_id)
+    assert final_root.name == "root" and final_root.is_dir
+    final_leaf = next(child for child in final_root.iter_children() if child.name == "child.bin")
+    assert final_leaf.local_size == 7 and final_leaf.remote_size == 7
+    if mode == "disabled":
+        assert not any(row["phase"].startswith("terminal_effective_") for row in records)
+        return
+    if mode == "failure":
+        assert any(row["phase"] == "capture_incomplete" and
+                   row.get("failed_phase") == "terminal_effective_build" for row in records)
+        return
+    intake = {row["phase"]: row for row in records if row["phase"] in {
+        "terminal_local_scan_intake", "terminal_remote_scan_intake",
+    }}
+    assert intake["terminal_local_scan_intake"]["selected_tree"]["state"] == "present"
+    assert intake["terminal_local_scan_intake"]["selected_tree"]["size"] == "7"
+    assert intake["terminal_remote_scan_intake"]["selected_tree"]["state"] == "present"
+    assert intake["terminal_remote_scan_intake"]["selected_tree"]["size"] == "7"
+
+    effective = [row for row in records if row["phase"] == "terminal_effective_build"]
+    after = [row for row in records if row["phase"] == "terminal_effective_after"]
+    assert len(effective) == 1, [row["phase"] for row in records]
+    assert len(after) == 1, [row["phase"] for row in records]
+    before = effective[0]
+    assert before["selection"] != "root_unobserved", before
+    assert before["local_leaf"]["size"] == "7"
+    assert before["remote_leaf"]["size"] == "7"
+    assert before["built_leaf"]["local_size"] == "7"
+    assert before["built_leaf"]["remote_size"] == "7"
+    assert after[0]["join"] == before["join"]
+    after_view = after[0]["after"]
+    assert type(after_view["version"]) is int
+    assert after_view["version"] >= before["built_version"]
+    after_leaf = after_view["leaf"]
+    assert after_leaf["state"] == "present"
+    assert after_leaf["basis"] == "child_api_live"
+    assert after_leaf["local_size"] == "7"
+    assert after_leaf["remote_size"] == "7"
