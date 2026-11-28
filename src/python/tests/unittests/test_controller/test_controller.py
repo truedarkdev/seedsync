@@ -80,7 +80,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__prev_downloading_file_names = set()
         self.controller._Controller__pending_completion_file_names = set()
         self.controller._Controller__move_retry_due = {}
-        self.controller._Controller__move_attempt_reservations = set()
+        self.controller._Controller__move_attempt_reservations = {}
         self.controller._Controller__move_attempt_lock = Lock()
         self.controller._Controller__deferred_move_file_ids = set()
         self.controller._Controller__pending_auto_purge_file_ids = set()
@@ -5807,7 +5807,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.move_failure_counts = {keep_id: 4, stale_id: 4}
         self.controller._Controller__move_retry_due = {stale_id: datetime.now()}
         self.controller._Controller__deferred_move_file_ids = {stale_id}
-        self.controller._Controller__move_attempt_reservations = {stale_id}
+        self.controller._Controller__move_attempt_reservations = {stale_id: object()}
         self.controller._Controller__model_builder.has_changes.return_value = True
         self.controller._Controller__model_builder.build_model.return_value = self.controller._Controller__model
         self.controller._Controller__remote_scan_process.pop_latest_result.return_value = SimpleNamespace(
@@ -5824,7 +5824,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({keep_id: 4}, self.controller._Controller__persist.move_failure_counts)
         self.assertNotIn(stale_id, self.controller._Controller__move_retry_due)
         self.assertNotIn(stale_id, self.controller._Controller__deferred_move_file_ids)
-        self.assertNotIn(stale_id, self.controller._Controller__move_attempt_reservations)
+        self.assertIn(stale_id, self.controller._Controller__move_attempt_reservations)
 
     def test_update_model_forwards_stopped_file_names(self):
         self.controller._Controller__persist.stopped_file_names = {"stopped-id"}
@@ -21016,14 +21016,17 @@ class TestController(unittest.TestCase):
         movies_id = ModelFile.build_file_id("same.mkv", "movies")
         tv_id = ModelFile.build_file_id("same.mkv", "tv")
 
-        self.assertTrue(self.controller._reserve_move_attempt(movies_id))
+        movies_token = self.controller._reserve_move_attempt(movies_id)
+        self.assertTrue(movies_token)
         self.assertFalse(self.controller._reserve_move_attempt(movies_id))
-        self.assertTrue(self.controller._reserve_move_attempt(tv_id))
+        tv_token = self.controller._reserve_move_attempt(tv_id)
+        self.assertTrue(tv_token)
 
-        self.controller._release_move_attempt(movies_id)
-        self.controller._release_move_attempt(tv_id)
-        self.assertTrue(self.controller._reserve_move_attempt(movies_id))
-        self.controller._release_move_attempt(movies_id)
+        self.controller._release_move_attempt(movies_id, movies_token)
+        self.controller._release_move_attempt(tv_id, tv_token)
+        movies_token = self.controller._reserve_move_attempt(movies_id)
+        self.assertTrue(movies_token)
+        self.controller._release_move_attempt(movies_id, movies_token)
 
     def test_manual_retry_move_success_clears_terminal_marker(self):
         file, command, callback = self._prepare_terminal_move_command(path_pair_id="movies")
@@ -21107,7 +21110,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_completion_publications = {}
         self.controller._Controller__move_retry_due[file.file_id] = datetime.now() + timedelta(seconds=30)
         self.controller._Controller__deferred_move_file_ids.add(file.file_id)
-        self.controller._Controller__move_attempt_reservations.add(file.file_id)
+        self.controller._Controller__move_attempt_reservations[file.file_id] = object()
         self.controller._Controller__persist.final_move_succeeded_file_names.add(file.file_id)
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -21120,7 +21123,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(file.file_id, self.controller._Controller__persist.move_failure_counts)
         self.assertNotIn(file.file_id, self.controller._Controller__move_retry_due)
         self.assertNotIn(file.file_id, self.controller._Controller__deferred_move_file_ids)
-        self.assertNotIn(file.file_id, self.controller._Controller__move_attempt_reservations)
+        self.assertIn(file.file_id, self.controller._Controller__move_attempt_reservations)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_authority_rebuild_ids)
         self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_progress_floors)
@@ -21154,12 +21157,13 @@ class TestController(unittest.TestCase):
         self.assertEqual(409, callback.on_failure.call_args.args[1])
 
         file, command, callback = self._prepare_terminal_move_command()
-        self.assertTrue(self.controller._reserve_move_attempt(file.file_id))
+        token = self.controller._reserve_move_attempt(file.file_id)
+        self.assertTrue(token)
         try:
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
         finally:
-            self.controller._release_move_attempt(file.file_id)
+            self.controller._release_move_attempt(file.file_id, token)
         self.assertEqual(409, callback.on_failure.call_args.args[1])
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models")
@@ -25485,3 +25489,47 @@ class TestController(unittest.TestCase):
         self.assertEqual(32, len(events))
         self.assertEqual(16, sum(event["details"]["event"] == "scan_intake" for event in events))
         self.assertEqual(16, sum(event["details"]["event"] == "token_receipt" for event in events))
+
+def test_move_reservation_token_rejects_stale_release():
+    fixture = TestController()
+    fixture.setUp()
+    try:
+        controller = fixture.controller
+        first = controller._reserve_move_attempt('target')
+        assert first is not None
+        assert controller._reserve_move_attempt('target') is None
+        controller._release_move_attempt('target', first)
+        second = controller._reserve_move_attempt('target')
+        assert second is not None and second is not first
+        controller._release_move_attempt('target', first)
+        assert controller._reserve_move_attempt('target') is None
+        controller._release_move_attempt('target', second)
+        assert not controller._Controller__move_attempt_reservations
+    finally:
+        fixture.doCleanups()
+
+@patch('controller.model_updater.ModelDiffUtil.diff_models', return_value=[])
+def test_stale_cleanup_cannot_retire_live_move_reservation(_diff):
+    fixture = TestController()
+    fixture.setUp()
+    try:
+        controller = fixture.controller
+        file_id = ModelFile.build_file_id('stale', None)
+        controller._Controller__persist.move_failure_counts = {file_id: 4}
+        token = controller._reserve_move_attempt(file_id)
+        assert token is not None
+        controller._Controller__model_builder.has_changes.return_value = True
+        controller._Controller__model_builder.build_model.return_value = controller._Controller__model
+        controller._Controller__remote_scan_process.pop_latest_result.return_value = SimpleNamespace(
+            timestamp=object(), files=[], failed=False, error_message=None)
+        controller._Controller__local_scan_process.pop_latest_result.return_value = SimpleNamespace(
+            timestamp=object(), files=[], failed=False, error_message=None, managed_extract_file_ids=[])
+        controller._Controller__model.get_file_ids.return_value = set()
+        controller._Controller__model.get_file_names.return_value = set()
+        controller._Controller__update_model()
+        assert file_id not in controller._Controller__persist.move_failure_counts
+        assert controller._reserve_move_attempt(file_id) is None
+        controller._release_move_attempt(file_id, token)
+        assert not controller._Controller__move_attempt_reservations
+    finally:
+        fixture.doCleanups()

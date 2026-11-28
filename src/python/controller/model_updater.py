@@ -9,6 +9,8 @@ delegates the model refresh boundary.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 import copy
 import errno
 import hashlib
@@ -5909,7 +5911,7 @@ class _ControllerCoreAccess:
     _Controller__successful_final_move_handoff_file_ids: set[str]
     _Controller__move_retry_due: dict[str, datetime]
     _Controller__move_attempt_lock: Lock
-    _Controller__move_attempt_reservations: set[str]
+    _Controller__move_attempt_reservations: dict[str, object]
     _Controller__deferred_move_file_ids: set[str]
     _Controller__malformed_status_only_file_ids: set[str]
     _Controller__pending_auto_purge_file_ids: set[str]
@@ -5942,8 +5944,8 @@ class _ControllerCoreAccess:
     def _final_move_succeeded_files_for_model(self) -> set[str]: ...
     def _sync_final_move_succeeded_files_to_model(self) -> None: ...
     def clear_extracted_marker(self, file: ModelFile) -> None: ...
-    def _reserve_move_attempt(self, file_id: str) -> bool: ...
-    def _release_move_attempt(self, file_id: str) -> None: ...
+    def _reserve_move_attempt(self, file_id: str) -> Optional[object]: ...
+    def _release_move_attempt(self, file_id: str, token: object) -> None: ...
     def _Controller__active_extracting_file_tuple(
         self, status: ExtractStatus
     ) -> tuple[str, Optional[str], Optional[str]]: ...
@@ -8988,7 +8990,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if not hasattr(controller, "_Controller__deferred_move_file_ids"):
             controller._Controller__deferred_move_file_ids = set()
         if not hasattr(controller, "_Controller__move_attempt_reservations"):
-            controller._Controller__move_attempt_reservations = set()
+            controller._Controller__move_attempt_reservations = {}
         if not hasattr(controller, "_Controller__move_attempt_lock"):
             controller._Controller__move_attempt_lock = Lock()
         if not hasattr(controller, "_Controller__last_remote_reconciliation_healthy"):
@@ -13606,7 +13608,23 @@ class ModelUpdater(_ControllerCoreAccess):
                     record_candidate_lifecycle_fallback,
             ), timed_model_lock, _ModelUpdateDurationSpan(
                     diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
-            ):
+            ), ExitStack() as move_reservation_stack:
+                move_tokens: dict[str, object] = {}
+
+                def acquire_move(file_id: str) -> bool:
+                    token = controller._reserve_move_attempt(file_id)
+                    if not token:
+                        return False
+                    move_tokens[file_id] = token
+                    move_reservation_stack.callback(release_move_token, file_id, token)
+                    return True
+
+                def release_move_token(file_id: str, expected_token: object = None) -> None:
+                    token = move_tokens.get(file_id)
+                    if token is not None and (expected_token is None or token is expected_token):
+                        del move_tokens[file_id]
+                        controller._release_move_attempt(file_id, token)
+
                 def discard_pending_completion_file(file_id: str) -> None:
                     controller._Controller__pending_completion_file_names = {
                         file_name
@@ -13853,7 +13871,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         publish_final_move_pending(file, False)
                     finally:
                         if callable(release_move):
-                            release_move(file.file_id)
+                            release_move_token(file.file_id)
 
                 def run_reserved_automatic_move(
                         file: ModelFile, trace_completion_gate: bool = False,
@@ -13886,7 +13904,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             selected_pending_event(file.file_id, "move", "skipped", "move_boundary_unavailable", "move_reservation")
                         return None
                     already_reserved = file.file_id in pre_reserved_move_file_ids
-                    if not already_reserved and not reserve_move(file.file_id):
+                    if not already_reserved and not acquire_move(file.file_id):
                         if trace_completion_gate:
                             self._record_completion_gate_breadcrumb(
                                 file.file_id, "completion_gate_move_deferred",
@@ -13974,13 +13992,13 @@ class ModelUpdater(_ControllerCoreAccess):
                     finally:
                         if not keep_reservation:
                             publish_final_move_pending(file, False)
-                            release_move(file.file_id)
+                            release_move_token(file.file_id)
 
                 def finish_reserved_automatic_move(file: ModelFile) -> None:
                     try:
                         publish_final_move_pending(file, False)
                     finally:
-                        controller._release_move_attempt(file.file_id)
+                        release_move_token(file.file_id)
 
                 terminalized_collision_file_ids: set[str] = set()
 
@@ -14505,7 +14523,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                         new_file, "move_boundary_unavailable",
                                     )
                                     continue
-                                if not reserve_move(new_file.file_id):
+                                if not acquire_move(new_file.file_id):
                                     record_prepublication_completion_deferred(
                                         new_file, "move_reservation_unavailable",
                                     )
@@ -15069,10 +15087,6 @@ class ModelUpdater(_ControllerCoreAccess):
                             controller._Controller__move_retry_rebuild_gate.reset(file_id)
                             controller._Controller__move_retry_due.pop(file_id, None)
                             controller._Controller__deferred_move_file_ids.discard(file_id)
-                        with controller._Controller__move_attempt_lock:
-                            controller._Controller__move_attempt_reservations.difference_update(
-                                stale_move_failure_ids
-                            )
                         model_builder.set_move_failed_files({
                             file_id for file_id, failures in persist.move_failure_counts.items()
                             if failures >= controller._Controller__MAX_MOVE_FAILURES

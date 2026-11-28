@@ -1236,7 +1236,7 @@ class Controller:
     __pending_completion_progress_floors: dict[str, tuple[Optional[int], Optional[int]]]
     __pending_completion_publications: dict[str, object]
     __move_retry_due: dict[str, datetime]
-    __move_attempt_reservations: set[str]
+    __move_attempt_reservations: dict[str, object]
     __deferred_move_file_ids: set[str]
     __malformed_status_only_file_ids: set[str]
     __pending_auto_purge_file_ids: set[str]
@@ -1284,7 +1284,7 @@ class Controller:
     _Controller__pending_completion_publications: dict[str, object]
     _Controller__move_retry_due: dict[str, datetime]
     _Controller__move_attempt_lock: Lock
-    _Controller__move_attempt_reservations: set[str]
+    _Controller__move_attempt_reservations: dict[str, object]
     _Controller__deferred_move_file_ids: set[str]
     _Controller__malformed_status_only_file_ids: set[str]
     _Controller__pending_auto_purge_file_ids: set[str]
@@ -1654,7 +1654,7 @@ class Controller:
         self.__move_retry_due = {}
         self.__child_final_move_retry_due = {}
         self.__child_final_move_failure_counts = {}
-        self.__move_attempt_reservations = set()
+        self.__move_attempt_reservations = {}
         self.__move_attempt_lock = Lock()
         self.__deferred_move_file_ids = set()
         self.__malformed_status_only_file_ids = set()
@@ -1922,7 +1922,7 @@ class Controller:
         self.__move_retry_due = {}
         self.__child_final_move_retry_due = {}
         self.__child_final_move_failure_counts = {}
-        self.__move_attempt_reservations = set()
+        self.__move_attempt_reservations = {}
         self.__move_attempt_lock = Lock()
         self.__deferred_move_file_ids = set()
         self.__malformed_status_only_file_ids = set()
@@ -11479,18 +11479,19 @@ class Controller:
                     residue_path=temporary_path,
                 )
 
-    def _reserve_move_attempt(self, file_id: str) -> bool:
-        # Lock order is model_lock -> move_attempt_lock. This helper never
-        # acquires model_lock, so callers must not invert that ordering.
+    def _reserve_move_attempt(self, file_id: str) -> Optional[object]:
+        # Lock order is model_lock -> move_attempt_lock.
         with self.__move_attempt_lock:
             if file_id in self.__move_attempt_reservations:
-                return False
-            self.__move_attempt_reservations.add(file_id)
-            return True
+                return None
+            token = object()
+            self.__move_attempt_reservations[file_id] = token
+            return token
 
-    def _release_move_attempt(self, file_id: str) -> None:
+    def _release_move_attempt(self, file_id: str, token: object) -> None:
         with self.__move_attempt_lock:
-            self.__move_attempt_reservations.discard(file_id)
+            if self.__move_attempt_reservations.get(file_id) is token:
+                del self.__move_attempt_reservations[file_id]
 
     def _prune_child_finalization_retry_state(self, candidate_file_ids: set[str]) -> None:
         """Forget retry state once scanner proof no longer names the child."""
@@ -11522,7 +11523,8 @@ class Controller:
         retry_due = self.__child_final_move_retry_due.get(child_file_id)
         if retry_due is not None and datetime.now() < retry_due:
             return Controller.MoveFromStagingResult.DEFERRED
-        if not self._reserve_move_attempt(child_file_id):
+        move_token = self._reserve_move_attempt(child_file_id)
+        if move_token is None:
             return Controller.MoveFromStagingResult.DEFERRED
         result = Controller.MoveFromStagingResult.FAILED
         try:
@@ -11641,7 +11643,7 @@ class Controller:
                     )
             return result
         finally:
-            self._release_move_attempt(child_file_id)
+            self._release_move_attempt(child_file_id, move_token)
 
     @staticmethod
     def __open_contained_finalization_parent(root: str, components: list[str], create: bool) -> Optional[int]:
@@ -15052,8 +15054,6 @@ class Controller:
                             self.__move_retry_due.pop(file.file_id, None)
                             self.__deferred_move_file_ids.discard(file.file_id)
                             self.__consume_pending_completion_transaction(file.file_id)
-                            with self.__move_attempt_lock:
-                                self.__move_attempt_reservations.discard(file.file_id)
                             self.__model_builder.set_move_failed_files({
                                 file_id for file_id, count in self.__persist.move_failure_counts.items()
                                 if count >= Controller.__MAX_MOVE_FAILURES
@@ -15874,7 +15874,8 @@ class Controller:
                 if not collision_retry_authorized:
                     _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
                     continue
-                if not self._reserve_move_attempt(file.file_id):
+                move_token = self._reserve_move_attempt(file.file_id)
+                if move_token is None:
                     _notify_failure(command, "Move retry is already active", 409, file)
                     continue
                 try:
@@ -15948,7 +15949,7 @@ class Controller:
                         _notify_failure(command, "Final move failed", 500, file)
                         continue
                 finally:
-                    self._release_move_attempt(file.file_id)
+                    self._release_move_attempt(file.file_id, move_token)
 
             elif command.action == Controller.Command.Action.DELETE_REMOTE:
                 if getattr(command, "origin", "manual") == "auto_queue" and (

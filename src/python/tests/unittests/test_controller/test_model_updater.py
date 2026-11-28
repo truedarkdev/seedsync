@@ -16751,7 +16751,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([], name_reads)
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
         controller._release_move_attempt.assert_called_once_with(
-            ModelFile.build_file_id("pending.bin", None),
+            ModelFile.build_file_id("pending.bin", None), True,
         )
         self.assertEqual(set(), controller._Controller__pending_completion_file_names)
         self.assertEqual(
@@ -16787,7 +16787,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(["name"], name_reads)
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
         controller._release_move_attempt.assert_called_once_with(
-            ModelFile.build_file_id("pending.bin", None),
+            ModelFile.build_file_id("pending.bin", None), True,
         )
         self.assertEqual(set(), controller._Controller__pending_completion_file_names)
         self.assertEqual(
@@ -17784,6 +17784,52 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(model.get_file(file_id).final_move_pending)
         self.assertNotIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
 
+    def test_prepublication_base_exception_unwinds_reservation(self):
+        controller = self._make_v092_pending_completion_controller(complete=False)
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        unrelated_id = ModelFile.build_file_id("unrelated.bin", None)
+        model.remove_file(file_id)
+        unrelated_builder = ModelBuilder()
+        unrelated_builder.set_remote_files([SystemFile("unrelated.bin", 10, False, mtime_ns=1)])
+        unrelated_builder.set_local_files([SystemFile("unrelated.bin", 1, False, mtime_ns=1)])
+        model.add_file(unrelated_builder.build_model().get_file(unrelated_id))
+        builder.set_remote_files([
+            SystemFile("pending.bin", 10, False, mtime_ns=1),
+            SystemFile("unrelated.bin", 10, False, mtime_ns=1),
+        ])
+        builder.set_local_files([
+            SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=1),
+            SystemFile("unrelated.bin", 2, False, mtime_ns=2),
+        ])
+        builder.request_rebuild()
+
+        listener = MagicMock()
+        moving_additions = []
+
+        def observe_moving_addition(new_file):
+            if new_file.file_id == file_id:
+                self.assertTrue(new_file.final_move_pending)
+                moving_additions.append(new_file)
+                raise KeyboardInterrupt("prepublication failed")
+
+        def fail_unrelated_update(_old_file, new_file):
+            if new_file.file_id == unrelated_id:
+                raise RuntimeError("unrelated update listener failed")
+
+        listener.file_added.side_effect = observe_moving_addition
+        listener.file_updated.side_effect = fail_unrelated_update
+        model.add_listener(listener)
+
+        with self.assertRaisesRegex(KeyboardInterrupt, "prepublication failed"):
+            ModelUpdater(controller).update()
+
+        self.assertEqual(1, len(moving_additions))
+        controller._Controller__move_from_staging.assert_not_called()
+        self.assertEqual(1, controller._reserve_move_attempt.call_count)
+        self.assertEqual(1, controller._release_move_attempt.call_count)
+
     def test_v092_pending_completion_clear_preserves_current_stop_during_copy(self):
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model
@@ -17849,7 +17895,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(final_file.complete_local_coverage)
         self.assertEqual(4, final_file.local_size)
         self.assertEqual("stopped", Controller._model_record_visible_state(final_file))
-        controller._release_move_attempt.assert_called_once_with(file_id)
+        controller._release_move_attempt.assert_called_once_with(file_id, True)
 
     def test_v092_pending_completion_no_move_clears_resume_source_binding(self):
         controller = self._make_v092_pending_completion_controller()
