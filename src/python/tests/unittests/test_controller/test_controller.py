@@ -25533,3 +25533,25 @@ def test_stale_cleanup_cannot_retire_live_move_reservation(_diff):
         assert not controller._Controller__move_attempt_reservations
     finally:
         fixture.doCleanups()
+
+
+def test_private_census_is_bound_to_actual_async_status_result():
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+    from lftp.job_status_parser import LftpJobStatusParser
+    fixture = TestController()
+    fixture.setUp()
+    controller = fixture.controller
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value='')
+    controller._Controller__lftp = backend
+    try:
+        assert controller._get_lftp_status_snapshot() is None
+        controller._Controller__lftp_executor.shutdown(wait=True)
+        assert controller._get_lftp_status_snapshot() == ([], True)
+        snapshot = controller._Controller__private_status_census_snapshot
+        assert snapshot[0] == () and snapshot[1:3] == (True, True)
+        controller._Controller__retire_lftp_status_future_locked()
+        assert controller._Controller__private_status_census_snapshot is None
+    finally:
+        fixture.doCleanups()

@@ -4245,6 +4245,19 @@ class Lftp:
         finally:
             self.__clear_status_timeout_predecessor()
 
+    def _status_with_private_census(self, **kwargs: object) -> tuple[Optional[List[LftpJobStatus]], bool, bool]:
+        """Return membership authority with the exact poll result, fail closed."""
+        statuses = self.status(**kwargs)
+        healthy = self.last_status_poll_healthy is True
+        try:
+            alive = self.__process.isalive() is True
+            complete = self.__job_status_parser.last_census_complete is True
+        except Exception:
+            alive = complete = False
+        census = (statuses is not None and healthy and alive and complete and
+                  getattr(self, "_Lftp__last_command_timed_out", None) is False)
+        return statuses, healthy, census
+
     def force_close(self) -> None:
         """Interrupt a blocked PTY operation during controller teardown only."""
         self.__clear_status_timeout_predecessor()

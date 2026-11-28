@@ -2980,6 +2980,7 @@ class Controller:
             return completed_snapshot(list(statuses or []), bool(getattr(self.__lftp, "last_status_poll_healthy", True)), correlation)
         future = getattr(self, "_Controller__lftp_status_future", None)
         if future is None:
+            self.__private_status_census_snapshot = None
             if callable(begin_lineage):
                 correlation = begin_lineage()
             else:
@@ -2993,7 +2994,7 @@ class Controller:
                 self, "_Controller__lftp_status_poll_command_trace_enabled", None,
             )
             command_trace_enabled = bool(trace_enabled()) if callable(trace_enabled) else False
-            def poll() -> tuple[list[LftpJobStatus], bool]:
+            def poll() -> tuple[list[LftpJobStatus], bool, bool, tuple]:
                 if callable(record_lineage):
                     record_lineage(correlation, "status_start")
                 try:
@@ -3001,12 +3002,22 @@ class Controller:
                         status_kwargs: dict[str, object] = {}
                         if isinstance(correlation, str) and command_trace_enabled:
                             status_kwargs["trace_poll_correlation"] = correlation
-                        statuses = self.__lftp.status(**status_kwargs)
+                        statuses, healthy, census = self.__lftp._status_with_private_census(**status_kwargs)
                     else:
                         statuses = self.__lftp.status()
+                        healthy = bool(getattr(self.__lftp, "last_status_poll_healthy", True))
+                        census = False
+                    rows = ()
+                    if census:
+                        try:
+                            rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
+                                          status.local_path, status.type, status.state,
+                                          status.job_correlation) for status in statuses)
+                        except Exception:
+                            census = False
                     if callable(record_lineage):
                         record_lineage(correlation, "status_finish")
-                    return (list(statuses or []), bool(getattr(self.__lftp, "last_status_poll_healthy", True)))
+                    return (list(statuses or []), healthy, census, rows)
                 except Exception:
                     if callable(record_lineage):
                         record_lineage(correlation, "status_finish", {"outcome": "exception"})
@@ -3031,6 +3042,7 @@ class Controller:
                 submitted_epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
             epoch_matches = submitted_epoch == getattr(self, "_Controller__progress_publication_epoch", 0)
         if not epoch_matches:
+            self.__private_status_census_snapshot = None
             completed_snapshot([], False, completed_correlation, "epoch_rejected")
             self.__lftp_status_poll_correlation = None
             return None
@@ -3039,9 +3051,15 @@ class Controller:
             # snapshot remains useful, but it must not consume a newer token.
             self.__lftp_status_poll_correlation = None
         try:
-            result = cast(tuple[list[LftpJobStatus], bool], future.result())
+            result = future.result()
+            self.__private_status_census_snapshot = (
+                result[3] if len(result) == 4 else (), result[1],
+                result[2] if len(result) == 4 else False,
+                submitted_epoch, completed_correlation,
+            )
             return completed_snapshot(result[0], result[1], completed_correlation)
         except Exception as exc:
+            self.__private_status_census_snapshot = None
             # A worker-side status exception must become an unhealthy poll,
             # not an exception escaping the controller loop.  The updater
             # applies its normal bounded retry cadence to this snapshot.
@@ -3891,6 +3909,7 @@ class Controller:
 
     def __retire_lftp_status_future_locked(self) -> None:
         """Invalidate the one in-flight status snapshot at a fence boundary."""
+        self.__private_status_census_snapshot = None
         future = getattr(self, "_Controller__lftp_status_future", None)
         if future is not None:
             future.cancel()
