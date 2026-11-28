@@ -3654,15 +3654,26 @@ class ModelBuilder:
     @staticmethod
     def __has_staging_ambiguity_descendant(
             system_file: SystemFile, *, include_status_sidecar: bool = True,
+            candidate_final_provenance: bool = False, inherited_final: bool = False,
     ) -> bool:
         """Find staged or colliding content, optionally including ready sidecars."""
-        if system_file.is_staging or system_file.has_staging_origin is True or \
-                system_file.has_staging_collision or \
+        # A final-only scanned directory proves provenance for its descendants.
+        final = system_file.has_staging_origin is False or (
+            system_file.has_staging_origin is None and inherited_final
+        )
+        if system_file.is_staging or system_file.has_staging_collision or \
                 (include_status_sidecar and system_file.status_sidecar_ready):
+            return True
+        if candidate_final_provenance:
+            if not system_file.is_dir and not final:
+                return True
+        elif system_file.has_staging_origin is True:
             return True
         return any(
             ModelBuilder.__has_staging_ambiguity_descendant(
                 child, include_status_sidecar=include_status_sidecar,
+                candidate_final_provenance=candidate_final_provenance,
+                inherited_final=final,
             )
             for child in system_file.iter_children()
         )
@@ -8227,6 +8238,12 @@ class ModelBuilder:
             model_file.complete_local_coverage = self.__build_local_presentation_coverage(
                 remote, local, build_local_predicate_cache
             )
+            if (local is not None and local.is_dir and local.has_staging_origin is True and
+                    file_id not in self.__cached_unresolved_staging_collision_file_ids and
+                    model_file.complete_local_coverage is True and
+                    not self.__has_staging_ambiguity_descendant(
+                        local, candidate_final_provenance=True)):
+                candidate_local_source_origins[file_id] = "final"
             if mixed_root_trace_enabled:
                 self.__record_mixed_root_decision(
                     file_id,
