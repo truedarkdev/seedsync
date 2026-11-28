@@ -1023,6 +1023,15 @@ class _LftpOperation:
     # lineages.  These fields are populated only after the explicit diagnostic
     # category gate has passed.
     executor_correlation: Optional[str] = None
+    stop_callbacks: Optional[list] = None
+    stop_remote_path: Optional[str] = None
+    stop_pair_id: Optional[str] = None
+    stop_is_dir: bool = False
+    stop_pending_completion: bool = False
+    stop_marker_before: bool = False
+    stop_deadline: Optional[float] = None
+    stop_epoch: Optional[int] = None
+    stop_waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -2197,6 +2206,12 @@ class Controller:
             diagnostic_recorder: Optional[Callable[[str, dict[str, object]], None]] = None,
             diagnostic_admission_attempted: bool = False,
             stop_poll_correlation: Optional[str] = None,
+            stop_callbacks: Optional[list] = None,
+            stop_remote_path: Optional[str] = None,
+            stop_pair_id: Optional[str] = None,
+            stop_is_dir: bool = False,
+            stop_pending_completion: bool = False,
+            stop_marker_before: bool = False,
     ) -> bool:
         if action == "queue" and diagnostic_recorder is None and not diagnostic_admission_attempted:
             diagnostic_recorder = self.__incoming_recovery_flow_recorder(
@@ -2411,6 +2426,8 @@ class Controller:
                 pending_dispatch,
                 download_start_lifecycle_before,
                 executor_correlation,
+                stop_callbacks, stop_remote_path, stop_pair_id, stop_is_dir, stop_pending_completion,
+                stop_marker_before,
             ))
             if action == "queue":
                 # A pre-Queue status can only describe the preceding
@@ -2653,6 +2670,122 @@ class Controller:
             # Diagnostics must never affect marker/lifecycle or backend work.
             self.logger.debug("Ignoring transfer Stop breadcrumb failure", exc_info=True)
 
+    def __settle_stop_callbacks(self, operation: _LftpOperation, success: bool,
+                                message: str = "", status: int = 409) -> None:
+        if success and operation.stop_pending_completion and operation.file_id is not None:
+            try:
+                self.__consume_pending_completion_transaction(operation.file_id)
+            except Exception:
+                self.logger.exception("Unable to finalize stopped completion transaction")
+                success, message, status = False, "Stop outcome could not be finalized", 500
+        callbacks = operation.stop_callbacks or []
+        operation.stop_callbacks = None
+        for callback in callbacks:
+            try:
+                if success:
+                    callback.on_success()
+                else:
+                    callback.on_failure(message, status)
+            except Exception:
+                self.logger.warning("Stop callback failed", exc_info=True)
+
+    def __expire_stop_observation(self, operation: _LftpOperation) -> None:
+        if operation.pending_dispatch is not None and operation.file_id is not None:
+            pending = self.__queue_dispatch_pending()
+            pending.setdefault(operation.file_id, operation.pending_dispatch)
+        self.__settle_stop_callbacks(operation, False, "Stop outcome remains unknown; retry Stop", 504)
+
+    def __settle_stops_from_snapshot(self, rows: tuple, healthy: bool,
+                                     epoch: int, membership_complete: object) -> None:
+        if healthy is not True or membership_complete is not True or not isinstance(rows, tuple):
+            return
+        for operation in getattr(self, "_Controller__lftp_operations", []):
+            if operation.action != "stop" or not getattr(operation, "stop_waiting", False) or \
+                    getattr(operation, "stop_callbacks", None) is None:
+                continue
+            if not self.__lftp_operation_is_current(operation):
+                self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
+                continue
+            if operation.stop_deadline is not None and time.monotonic() >= operation.stop_deadline:
+                self.__expire_stop_observation(operation)
+                continue
+            if operation.stop_epoch is None or epoch < operation.stop_epoch:
+                continue
+            if not rows:
+                self.__settle_stop_callbacks(operation, True)
+                continue
+            if operation.stop_pair_id is None or not operation.stop_remote_path:
+                continue
+            target = os.path.normpath(operation.stop_remote_path)
+            pairs = getattr(self, "_Controller__path_pairs_by_id", None)
+            if not os.path.isabs(target) or not isinstance(pairs, dict) or operation.stop_pair_id not in pairs:
+                continue
+            uncertain = False
+            seen: set[tuple] = set()
+            for row in rows:
+                if len(row) != 7:
+                    uncertain = True
+                    break
+                file_id, pair_id, remote, local, job_type, state, _correlation = row
+                if job_type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET, LftpJobStatus.Type.MIRROR) or \
+                        state not in (LftpJobStatus.State.RUNNING, LftpJobStatus.State.QUEUED) or \
+                        not isinstance(pair_id, str) or pair_id not in pairs or \
+                        not isinstance(remote, str) or not isinstance(local, str) or \
+                        not os.path.isabs(remote) or not os.path.isabs(local):
+                    uncertain = True
+                    break
+                path = os.path.normpath(remote)
+                local_path = os.path.normpath(local)
+                matching_pairs = []
+                for candidate_id, pair in pairs.items():
+                    root = getattr(pair, "remote_path", None)
+                    if not isinstance(root, str) or not os.path.isabs(root):
+                        uncertain = True
+                        break
+                    try:
+                        if os.path.commonpath((path, os.path.normpath(root))) == os.path.normpath(root):
+                            matching_pairs.append(candidate_id)
+                    except ValueError:
+                        uncertain = True
+                        break
+                if uncertain or matching_pairs != [pair_id]:
+                    uncertain = True
+                    break
+                root = os.path.normpath(pairs[pair_id].remote_path)
+                staging_root = self.__get_staging_path(pair_id)
+                if not isinstance(staging_root, str) or not os.path.isabs(staging_root):
+                    uncertain = True
+                    break
+                try:
+                    if os.path.commonpath((local_path, os.path.normpath(staging_root))) != os.path.normpath(staging_root):
+                        uncertain = True
+                        break
+                except ValueError:
+                    uncertain = True
+                    break
+                relative = os.path.relpath(path, root)
+                if file_id != ModelFile.build_file_id(relative, pair_id):
+                    uncertain = True
+                    break
+                identity = (pair_id, path)
+                if identity in seen:
+                    uncertain = True
+                    break
+                seen.add(identity)
+                if pair_id != operation.stop_pair_id:
+                    continue
+                try:
+                    overlap = os.path.commonpath((target, path))
+                except ValueError:
+                    uncertain = True
+                    break
+                if path == target or (job_type == LftpJobStatus.Type.MIRROR and overlap == path) or \
+                        (operation.stop_is_dir and overlap == target):
+                    uncertain = True
+                    break
+            if not uncertain:
+                self.__settle_stop_callbacks(operation, True)
+
     def __drain_lftp_operations(self) -> None:
         record_fractional_queue_trace = _record_fractional_queue_trace
         fractional_queue_flow_id = _fractional_queue_flow_id
@@ -2666,6 +2799,22 @@ class Controller:
         remaining: list[_LftpOperation] = []
         retired_queue_operations: list[tuple[_LftpOperation, bool, bool, str]] = []
         for operation in operations:
+            if operation.action == "stop" and getattr(operation, "stop_waiting", False):
+                if operation.stop_callbacks is None:
+                    continue
+                if not self.__lftp_operation_is_current(operation):
+                    self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
+                    continue
+                if operation.stop_deadline is not None and time.monotonic() >= operation.stop_deadline:
+                    self.__expire_stop_observation(operation)
+                    continue
+                remaining.append(operation)
+                if self.__next_lftp_status_poll_at is None:
+                    retry_seconds = getattr(self, "_Controller__lftp_status_poll_retry_seconds", 1)
+                    if not isinstance(retry_seconds, (int, float)) or retry_seconds <= 0:
+                        retry_seconds = 1
+                    self.__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=retry_seconds)
+                continue
             if not operation.future.done():
                 remaining.append(operation)
                 continue
@@ -2794,6 +2943,19 @@ class Controller:
                 )
                 stop_predecessor_failed = stop_predecessor_key in failed_operation_sequences
                 failed_operation_sequences.discard(stop_predecessor_key)
+            if operation.action == "stop" and getattr(operation, "stop_callbacks", None) is not None:
+                if not self.__lftp_operation_is_current(operation):
+                    self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
+                elif not failed:
+                    operation.stop_waiting = True
+                    operation.stop_deadline = time.monotonic() + 30.0
+                    with self.__model_lock:
+                        self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
+                        self.__retire_lftp_status_future_locked()
+                        operation.stop_epoch = self.__progress_publication_epoch
+                    remaining.append(operation)
+                    self.__next_lftp_status_poll_at = None
+                    self.__lftp_idle_status_authoritative = False
             if not failed or not self.__lftp_operation_is_current(operation):
                 continue
             if operation.action == "queue" and operation.file_id is not None:
@@ -2807,7 +2969,8 @@ class Controller:
                 )
             elif operation.action == "stop" and operation.file_id is not None:
                 marker_before_rollback = operation.file_id in self.__persist.stopped_file_names
-                self.__persist.stopped_file_names.discard(operation.file_id)
+                if not getattr(operation, "stop_marker_before", False):
+                    self.__persist.stopped_file_names.discard(operation.file_id)
                 predecessor_failed = (
                     operation.pending_dispatch is not None
                     and stop_predecessor_failed
@@ -2835,6 +2998,12 @@ class Controller:
                 )
             elif operation.action == "reconfigure":
                 self.__restore_lftp_reconfigure_request()
+            if operation.action == "stop" and getattr(operation, "stop_callbacks", None) is not None:
+                cancelled = operation.future.cancelled()
+                self.__settle_stop_callbacks(operation, False,
+                    "Stop was cancelled" if cancelled else
+                    "File could not be stopped" if future_outcome == "rejected" else "Transfer backend error",
+                    503 if cancelled else 409 if future_outcome == "rejected" else 500)
             self.__next_lftp_status_poll_at = None
             self.__lftp_status_poll_correlation = None
             self.__lftp_idle_status_authoritative = False
@@ -3057,6 +3226,13 @@ class Controller:
                 result[2] if len(result) == 4 else False,
                 submitted_epoch, completed_correlation,
             )
+            try:
+                self.__settle_stops_from_snapshot(
+                    self.__private_status_census_snapshot[0], result[1], submitted_epoch,
+                    self.__private_status_census_snapshot[2],
+                )
+            except Exception:
+                self.logger.warning("Unable to settle Stop from status census", exc_info=True)
             return completed_snapshot(result[0], result[1], completed_correlation)
         except Exception as exc:
             self.__private_status_census_snapshot = None
@@ -5418,6 +5594,9 @@ class Controller:
 
             try:
                 self.__lftp_executor_closing = True
+                for operation in getattr(self, "_Controller__lftp_operations", []):
+                    if operation.action == "stop" and getattr(operation, "stop_callbacks", None) is not None:
+                        self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
                 executor = getattr(self, "_Controller__lftp_executor", None)
                 if executor is not None and self.__uses_async_lftp_owner():
                     # exit is queued behind any in-flight PTY operation. Do
@@ -14309,6 +14488,7 @@ class Controller:
         stopped_queue_lifecycle_ids: set[str] = set()
         while not self.__command_queue.empty():
             command = self.__command_queue.get()
+            defer_stop_callback = False
             timing = self.__command_timing_context(command)
             if timing is not None:
                 try:
@@ -15207,12 +15387,31 @@ class Controller:
                         continue
 
             elif command.action == Controller.Command.Action.STOP:
+                existing_stop = next((operation for operation in getattr(self, "_Controller__lftp_operations", [])
+                                      if operation.action == "stop" and operation.file_id == file.file_id and
+                                      operation.stop_callbacks is not None and
+                                      self.__lftp_operation_is_current(operation)), None)
+                existing_count = len(existing_stop.stop_callbacks) if existing_stop is not None else 0
+                available = max(0, 8 - existing_count)
+                accepted_callbacks = command.callbacks[:available]
+                for callback in command.callbacks[available:]:
+                    try:
+                        callback.on_failure("Stop is already pending; retry later", 503)
+                    except Exception:
+                        self.logger.warning("Stop callback failed", exc_info=True)
+                if existing_stop is not None:
+                    existing_stop.stop_callbacks.extend(accepted_callbacks)
+                    continue
+                if command.callbacks and not accepted_callbacks:
+                    continue
+                command.callbacks = accepted_callbacks
                 pending_stop = file.file_id in pending_queue_dispatches
+                retry_stopped = self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
                 pending_completion_recovery = self.__has_pending_completion_transaction(file.file_id)
                 deferred_stop_intent = self.__deferred_queue_intents_map().get(file.file_id)
                 if deferred_stop_intent is not None:
                     pending_stop = True
-                if not pending_stop and not pending_completion_recovery and file.state not in (
+                if not pending_stop and not pending_completion_recovery and not retry_stopped and file.state not in (
                     ModelFile.State.DOWNLOADING,
                     ModelFile.State.QUEUED,
                 ):
@@ -15285,7 +15484,12 @@ class Controller:
                         file,
                     )
                     continue
-                if pending_completion_recovery:
+                census = getattr(self, "_Controller__private_status_census_snapshot", None)
+                no_lftp_proven = (not pending_stop and isinstance(census, tuple) and len(census) == 5 and
+                                  census[0] == () and census[1] is True and census[2] is True and
+                                  census[3] == getattr(self, "_Controller__progress_publication_epoch", 0) and
+                                  getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True)
+                if pending_completion_recovery and no_lftp_proven:
                     marker_before_stop = file.file_id in self.__persist.stopped_file_names
                     self.__persist.stopped_file_names.add(file.file_id)
                     pending_queue_dispatches.pop(file.file_id, None)
@@ -15323,7 +15527,7 @@ class Controller:
                 active_scan_stop_ready = file.file_id in getattr(
                     self, "_Controller__active_scan_ready_file_ids", set()
                 )
-                if not pending_stop and not file.is_stoppable and not active_scan_stop_ready:
+                if not pending_stop and not pending_completion_recovery and not retry_stopped and not file.is_stoppable and not active_scan_stop_ready:
                     _notify_failure(
                         command,
                         "File '{}' could not be stopped".format(command.filename),
@@ -15395,8 +15599,13 @@ class Controller:
                         if not self.__submit_lftp_operation(
                                 "stop", kill_lftp, file.file_id, operation_sequence,
                                 previous_pending_dispatch,
-                                lifecycle_before_stop, stop_poll_correlation=stop_poll_correlation):
-                            self.__persist.stopped_file_names.discard(file.file_id)
+                                lifecycle_before_stop, stop_poll_correlation=stop_poll_correlation,
+                                stop_callbacks=list(command.callbacks) or None, stop_remote_path=remote_path,
+                                stop_pair_id=file.path_pair_id, stop_is_dir=file.is_dir,
+                                stop_pending_completion=pending_completion_recovery,
+                                stop_marker_before=stopped_marked):
+                            if not stopped_marked:
+                                self.__persist.stopped_file_names.discard(file.file_id)
                             if previous_pending_dispatch is not None:
                                 pending_queue_dispatches[file.file_id] = previous_pending_dispatch
                             self.__restore_failed_stop_lifecycle(
@@ -15417,6 +15626,7 @@ class Controller:
                             )
                             _notify_failure(command, "Transfer backend is shutting down", 503, file)
                             continue
+                        defer_stop_callback = True
                         self.__record_transfer_stop_breadcrumb(
                             file.file_id,
                             source="stop",
@@ -15432,7 +15642,8 @@ class Controller:
                     else:
                         killed = kill_lftp()
                         if not killed:
-                            self.__persist.stopped_file_names.discard(file.file_id)
+                            if not stopped_marked:
+                                self.__persist.stopped_file_names.discard(file.file_id)
                             if previous_pending_dispatch is not None:
                                 pending_queue_dispatches[file.file_id] = previous_pending_dispatch
                             self.__restore_failed_stop_lifecycle(
@@ -16060,7 +16271,7 @@ class Controller:
                 Controller.Command.Action.STOP
             ):
                 self.__validate_process.clear(file.file_id)
-            if not self.__is_delete_command_action(command.action):
+            if not self.__is_delete_command_action(command.action) and not defer_stop_callback:
                 for callback_index, callback in enumerate(command.callbacks):
                     self.__record_queue_callback_trace(command, callback_index, "success")
                     callback.on_success()

@@ -1282,11 +1282,11 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(command)
         self.controller._Controller__process_commands()
 
-        callback.on_success.assert_called_once_with()
+        callback.on_success.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
         self.assertIsNone(self.controller._Controller__lftp_status_future)
 
-        # Let the old worker finish after Stop acceptance; its result must not
+        # Let the old worker finish after Stop dispatch; its result must not
         # be consumed by the next model-updater status read.
         executor.run_next()
         self.assertEqual(0, stale_future.result_calls)
@@ -9490,6 +9490,10 @@ class TestController(unittest.TestCase):
         file.remote_size = 1000
         file.state = ModelFile.State.DOWNLOADING
         self._seed_pending_completion_command_recovery(file)
+        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._Controller__private_status_census_snapshot = (
+            (), True, True, getattr(self.controller, "_Controller__progress_publication_epoch", 0), None,
+        )
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
         command.add_callback(callback)
@@ -9871,6 +9875,10 @@ class TestController(unittest.TestCase):
         self.assertEqual([], self.controller._Controller__active_command_processes)
         self.assertIn(file.file_id, self.controller._Controller__pending_completion_publications)
 
+        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._Controller__private_status_census_snapshot = (
+            (), True, True, getattr(self.controller, "_Controller__progress_publication_epoch", 0), None,
+        )
         self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
         self.controller._Controller__process_commands()
 
