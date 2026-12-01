@@ -3697,7 +3697,9 @@ class ModelBuilder:
             return set()
         return set(self.__cached_terminalizable_staging_collision_file_ids)
 
-    def has_verified_staging_collision_remote_identity(self, file_id: str) -> bool:
+    def has_verified_staging_collision_remote_identity(
+            self, file_id: str, *, claimed_paths: Optional[tuple[str, str, str]] = None,
+    ) -> bool:
         """Whether a cached terminal collision has exact remote leaf identity.
 
         ``get_terminalizable_staging_collision_file_ids`` deliberately uses
@@ -3708,22 +3710,31 @@ class ModelBuilder:
         preserves.  If an active scan supplies the same leaf, it is evidence
         for the current staging tree and must carry that identity too.
         Missing or malformed metadata fails closed; byte equality remains the
-        final proof before staging cleanup.
+        final proof before staging cleanup. A controller-owned completed claim
+        may account for the original leaf and its two private staging paths.
         """
-        if self.__cached_model is None or file_id not in self.__cached_terminalizable_staging_collision_file_ids:
+        if self.__cached_model is None or (
+                claimed_paths is None and file_id not in self.__cached_terminalizable_staging_collision_file_ids
+        ):
             return False
         remote_root = self.__remote_file(file_id)
         effective_root = self.__build_effective_local_files().get(file_id)
         active_root = self.__active_files.get(file_id)
         if remote_root is None or effective_root is None or remote_root.is_dir != effective_root.is_dir:
             return False
+        claimed_original, claim_artifacts = (None, frozenset()) if claimed_paths is None else (
+            claimed_paths[0], frozenset(claimed_paths[1:]),
+        )
+        verified_claimed_original = False
 
         def visit(
                 remote_file: SystemFile,
                 effective_file: Optional[SystemFile],
                 active_file: Optional[SystemFile],
                 ancestor_has_collision: bool = False,
+                relative: str = "",
         ) -> bool:
+            nonlocal verified_claimed_original
             if effective_file is None or remote_file.is_dir != effective_file.is_dir:
                 return False
             has_collision = ancestor_has_collision or effective_file.has_staging_collision
@@ -3734,24 +3745,40 @@ class ModelBuilder:
                 } if active_file is not None and active_file.is_dir else {}
                 if active_file is not None and not active_file.is_dir:
                     return False
+                if claimed_original is not None:
+                    remote_names = {child.name for child in remote_file.iter_children()}
+                    prefix = relative + "/" if relative else ""
+                    for name, child in effective_children.items():
+                        if name in remote_names or (not child.is_dir and prefix + name in claim_artifacts):
+                            continue
+                        if child.is_staging or ModelBuilder.__has_staging_descendant(child):
+                            return False
                 return all(
                     visit(
                         remote_child,
                         effective_children.get(remote_child.name),
                         active_children.get(remote_child.name) if active_file is not None else None,
                         has_collision,
+                        (relative + "/" + remote_child.name if relative else remote_child.name)
+                        if claimed_original is not None else "",
                     )
                     for remote_child in remote_file.iter_children()
                 )
-            if not has_collision:
-                return True
+            is_claimed_original = claimed_original is not None and relative == claimed_original
+            if not has_collision and not is_claimed_original:
+                return claimed_original is None or effective_file.size >= remote_file.size
             if not ModelBuilder.__leaf_matches_remote_collision_identity(remote_file, effective_file):
                 return False
-            return active_file is None or ModelBuilder.__leaf_matches_remote_collision_identity(
+            verified = active_file is None or ModelBuilder.__leaf_matches_remote_collision_identity(
                 remote_file, active_file
             )
+            if is_claimed_original:
+                verified_claimed_original = verified
+            return verified
 
-        return visit(remote_root, effective_root, active_root)
+        return visit(remote_root, effective_root, active_root) and (
+            claimed_original is None or verified_claimed_original
+        )
 
     def get_staging_collision_relative_paths(self, file_id: str) -> tuple[str, ...]:
         """Return current remote-relative leaves covered by collision metadata."""

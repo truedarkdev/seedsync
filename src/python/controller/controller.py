@@ -8373,6 +8373,10 @@ class Controller:
         elif settled_claim == "retry":
             self.__collision_merge_deferred = True
             return False
+        elif settled_claim == "terminal" and claim_before_settle is getattr(
+                self, "_Controller__manual_retry_collision_claim", None,
+        ):
+            return False
         elif settled_claim == "failed":
             raise OSError(errno.EAGAIN, "collision claim could not be safely restored")
         if required_collision_sources is not None and any(
@@ -8507,7 +8511,7 @@ class Controller:
             required_paths = collision_paths(file_id)
         except Exception:
             return None
-        if not isinstance(required_paths, tuple) or not required_paths:
+        if not isinstance(required_paths, tuple):
             return None
         required_sources: set[str] = set()
         for relative_path in required_paths:
@@ -8515,7 +8519,40 @@ class Controller:
             if source_leaf is None:
                 return None
             required_sources.add(source_leaf)
-        return required_sources
+        claim = self.__completed_manual_retry_collision_claim(file_id)
+        if claim is not None and self.__path_is_within(claim[0], src):
+            required_sources.add(claim[0])
+        return required_sources or None
+
+    def __completed_manual_retry_collision_claim(self, file_id: str) -> Optional[tuple]:
+        claim = getattr(self, "_Controller__collision_compare_claim", None)
+        future = getattr(self, "_Controller__collision_compare_future", None)
+        if claim is not None and claim is getattr(self, "_Controller__manual_retry_collision_claim", None) and \
+                len(claim) == 7 and claim[6] == file_id and future is not None and future.done():
+            return claim
+        return None
+
+    def __manual_retry_collision_paths(self, file: ModelFile, claim: tuple) -> Optional[tuple[str, str, str]]:
+        """Bind the original, private payload and sidecar to the current move roots."""
+        resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
+        if resolved is None or claim[5] != file.path_pair_id:
+            return None
+        _, _, source_root, destination_root = resolved
+        source, private_path, destination, _, sidecar = claim[:5]
+        if not self.__path_is_within(source, source_root) or os.path.lexists(source) or \
+                os.path.dirname(private_path) != os.path.dirname(source) or \
+                sidecar != self.__collision_claim_sidecar_path(private_path):
+            return None
+        relative = os.path.relpath(source, source_root).replace(os.sep, "/")
+        private_relative = os.path.relpath(private_path, source_root).replace(os.sep, "/")
+        if self.__safe_final_move_candidate(source_root, relative) != source or \
+                self.__safe_final_move_candidate(destination_root, relative) != destination or \
+                self.__safe_final_move_candidate(source_root, private_relative) != private_path or \
+                not self.__completed_owned_collision_claim_matches(source, destination) or \
+                self.__read_collision_claim_sidecar(sidecar) != (os.path.basename(source), file.path_pair_id):
+            return None
+        return (relative, private_relative,
+                os.path.relpath(sidecar, source_root).replace(os.sep, "/"))
 
     def __completed_owned_collision_claim_matches(self, source: str, destination: str) -> bool:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
@@ -16025,7 +16062,18 @@ class Controller:
                 # be terminalizable, have exact scanner identity, and be
                 # backed by fresh local+remote reconciliation with no active
                 # transfer or comparison claim.
-                has_unresolved_collision = self.__model_builder.has_unresolved_staging_collision(file.file_id)
+                prior_claim = getattr(self, "_Controller__collision_compare_claim", None)
+                collision_claim_in_scope = prior_claim is not None and self._has_active_collision_comparison(
+                    file.full_path, file.path_pair_id,
+                )
+                owned_claim = self.__completed_manual_retry_collision_claim(file.file_id)
+                claimed_paths = self.__manual_retry_collision_paths(file, owned_claim) \
+                    if owned_claim is not None and file.is_dir else None
+                if collision_claim_in_scope and (owned_claim is None or file.is_dir and claimed_paths is None):
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    continue
+                has_unresolved_collision = claimed_paths is not None or \
+                    self.__model_builder.has_unresolved_staging_collision(file.file_id)
                 if has_unresolved_collision:
                     terminalizable_collision_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
                     collision_identity_check = getattr(
@@ -16080,24 +16128,22 @@ class Controller:
                         and isinstance(status_cache_expires_at, datetime)
                         and datetime.now() <= status_cache_expires_at
                     )
-                    collision_claim = self._has_active_collision_comparison(
-                        file.full_path, file.path_pair_id,
-                    )
-                    collision_future = getattr(self, "_Controller__collision_compare_future", None)
-                    collision_comparison_in_flight = collision_claim and (
-                        collision_future is None or not collision_future.done()
+                    pending_intents = getattr(self, "_Controller__deferred_queue_intents", {})
+                    if isinstance(pending_intents, dict):
+                        active_file_ids.update(pending_intents)
+                    collision_proof = callable(collision_identity_check) and (
+                        collision_identity_check(file.file_id, claimed_paths=claimed_paths) is True
+                        if claimed_paths is not None else file.file_id in terminalizable_collision_ids and
+                        collision_identity_check(file.file_id) is True
                     )
                     collision_retry_authorized = (
-                        file.file_id in terminalizable_collision_ids
-                        and callable(collision_identity_check)
-                        and collision_identity_check(file.file_id) is True
+                        collision_proof
                         and bool(getattr(self, "_Controller__last_local_reconciliation_healthy", False))
                         and bool(getattr(self, "_Controller__last_remote_reconciliation_healthy", False))
                         and bool(self.is_path_pair_reconciled(file.path_pair_id))
                         and current_status_authority
                         and file.file_id not in active_file_ids
                         and not self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
-                        and not collision_comparison_in_flight
                     )
                 else:
                     collision_retry_authorized = self.__model_builder.has_complete_local_coverage(file.file_id)
@@ -16173,6 +16219,10 @@ class Controller:
                         else:
                             self.__local_scan_process.force_scan(file.path_pair_id)
                     elif result == Controller.MoveFromStagingResult.DEFERRED:
+                        claim = getattr(self, "_Controller__collision_compare_claim", None)
+                        if has_unresolved_collision and claim is not None and claim is not prior_claim and \
+                                len(claim) == 7 and claim[5:] == (file.path_pair_id, file.file_id):
+                            self.__manual_retry_collision_claim = claim
                         _notify_failure(command, "Move retry is temporarily unavailable", 409, file)
                         continue
                     else:
