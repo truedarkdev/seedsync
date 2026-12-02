@@ -99,6 +99,7 @@ class WebAppJob(Job):
 
 
 class _BoundedWSGIServer(WSGIServer):
+    stream_drain_timeout_seconds = 1.0
     normal_worker_count = 8
     # SSE responses are long-lived. Preserve the prior household/small-LAN
     # envelope of twelve browser generations/tabs.  Each generation holds the
@@ -147,7 +148,8 @@ class _BoundedWSGIServer(WSGIServer):
             maxsize=self.stream_queue_size + self.stream_worker_count
         )
         self._stream_admission = BoundedSemaphore(self.stream_capacity)
-        self._workers: list[Thread] = []
+        self._normal_workers: list[Thread] = []
+        self._stream_workers: list[Thread] = []
         self._worker_shutdown_queues: list[Queue[WorkerQueueItem]] = []
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
         self._start_workers("SeedSyncWebWorker", self._normal_request_queue, self.normal_worker_count)
@@ -165,6 +167,7 @@ class _BoundedWSGIServer(WSGIServer):
         worker_count: int,
         releases_stream_slot: bool = False,
     ) -> None:
+        workers = self._stream_workers if releases_stream_slot else self._normal_workers
         for index in range(worker_count):
             worker = Thread(
                 target=self._worker_loop,
@@ -173,7 +176,7 @@ class _BoundedWSGIServer(WSGIServer):
                 daemon=True
             )
             worker.start()
-            self._workers.append(worker)
+            workers.append(worker)
             self._worker_shutdown_queues.append(request_queue)
 
     def _worker_loop(
@@ -320,8 +323,23 @@ class _BoundedWSGIServer(WSGIServer):
     def server_close(self) -> None:
         self.stop_accepting()
         super().server_close()
-        for worker in self._workers:
+        # Preserve the existing per-worker drain for ordinary requests, which
+        # can still be waiting for their admitted command's callback.
+        for worker in self._normal_workers:
             worker.join(timeout=1)
+
+        deadline = time.monotonic() + self.stream_drain_timeout_seconds
+        for worker in self._stream_workers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(timeout=remaining)
+        remaining_workers = sum(worker.is_alive() for worker in self._stream_workers)
+        if remaining_workers:
+            logging.getLogger("seedsync.WebApp").warning(
+                "Web shutdown drain deadline elapsed with %d active stream workers",
+                remaining_workers,
+            )
 
 
 class _RequestHandler(WSGIRequestHandler):

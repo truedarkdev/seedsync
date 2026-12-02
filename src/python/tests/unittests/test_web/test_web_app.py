@@ -11,7 +11,7 @@ from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsColle
 from web.auth_store import ApiKeyStore
 from web.handler.admin import AdminHandler
 from webtest import TestApp
-from web.web_app import IStreamHandler, WebApp
+from web.web_app import IStreamHandler, StreamShutdown, WebApp
 from web.web_app_builder import WebAppBuilder
 
 
@@ -589,7 +589,7 @@ class TestWebAppAuthCompatibility(unittest.TestCase):
             extra_environ=request_environ,
         )
 
-        object.__setattr__(self.web_app, "_stop", False)
+        self.web_app.stream_shutdown = StreamShutdown()
         session = self.auth_store.create_browser_session_for_api_key(self.admin_key_id)
         authenticated_client = TestApp(self.web_app)
         authenticated_client.set_cookie(WebApp._UI_SESSION_COOKIE_NAME, session.secret)
@@ -945,7 +945,7 @@ class TestWebAppAuthCompatibility(unittest.TestCase):
         self.assertEqual(["stream"], construction_log)
         self.assertEqual(["stream"], cleanup_log)
 
-        object.__setattr__(web_app, "_stop", False)
+        web_app.stream_shutdown = StreamShutdown()
         construction_log.clear()
         cleanup_log.clear()
         read_response = client.get(
@@ -958,7 +958,7 @@ class TestWebAppAuthCompatibility(unittest.TestCase):
         self.assertEqual(["stream", "read"], construction_log)
         self.assertEqual(["stream", "read"], cleanup_log)
 
-        object.__setattr__(web_app, "_stop", False)
+        web_app.stream_shutdown = StreamShutdown()
         construction_log.clear()
         cleanup_log.clear()
         write_response = client.get(
@@ -971,7 +971,7 @@ class TestWebAppAuthCompatibility(unittest.TestCase):
         self.assertEqual(["stream", "write"], construction_log)
         self.assertEqual(["stream", "write"], cleanup_log)
 
-        object.__setattr__(web_app, "_stop", False)
+        web_app.stream_shutdown = StreamShutdown()
         construction_log.clear()
         cleanup_log.clear()
         admin_response = client.get(

@@ -175,7 +175,7 @@ class TestBoundedWSGIServer(unittest.TestCase):
         server = _BoundedWSGIServer(("127.0.0.1", 0), _RequestHandler)
         try:
             stream_workers = [
-                worker for worker in server._workers
+                worker for worker in (*server._normal_workers, *server._stream_workers)
                 if worker.name.startswith("SeedSyncStreamWorker-")
             ]
             self.assertEqual(_BoundedWSGIServer.stream_capacity, len(stream_workers))
@@ -184,7 +184,8 @@ class TestBoundedWSGIServer(unittest.TestCase):
             server.server_close()
 
         self.assertTrue(server._worker_shutdown.is_set())
-        self.assertTrue(all(not worker.is_alive() for worker in server._workers))
+        self.assertTrue(all(not worker.is_alive()
+                            for worker in (*server._normal_workers, *server._stream_workers)))
 
     def test_idle_worker_blocks_without_timeout_polling(self):
         server = object.__new__(_BoundedWSGIServer)
@@ -475,6 +476,28 @@ class TestBoundedWSGIServer(unittest.TestCase):
         self.assertEqual([], stream_request.sent_responses)
         server.shutdown_request.assert_called_once_with(stream_request)
         self.assertTrue(server._stream_admission.acquire(blocking=False))
+
+    def test_only_stream_workers_share_the_shutdown_deadline(self):
+        server = self._routing_server()
+        ordinary_first, ordinary_second = [MagicMock() for _ in range(2)]
+        first, second, third = [MagicMock() for _ in range(3)]
+        server._normal_workers = [ordinary_first, ordinary_second]
+        server._stream_workers = [first, second, third]
+        for worker in server._stream_workers:
+            worker.is_alive.return_value = True
+
+        with patch.object(web_app_job.WSGIServer, "server_close"), \
+             patch.object(web_app_job.time, "monotonic", side_effect=[10.0, 10.0, 10.75, 11.0]), \
+             self.assertLogs("seedsync.WebApp", level="WARNING") as logs:
+            server.server_close()
+
+        self.assertTrue(server._worker_shutdown.is_set())
+        ordinary_first.join.assert_called_once_with(timeout=1)
+        ordinary_second.join.assert_called_once_with(timeout=1)
+        first.join.assert_called_once_with(timeout=1.0)
+        second.join.assert_called_once_with(timeout=0.25)
+        third.join.assert_not_called()
+        self.assertIn("3 active stream workers", logs.output[0])
 
 
 class TestMyWSGIRefServer(unittest.TestCase):

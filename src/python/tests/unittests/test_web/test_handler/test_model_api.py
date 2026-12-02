@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from wsgiref.util import setup_testing_defaults
 from threading import RLock, Timer
 from types import SimpleNamespace
@@ -50,6 +51,85 @@ class TestModelApi(unittest.TestCase):
 
     def test_model_sse_keepalive_matches_global_stream_closure_cadence(self):
         self.assertEqual(5.0, ModelApiHandler._KEEPALIVE_INTERVAL_SECONDS)
+
+    def test_web_app_stop_wakes_both_idle_model_stream_routes_and_detaches_listeners(self):
+        self.model.add_file(self._file("one", "pair-a"))
+        routes = (
+            ("/server/model/v1/pairs/pair-a/stream", b"event: model-page"),
+            ("/server/model/v1/summary/stream", b"event: model-summary"),
+        )
+
+        def consume(path, event):
+            environ = {}
+            setup_testing_defaults(environ)
+            environ["PATH_INFO"] = path
+            start_response = MagicMock()
+            response = self.app(environ, start_response)
+            stream = iter(response)
+            try:
+                self.assertIn(event, next(stream))
+                self.assertTrue(start_response.call_args.args[0].startswith("200 "))
+                self.assertIsNone(next(stream, None))
+            finally:
+                response.close()
+
+        def mark_wait(entered, wait):
+            def observed_wait(listener, timeout):
+                entered.set()
+                return wait(listener, timeout)
+            return observed_wait
+
+        scoped_wait, summary_wait = threading.Event(), threading.Event()
+        with patch.object(ScopedModelListener, "wait_for_event",
+                          mark_wait(scoped_wait, ScopedModelListener.wait_for_event)), \
+             patch.object(SummaryModelListener, "wait_for_event",
+                          mark_wait(summary_wait, SummaryModelListener.wait_for_event)), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(consume, path, event) for path, event in routes]
+            try:
+                self.assertTrue(scoped_wait.wait(1))
+                self.assertTrue(summary_wait.wait(1))
+                self.assertEqual(2, len(self.model._Model__listeners))
+            finally:
+                self.app.stop()
+            for finished in futures:
+                finished.result(timeout=1)
+
+        self.assertEqual([], self.model._Model__listeners)
+        for path, _ in routes:
+            self.client.get(path, status=503)
+        self.assertEqual([], self.model._Model__listeners)
+
+    def test_stop_racing_with_model_consumer_clear_cannot_leave_it_waiting(self):
+        self.model.add_file(self._file("one", "pair-a"))
+        for listener_type, route in (
+            (ScopedModelListener, "/server/model/v1/pairs/pair-a/stream"),
+            (SummaryModelListener, "/server/model/v1/summary/stream"),
+        ):
+            with self.subTest(listener=listener_type.__name__):
+                app = WebApp(self.controller._Controller__context, self.controller)
+                ModelApiHandler(self.controller).add_routes(app)
+                environ = {}
+                setup_testing_defaults(environ)
+                environ["PATH_INFO"] = route
+                response = app(environ, MagicMock())
+                stream = iter(response)
+
+                def stop_then_clear(listener):
+                    app.stop()
+                    self.assertTrue(listener.wake_event.is_set())
+                    listener.wake_event.clear()
+                    return None
+
+                try:
+                    next(stream)
+                    with patch.object(listener_type, "take_next_event", stop_then_clear), \
+                         patch.object(listener_type, "wait_for_event") as wait:
+                        self.assertIsNone(next(stream, None))
+                    wait.assert_not_called()
+                finally:
+                    response.close()
+                self.assertEqual([], self.model._Model__listeners)
 
     def test_summary_fails_fast_while_model_publication_holds_lock(self):
         """A read request must not consume the admission client's whole budget."""

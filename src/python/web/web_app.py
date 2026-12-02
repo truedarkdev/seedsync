@@ -82,6 +82,36 @@ class IStreamHandler(ABC):
         web_app.add_streaming_handler(cls, required_scope="stream", **kwargs)
 
 
+class StreamShutdown:
+    """Wake all stream producers when their WebApp begins shutdown."""
+
+    def __init__(self) -> None:
+        self.__stopping = Event()
+        self.__lock = Lock()
+        self.__wake_events: set[Event] = set()
+
+    def is_stopping(self) -> bool:
+        return self.__stopping.is_set()
+
+    def register(self, wake_event: Event) -> None:
+        with self.__lock:
+            self.__wake_events.add(wake_event)
+            if self.is_stopping():
+                wake_event.set()
+
+    def unregister(self, wake_event: Event) -> None:
+        with self.__lock:
+            self.__wake_events.discard(wake_event)
+
+    def stop(self) -> int:
+        with self.__lock:
+            self.__stopping.set()
+            wake_events = tuple(self.__wake_events)
+        for wake_event in wake_events:
+            wake_event.set()
+        return len(wake_events)
+
+
 class WebApp(bottle.Bottle):
     """
     Web app implementation
@@ -119,9 +149,7 @@ class WebApp(bottle.Bottle):
         if self.__auth_store is not None:
             self.__auth_store.activate_browser_handover(self.__config)
         self.logger.info("Html path set to: {}".format(self.__html_path))
-        self._stop = False
-        self.__stream_wake_lock = Lock()
-        self.__stream_wake_events: set[Event] = set()
+        self.stream_shutdown = StreamShutdown()
         self.__streaming_handlers: list[
             tuple[Type[IStreamHandler], dict[str, object], str]
         ] = []
@@ -250,11 +278,8 @@ class WebApp(bottle.Bottle):
         Exit gracefully, kill any connections and clean up any state
         :return:
         """
-        object.__setattr__(self, "_stop", True)
-        with self.__stream_wake_lock:
-            wake_events = list(self.__stream_wake_events)
-        for wake_event in wake_events:
-            wake_event.set()
+        stream_count = self.stream_shutdown.stop()
+        self.logger.info("Web shutdown signaled %d active stream producers", stream_count)
 
     def route(self, path: Optional[str] = None, method: str = "GET",
               callback: Optional[Callable[..., object]] = None,
@@ -1423,8 +1448,7 @@ class WebApp(bottle.Bottle):
             for (cls, kwargs, required_scope) in self.__streaming_handlers
             if required_scope == "stream" or required_scope in request_scopes
         ]
-        with self.__stream_wake_lock:
-            self.__stream_wake_events.add(wake_event)
+        self.stream_shutdown.register(wake_event)
 
         try:
             # Setup the response header
@@ -1437,7 +1461,7 @@ class WebApp(bottle.Bottle):
                 handler.setup()
 
             # Get streaming values until the connection closes
-            while not self._stop:
+            while not self.stream_shutdown.is_stopping():
                 # Clear before inspecting queues. A producer racing after the
                 # clear either leaves a queued value for this pass or sets the
                 # event and makes the wait below return immediately.
@@ -1450,14 +1474,14 @@ class WebApp(bottle.Bottle):
                         yield value
                         time.sleep(WebApp._STREAM_EVENT_YIELD_INTERVAL_IN_MS / 1000)
 
-                if not emitted_value:
+                # Shutdown may set the event just before the clear above.
+                if not emitted_value and not self.stream_shutdown.is_stopping():
                     wake_event.wait(timeout=WebApp._STREAM_IDLE_WAIT_SECONDS)
 
         finally:
-            with self.__stream_wake_lock:
-                self.__stream_wake_events.discard(wake_event)
+            self.stream_shutdown.unregister(wake_event)
             self.logger.debug("Stream connection stopped by {}".format(
-                "server" if self._stop else "client"
+                "server" if self.stream_shutdown.is_stopping() else "client"
             ))
 
             # Cleanup all handlers

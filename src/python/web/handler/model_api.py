@@ -33,7 +33,7 @@ from controller.controller import (
 )
 from controller.model_updater import _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
 from model import IModelListener, ModelFile
-from ..web_app import IHandler, WebApp
+from ..web_app import IHandler, StreamShutdown, WebApp
 
 
 class _CursorContractError(ValueError):
@@ -63,7 +63,7 @@ class ScopedModelListener(IModelListener):
         self.__identity_bytes = 0
         self.__closed = False
         self.__lock = Lock()
-        self.__available = Event()
+        self.wake_event = Event()
 
     def file_added(self, file: ModelFile) -> None:
         pass
@@ -118,7 +118,7 @@ class ScopedModelListener(IModelListener):
                 self.__identity_bytes = 0
                 self.__reset_version = version
                 self.__reset_origin_global_version = global_version if type(global_version) is int else None
-            self.__available.set()
+            self.wake_event.set()
             if selected_event:
                 try:
                     boundary_wall_ns, boundary_monotonic_ns = time.time_ns(), time.monotonic_ns()
@@ -148,7 +148,7 @@ class ScopedModelListener(IModelListener):
                 self.__reset_version = None
                 self.__reset_origin_global_version = None
                 self.__global_versions.clear()
-                self.__available.clear()
+                self.wake_event.clear()
                 return {
                     "event": "model-reset", "model_version": version, "reason": "coalesced",
                     "_origin_global_model_version": origin_global_version,
@@ -164,7 +164,7 @@ class ScopedModelListener(IModelListener):
             self.__changes.clear()
             self.__global_versions.clear()
             self.__identity_bytes = 0
-            self.__available.clear()
+            self.wake_event.clear()
             boundary_wall_ns = boundary_monotonic_ns = None
             if selected_version is not None:
                 try:
@@ -192,7 +192,7 @@ class ScopedModelListener(IModelListener):
         return event
 
     def wait_for_event(self, timeout: float) -> bool:
-        return self.__available.wait(timeout=max(0.0, timeout))
+        return self.wake_event.wait(timeout=max(0.0, timeout))
 
     def close(self) -> None:
         with self.__lock:
@@ -202,7 +202,7 @@ class ScopedModelListener(IModelListener):
             self.__identity_bytes = 0
             self.__reset_version = None
             self.__reset_origin_global_version = None
-            self.__available.set()
+            self.wake_event.set()
 
 
 class SummaryModelListener(IModelListener):
@@ -214,7 +214,7 @@ class SummaryModelListener(IModelListener):
         self.__reset = False
         self.__closed = False
         self.__lock = Lock()
-        self.__available = Event()
+        self.wake_event = Event()
 
     def file_added(self, file: ModelFile) -> None: pass
     def file_removed(self, file: ModelFile) -> None: pass
@@ -233,14 +233,14 @@ class SummaryModelListener(IModelListener):
             if len(self.__scopes) > self._MAX_SCOPES:
                 self.__scopes.clear()
                 self.__reset = True
-            self.__available.set()
+            self.wake_event.set()
 
     def model_summary_changed(self) -> None:
         with self.__lock:
             if self.__closed:
                 return
             self.__reset = True
-            self.__available.set()
+            self.wake_event.set()
 
     def take_next_event(self) -> Optional[dict[str, object]]:
         with self.__lock:
@@ -248,23 +248,23 @@ class SummaryModelListener(IModelListener):
                 return None
             if self.__reset:
                 self.__reset = False
-                self.__available.clear()
+                self.wake_event.clear()
                 return {"event": "model-summary-reset", "reason": "coalesced"}
             if not self.__scopes:
                 return None
             scopes = list(self.__scopes)
             self.__scopes.clear()
-            self.__available.clear()
+            self.wake_event.clear()
             return {"event": "model-summary-update", "path_pair_ids": scopes}
 
     def wait_for_event(self, timeout: float) -> bool:
-        return self.__available.wait(timeout=max(0.0, timeout))
+        return self.wake_event.wait(timeout=max(0.0, timeout))
 
     def close(self) -> None:
         with self.__lock:
             self.__closed = True
             self.__scopes.clear()
-            self.__available.set()
+            self.wake_event.set()
 
 
 class ModelApiHandler(IHandler):
@@ -374,7 +374,7 @@ class ModelApiHandler(IHandler):
         web_app.get(
             "/server/model/v1/summary/stream",
             required_scope="stream", allow_sessionless_ui=True,
-        )(self.__handle_summary_stream)
+        )(lambda: self.__handle_summary_stream(web_app.stream_shutdown))
         web_app.get(
             "/server/model/v1/pairs/<path_pair_id>/roots",
             required_scope="read", allow_sessionless_ui=True,
@@ -386,7 +386,7 @@ class ModelApiHandler(IHandler):
         web_app.get(
             "/server/model/v1/pairs/<path_pair_id>/stream",
             required_scope="stream", allow_sessionless_ui=True,
-        )(self.__handle_stream)
+        )(lambda path_pair_id: self.__handle_stream(path_pair_id, web_app.stream_shutdown))
         web_app.add_post_handler(
             "/server/admin/model/v1/pairs/<path_pair_id>/completion-ack",
             self.__handle_completion_ack, required_scope="admin", always_auth=True,
@@ -899,7 +899,10 @@ class ModelApiHandler(IHandler):
                 model_lock.release()
         return self.__json_response(summary, summary=True)
 
-    def __handle_summary_stream(self) -> Iterator[str]:
+    def __handle_summary_stream(self, stream_shutdown: Optional[StreamShutdown] = None) -> Iterator[str]:
+        shutdown = stream_shutdown or StreamShutdown()
+        if shutdown.is_stopping():
+            bottle.abort(503)
         listener = SummaryModelListener()
         summary = self.__controller.get_model_summary_and_add_listener(listener)
         reconnect_id = bottle.request.get_header("Last-Event-ID", "").strip()
@@ -907,7 +910,10 @@ class ModelApiHandler(IHandler):
         bottle.response.cache_control = "no-cache"
 
         def stream() -> Iterator[str]:
+            shutdown.register(listener.wake_event)
             try:
+                if shutdown.is_stopping():
+                    return
                 version = summary.get("model_version")
                 last_keepalive_at = time.monotonic()
                 last_summary_at = time.monotonic()
@@ -917,8 +923,11 @@ class ModelApiHandler(IHandler):
                     # Replay is unavailable, but the just-emitted snapshot is
                     # already the complete normalized recovery payload.
                     yield self.__sse("summary", "model-summary", summary, version if isinstance(version, int) else None)
-                while True:
+                while not shutdown.is_stopping():
                     event = listener.take_next_event()
+                    # Taking an event can clear a concurrent shutdown wake.
+                    if shutdown.is_stopping():
+                        break
                     if event is not None:
                         if pending_event is None or event.get("event") == "model-summary-reset":
                             pending_event = event
@@ -951,6 +960,7 @@ class ModelApiHandler(IHandler):
                             deadlines.append(last_summary_at + self._SUMMARY_MIN_INTERVAL_SECONDS)
                         listener.wait_for_event(min(deadlines) - now)
             finally:
+                shutdown.unregister(listener.wake_event)
                 listener.close()
                 self.__controller.remove_model_listener(listener)
         return stream()
@@ -976,7 +986,12 @@ class ModelApiHandler(IHandler):
             scope_id=scope_id,
         )
 
-    def __handle_stream(self, path_pair_id: str) -> Iterator[str]:
+    def __handle_stream(
+        self, path_pair_id: str, stream_shutdown: Optional[StreamShutdown] = None,
+    ) -> Iterator[str]:
+        shutdown = stream_shutdown or StreamShutdown()
+        if shutdown.is_stopping():
+            bottle.abort(503)
         scope_id = self.__validate_scope_id(path_pair_id)
         trace_scoped_stream = getattr(self.__controller, "record_scoped_model_stream_breadcrumb", None)
         handler_entry_started_ns = self.__scoped_stream_phase_start(
@@ -1044,7 +1059,11 @@ class ModelApiHandler(IHandler):
         def stream() -> Iterator[str]:
             generator_started_ns = self.__scoped_stream_capture_start(trace_scoped_stream)
             generator_outcome = "completed"
+            shutdown.register(listener.wake_event)
             try:
+                if shutdown.is_stopping():
+                    generator_outcome = "cancelled"
+                    return
                 version = page.get("model_version")
                 global_model_version = page.pop("_global_model_version", None)
                 last_keepalive_at = time.monotonic()
@@ -1078,8 +1097,10 @@ class ModelApiHandler(IHandler):
                         global_model_version if isinstance(global_model_version, int) else None,
                         scope_id,
                     )
-                while True:
+                while not shutdown.is_stopping():
                     event = listener.take_next_event()
+                    if shutdown.is_stopping():
+                        break
                     if event is not None:
                         event_name = event.pop("event")
                         selected_origin = event.pop("_private_selected_origin", None)
@@ -1130,6 +1151,7 @@ class ModelApiHandler(IHandler):
                         listener.wait_for_event(
                             last_keepalive_at + self._KEEPALIVE_INTERVAL_SECONDS - time.monotonic()
                         )
+                generator_outcome = "cancelled"
             except GeneratorExit:
                 generator_outcome = "cancelled"
                 raise
@@ -1137,6 +1159,7 @@ class ModelApiHandler(IHandler):
                 generator_outcome = "error"
                 raise
             finally:
+                shutdown.unregister(listener.wake_event)
                 self.__scoped_stream_phase_finish(
                     trace_scoped_stream, "generator_finally", scope_id, page,
                     generator_started_ns, generator_outcome,
