@@ -5678,15 +5678,38 @@ class Controller:
         with self.__work_state_lock:
             return self.__path_pair_busy_file_ids_locked(pair_id)
 
+    @staticmethod
+    def __pending_completion_overlaps_scope(name: object, scope: str) -> bool:
+        def parts(path: object) -> Optional[tuple[str, ...]]:
+            if not isinstance(path, str) or not path or re.match(r"[a-zA-Z]:", path) or \
+                    any(ord(character) < 32 for character in path):
+                return None
+            components = path.replace("\\", "/").split("/")
+            if any(not component or component in (".", "..") or component.endswith((" ", "."))
+                   for component in components):
+                return None
+            return tuple(component.casefold() for component in components)
+
+        pending, selected = parts(name), parts(scope)
+        if pending is None or selected is None:
+            return True
+        length = min(len(pending), len(selected))
+        return pending[:length] == selected[:length]
+
     def __path_pair_busy_file_ids_locked(
-            self, pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None) -> set[str]:
+            self, pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
+            *, pending_completion_scope: Optional[str] = None) -> set[str]:
         file_ids: set[str] = set()
         for name, entry_pair_id, _ in (
             list(self.__active_downloading_file_names) +
-            list(self.__active_extracting_file_names) +
-            list(self.__pending_completion_file_names)
+            list(self.__active_extracting_file_names)
         ):
             if entry_pair_id == pair_id:
+                file_ids.add(ModelFile.build_file_id(name, entry_pair_id))
+        for name, entry_pair_id, _ in list(self.__pending_completion_file_names):
+            if entry_pair_id == pair_id and (
+                    pending_completion_scope is None or
+                    self.__pending_completion_overlaps_scope(name, pending_completion_scope)):
                 file_ids.add(ModelFile.build_file_id(name, entry_pair_id))
         file_ids.update(file_id for file_id in self.__queue_dispatch_pending() if self.__file_id_targets_path_pair(file_id, pair_id))
         file_ids.update(
@@ -17438,7 +17461,10 @@ class Controller:
                         )
                         idle_collision_admissible = (
                             collision_admissible and claim_can_renew and not active_file_ids and status_healthy and
-                            not self.__path_pair_busy_file_ids_locked(file.path_pair_id, file.file_id) and
+                            not self.__path_pair_busy_file_ids_locked(
+                                file.path_pair_id, file.file_id,
+                                pending_completion_scope=file.full_path if file.path_pair_id is not None else None,
+                            ) and
                             not any(operation.action != "status" for operation in
                                     getattr(self, "_Controller__lftp_operations", ()))
                         )
@@ -17766,7 +17792,9 @@ class Controller:
             move_reservations = set(self.__move_attempt_reservations)
             deferred_moves = set(self.__deferred_move_file_ids)
             pending_auto_purge = set(self.__pending_auto_purge_file_ids)
-        pair_busy = self.__path_pair_busy_file_ids_locked(pair_id, file_id)
+        pair_busy = self.__path_pair_busy_file_ids_locked(
+            pair_id, file_id, pending_completion_scope=file.full_path if pair_id is not None else None,
+        )
         cached_active = {
             status.file_id for status in statuses or []
             if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)

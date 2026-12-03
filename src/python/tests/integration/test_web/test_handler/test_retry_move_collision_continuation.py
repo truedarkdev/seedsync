@@ -27,6 +27,8 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     'renew-guard-reuse-inflight', 'renew-guard-inflight-timeout', 'renew-guard-multi',
     'renew-ui-no-idle-authority', 'renew-ui-reuse-inflight',
     'renew-guard-terminal-markers',
+    'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings',
+    'renew-guard-pending-overlap-case', 'renew-guard-same-id-reserved',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -297,6 +299,20 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             fixture.tearDown()
 
 
+@pytest.mark.parametrize(('marker', 'target', 'overlap'), [
+    ('Release/Season', 'Release/Season', True),
+    ('release\\season', 'Release', True),
+    ('Release', 'release/Season', True),
+    ('Release/Season extras', 'release/Season', False),
+    ('Another release/../Release', 'Release', True),
+    ('Release. /Season', 'Release', True),
+    ('D:Release', 'Release', True),
+    (None, 'Release', True),
+])
+def test_retry_move_pending_completion_scope_is_conservative(marker, target, overlap):
+    assert Controller._Controller__pending_completion_overlaps_scope(marker, target) is overlap
+
+
 def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan):
     updater = controller._Controller__updater
     builder = controller._Controller__model_builder
@@ -351,6 +367,20 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
         controller._Controller__deferred_move_file_ids.add(ModelFile.build_file_id(name + '/marker.bin', pair))
         controller._Controller__deferred_move_file_ids.add(ModelFile.build_file_id('unrelated', 'another-pair'))
         controller._Controller__deferred_move_file_ids.add(json.dumps([pair, None]))
+    pair, name = json.loads(file_id)
+    sibling_markers = set()
+    reservation = None
+    sibling_scenario = scenario.endswith('-three-pending-siblings')
+    if sibling_scenario or scenario == 'renew-guard-same-id-reserved':
+        sibling_markers = {(name + ' extra', pair, None), (name + 's/episode.bin', pair, None),
+                           ('Other release', pair, None)}
+        controller._Controller__pending_completion_file_names.update(sibling_markers)
+        if scenario == 'renew-guard-same-id-reserved':
+            reserved_id = ModelFile.build_file_id('Other release', pair)
+            reservation = controller._reserve_move_attempt(reserved_id)
+            assert reservation is not None
+    if scenario == 'renew-guard-pending-overlap-case':
+        controller._Controller__pending_completion_file_names.add((name.swapcase() + '/season/episode.bin', pair, None))
 
     subject = hashlib.sha256(file_id.encode()).hexdigest()
 
@@ -462,7 +492,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
         if not held_renewal and scenario not in (
                 'renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure',
                 'renew-guard-no-idle-authority', 'renew-guard-reuse-inflight', 'renew-ui-no-idle-authority',
-                'renew-ui-reuse-inflight'):
+                'renew-ui-reuse-inflight', 'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
             assert stage.exists() and controller._Controller__collision_compare_claim is None
@@ -490,13 +520,17 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 assert (response.status_code, response.text) == (200, 'Move retry completed')
                 assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts
                 assert rescan().state is ModelFile.State.DOWNLOADED
-        if scenario in ('renew-guard-selected-scan-failure', 'renew-guard-terminal-markers'):
+        if scenario in ('renew-guard-selected-scan-failure', 'renew-guard-terminal-markers',
+                        'renew-guard-pending-overlap-case', 'renew-guard-same-id-reserved'):
             backend._status_with_private_census.assert_not_called()
         else:
             backend._status_with_private_census.assert_called_once()
         backend.queue.assert_not_called()
+        assert sibling_markers <= controller._Controller__pending_completion_file_names
         assert all((final / relative).read_bytes() == payload for relative, payload in expected.items())
     finally:
+        if reservation is not None:
+            controller._release_move_attempt(reserved_id, reservation)
         release.set()
         executor = controller._Controller__lftp_executor
         if executor is not None:
