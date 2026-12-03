@@ -17607,6 +17607,42 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertFalse(controller._Controller__model.get_file(file_id).final_move_pending)
 
+    def test_deferred_completion_does_not_repeat_the_same_local_scan_request(self):
+        controller = self._make_v092_pending_completion_controller()
+        builder = controller._Controller__model_builder
+        move = controller._Controller__move_from_staging
+        move.side_effect = [
+            Controller.MoveFromStagingResult.DEFERRED,
+            Controller.MoveFromStagingResult.DEFERRED,
+            Controller.MoveFromStagingResult.COMPLETED,
+        ]
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        updater = ModelUpdater(controller)
+
+        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
+                patch("controller.model_updater.force_scan_with_caller") as scan_request:
+            updater.update()
+            self.assertIn(file_id, controller._Controller__deferred_move_file_ids)
+            failed_move_requests = [request for request in scan_request.call_args_list
+                                    if request.kwargs.get("caller") == "failed_completion_move"]
+            self.assertEqual(1, len(failed_move_requests))
+
+            # Subsequent scan input can trigger a real model rebuild while the
+            # existing move remains blocked on the same deferred lifecycle.
+            builder.request_rebuild()
+            updater.update()
+            self.assertEqual(2, move.call_count)
+            failed_move_requests = [request for request in scan_request.call_args_list
+                                    if request.kwargs.get("caller") == "failed_completion_move"]
+            self.assertEqual(1, len(failed_move_requests))
+
+            builder.request_rebuild()
+            updater.update()
+
+        self.assertEqual(3, move.call_count)
+        self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
+        self.assertNotIn(file_id, controller._Controller__deferred_move_file_ids)
+
     def test_v092_pending_completion_publishes_moving_through_unlocked_copy(self):
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model

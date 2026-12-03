@@ -955,12 +955,14 @@ class _ChildPublicationBoundary:
     """Fence a child publish against controls admitted while private copy runs."""
 
     def __init__(self, controller: object, root: str, child: str, pair_id: Optional[str],
-                 stopped_parent_authorized: Optional[Callable[[], bool]] = None) -> None:
+                 stopped_parent_authorized: Optional[Callable[[], bool]] = None,
+                 expected_child_stop: bool = False) -> None:
         self._controller = controller
         self._root = root
         self._child = child
         self._pair_id = pair_id
         self._stopped_parent_authorized = stopped_parent_authorized
+        self._expected_child_stop = expected_child_stop
         self.requires_atomic_publication = stopped_parent_authorized is not None
         self._refresh_generation = getattr(controller, "_Controller__path_pair_refresh_generation", None)
         epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
@@ -992,6 +994,9 @@ class _ChildPublicationBoundary:
         return False
 
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
+        return self.run_if_scope_current(operation)
+
+    def run_if_scope_current(self, operation: Optional[Callable[[], object]] = None) -> bool:
         controller = self._controller
         refresh = getattr(controller, "_Controller__path_pair_refresh_lock", None)
         flow = getattr(controller, "_Controller__command_flow_lock", None)
@@ -1012,12 +1017,13 @@ class _ChildPublicationBoundary:
                             or current != self._epochs
                             or (stopped(self._root, self._pair_id) and
                                 (self._stopped_parent_authorized is None or not self._stopped_parent_authorized()))
-                            or stopped(self._child, self._pair_id)
+                            or stopped(self._child, self._pair_id) != self._expected_child_stop
                             or any(self._overlaps(command) for command in queue.queue)
                             or any(self._overlaps(getattr(wrapper, "command", None)) for wrapper in active)
                             or any(self._overlaps(command) for command in deferred)):
                         return False
-                    operation()
+                    if operation is not None:
+                        operation()
                     return True
 
 
@@ -1101,9 +1107,19 @@ class PendingQueueDispatch:
     child_resume_phase: str = "admitted"
     child_resume_job: Optional[tuple[int, str]] = None
     child_resume_retired_at: Optional[datetime] = None
+    guarded_child: Optional[_GuardedChildQueue] = None
     # Diagnostic-only marker for the one historical status membership log in
     # this dispatch lifecycle. It never participates in Queue decisions.
     status_lifecycle_recorded: bool = field(default=False, compare=False)
+
+
+@dataclass(frozen=True)
+class _GuardedChildQueue:
+    command: Controller.Command
+    file: ModelFile
+    boundary: _ChildPublicationBoundary
+    stopped_marked: bool
+    new_lifecycle: bool
 
 
 @dataclass
@@ -1179,6 +1195,7 @@ class _LftpQueueResult:
     result: object
     command_prompt_timed_out: bool
     child_pre_census_clear: bool = False
+    child_refusal: Optional[str] = None
 
 
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
@@ -1500,6 +1517,7 @@ class Controller:
             # still join the same opaque flow after pending dispatch state is
             # retired; it never participates in Queue decisions.
             self.queue_trace_flow_id: Optional[str] = None
+            self.queue_deadline_monotonic: Optional[float] = None
             # Diagnostic-only completion correlation for the admitted Queue
             # operation.  This uses the same process-local opaque file identity
             # as ModelUpdater's completion emitter and is never persisted.
@@ -2403,6 +2421,7 @@ class Controller:
             diagnostic_recorder("queue_admitted", {})
 
         submitted_operation = operation
+        guarded_child = pending_dispatch.guarded_child if pending_dispatch is not None else None
         child_context = None
         if action == "queue" and isinstance(pending_dispatch, PendingQueueDispatch) and \
                 pending_dispatch.child_resume_parent is not None:
@@ -2433,8 +2452,18 @@ class Controller:
                         matches = _child_census_matches(statuses, *child_context)
                         pre_census_clear = healthy is True and complete is True and matches == []
                     except Exception:
-                        # The optional proof must never suppress the ordinary Queue.
                         pass
+                if guarded_child is not None:
+                    assert pending_dispatch is not None and file_id is not None
+                    if not pre_census_clear:
+                        return _LftpQueueResult(False, False, child_refusal=(
+                            "a complete transfer census did not exclude this child and its ancestors"
+                        ))
+                    if not self.__guarded_child_queue_current(
+                            file_id, pending_dispatch, guarded_child):
+                        return _LftpQueueResult(False, False, child_refusal=(
+                            "the child Queue was superseded or its authority expired"
+                        ))
                 try:
                     result = operation()
                 except BaseException as exc:
@@ -2736,6 +2765,31 @@ class Controller:
         sequence = sequences.get(file_id, 0) + 1
         sequences[file_id] = sequence
         return sequence
+
+    def __guarded_child_queue_current(
+            self, file_id: str, dispatch: PendingQueueDispatch,
+            guarded: _GuardedChildQueue,
+    ) -> bool:
+        # The controller owns source and lifecycle mutations under this lock.
+        # Keep the check short and release it before the backend can block.
+        # This is the dispatch boundary: no other operation can introduce
+        # a job between this worker's complete census and its dispatch.
+        # Later controls queue behind this operation on the same executor.
+        with self.__persist.state_transaction():
+            deadline = guarded.command.queue_deadline_monotonic
+            return (
+                self.__lftp_operation_sequences.get(file_id) == dispatch.operation_sequence
+                and self.__pending_queue_dispatches.get(file_id) is dispatch
+                and dispatch.guarded_child is guarded
+                and dispatch.child_resume_parent is not None
+                and self.__is_explicitly_stopped(dispatch.child_resume_parent, dispatch.path_pair_id)
+                and self.__model_builder.get_remote_resume_source_identity(dispatch.name, dispatch.path_pair_id)
+                    == dispatch.child_resume_source_identity
+                and self.__allow_file_resume(file_id, False, dispatch.child_resume_source_identity)
+                and guarded.boundary.run_if_scope_current()
+                and not self.__lftp_executor_closing
+                and (deadline is None or time.monotonic() < deadline)
+            )
 
     def __lftp_operation_is_current(self, operation: _LftpOperation) -> bool:
         return operation.file_id is None or (
@@ -3068,6 +3122,112 @@ class Controller:
         with self.__download_start_lock:
             return self.__download_start_state.get(file_id)
 
+    def __publish_accepted_queue(
+            self, file: ModelFile, command: Command, operation_sequence: int,
+            stopped_marked: bool, is_new_transfer_lifecycle: bool,
+    ) -> None:
+        # A successful Queue changes the transfer state even
+        # when the previous idle poll is still within its
+        # cooldown.  Retire that cached deadline so the next
+        # model update observes the new LFTP state promptly.
+        self.__next_lftp_status_poll_at = None
+        self.__lftp_idle_status_authoritative = False
+        # If the prior acknowledgement was never observable,
+        # this successful explicit retry resets the bounded
+        # ambiguity window. Beyond that window Queue is
+        # intentionally at-least-once: LFTP acknowledgement is
+        # not transactional with controller model observation.
+        if is_new_transfer_lifecycle:
+            self.__persist.move_failure_counts.pop(file.file_id, None)
+            self._reset_move_retry_rebuild_gate(file.file_id)
+            self.__move_retry_due.pop(file.file_id, None)
+            self.__deferred_move_file_ids.discard(file.file_id)
+            self.__consume_pending_completion_transaction(file.file_id)
+            self.__model_builder.set_move_failed_files({
+                file_id for file_id, count in self.__persist.move_failure_counts.items()
+                if count >= Controller.__MAX_MOVE_FAILURES
+            })
+            self.__arm_download_start_lifecycle(
+                file.file_id,
+                file.full_path,
+                file.path_pair_id,
+                is_resume=stopped_marked,
+            )
+        Controller.__clear_persist_key(
+            self.__persist.stopped_file_names,
+            file.full_path,
+            file.path_pair_id
+        )
+        descendant_stop_markers_cleared = 0
+        if file.is_dir and getattr(command, "origin", "manual") == "manual":
+            descendant_stop_markers_cleared = self.__clear_stopped_subtree(file)
+        self.__record_transfer_stop_breadcrumb(
+            file.file_id,
+            source="queue",
+            marker_before=stopped_marked,
+            marker_after=self.__has_persist_key(
+                self.__persist.stopped_file_names,
+                file.full_path,
+                file.path_pair_id,
+            ),
+            backend_outcome=(
+                "pending" if self.__uses_async_lftp_owner() else "success"
+            ),
+            marker_observed=self.__has_persist_key(
+                self.__persist.stopped_file_names,
+                file.full_path,
+                file.path_pair_id,
+            ),
+            operation_sequence=operation_sequence,
+            descendant_stop_markers_cleared=descendant_stop_markers_cleared,
+            rejection_reason="none",
+            message="transfer_stop_queue_marker_clear",
+        )
+        if is_new_transfer_lifecycle:
+            self.__reset_settled_retirement(file.full_path, file.path_pair_id)
+            # A genuinely new queue invalidates all final-move
+            # identity from the prior transfer lifecycle.
+            final_move_marker_before = file.file_id in self.__persist.final_move_succeeded_file_names
+            lifecycle_epoch_before = getattr(
+                self, "_Controller__transfer_lifecycle_epochs", {}
+            ).get(file.file_id)
+            self.__persist.final_move_succeeded_file_names.discard(file.file_id)
+            self.__advance_transfer_lifecycle(file.file_id)
+            final_move_marker_after = file.file_id in self.__persist.final_move_succeeded_file_names
+            lifecycle_epoch_after = getattr(
+                self, "_Controller__transfer_lifecycle_epochs", {}
+            ).get(file.file_id)
+            _record_fractional_queue_trace(
+                self, file.file_id, "queue_lifecycle_reset", lambda: {
+                    "schema": _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA,
+                    "phase": "lifecycle_reset",
+                    "outcome": "accepted",
+                    "reason": "new_transfer_lifecycle",
+                    "marker_name": "final_move_succeeded",
+                    "target_correlation": "child:{}".format(
+                        opaque_trace_correlation(file.file_id)
+                    ),
+                    "marker_before": final_move_marker_before,
+                    "marker_after": final_move_marker_after,
+                    "transfer_lifecycle_epoch_before": (
+                        lifecycle_epoch_before
+                        if type(lifecycle_epoch_before) is int and
+                        0 <= lifecycle_epoch_before <= _QUEUE_TRACE_MAX_EPOCH
+                        else None
+                    ),
+                    "transfer_lifecycle_epoch_after": (
+                        lifecycle_epoch_after
+                        if type(lifecycle_epoch_after) is int and
+                        0 <= lifecycle_epoch_after <= _QUEUE_TRACE_MAX_EPOCH
+                        else None
+                    ),
+                }, flow_id=_fractional_queue_flow_id(
+                    self, file.file_id, operation_sequence,
+                ),
+            )
+            getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file.file_id)
+            self._sync_final_move_succeeded_files_to_model()
+
     def __restore_failed_queue_lifecycle(
             self,
             file_id: str,
@@ -3319,6 +3479,7 @@ class Controller:
                 remaining.append(operation)
                 continue
             future_outcome = "accepted"
+            completed_result: object = None
             command_prompt_timed_out = False
             harvest_error: Optional[BaseException] = None
             try:
@@ -3430,6 +3591,47 @@ class Controller:
                 failed_operation_sequences.add(
                     (operation.file_id, operation.operation_sequence)
                 )
+            dispatch = getattr(operation, "pending_dispatch", None)
+            guarded = (dispatch.guarded_child if isinstance(dispatch, PendingQueueDispatch) and
+                       operation.action == "queue" else None)
+            if guarded is not None:
+                assert dispatch is not None and operation_file_id is not None
+                dispatch.guarded_child = None
+                current = (self.__lftp_operation_is_current(operation)
+                           and self.__pending_queue_dispatches.get(operation_file_id) is dispatch
+                           and dispatch.child_resume_parent is not None)
+                if current and not failed and not command_prompt_timed_out:
+                    self.__publish_accepted_queue(
+                        guarded.file, guarded.command, operation.operation_sequence,
+                        guarded.stopped_marked, guarded.new_lifecycle,
+                    )
+                    try:
+                        self.__accept_child_resume(operation_file_id, dispatch)
+                    except Exception:
+                        self.logger.warning("Unable to retain child resume authority", exc_info=True)
+                    self.__validate_process.clear(operation_file_id)
+                    self.__record_command_breadcrumb(
+                        command=guarded.command, message="command_finished", file=guarded.file,
+                        details={"command": "QUEUE", "lifecycle_phase": "dispatch", "completion": "accepted"},
+                    )
+                    for index, callback in enumerate(guarded.command.callbacks):
+                        self.__record_queue_callback_trace(guarded.command, index, "success")
+                        try:
+                            callback.on_success()
+                        except Exception:
+                            self.logger.warning("Guarded child Queue callback failed", exc_info=True)
+                else:
+                    if failed and self.__pending_queue_dispatches.get(operation_file_id) is dispatch:
+                        self.__pending_queue_dispatches.pop(operation_file_id, None)
+                    refusal = completed_result.child_refusal if isinstance(completed_result, _LftpQueueResult) else None
+                    self.__notify_queue_failure_callbacks(
+                        guarded.command,
+                        refusal or ("the transfer backend outcome is unknown" if command_prompt_timed_out else
+                                    "the child Queue was superseded" if not current else
+                                    "the transfer backend rejected the child Queue"),
+                        504 if command_prompt_timed_out else 409 if refusal or not current else 500,
+                    )
+                continue
             stop_predecessor_key = None
             stop_predecessor_failed = False
             if (
@@ -6205,6 +6407,12 @@ class Controller:
                 for operation in getattr(self, "_Controller__lftp_operations", []):
                     if operation.action == "stop" and getattr(operation, "stop_callbacks", None) is not None:
                         self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
+                    dispatch = getattr(operation, "pending_dispatch", None)
+                    if (operation.action == "queue" and isinstance(dispatch, PendingQueueDispatch) and
+                            dispatch.guarded_child is not None):
+                        guarded = dispatch.guarded_child
+                        dispatch.guarded_child = None
+                        self.__notify_queue_failure_callbacks(guarded.command, "transfer backend is shutting down", 503)
                 executor = getattr(self, "_Controller__lftp_executor", None)
                 if executor is not None and self.__uses_async_lftp_owner():
                     # exit is queued behind any in-flight PTY operation. Do
@@ -15371,6 +15579,11 @@ class Controller:
                 # The command must prove its ownership again on this turn.
                 # Clear it even if model resolution or relocation rejects it.
                 self.__retry_move_census_owner = None
+            pending_exact = pending_queue_dispatches.get(command.filename)
+            if (command.action == Controller.Command.Action.QUEUE and pending_exact is not None
+                    and pending_exact.guarded_child is not None):
+                _notify_failure(command, "This child Queue is already awaiting transfer admission", 409)
+                continue
             if command.action == Controller.Command.Action.QUEUE:
                 try:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
@@ -16000,6 +16213,18 @@ class Controller:
                             except Exception:
                                 # Optional child authority must never change Queue admission.
                                 dispatch.child_resume_parent = None
+                        is_new_transfer_lifecycle = pending_completion_recovery or stop_boundary or file.state not in (
+                            ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING,
+                        )
+                        if (isinstance(self.__lftp, Lftp) and self.__uses_async_lftp_owner() and allow_resume
+                                and dispatch.child_resume_parent is not None):
+                            dispatch.guarded_child = _GuardedChildQueue(
+                                command, file,
+                                _ChildPublicationBoundary(self, dispatch.child_resume_parent, dispatch.name,
+                                                          dispatch.path_pair_id, lambda: True,
+                                                          expected_child_stop=stopped_marked),
+                                stopped_marked, is_new_transfer_lifecycle,
+                            )
                         # Install the visible intent before submitting. This
                         # is deliberately local: Queue HTTP acknowledgement
                         # must not wait for the LFTP prompt.
@@ -16142,112 +16367,13 @@ class Controller:
                             }, flow_id=_fractional_queue_flow_id(self,
                                 file.file_id, operation_sequence,
                             ))
-                        # A successful Queue changes the transfer state even
-                        # when the previous idle poll is still within its
-                        # cooldown.  Retire that cached deadline so the next
-                        # model update observes the new LFTP state promptly.
-                        self.__next_lftp_status_poll_at = None
-                        self.__lftp_idle_status_authoritative = False
-                        # If the prior acknowledgement was never observable,
-                        # this successful explicit retry resets the bounded
-                        # ambiguity window. Beyond that window Queue is
-                        # intentionally at-least-once: LFTP acknowledgement is
-                        # not transactional with controller model observation.
-                        is_new_transfer_lifecycle = pending_completion_recovery or stop_boundary or file.state not in (
-                            ModelFile.State.QUEUED,
-                            ModelFile.State.DOWNLOADING,
-                        )
+                        if dispatch.guarded_child is not None:
+                            self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
+                            continue
                         stopped_queue_lifecycle_ids.discard(file.file_id)
-                        if is_new_transfer_lifecycle:
-                            self.__persist.move_failure_counts.pop(file.file_id, None)
-                            self._reset_move_retry_rebuild_gate(file.file_id)
-                            self.__move_retry_due.pop(file.file_id, None)
-                            self.__deferred_move_file_ids.discard(file.file_id)
-                            self.__consume_pending_completion_transaction(file.file_id)
-                            self.__model_builder.set_move_failed_files({
-                                file_id for file_id, count in self.__persist.move_failure_counts.items()
-                                if count >= Controller.__MAX_MOVE_FAILURES
-                            })
-                            self.__arm_download_start_lifecycle(
-                                file.file_id,
-                                file.full_path,
-                                file.path_pair_id,
-                                is_resume=stopped_marked,
-                            )
-                        Controller.__clear_persist_key(
-                            self.__persist.stopped_file_names,
-                            file.full_path,
-                            file.path_pair_id
+                        self.__publish_accepted_queue(
+                            file, command, operation_sequence, stopped_marked, is_new_transfer_lifecycle,
                         )
-                        descendant_stop_markers_cleared = 0
-                        if file.is_dir and getattr(command, "origin", "manual") == "manual":
-                            descendant_stop_markers_cleared = self.__clear_stopped_subtree(file)
-                        self.__record_transfer_stop_breadcrumb(
-                            file.file_id,
-                            source="queue",
-                            marker_before=stopped_marked,
-                            marker_after=self.__has_persist_key(
-                                self.__persist.stopped_file_names,
-                                file.full_path,
-                                file.path_pair_id,
-                            ),
-                            backend_outcome=(
-                                "pending" if self.__uses_async_lftp_owner() else "success"
-                            ),
-                            marker_observed=self.__has_persist_key(
-                                self.__persist.stopped_file_names,
-                                file.full_path,
-                                file.path_pair_id,
-                            ),
-                            operation_sequence=operation_sequence,
-                            descendant_stop_markers_cleared=descendant_stop_markers_cleared,
-                            rejection_reason="none",
-                            message="transfer_stop_queue_marker_clear",
-                        )
-                        if is_new_transfer_lifecycle:
-                            self.__reset_settled_retirement(file.full_path, file.path_pair_id)
-                            # A genuinely new queue invalidates all final-move
-                            # identity from the prior transfer lifecycle.
-                            final_move_marker_before = file.file_id in self.__persist.final_move_succeeded_file_names
-                            lifecycle_epoch_before = getattr(
-                                self, "_Controller__transfer_lifecycle_epochs", {}
-                            ).get(file.file_id)
-                            self.__persist.final_move_succeeded_file_names.discard(file.file_id)
-                            self.__advance_transfer_lifecycle(file.file_id)
-                            final_move_marker_after = file.file_id in self.__persist.final_move_succeeded_file_names
-                            lifecycle_epoch_after = getattr(
-                                self, "_Controller__transfer_lifecycle_epochs", {}
-                            ).get(file.file_id)
-                            _record_fractional_queue_trace(
-                                self, file.file_id, "queue_lifecycle_reset", lambda: {
-                                    "schema": _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA,
-                                    "phase": "lifecycle_reset",
-                                    "outcome": "accepted",
-                                    "reason": "new_transfer_lifecycle",
-                                    "marker_name": "final_move_succeeded",
-                                    "target_correlation": "child:{}".format(
-                                        opaque_trace_correlation(file.file_id)
-                                    ),
-                                    "marker_before": final_move_marker_before,
-                                    "marker_after": final_move_marker_after,
-                                    "transfer_lifecycle_epoch_before": (
-                                        lifecycle_epoch_before
-                                        if type(lifecycle_epoch_before) is int and
-                                        0 <= lifecycle_epoch_before <= _QUEUE_TRACE_MAX_EPOCH
-                                        else None
-                                    ),
-                                    "transfer_lifecycle_epoch_after": (
-                                        lifecycle_epoch_after
-                                        if type(lifecycle_epoch_after) is int and
-                                        0 <= lifecycle_epoch_after <= _QUEUE_TRACE_MAX_EPOCH
-                                        else None
-                                    ),
-                                }, flow_id=_fractional_queue_flow_id(
-                                    self, file.file_id, operation_sequence,
-                                ),
-                            )
-                            getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file.file_id)
-                            self._sync_final_move_succeeded_files_to_model()
                         self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
                         self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
                             "schema": "queue_readiness.v1",

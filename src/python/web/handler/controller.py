@@ -192,6 +192,8 @@ class ControllerHandler(IHandler):
         retry_move_guard: str | None = None,
     ) -> tuple[WebResponseActionCallback, bool]:
         command = Controller.Command(action, file_name)
+        if action is Controller.Command.Action.QUEUE and timeout is not None:
+            command.queue_deadline_monotonic = time.monotonic() + timeout
         if retry_move_guard is not None:
             command.retry_move_guard = retry_move_guard
         if ingress_token is not None:
