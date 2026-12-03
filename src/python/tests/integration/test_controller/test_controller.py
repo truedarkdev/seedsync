@@ -603,6 +603,8 @@ class TestController(unittest.TestCase):
         self.__process_until(
             lambda: self.context.status.controller.latest_remote_scan_error is not None,
             "Recoverable remote path scan error was not published",
+            timeout_seconds=12.0,
+            sleep_seconds=0.01,
         )
         self.assertIn(expected_error, self.context.status.controller.latest_remote_scan_error)
         self.assertTrue(self.context.status.controller.latest_remote_scan_failed)
