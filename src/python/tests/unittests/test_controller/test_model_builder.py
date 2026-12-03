@@ -7378,6 +7378,18 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local_root])
 
         self.assertTrue(self.model_builder.has_verified_complete_staging_remote_identity("release"))
+        split = self.model_builder.build_model().get_file("release")
+        self.assertEqual(ModelFile.State.DOWNLOADED, split.state)
+        self.assertTrue(split.complete_local_coverage)
+        self.assertTrue(split.final_move_pending)
+
+        final_root = SystemFile("release", 20, True)
+        final_root.add_child(SystemFile("complete.mkv", 10, False, mtime_ns=1_700_000_000_000_000_000))
+        final_root.add_child(SystemFile("staged.mkv", 10, False, mtime_ns=1_700_000_100_000_000_000))
+        self.model_builder.set_local_files([final_root])
+        settled = self.model_builder.build_model().get_file("release")
+        self.assertEqual(ModelFile.State.DOWNLOADED, settled.state)
+        self.assertFalse(settled.final_move_pending)
 
     def test_verified_staging_identity_is_root_scoped_and_rejects_local_only_siblings(self):
         remote_root = SystemFile("Software", 10, True)
@@ -11583,7 +11595,7 @@ class TestModelBuilder(unittest.TestCase):
             "complete": {
                 "coverage": ("accepted", "complete"),
                 "promotion": ("accepted", "complete"),
-                "visible": "downloaded",
+                "visible": "moving",
                 "model_state": ModelFile.State.DOWNLOADED,
                 "coverage_complete": True,
                 "explicit_stop": False,
@@ -11643,9 +11655,8 @@ class TestModelBuilder(unittest.TestCase):
                 self.assertEqual(assertions["model_state"], root.state)
                 self.assertEqual(assertions["coverage_complete"], root.complete_local_coverage)
                 self.assertEqual(assertions["explicit_stop"], root.explicitly_stopped)
-                # This is the decisive no-Stop regression boundary.  The
-                # web-visible owner must not turn accepted completion into
-                # Stopped; explicit Stop is the only accepted-case override.
+                # The complete split root still has bytes in staging. Only
+                # an explicit Stop changes that Moving phase to Stopped.
                 self.assertEqual(
                     assertions["visible"],
                     Controller._model_record_visible_state(root),
@@ -11716,7 +11727,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(pair_a_root.explicitly_stopped)
         self.assertFalse(pair_b_root.explicitly_stopped)
         self.assertEqual("stopped", Controller._model_record_visible_state(pair_a_root))
-        self.assertEqual("downloaded", Controller._model_record_visible_state(pair_b_root))
+        self.assertEqual("moving", Controller._model_record_visible_state(pair_b_root))
 
         entries = self.__trace_entries(collector, include_root_decisions=True)
         mixed_entries = [
@@ -12696,7 +12707,8 @@ class TestModelBuilder(unittest.TestCase):
                 self.model_builder.set_local_files([local_root])
                 collector = self.__enable_mixed_root_trace()
 
-                self.model_builder.build_model()
+                root = self.model_builder.build_model().get_file("known-root")
+                self.assertFalse(root.final_move_pending)
                 promotions = [
                     entry for entry in self.__trace_entries(collector, include_root_decisions=True)
                     if entry["message"] == "mixed_root_decision" and

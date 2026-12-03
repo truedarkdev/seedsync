@@ -10041,6 +10041,8 @@ class ModelBuilder:
                     if has_downloadable_children and (all_downloaded or trusted_split_completion) and \
                             self.__effective_local_tree_proves_completion(remote, local):
                         model_file.state = ModelFile.State.DOWNLOADED
+                        if trusted_split_completion and status is None and not is_stopped:
+                            arbitration_source = "staging_completion_without_live_status"
                     else:
                         incomplete_children = True
 
