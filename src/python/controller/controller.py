@@ -18174,10 +18174,32 @@ class Controller:
         lftp_status = sample(
             work_state_lock, ("queued", "running"), read_lftp_status, "work_state_busy",
         )
-        lftp_operations: dict[str, object] = {
-            "known": False, "count": None,
-            "sampled_at_utc": timestamp(), "reason": "unsynchronized_registry",
-        }
+
+        def read_lftp_operations() -> object:
+            if getattr(self, "_Controller__started", None) is not True or \
+                    getattr(self, "_Controller__lftp_executor_closing", None) is not False:
+                return "lftp_owner_unavailable"
+            operations = getattr(self, "_Controller__lftp_operations", None)
+            reconfigure = getattr(self, "_Controller__lftp_reconfigure_requested", None)
+            if not isinstance(operations, list) or type(reconfigure) is not bool:
+                return "lftp_registry_unavailable"
+            # The registry retains completed futures until the controller
+            # harvests them. Stop can stay registered until its callback settles.
+            return {"count": len(operations) + int(reconfigure)}
+
+        operation_fields = ("count",)
+        persist = getattr(self, "_Controller__persist", None)
+        if isinstance(persist, ControllerPersist):
+            # Match the controller tick's lock order. Hold its transaction
+            # through the reconfigure flag read so consuming a request and
+            # registering its submitted operation cannot look like idle.
+            with persist.try_state_transaction() as acquired:
+                lftp_operations = sample(
+                    getattr(self, "_Controller__lftp_reconfigure_lock", None),
+                    operation_fields, read_lftp_operations, "lftp_reconfigure_busy",
+                ) if acquired else unknown(operation_fields, "lftp_registry_busy")
+        else:
+            lftp_operations = unknown(operation_fields, "lftp_registry_unavailable")
 
         return {
             "command_queue": command_queue,

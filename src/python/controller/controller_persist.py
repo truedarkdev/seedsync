@@ -52,6 +52,15 @@ class ControllerPersist(Persist):
         with self.__lock:
             yield
 
+    @contextmanager
+    def try_state_transaction(self) -> Iterator[bool]:
+        acquired = self.__lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self.__lock.release()
+
     @staticmethod
     def _read_string_set(value: object, field_name: str) -> set[str]:
         if not isinstance(value, list):

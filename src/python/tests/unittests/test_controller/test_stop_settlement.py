@@ -11,6 +11,7 @@ from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
 from controller import Controller
 from controller.controller import _LftpOperation
+from controller.controller_persist import ControllerPersist
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
 import tests.unittests.test_controller.test_controller as controller_fixture
@@ -31,6 +32,16 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
     ht = handler_fixture.TestControllerHandler()
     ht.setUp()
     controller = ct.controller
+    persist = ControllerPersist()
+    controller._Controller__persist = persist
+    controller._Controller__started = True
+    controller._Controller__lftp_executor_closing = False
+
+    def operation_count():
+        census = controller.get_performance_diagnostic_runtime_counts()['lftp_operations']
+        assert census['known'] is True
+        return census['count']
+
     file = ModelFile('target.bin', False)
     file.path_pair_id = 'pair-a'
     file.state = ModelFile.State.DOWNLOADING
@@ -68,8 +79,10 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
                 if not controller._Controller__command_queue.empty():
                     break
                 time.sleep(.005)
-            controller._Controller__process_commands()
+            with persist.state_transaction():
+                controller._Controller__process_commands()
             assert entered.wait(1) and thread.is_alive()
+            assert operation_count() == 1
             controller.get_model_summary = lambda: {'model_version': 1}
             summary = client.get('/server/model/v1/summary')
             assert summary.status_code == 200 and summary.json['model_version'] == 1
@@ -79,15 +92,21 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
                 operation.future.result(timeout=1)
             except RuntimeError:
                 pass
-            controller._Controller__drain_lftp_operations()
+            assert operation_count() == 1
+            with persist.state_transaction():
+                controller._Controller__drain_lftp_operations()
             if outcome is True:
                 assert thread.is_alive()
+                assert operation_count() == 1
                 assert controller._get_lftp_status_snapshot() is None
                 controller._Controller__lftp_status_future.result(timeout=1)
                 assert controller._get_lftp_status_snapshot()[1] is True
             thread.join(1)
             assert not thread.is_alive()
             assert replies[0].status_code == expected
+            with persist.state_transaction():
+                controller._Controller__drain_lftp_operations()
+            assert operation_count() == 0
     finally:
         release.set()
         thread.join(3)

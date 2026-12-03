@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsCollector
 from common.breadcrumb_trace import BreadcrumbDurableSpool
 from controller import Controller
+from controller.controller_persist import ControllerPersist
 from lftp import LftpJobStatus
 from web.auth_store import ApiKeyStore
 from web.handler.performance_diagnostics import PerformanceDiagnosticsHandler
@@ -39,6 +40,11 @@ def _controller() -> Controller:
     controller._Controller__lftp_status_poll_retry_active = False
     controller._Controller__lftp_status_future = None
     controller._Controller__lftp_operations = []
+    controller._Controller__lftp_reconfigure_lock = Lock()
+    controller._Controller__lftp_reconfigure_requested = False
+    controller._Controller__lftp_executor_closing = False
+    controller._Controller__started = True
+    controller._Controller__persist = ControllerPersist()
     return controller
 
 
@@ -77,8 +83,8 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertEqual(1, counts["dispatch"]["pending_queue_dispatches"])
         self.assertEqual(1, counts["dispatch"]["deferred_queue_intents"])
         self.assertEqual(0, counts["dispatch"]["pending_command_dispatches"])
-        self.assertFalse(counts["lftp_operations"]["known"])
-        self.assertEqual("unsynchronized_registry", counts["lftp_operations"]["reason"])
+        self.assertTrue(counts["lftp_operations"]["known"])
+        self.assertEqual(0, counts["lftp_operations"]["count"])
         self.assertNotIn("private-file-id", json.dumps(counts))
 
         dequeued = controller._Controller__command_queue.get_nowait()
@@ -110,6 +116,29 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertFalse(counts["command_queue"]["known"])
         self.assertFalse(counts["dispatch"]["known"])
         self.assertFalse(counts["active_commands"]["known"])
+
+    def test_lftp_operations_do_not_report_idle_during_owner_contention_or_teardown(self):
+        controller = _controller()
+        for lock, reason in (
+            (controller._Controller__persist._ControllerPersist__lock, "lftp_registry_busy"),
+            (controller._Controller__lftp_reconfigure_lock, "lftp_reconfigure_busy"),
+        ):
+            with self.subTest(reason=reason):
+                thread, release = _hold_lock(lock)
+                try:
+                    busy = controller.get_performance_diagnostic_runtime_counts()["lftp_operations"]
+                finally:
+                    release.set()
+                    thread.join(1)
+                self.assertFalse(busy["known"])
+                self.assertIsNone(busy["count"])
+                self.assertEqual(reason, busy["reason"])
+
+        controller._Controller__lftp_executor_closing = True
+        closing = controller.get_performance_diagnostic_runtime_counts()["lftp_operations"]
+        self.assertFalse(closing["known"])
+        self.assertIsNone(closing["count"])
+        self.assertEqual("lftp_owner_unavailable", closing["reason"])
 
     def test_lftp_status_requires_fresh_healthy_cache_without_pending_status_future(self):
         controller = _controller()
@@ -194,7 +223,17 @@ class TestPerformanceDiagnosticsHandler(unittest.TestCase):
 
         self.assertEqual(200, response.status_int)
         self.assertEqual(1, payload["runtime_counts"]["command_queue"]["queued"])
-        self.assertFalse(payload["runtime_counts"]["lftp_operations"]["known"])
+        self.assertTrue(payload["runtime_counts"]["lftp_operations"]["known"])
+        self.assertEqual(0, payload["runtime_counts"]["lftp_operations"]["count"])
+        controller._Controller__model = MagicMock()
+        controller._Controller__model_lock = RLock()
+        controller.request_lftp_reconfigure()
+        pending = client.get(
+            "/server/admin/performance-diagnostics/v1",
+            extra_environ={"HTTP_AUTHORIZATION": "Bearer " + admin_secret},
+        ).json["runtime_counts"]["lftp_operations"]
+        self.assertTrue(pending["known"])
+        self.assertEqual(1, pending["count"])
         self.assertEqual(0, payload["trace_health"]["ingress"]["critical_rejected"])
         self.assertIn("critical_lost", payload["trace_health"]["durable"])
         self.assertLess(len(response.body) - baseline_size, 4096)
