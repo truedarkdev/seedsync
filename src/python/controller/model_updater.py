@@ -14211,6 +14211,8 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
 
                 def keep_completion_pending_after_failed_staging_move(file: ModelFile, consume_budget: bool):
+                    deferred_moves = controller._Controller__deferred_move_file_ids
+                    request_rescan = consume_budget or file.file_id not in deferred_moves
                     persist.final_move_succeeded_file_names.discard(file.file_id)
                     controller._Controller__successful_final_move_handoff_file_ids.discard(file.file_id)
                     controller._Controller__current_process_final_publication_file_ids.discard(file.file_id)
@@ -14226,7 +14228,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ))
                     remember_pending_completion_floor(file)
                     if consume_budget:
-                        controller._Controller__deferred_move_file_ids.discard(file.file_id)
+                        deferred_moves.discard(file.file_id)
                         count = min(
                             controller._Controller__MAX_MOVE_FAILURES,
                             persist.move_failure_counts.get(file.file_id, 0) + 1,
@@ -14242,19 +14244,23 @@ class ModelUpdater(_ControllerCoreAccess):
                             if failures >= controller._Controller__MAX_MOVE_FAILURES
                         })
                     else:
-                        controller._Controller__deferred_move_file_ids.add(file.file_id)
+                        deferred_moves.add(file.file_id)
                     controller._Controller__move_retry_rebuild_gate.record_attempt(
                         file.file_id,
                         consume_budget,
                     )
-                    controller.logger.warning(
-                        "Keeping download completion pending after failed staging move: %s",
-                        file.file_id,
-                    )
-                    if file.path_pair_id is None:
-                        force_scan_with_caller(controller._Controller__local_scan_process, caller="failed_completion_move")
-                    else:
-                        force_scan_with_caller(controller._Controller__local_scan_process, file.path_pair_id, caller="failed_completion_move")
+                    if request_rescan:
+                        # A scan can rebuild the model while the same move is
+                        # still deferred. Keep the pending move and let later
+                        # authority changes retry it without another scan loop.
+                        controller.logger.warning(
+                            "Keeping download completion pending after failed staging move: %s",
+                            file.file_id,
+                        )
+                        if file.path_pair_id is None:
+                            force_scan_with_caller(controller._Controller__local_scan_process, caller="failed_completion_move")
+                        else:
+                            force_scan_with_caller(controller._Controller__local_scan_process, file.path_pair_id, caller="failed_completion_move")
 
                 def publish_completed_download(
                         file: ModelFile, final_move_succeeded: bool,
