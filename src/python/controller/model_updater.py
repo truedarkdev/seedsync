@@ -5198,12 +5198,12 @@ class _ProgressiveScanAccumulator:
         return set(self.__incomplete_pairs)
 
     def queue_missing_root_probe_token(self, pair_id: str, root_name: str) -> Optional[tuple[str, int]]:
-        """Allow a native absence probe after a recoverable partial scan."""
+        """Allow a native absence probe once a partial scan listed both roots."""
         generation = self.__active_generation.get(pair_id)
         if (
             not self.__session_token or generation is None
-            or pair_id not in self.__recoverable_incomplete_pairs
-            or (generation, pair_id) not in self.__failed_pairs
+            or pair_id not in self.__incomplete_pairs
+            or ((generation, pair_id) in self.__failed_pairs and pair_id not in self.__recoverable_incomplete_pairs)
             or root_name in self.__committed_by_pair.get(pair_id, {})
             or self.__move_invalidations_by_root.get((pair_id, root_name))
         ):

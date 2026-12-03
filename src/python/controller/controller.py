@@ -15075,6 +15075,11 @@ class Controller:
                 # authoritative even when this controller turn reached the
                 # deadline.  Admit it into the ordinary collision preflight
                 # rather than turning a healthy handoff into a timeout.
+                # The exact absence probe can succeed as soon as both local
+                # root listings arrive. The remote acknowledgement and probe
+                # still have to pass the deferred action's scan fences.
+                if not allow_local_root_proof and intent.command.origin == "manual":
+                    allow_local_root_proof = self.__queue_missing_root_token(deferred_file, probe=False) is not None
                 if self.__queue_scoped_rescan_ready(
                         intent,
                         deferred_file,

@@ -20001,7 +20001,7 @@ class TestController(unittest.TestCase):
     def test_manual_queue_verifies_missing_directory_with_unreadable_sibling(self):
         pair_id = "pair-a"
         file_id = ModelFile.build_file_id("selected", pair_id)
-        for conflict in (None, "final", "checkpoint", "stale_scan", "remote_unknown"):
+        for conflict in (None, "manifest_only", "final", "checkpoint", "stale_scan", "remote_unknown"):
             with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as temp_dir:
                 root = Path(temp_dir)
                 final, staging, remote = (root / name for name in ("final", "staging", "remote"))
@@ -20044,6 +20044,16 @@ class TestController(unittest.TestCase):
                 remote_process.run_loop()
                 ModelUpdater(controller).update()
                 self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                callback = MagicMock()
+                command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
+                command.add_callback(callback)
+                if conflict == "manifest_only":
+                    controller._Controller__model = builder.build_model()
+                    controller._Controller__reconciled_local_path_pair_ids.discard(pair_id)
+                    controller.queue_command(command)
+                    controller._Controller__process_commands()
+                    controller._Controller__lftp.queue.assert_not_called()
+                    self.assertIn(file_id, controller._Controller__deferred_queue_intents)
                 original_scandir = os.scandir
 
                 def scan(path):
@@ -20053,6 +20063,16 @@ class TestController(unittest.TestCase):
 
                 with patch("system.scanner.os.scandir", side_effect=scan):
                     local_process.run_loop()
+                if conflict == "manifest_only":
+                    # Admit the production scanner's root-listing event before
+                    # delivering any recursive observations or its final failure.
+                    events = local_process._ScannerProcess__queue
+                    with events.mutex:
+                        manifests = [event for event in events.queue if event.root_names is not None]
+                        self.assertEqual(len(manifests), 1)
+                        events.queue.clear()
+                        events.queue.extend(manifests)
+                    remote_process.run_loop()
                 ModelUpdater(controller).update()
                 self.assertFalse(controller.is_path_pair_reconciled(pair_id))
                 self.assertIn(pair_id, controller._Controller__reconciled_remote_path_pair_ids)
@@ -20069,13 +20089,11 @@ class TestController(unittest.TestCase):
                     local_process.run_loop()
                 elif conflict == "remote_unknown":
                     controller._Controller__reconciled_remote_path_pair_ids.discard(pair_id)
-                callback = MagicMock()
-                command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
-                command.add_callback(callback)
-                controller.queue_command(command)
+                if conflict != "manifest_only":
+                    controller.queue_command(command)
                 controller._Controller__process_commands()
 
-                if conflict is None:
+                if conflict in (None, "manifest_only"):
                     controller._Controller__lftp.queue.assert_called_once_with(
                         "selected", True, remote_base_dir_path=str(remote), local_base_dir_path=str(staging),
                     )
