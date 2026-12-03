@@ -39,11 +39,9 @@ export class PathPairIdentityComponent implements OnInit, OnDestroy {
             this._summaries = summaries || [];
             this._updateLibrary();
         });
-        this._modelFileService.startSummaryStream();
     }
 
     ngOnDestroy(): void {
-        this._modelFileService.stopSummaryStream();
         this._destroy$.next();
         this._destroy$.complete();
     }

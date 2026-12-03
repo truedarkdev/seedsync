@@ -437,8 +437,16 @@ export class ModelFileService {
     private _openStream(): void {
         const scopeId = this._scopeId;
         if (scopeId == null || this._intentionallyClosed) { return; }
-        const source = ModelEventSourceFactory.create(this._streamUrl(scopeId) + "?limit=" + ModelFileService.TRANSPORT_LIMIT);
+        const source = ModelEventSourceFactory.create(this._streamUrl(scopeId) + "?limit=" + ModelFileService.TRANSPORT_LIMIT + "&summary=1");
         this._eventSource = source;
+        source.onopen = () => {
+            if (source === this._eventSource) { this._summaryVersion = -1; }
+        };
+        source.addEventListener("model-summary", event => this._zone.run(() => {
+            if (source !== this._eventSource || scopeId !== this._scopeId) { return; }
+            try { this._setSummaries(JSON.parse((<MessageEvent>event).data)); }
+            catch (error) { this._logger.warn("Ignoring invalid scoped model summary", error); }
+        }));
         source.addEventListener("model-page", event => this._zone.run(() => {
             if (source === this._eventSource && scopeId === this._scopeId) { this._handleInitialPage(scopeId, event); }
         }));

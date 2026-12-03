@@ -996,6 +996,22 @@ describe("Testing model file service", () => {
         httpMock.verify();
     });
 
+    it("receives the selected pair summary on the file stream", () => {
+        const source = new FakeEventSource();
+        const factory = spyOn(ModelEventSourceFactory, "create").and.returnValue(<any>source);
+        let counts: {[key: string]: number} = null;
+        modelFileService.visibleStateCounts.subscribe(value => counts = value);
+
+        modelFileService.activateScope("movies");
+        expect(factory).toHaveBeenCalledTimes(1);
+        expect(factory.calls.mostRecent().args[0]).toContain("&summary=1");
+        source.emit("model-summary", JSON.stringify({model_version: 2, path_pairs: [
+            {path_pair_id: "movies", visible_state_counts: {queued: 2, stopped: 1}}
+        ]}));
+        expect(counts).toEqual({queued: 2, stopped: 1});
+        httpMock.expectNone("/server/model/v1/summary");
+    });
+
     it("keeps pair and summary streams active for BFCache pagehide", () => {
         const pairSource = new FakeEventSource();
         const summarySource = new FakeEventSource();

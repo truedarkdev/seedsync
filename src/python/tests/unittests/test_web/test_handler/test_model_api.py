@@ -1685,6 +1685,34 @@ class TestModelApi(unittest.TestCase):
             stream.close()
             self.assertEqual([], self.model._Model__listeners)
 
+    def test_scoped_stream_delivers_summary_and_updates_on_one_listener(self):
+        self.model.add_file(self._file("root", "pair-a"))
+        handler = ModelApiHandler(self.controller)
+        environ: dict[str, object] = {}
+        setup_testing_defaults(environ)
+        environ["QUERY_STRING"] = "summary=1"
+        bottle.request.bind(environ)
+        bottle.response.bind()
+
+        with patch.object(ModelApiHandler, "_SUMMARY_MIN_INTERVAL_SECONDS", 0):
+            stream = handler._ModelApiHandler__handle_stream("pair-a")
+            try:
+                self.assertIn("event: model-page", next(stream))
+                summary = next(stream)
+                self.assertIn("event: model-summary", summary)
+                self.assertNotIn("id:", summary.splitlines()[0])
+                self.assertNotIn('"records"', summary)
+                listener, = self.model._Model__listeners
+                listener.model_summary_changed()
+                self.assertIn("event: model-summary", next(stream))
+
+                self.model.add_file(self._file("new", "pair-a"))
+                self.assertIn("event: model-invalidate", next(stream))
+                self.assertIn("event: model-summary", next(stream))
+            finally:
+                stream.close()
+        self.assertEqual([], self.model._Model__listeners)
+
     def test_summary_stream_emits_injectable_keepalive(self):
         handler = ModelApiHandler(self.controller)
         environ: dict[str, object] = {}

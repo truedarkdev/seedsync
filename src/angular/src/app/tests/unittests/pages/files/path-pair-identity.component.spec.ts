@@ -35,7 +35,7 @@ describe("Testing path-pair identity component", () => {
         }]);
         fixture.detectChanges();
 
-        expect(model.startSummaryStream).toHaveBeenCalled();
+        expect(model.startSummaryStream).not.toHaveBeenCalled();
         expect(fixture.nativeElement.textContent).toContain("Sample pair");
         expect(fixture.nativeElement.textContent).toContain("10.4kfiles");
         expect(fixture.nativeElement.textContent).toContain("Scanning");

@@ -54,8 +54,10 @@ class ScopedModelListener(IModelListener):
     _MAX_IDENTITIES = 200
     _MAX_IDENTITY_BYTES = 32 * 1024
 
-    def __init__(self, scope_id: str):
+    def __init__(self, scope_id: str, include_summary: bool = False):
         self.__scope_id = scope_id
+        self.__include_summary = include_summary
+        self.__summary_pending = include_summary
         self.__changes: OrderedDict[str, int] = OrderedDict()
         self.__global_versions: dict[str, int] = {}
         self.__reset_version: Optional[int] = None
@@ -98,6 +100,8 @@ class ScopedModelListener(IModelListener):
         with self.__lock:
             if self.__closed:
                 return
+            if self.__include_summary:
+                self.__summary_pending = True
             if self.__reset_version is not None:
                 self.__reset_version = max(self.__reset_version, version)
                 self.__reset_origin_global_version = global_version if type(global_version) is int else None
@@ -134,6 +138,21 @@ class ScopedModelListener(IModelListener):
         except Exception:
             pass
 
+    def model_summary_changed(self) -> None:
+        if self.__include_summary:
+            with self.__lock:
+                if not self.__closed:
+                    self.__summary_pending = True
+                    self.wake_event.set()
+
+    def take_summary_request(self) -> bool:
+        with self.__lock:
+            pending = self.__summary_pending and not self.__closed
+            self.__summary_pending = False
+            if not self.__closed and self.__reset_version is None and not self.__changes:
+                self.wake_event.clear()
+            return pending
+
     def take_next_event(self) -> Optional[dict[str, object]]:
         try:
             selected = _private_terminal_target()
@@ -148,7 +167,8 @@ class ScopedModelListener(IModelListener):
                 self.__reset_version = None
                 self.__reset_origin_global_version = None
                 self.__global_versions.clear()
-                self.wake_event.clear()
+                if not self.__summary_pending:
+                    self.wake_event.clear()
                 return {
                     "event": "model-reset", "model_version": version, "reason": "coalesced",
                     "_origin_global_model_version": origin_global_version,
@@ -164,7 +184,8 @@ class ScopedModelListener(IModelListener):
             self.__changes.clear()
             self.__global_versions.clear()
             self.__identity_bytes = 0
-            self.wake_event.clear()
+            if not self.__summary_pending:
+                self.wake_event.clear()
             boundary_wall_ns = boundary_monotonic_ns = None
             if selected_version is not None:
                 try:
@@ -1018,7 +1039,8 @@ class ModelApiHandler(IHandler):
             trace_scoped_stream, "priority", scope_id, None,
             priority_started_ns, "completed" if callable(prioritize) else "unavailable",
         )
-        listener = ScopedModelListener(scope_id)
+        include_summary = bottle.request.query.get("summary") == "1"
+        listener = ScopedModelListener(scope_id, include_summary)
         page_started_ns = self.__scoped_stream_phase_start(
             trace_scoped_stream, "page_listener_snapshot", scope_id,
         )
@@ -1067,6 +1089,8 @@ class ModelApiHandler(IHandler):
                 version = page.get("model_version")
                 global_model_version = page.pop("_global_model_version", None)
                 last_keepalive_at = time.monotonic()
+                next_summary_at = last_keepalive_at
+                summary_pending = False
                 initial_sse_started_ns = self.__scoped_stream_phase_start(
                     trace_scoped_stream, "initial_sse_preparation", scope_id, page,
                 )
@@ -1098,6 +1122,17 @@ class ModelApiHandler(IHandler):
                         scope_id,
                     )
                 while not shutdown.is_stopping():
+                    if include_summary:
+                        summary_pending = listener.take_summary_request() or summary_pending
+                        if summary_pending and time.monotonic() >= next_summary_at and not shutdown.is_stopping():
+                            snapshot = self.__controller.get_model_summary(
+                                max_age_seconds=self._SUMMARY_MIN_INTERVAL_SECONDS,
+                            )
+                            # The scoped model owns this connection's event IDs.
+                            yield self.__sse("summary", "model-summary", snapshot, None)
+                            summary_pending = False
+                            last_keepalive_at = time.monotonic()
+                            next_summary_at = last_keepalive_at + self._SUMMARY_MIN_INTERVAL_SECONDS
                     event = listener.take_next_event()
                     if shutdown.is_stopping():
                         break
@@ -1148,9 +1183,10 @@ class ModelApiHandler(IHandler):
                         yield ": keepalive\n\n"
                         last_keepalive_at = time.monotonic()
                     else:
-                        listener.wait_for_event(
-                            last_keepalive_at + self._KEEPALIVE_INTERVAL_SECONDS - time.monotonic()
-                        )
+                        deadline = last_keepalive_at + self._KEEPALIVE_INTERVAL_SECONDS
+                        if summary_pending:
+                            deadline = min(deadline, next_summary_at)
+                        listener.wait_for_event(deadline - time.monotonic())
                 generator_outcome = "cancelled"
             except GeneratorExit:
                 generator_outcome = "cancelled"
