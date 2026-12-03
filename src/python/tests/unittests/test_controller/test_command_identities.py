@@ -60,6 +60,46 @@ class TestControllerCommandIdentities(unittest.TestCase):
             controller.get_model_file_command_identities(),
         )
 
+    def test_owner_additions_splice_exact_command_order_with_large_unrelated_model(self):
+        def make_root(name, pair):
+            root = ModelFile(name, True)
+            root.path_pair_id = pair
+            root.local_present = True
+            child = ModelFile("payload.bin", False)
+            child.path_pair_id = pair
+            child.local_present = True
+            root.add_child(child)
+            return root
+
+        model = Model()
+        for name in (f"entry-{index:03d}" for index in range(300)):
+            model.add_file(make_root(name, "source"))
+        model.set_tree_file_count(600)
+        standing = model.get_file(ModelFile.build_file_id("entry-100", "source"))
+        standing_publication = model.published_file(standing.file_id)
+        controller = self._controller_for_model(model)
+        controller._refresh_model_file_command_identities_locked()
+        scoped_render = Model()
+        for name in ("entry-050-a", "entry-050-b", "entry-150-a"):
+            scoped_render.add_file(make_root(name, "source"))
+        scoped_render.set_tree_file_count(6)
+        plan = model.prepare_owner_additions(scoped_render, frozenset(scoped_render.get_file_ids()), 0)
+        self.assertIsNotNone(plan)
+        expected = controller._prepare_model_file_command_identities(plan.shape)
+        identities = controller._prepare_owner_command_additions(scoped_render, model)
+        self.assertEqual(identities, expected)
+        self.assertEqual(len(identities), 606)
+        self.assertTrue(model.owner_additions_current(plan))
+
+        model.install_prevalidated_owner_additions(plan)
+        controller._install_owner_model_file_command_identities_locked(identities)
+        self.assertEqual(model.tree_file_count, 606)
+        self.assertEqual(controller.get_model_file_command_identities(), expected)
+        self.assertIs(model.get_file(standing.file_id), standing)
+        self.assertIs(model.published_file(standing.file_id), standing_publication)
+        model.add_file(make_root("later", "source"))
+        self.assertIsNone(controller._prepare_owner_command_additions(scoped_render, model))
+
     def test_refresh_replaces_snapshot_after_model_publication(self):
         first = ModelFile("first", False)
         model = Model()

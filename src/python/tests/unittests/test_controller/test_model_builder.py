@@ -20,7 +20,10 @@ from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ActiveProgressOverlay, ModelError, ModelFile, Model
 from controller import Controller, ModelBuilder
 from controller.scan import LocalScanner, MultiPathLocalScanner
-from controller.model_builder import _RecentLiveTransferSnapshot, _TransferState
+from controller.bounded_render import _copy_local_sources
+from controller.model_builder import (
+    FallbackScanAuthority, FallbackSourceAuthority, _RecentLiveTransferSnapshot, _TransferState,
+)
 from controller.model_updater import ModelUpdater
 from controller.extract import ExtractStatus
 from controller.validate import ValidateStatus
@@ -459,6 +462,137 @@ class TestModelBuilder(unittest.TestCase):
         handler.setFormatter(formatter)
         self.model_builder = ModelBuilder()
         self.model_builder.set_base_logger(logger)
+
+    def test_fallback_source_proof_requires_current_supplied_scan_generation(self):
+        pair = "source"
+        local = FallbackScanAuthority("local-session", 4, 4)
+        model = Model()
+
+        for floor in (3, 4):
+            with self.subTest(remote_admission_floor=floor):
+                builder = ModelBuilder()
+                builder.set_base_logger(self.model_builder.logger)
+                builder.set_active_file_event_sink(lambda _: None)
+                builder.set_local_root_paths({pair: "/final/source"}, {pair: "/stage/source"})
+                marker = SystemFile("marker.bin", 17)
+                marker.path_pair_id = pair
+                remote = FallbackScanAuthority("remote-session", 3, floor)
+                builder.replace_completed_pair_sources_for_full_rebuild(
+                    pair, [marker], [], set(), source_authority=FallbackSourceAuthority(
+                        pair, local, remote, 0, id(model), model.structure_generation,
+                    ),
+                )
+                token, _ = builder.pending_invalidation_events_for_detached_render()[-1]
+                proof = builder.fallback_source_coverage(token)
+                if floor == 4:
+                    self.assertIsNone(proof)
+                else:
+                    self.assertIsNotNone(proof)
+                    self.assertEqual(proof.affected_file_ids, {ModelFile.build_file_id(marker.name, pair)})
+                    self.assertEqual(proof.authority.remote.token, ("remote-session", 3))
+
+    def test_staged_creation_update_retains_same_job_metadata_obligation(self):
+        builder = self.model_builder
+        events = []
+        pair = "peer"
+        builder.set_active_file_event_sink(events.append)
+        builder.set_active_scan_status_epoch(5)
+        status = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "payload.bin", "")
+        status.path_pair_id = pair
+        status.total_transfer_state = LftpJobStatus.TransferState(8, 24, 33, 4, 3)
+        builder.set_lftp_statuses([status])
+
+        def staged(ctime, inode):
+            item = SystemFile("payload.bin", 8, time_created=ctime, is_staging=True)
+            item.path_pair_id = pair
+            item.active_stat_witness = (1, inode, 0o100644, 1, "named_ctime")
+            return item
+
+        builder.set_active_files([staged(datetime(2024, 1, 1), 2)])
+        builder.set_active_files([staged(datetime(2024, 1, 2), 2)])
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event.status_epoch, 5)
+        self.assertEqual(event.jobs, ((status.file_id, (7, LftpJobStatus.Type.PGET.value)),))
+        self.assertTrue(event.reconcile_timestamps)
+
+        builder.set_active_files([staged(datetime(2024, 1, 3), 3)])
+        pending = dict(builder.pending_invalidation_events_for_detached_render())
+        replacement = max(pending)
+        self.assertGreater(replacement, event.token)
+        self.assertEqual(pending[event.token], (MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, {status.file_id}))
+        self.assertEqual(pending[replacement], (MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, {status.file_id}))
+        self.assertEqual(events, [event])
+
+    def test_retained_extracted_inputs_do_not_alias_persist_marker_set(self):
+        builder = self.model_builder
+        first = ModelFile.build_file_id("archive-a", "history")
+        second = ModelFile.build_file_id("archive-b", "history")
+        extracted = {first}
+        builder.set_extracted_files(extracted)
+        owned_inputs, _ = builder.retained_marker_inputs()
+        builder.build_model()
+        extracted.add(second)
+        self.assertEqual(owned_inputs[1], {first})
+
+        builder.set_extracted_files(extracted)
+        self.assertEqual(builder.retained_marker_inputs()[0][1], {first, second})
+        token, (reason, _) = builder.pending_invalidation_events_for_detached_render()[-1]
+        self.assertIsInstance(token, int)
+        self.assertEqual(reason, MODEL_BUILDER_INVALIDATION_EXTRACTED_FILES)
+
+    def test_detached_local_render_matches_full_build_with_unrelated_library(self):
+        builder = self.model_builder
+        pair = "source"
+        builder.set_local_root_paths({pair: "/final/source"}, {pair: "/stage/source"})
+        builder.set_active_file_event_sink(lambda _: None)
+
+        def remote_inventory():
+            remote = [SystemFile(f"remote-{index}.bin", index + 1) for index in range(300)]
+            for root in remote:
+                root.path_pair_id = pair
+            return remote
+
+        builder.set_remote_files(remote_inventory())
+        folder = SystemFile("selected", 24, True)
+        folder.path_pair_id = pair
+        folder.add_child(SystemFile("first.bin", 11))
+        folder.add_child(SystemFile("second.bin", 13))
+        marker_model = Model()
+        authority = FallbackSourceAuthority(
+            pair, FallbackScanAuthority("local-session", 4, 4), FallbackScanAuthority("remote-session", 3, 3),
+            0, id(marker_model), marker_model.structure_generation,
+        )
+        builder.replace_completed_pair_sources_for_full_rebuild(
+            pair, [folder], remote_inventory(), set(), source_authority=authority,
+        )
+        identity = ModelFile.build_file_id(folder.name, pair)
+        selected = frozenset({identity})
+        source_token, _ = builder.pending_invalidation_events_for_detached_render()[-1]
+        self.assertEqual(builder.fallback_source_coverage(source_token).affected_file_ids, selected)
+
+        renderer = builder.snapshot_detached_local_renderer(pair, selected, _copy_local_sources)
+        self.assertIsNotNone(renderer)
+        self.assertIsNot(renderer.local_source_roots_snapshot()[0], folder)
+        full = builder.build_model()
+        rendered = renderer.build_model()
+        self.assertEqual(full.file_count, 301)
+        self.assertEqual(rendered.get_file_ids(), selected)
+        self.assertEqual(rendered.tree_file_count, 3)
+        self.assertEqual(rendered.get_file(identity), full.get_file(identity))
+
+        changed_remote = remote_inventory()
+        changed_remote[0] = SystemFile("remote-0.bin", 2)
+        changed_remote[0].path_pair_id = pair
+        builder.replace_completed_pair_sources_for_full_rebuild(
+            pair, [folder], changed_remote, set(), source_authority=authority,
+        )
+        changed_token, _ = builder.pending_invalidation_events_for_detached_render()[-1]
+        self.assertIsNone(builder.fallback_source_coverage(changed_token))
+
+        child_id = ModelFile.build_file_id(os.path.join(folder.name, "first.bin"), pair)
+        builder.set_downloaded_files({child_id})
+        self.assertIsNone(builder.snapshot_detached_local_renderer(pair, selected, _copy_local_sources))
 
     def test_split_root_positive_zero_percent_does_not_reset_same_job_floor(self):
         remote = SystemFile("sample-directory", 1000, True)

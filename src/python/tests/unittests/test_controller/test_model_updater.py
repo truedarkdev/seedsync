@@ -12631,6 +12631,43 @@ class TestModelUpdater(unittest.TestCase):
         # The established stop/reconciliation tests cover B's lifecycle state
         # once the builder's stopped-file marker is consumed.
 
+    def test_late_older_counterless_status_preserves_peer_during_full_fallback_publication(self):
+        controller, builder, model = self._make_late_older_multi_root_fixture()
+        peer_name, stopped_name = "active-a.bin", "active-b.bin"
+        peer_id, stopped_id = (ModelFile.build_file_id(name, None) for name in (peer_name, stopped_name))
+        first = [self._multi_root_status(name, 2, 95, 95) for name in (peer_name, stopped_name)]
+        older = self._multi_root_status(peer_name, 1, None, None)
+        older.total_transfer_state = LftpJobStatus.TransferState(None, None, None, None, None)
+        controller._Controller__lftp.status.side_effect = [
+            first, [older, self._multi_root_status(stopped_name, 2, 80, 80)],
+        ]
+        updater = ModelUpdater(controller)
+        updater.update()
+        job = (2, first[0].type.value)
+        self.assertEqual(({peer_id, stopped_id}, "accepted"), model.publish_active_lftp_root_counters(
+            {file_id: ActiveProgressOverlay(99, 99, 0, 3) for file_id in (peer_id, stopped_id)},
+            {file_id: job for file_id in (peer_id, stopped_id)},
+            lambda _file_id: True, lambda _file_id: 0,
+        ))
+        self.assertLess(model.get_file(peer_id).transferred_size, 99)
+        published = []
+        listener = MagicMock()
+        listener.model_version_published.side_effect = lambda _scope, _version, _pair, _file: published.append(
+            (model.published_file(peer_id).transferred_size, model.published_file_job_identity(peer_id)),
+        )
+        model.add_listener(listener)
+        controller._Controller__is_explicitly_stopped.side_effect = (
+            lambda full_path, _path_pair_id: full_path == stopped_name
+        )
+        controller._Controller__next_lftp_status_poll_at = None
+        controller._Controller__lftp_idle_status_authoritative = False
+        with patch.object(builder, "build_model", wraps=builder.build_model) as build:
+            updater.update()
+        build.assert_called_once()
+        self.assertTrue(published)
+        self.assertEqual({(99, job)}, set(published))
+        self.assertIsNone(model.active_progress_overlay(stopped_id))
+
     def test_filtered_malformed_older_status_does_not_preserve_overlay(self):
         controller, builder, model = self._make_late_older_multi_root_fixture()
         first_a = self._multi_root_status("active-a.bin", 2, 100, 100)

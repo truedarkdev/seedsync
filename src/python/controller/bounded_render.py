@@ -1,0 +1,604 @@
+"""Controller-owned scheduling for bounded, disjoint structural rendering."""
+
+from collections import deque
+from concurrent.futures import Future
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+import posixpath
+from threading import Thread, get_ident
+from time import monotonic, monotonic_ns
+
+from common.performance_diagnostics import (
+    MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, MODEL_BUILDER_INVALIDATION_EXPLICIT,
+    MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
+)
+from lftp import LftpJobStatus
+from model import ActiveProgressOverlay, Model, ModelDiff, ModelError, ModelFile
+from system import SystemFile
+
+from .controller_persist import ControllerPersist
+from .model_builder import ModelBuilder, _FALLBACK_COVERAGE_PENDING
+
+
+_GRAPH_LIMIT = 4096
+_GRAPH_DEPTH = 32
+_RENDER_DEADLINE = 8.0
+_HISTORY_KEYS_PER_UPDATE = 128
+
+
+@dataclass(frozen=True)
+class PreparedRenderReturn:
+    model_state: object
+    builder_state: object
+    command_identities: tuple
+    additions: tuple[ModelDiff, ...]
+    selected: frozenset[str]
+    source_pair: str
+    scanner_tokens: tuple
+    deferred_scan_metadata: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _SourceCut:
+    tokens: tuple
+    retained: tuple[int, ...]
+    metadata: tuple[int, ...]
+    selected: frozenset[str]
+    shape: tuple
+    standing: bool
+
+
+@dataclass(frozen=True)
+class _AcceptedStatuses:
+    rows: list[LftpJobStatus]
+    publication_epoch: int
+    accepted_ns: int
+
+
+@dataclass(frozen=True)
+class _StopPeerProgress:
+    file_id: str
+    path_pair_id: str
+    job: tuple[int, str]
+    overlay: ActiveProgressOverlay
+    accepted: _AcceptedStatuses
+    source_tokens: tuple
+    custody: tuple
+    command_sequence: int
+    path_generation: int
+    collision_epoch: int
+
+
+def _mutable_render_inputs(root):
+    """Validate a bounded render graph and collect its mutable identities."""
+    seen = set()
+    mutable = set()
+    work = [(root, 0)]
+    count = 0
+    while work:
+        value, depth = work.pop()
+        count += 1
+        if count > _GRAPH_LIMIT or depth > _GRAPH_DEPTH:
+            raise ValueError("detached render input exceeds bounds")
+        kind = type(value)
+        if kind in (type(None), str, bytes, int, float, bool, datetime):
+            continue
+        key = id(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind is dict:
+            mutable.add(key)
+            if len(value) * 2 > _GRAPH_LIMIT - count - len(work):
+                raise ValueError("detached render mapping exceeds bounds")
+            work.extend((item, depth + 1) for pair in value.items() for item in pair)
+        elif kind in (list, tuple):
+            if len(value) > _GRAPH_LIMIT - count - len(work):
+                raise ValueError("detached render sequence exceeds bounds")
+            if kind is list:
+                mutable.add(key)
+            work.extend((item, depth + 1) for item in value)
+        elif kind is SystemFile:
+            mutable.add(key)
+            work.extend((getattr(value, "_SystemFile" + slot if slot.startswith("__") else slot), depth + 1)
+                        for slot in SystemFile.__slots__)
+        else:
+            raise TypeError("undocumented detached render input")
+    return mutable
+
+
+def _copy_local_sources(roots):
+    live = _mutable_render_inputs(roots)
+    captured = deepcopy(roots)
+    if _mutable_render_inputs(captured) & live:
+        raise ValueError("detached render retained a live object")
+    return captured
+
+
+def _render(renderer: ModelBuilder):
+    return renderer, renderer.build_model()
+
+
+def _run_render(future, renderer):
+    if not future.set_running_or_notify_cancel():
+        return
+    try:
+        rendered = _render(renderer)
+    except BaseException as error:
+        future.set_exception(error if isinstance(error, Exception) else RuntimeError("detached render failed"))
+    else:
+        future.set_result(rendered)
+
+
+def _peer_shape(model, owners):
+    """Exclude changing byte counters while retaining each peer's visible lifecycle and topology."""
+    work = [(None, model.get_file(key)) for key in sorted(owners)]
+    shape = []
+    while work:
+        parent, node = work.pop()
+        if len(shape) + len(work) + node.child_count >= 64:
+            return None
+        shape.append((parent, node.file_id, node.remote_size, node.state, node.is_dir,
+                      node.explicitly_stopped, node.final_move_pending, node.complete_local_coverage))
+        work.extend((node.file_id, child) for child in node.iter_children())
+    return tuple(shape)
+
+
+class _RetainedMarkerWitness:
+    """Incrementally prove standing history against one exact live shape."""
+
+    def __init__(self, model: Model, inputs):
+        self.model = model
+        self.generation = model.structure_generation
+        self.inputs = inputs
+        terminal, timestamps = inputs
+        # Borrow the Builder's replaced-on-write copies. The cursor holds no
+        # additional set of history keys and never owns mutable persist data.
+        self.cursor = ((key, group < len(terminal))
+                       for group, markers in enumerate((*terminal, timestamps)) for key in markers)
+        self.unsettled_recency = set()
+        self.complete = False
+        self.rejected = False
+
+    def same_inputs(self, model: Model, builder: ModelBuilder) -> bool:
+        return (model is self.model and model.structure_generation == self.generation
+                and self.inputs == builder.retained_marker_inputs())
+
+    def matches_persisted_history(self, persist: ControllerPersist) -> bool:
+        terminal, timestamps = self.inputs
+        return (terminal == (persist.downloaded_file_names, persist.extracted_file_names,
+                             persist.final_move_succeeded_file_names)
+                and timestamps == persist.downloaded_timestamps)
+
+    def advance(self) -> None:
+        if self.complete or self.rejected:
+            return
+        for _ in range(_HISTORY_KEYS_PER_UPDATE):
+            entry = next(self.cursor, None)
+            if entry is None:
+                self.complete = True
+                return
+            key, terminal = entry
+            if not self.model.has_root_file(key):
+                # Missing or descendant-only markers need ordinary settlement.
+                self.rejected = True
+                return
+            row = self.model.get_file(key)
+            if (row.file_id != key or row.path_pair_id is None or row.final_move_pending
+                    or row.explicitly_stopped or row.state in (ModelFile.State.QUEUED, ModelFile.State.DELETED)):
+                self.rejected = True
+                return
+            if row.state is ModelFile.State.DOWNLOADING:
+                if terminal or not row.is_stoppable or len(self.unsettled_recency) >= 2:
+                    self.rejected = True
+                    return
+                self.unsettled_recency.add(key)
+            elif row.is_stoppable:
+                self.rejected = True
+                return
+
+    def live_recency_current(self, model: Model, statuses) -> bool:
+        if model is not self.model or model.structure_generation != self.generation or not self.complete:
+            return False
+        if not self.unsettled_recency:
+            return True
+        if len(statuses) > 64:
+            return False
+        by_id = {row.file_id: row for row in statuses}
+        if len(by_id) != len(statuses):
+            return False
+        for file_id in self.unsettled_recency:
+            row = by_id.get(file_id)
+            if (row is None or row.state is not LftpJobStatus.State.RUNNING or row.id < 0
+                    or self.model.published_file_job_identity(file_id) != (row.id, row.type.value)):
+                return False
+        return True
+
+
+class DetachedRender:
+    """One bounded job, admitted and adopted exclusively by the Controller owner."""
+
+    def __init__(self, controller):
+        self._controller = controller
+        self._owner_thread = get_ident()
+        self._events = deque(maxlen=_FALLBACK_COVERAGE_PENDING)
+        self._accepted_statuses = None
+        self._retired_token_floor = 0
+        self.source_pair = None
+        self.defer_source_phase = False
+        self.future = None
+        self.tokens = None
+        self.journal_witness = None
+        self.result = None
+        self.terminal = None
+        self.deferred_scan_metadata = ()
+        self._original = None
+        self._selected = frozenset()
+        self._shape = None
+        self._peer_shape_at_cut = None
+        self._jobs = None
+        self._effects_at_cut = None
+        self._deadline = 0.0
+        self._history = None
+        self._stop_peer = None
+        self._controller._Controller__model_builder.set_active_file_event_sink(self._events.append)
+
+    def refresh_retained_history(self, model, builder, persist, statuses) -> bool:
+        """Warm bounded owner evidence, retaining the original cut while held."""
+        if not (isinstance(model, Model) and isinstance(builder, ModelBuilder)
+                and isinstance(persist, ControllerPersist)):
+            return False
+        if self.in_use:
+            return self.retained_history_current(model, builder, persist, statuses)
+        history = self._history
+        if history is None or not history.same_inputs(model, builder):
+            history = self._history = _RetainedMarkerWitness(model, builder.retained_marker_inputs())
+        if not history.matches_persisted_history(persist):
+            return False
+        history.advance()
+        return history.live_recency_current(model, statuses)
+
+    def retained_history_current(self, model, builder, persist, statuses) -> bool:
+        """Recheck the warmed history, which cannot be replaced while held."""
+        history = self._history
+        return (history is not None and history.same_inputs(model, builder)
+                and history.matches_persisted_history(persist) and history.live_recency_current(model, statuses))
+
+    def accept_status_snapshot(self, rows):
+        """Bind the existing healthy status acceptance, independently of diagnostics."""
+        c = self._controller
+        if get_ident() == self._owner_thread and rows is c._Controller__last_lftp_statuses:
+            self._accepted_statuses = _AcceptedStatuses(
+                rows, c._Controller__progress_publication_epoch, monotonic_ns(),
+            )
+
+    def current_status_snapshot(self):
+        c = self._controller
+        status = self._accepted_statuses
+        if (status is not None and status.rows is c._Controller__last_lftp_statuses
+                and status.publication_epoch == c._Controller__progress_publication_epoch
+                and 0 <= monotonic_ns() - status.accepted_ns < c._Controller__lftp_status_cache_max_age_seconds * 1e9):
+            return status
+        return None
+
+    def _peer_scan_tokens(self, path_pair_id):
+        controller = self._controller
+        tokens = []
+        for side in ("local", "remote"):
+            scanner = getattr(controller, "_Controller__" + side + "_scan_process", None)
+            lock = getattr(scanner, "root_scan_admission_lock", None)
+            if lock is None or not lock.acquire(blocking=False):
+                return None
+            try:
+                source = scanner.root_scan_authority_snapshot(path_pair_id)
+                accepted = controller._Controller__scan_authority_tokens[side].get(path_pair_id)
+                if source is None or accepted is None or accepted[0] != source[0] or not source[2] <= accepted[1] <= source[1]:
+                    return None
+                tokens.append(accepted)
+            finally:
+                lock.release()
+        return tuple(tokens)
+
+    def prepare_stop_peer(self, model, builder, stopped_id):
+        """Carry a disjoint admitted peer across a Stop of the other job, for display only."""
+        self._stop_peer = None
+        accepted = self.current_status_snapshot()
+        if (get_ident() != self._owner_thread or not self.in_use or accepted is None
+                or not 0 <= monotonic_ns() - accepted.accepted_ns < 1_000_000_000
+                or not self._jobs or stopped_id not in self._jobs
+                or len(self._jobs) != 2 or len(accepted.rows) != 2):
+            return set()
+        by_id = {row.file_id: row for row in accepted.rows}
+        if by_id.keys() != self._jobs.keys():
+            return set()
+        peer_id, = self._jobs.keys() - {stopped_id}
+        peer = by_id[peer_id]
+        stopped = by_id[stopped_id]
+        if not all(row.type is LftpJobStatus.Type.MIRROR and row.state is LftpJobStatus.State.RUNNING
+                   and (row.id, row.type.value) == self._jobs[row.file_id] for row in (peer, stopped)):
+            return set()
+        for paths in ((peer.remote_path, stopped.remote_path), (peer.local_path, stopped.local_path)):
+            if not all(isinstance(path, str) and posixpath.isabs(path) for path in paths):
+                return set()
+            normalized = tuple(map(posixpath.normpath, paths))
+            if posixpath.commonpath(normalized) in normalized:
+                return set()
+        controller = self._controller
+        pair = peer.path_pair_id
+        if (pair is None or pair == stopped.path_pair_id or pair in builder.unknown_local_path_pair_ids_snapshot()
+                or controller._Controller__has_pending_completion_transaction(peer_id)):
+            return set()
+        peer_custody = builder.active_staging_custody(peer_id)
+        stopped_custody = builder.active_staging_custody(stopped_id)
+        if (peer_custody is None or stopped_custody is None
+                or not {witness[:2] for _, witness in peer_custody}.isdisjoint(
+                    witness[:2] for _, witness in stopped_custody)):
+            return set()
+        overlay = model.active_progress_overlays_snapshot().get(peer_id)
+        source_tokens = self._peer_scan_tokens(pair)
+        if overlay is None or source_tokens is None:
+            return set()
+        current = model.matching_active_progress_overlays(
+            {peer_id: (overlay, self._jobs[peer_id])},
+            lambda key: controller._Controller__transfer_lifecycle_epochs.get(key, 0),
+        )
+        if current:
+            self._stop_peer = _StopPeerProgress(
+                peer_id, pair, self._jobs[peer_id], overlay, accepted, source_tokens, peer_custody,
+                controller._Controller__command_flow_sequence, controller._Controller__path_pair_refresh_generation,
+                controller._Controller__collision_compare_epoch,
+            )
+        return current
+
+    def stop_peer_overlays(self, model, builder):
+        """Validate the existing carry until a new status poll or a changed authority."""
+        witness = self._stop_peer
+        controller = self._controller
+        if (witness is None or witness.accepted.rows is not controller._Controller__last_lftp_statuses
+                or witness.command_sequence != controller._Controller__command_flow_sequence
+                or witness.path_generation != controller._Controller__path_pair_refresh_generation
+                or witness.collision_epoch != controller._Controller__collision_compare_epoch
+                or not 0 <= monotonic_ns() - witness.accepted.accepted_ns < 1_000_000_000):
+            self._stop_peer = None
+            return {}
+        key = witness.file_id
+        if (not model.has_root_file(key) or controller._Controller__has_pending_completion_transaction(key)
+                or self._peer_scan_tokens(witness.path_pair_id) != witness.source_tokens
+                or builder.active_staging_custody(key) != witness.custody
+                or witness.path_pair_id in builder.unknown_local_path_pair_ids_snapshot()):
+            self._stop_peer = None
+            return {}
+        root = model.get_file(key)
+        overlay = {key: (witness.overlay, witness.job)}
+        if (controller._Controller__is_explicitly_stopped(root.full_path, root.path_pair_id)
+                or not model.matching_active_progress_overlays(
+                    overlay, lambda file_id: controller._Controller__transfer_lifecycle_epochs.get(file_id, 0))):
+            self._stop_peer = None
+            return {}
+        return overlay
+
+    @property
+    def in_use(self):
+        return self.future is not None and self.terminal is None
+
+    @property
+    def can_start(self):
+        return self.future is None and self.terminal is None
+
+    def select_source_pair(self, pair):
+        """Only authenticated progressive input selects a fresh candidate."""
+        if get_ident() != self._owner_thread or self.in_use or self.deferred_scan_metadata:
+            return
+        if self.terminal is not None:
+            if self.future is not None and not self.future.done():
+                return
+            self.future = self.tokens = self.result = self.terminal = None
+            self.defer_source_phase = False
+            self.journal_witness = self._original = self._shape = self._jobs = self._effects_at_cut = None
+            self._selected = frozenset()
+            self._peer_shape_at_cut = None
+        self.source_pair = pair if isinstance(pair, str) else None
+
+    def _active_jobs(self, model, statuses):
+        if len(statuses) != 2:
+            return None
+        jobs = {}
+        c = self._controller
+        for status in statuses:
+            key = status.file_id
+            if (key in jobs or status.state is not LftpJobStatus.State.RUNNING or status.id < 0
+                    or status.total_transfer_state.size_local is None):
+                return None
+            row = model.get_file(key)
+            job = status.id, status.type.value
+            if (model.published_file_job_identity(key) != job or row.parent is not None
+                    or row.path_pair_id in (None, self.source_pair) or row.final_move_pending
+                    or c._Controller__is_explicitly_stopped(row.full_path, row.path_pair_id)):
+                return None
+            jobs[key] = job
+        if len({model.get_file(key).path_pair_id for key in jobs}) != 2:
+            return None
+        return jobs
+
+    def _effects(self):
+        c = self._controller
+        epochs = c._Controller__transfer_lifecycle_epochs
+        return (c._Controller__command_flow_sequence, c._Controller__progress_publication_epoch,
+                c._Controller__collision_compare_epoch, c._Controller__path_pair_refresh_generation,
+                tuple((key, epochs.get(key, 0)) for key in sorted(self._jobs.keys() | self._selected)))
+
+    def _source(self, model, builder, jobs, *, allow_standing=True):
+        c = self._controller
+        pending = builder.pending_invalidation_events_for_detached_render()
+        if pending is None or model.has_pairless_roots():
+            return None
+        proofs = {record.token: record for record in self._events}
+        tokens, retained, metadata = [], [], []
+        for token, (reason, scope) in pending:
+            if reason == MODEL_BUILDER_INVALIDATION_EXPLICIT and scope is None:
+                proof = builder.fallback_source_coverage(token)
+                if (proof is None or proof.authority is None or proof.unscoped_reason is not None
+                        or proof.path_pair_id != self.source_pair or not proof.affected_file_ids
+                        or any(model.has_root_file(key) for key in proof.affected_file_ids)):
+                    return None
+                tokens.append((token, proof))
+            elif reason == MODEL_BUILDER_INVALIDATION_LFTP_STATUSES and scope and scope <= jobs.keys():
+                retained.append(token)
+            elif reason == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES and scope and scope <= jobs.keys():
+                record = proofs.get(token)
+                if (record is None or record.status_epoch != c._Controller__progress_publication_epoch
+                        or record.jobs != tuple((key, jobs[key]) for key in sorted(scope))):
+                    return None
+                retained.append(token)
+                if record.reconcile_timestamps:
+                    metadata.append(token)
+            else:
+                return None
+        if not 1 <= len(tokens) <= 2 or not retained:
+            return None
+        first, original = tokens[0]
+        if first <= self._retired_token_floor or self._original is not None and self._original != tokens[0]:
+            return None
+        current = tokens[-1][1]
+        if (len(tokens) == 2 and (first not in (current.pending_before or ()) or
+                current.affected_file_ids != original.affected_file_ids or
+                current.after_sources != original.after_sources or
+                current.unknown_local_after != original.unknown_local_after or
+                tuple((p, n, after) for p, n, _, after in current.alias_members) !=
+                tuple((p, n, after) for p, n, _, after in original.alias_members))):
+            return None
+        authority = current.authority
+        if (id(model), model.structure_generation, c._Controller__path_pair_refresh_generation) != (
+                authority.model_identity, authority.model_generation, authority.path_generation):
+            return None
+        standing = False
+        for side in ("local", "remote"):
+            proof = getattr(authority, side)
+            scanner = getattr(c, "_Controller__" + side + "_scan_process")
+            scope = scanner.root_scan_authority_snapshot(self.source_pair)
+            recorded = c._Controller__scan_authority_tokens[side].get(self.source_pair)
+            if (proof is None or scope is None or proof.token != recorded or proof.session_token != scope[0] or
+                    proof.generation > scope[1]):
+                return None
+            if proof.generation < scope[2]:
+                if (side != "remote" or not allow_standing or not proof.is_standing
+                        or proof.admission_floor != scope[2]):
+                    return None
+                standing = True
+        selected = original.affected_file_ids
+        shape = builder.owner_source_shape(self.source_pair, selected)
+        if shape is None or self._shape is not None and self._shape != shape:
+            return None
+        return _SourceCut(tuple(tokens), tuple(retained), tuple(metadata), selected, shape, standing)
+
+    @staticmethod
+    def _token_ids(cut):
+        return cut.tokens[0][0], cut.tokens[1][0] if len(cut.tokens) == 2 else None
+
+    def admit(self, model, builder, statuses, journal_witness):
+        if (not self.can_start or self.source_pair is None or get_ident() != self._owner_thread
+                or not self.retained_history_current(
+                    model, builder, self._controller._Controller__persist, statuses)):
+            return False
+        try:
+            jobs = self._active_jobs(model, statuses)
+            cut = None if jobs is None else self._source(model, builder, jobs)
+            if cut is None:
+                return False
+            peer_shape = _peer_shape(model, jobs)
+            renderer = builder.snapshot_detached_local_renderer(self.source_pair, cut.selected, _copy_local_sources)
+            if peer_shape is None or renderer is None:
+                return False
+            self._peer_shape_at_cut = peer_shape
+            self.tokens = self._token_ids(cut)
+            self._original = cut.tokens[0]
+            self._jobs, self._selected, self._shape = jobs, cut.selected, cut.shape
+            self._effects_at_cut = self._effects()
+            self.journal_witness = journal_witness
+            future = Future()
+            # The worker owns only detached memory. Stopping the service can
+            # retire its result without waiting for a stuck render to return.
+            Thread(target=_run_render, args=(future, renderer), name="model-render", daemon=True).start()
+            self.future = future
+            self._deadline = monotonic() + _RENDER_DEADLINE
+            return True
+        except (AttributeError, ModelError, RuntimeError, TypeError, ValueError):
+            self.abandon("admission_failed")
+            return False
+
+    def observe(self, model, builder, scope_current, rows, status_source):
+        if monotonic() >= self._deadline:
+            self.abandon("deadline_expired")
+            return "ordinary"
+        if (get_ident() != self._owner_thread or not scope_current or
+                status_source not in {"fresh_healthy", "cached_inflight", "cached_retry", "inflight_empty", "cached_idle"}):
+            self.abandon("authority_unavailable")
+            return "ordinary"
+        try:
+            jobs = self._jobs
+            if self._effects() != self._effects_at_cut or rows and self._active_jobs(model, rows) != jobs:
+                self.abandon("owner_changed")
+                return "ordinary"
+            cut = self._source(model, builder, jobs)
+            if cut is None:
+                self.abandon("source_changed")
+                return "ordinary"
+            instant = self._token_ids(cut)
+            if instant != self.tokens:
+                if cut.standing or self.tokens[1] is not None or instant[0] != self.tokens[0] or instant[1] is None:
+                    self.abandon("source_successor_unavailable")
+                    return "ordinary"
+                self.tokens = instant
+            if not self.future.done():
+                return "waiting"
+            if self.result is None:
+                self.result = self.future.result()
+            return "ready"
+        except Exception:
+            self.abandon("render_failed")
+            return "ordinary"
+
+    def prepare_return(self, model, builder, statuses):
+        if not self.in_use or self.result is None or get_ident() != self._owner_thread:
+            return None
+        jobs = self._active_jobs(model, statuses)
+        cut = self._source(model, builder, jobs, allow_standing=False) if jobs == self._jobs else None
+        if cut is None:
+            return None
+        renderer, rendered = self.result
+        live_peers = _peer_shape(model, jobs)
+        if live_peers != self._peer_shape_at_cut:
+            return None
+        if any(model.published_file(row.file_id).transferred_size != row.total_transfer_state.size_local
+               for row in statuses):
+            return None
+        covered = tuple(token for token, _ in cut.tokens)
+        bplan = builder.prepare_global_source_subset(renderer, rendered, self.source_pair, cut.selected,
+                                                     covered, cut.retained)
+        mplan = model.prepare_owner_additions(rendered, cut.selected, model.downloaded_timestamp_overlay_generation)
+        if bplan is None or mplan is None:
+            return None
+        commands = self._controller._prepare_owner_command_additions(rendered, model)
+        additions = tuple(ModelDiff(ModelDiff.Change.ADDED, None, root) for root, *_ in mplan.notifications)
+        if commands is None:
+            return None
+        authority = cut.tokens[-1][1].authority
+        scanner_tokens = tuple((side, getattr(authority, side).token) for side in ("local", "remote"))
+        return PreparedRenderReturn(mplan, bplan, commands, additions, cut.selected, self.source_pair,
+                                    scanner_tokens, cut.metadata)
+
+    def abandon(self, reason):
+        if self.terminal is None:
+            self.terminal = reason
+            if self.tokens is not None:
+                self._retired_token_floor = max(self._retired_token_floor, *(token for token in self.tokens if token))
+            if self.future is not None:
+                self.future.cancel()
+
+    def finish(self, committed):
+        self.abandon("committed" if committed else "return_rejected")
+
+    def close(self):
+        self.abandon("closed")
+        self._controller._Controller__model_builder.set_active_file_event_sink(None)

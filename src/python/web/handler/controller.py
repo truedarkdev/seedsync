@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from threading import BoundedSemaphore, Event
 from typing import Optional, TypeGuard
@@ -186,8 +187,11 @@ class ControllerHandler(IHandler):
         timeout: float | None = None,
         timing_context: dict[str, object] | None = None,
         wait_measurement: dict[str, int] | None = None,
+        retry_move_guard: str | None = None,
     ) -> tuple[WebResponseActionCallback, bool]:
         command = Controller.Command(action, file_name)
+        if retry_move_guard is not None:
+            command.retry_move_guard = retry_move_guard
         if timing_context is not None:
             command.diagnostic_timing = timing_context
         callback = WebResponseActionCallback()
@@ -409,10 +413,14 @@ class ControllerHandler(IHandler):
         if error_response:
             return error_response
         assert file_identifier is not None
+        guard = bottle.request.headers.get("X-SeedSync-Retry-Move-Guard")
+        if guard is not None and re.fullmatch(r"[a-f0-9]{32}:[a-f0-9]{64}:(?:initial|[a-f0-9]{64})", guard) is None:
+            return HTTPResponse(body="Invalid Retry Move guard", status=400)
         callback, completed = self.__execute_action(
             Controller.Command.Action.RETRY_MOVE,
             file_identifier,
             timeout=self._ACTION_TIMEOUT,
+            retry_move_guard=guard,
         )
         if not completed:
             return HTTPResponse(body="Operation timed out", status=504)

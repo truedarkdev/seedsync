@@ -64,6 +64,18 @@ class IModelListener(ABC):
         pass
 
 
+@dataclass
+class _PreparedOwnerAdditions:
+    owner: "Model"
+    fence: tuple
+    shape: "Model"
+    published: dict
+    scope_versions: dict
+    notifications: tuple
+    committed: bool = False
+    dispatched: bool = False
+
+
 class Model:
     """
     Represents the entire state of lftp
@@ -72,6 +84,7 @@ class Model:
         self.logger = logging.getLogger("Model")
         self.__files_by_id: Dict[str, ModelFile] = {}
         self.__ordered_file_ids: list[str] = []
+        self.__pairless_root_count = 0
         self.__file_ids_by_name: Dict[str, Set[str]] = {}
         self.__listeners: list[IModelListener] = []
         self.__listeners_lock = Lock()
@@ -79,6 +92,7 @@ class Model:
         # an individual renderer.  Consumers can use it to reject a page whose
         # cursor was produced from an older model without retaining a tree.
         self.__version = 0
+        self.__structure_generation = 0
         self.__scope_versions: Dict[Optional[str], int] = {}
         self.__tree_file_count = 0
         # Scoped publication may reuse roots only if their render overlay
@@ -97,6 +111,7 @@ class Model:
         self.__active_progress_overlay_lifecycle_epochs: Dict[str, int] = {}
         self.__authoritative_replacement_depth = 0
         self.__authoritative_replacement_physical_base_fallbacks: Dict[str, int] = {}
+        self.__authoritative_replacement_protected_progress: Set[str] = set()
         self.__suppress_active_progress_clear = 0
         self.__legacy_overlay_correction_file_ids: Set[str] = set()
         self.__legacy_overlay_correction_old_files: Dict[str, ModelFile] = {}
@@ -483,9 +498,26 @@ class Model:
         with self.__listeners_lock:
             return len(self.__listeners)
 
+    @property
+    def structure_generation(self) -> int:
+        return self.__structure_generation
+
     def scope_version(self, path_pair_id: Optional[str]) -> int:
         """Version for one path-pair; unrelated pair mutations do not advance it."""
         return self.__scope_versions.get(path_pair_id, 0)
+
+    def has_root_file(self, file_id: str) -> bool:
+        return file_id in self.__files_by_id
+
+    def has_pairless_roots(self) -> bool:
+        return self.__pairless_root_count != 0
+
+    def retain_unpublished_move_pending(self, file_id: str, pending: bool) -> None:
+        """Preserve the native move phase even when publication fails."""
+        file = self.get_file(file_id)
+        if file.final_move_pending != pending:
+            file.final_move_pending = pending
+            self.__structure_generation += 1
 
     def iter_files(self) -> Iterator[ModelFile]:
         """Read-only live root iterator; callers hold the controller model lock."""
@@ -524,17 +556,122 @@ class Model:
         candidate.set_tree_file_count(tree_file_count)
         return candidate
 
+    def __owner_addition_fence(self) -> tuple:
+        return (self.__version, self.__structure_generation, self.__downloaded_timestamp_overlay_generation,
+                tuple(self.__active_progress_overlays.items()),
+                tuple(self.__active_progress_overlay_lifecycle_epochs.items()),
+                tuple(self.__active_progress_overlay_job_identities.items()),
+                self.__authoritative_replacement_depth, self.__suppress_active_progress_clear,
+                bool(self.__retiring_progress_overlay_job_identities))
+
+    def prepare_owner_additions(
+            self, rendered: "Model", selected: frozenset[str], expected_timestamp_generation: int,
+    ) -> Optional[_PreparedOwnerAdditions]:
+        """Prepare bounded, independently covered new local roots without notification."""
+        if (not selected or len(selected) > 8 or len(self.__active_progress_overlays) > 16
+                or self.__retiring_progress_overlay_job_identities or self.__authoritative_replacement_depth
+                or self.__suppress_active_progress_clear or
+                self.__downloaded_timestamp_overlay_generation != expected_timestamp_generation
+                or rendered.__downloaded_timestamp_overlay_generation != expected_timestamp_generation
+                or selected.intersection(self.__files_by_id)
+                or rendered.__files_by_id.keys() != selected):
+            return None
+        roots = tuple(rendered.__files_by_id[key] for key in sorted(selected))
+        if any(root.parent is not None or root.path_pair_id is None for root in roots):
+            return None
+        count = 0
+        work = list(roots)
+        while work:
+            file = work.pop()
+            count += 1
+            if (type(file) is not ModelFile or not file.local_present or file.remote_present or file.remote_has_transferable_content
+                    or file.final_move_pending or file.final_move_succeeded or file.explicitly_stopped
+                    or file.is_stoppable or count + len(work) + file.child_count > 64):
+                return None
+            work.extend(file.iter_children())
+        if rendered.tree_file_count != count:
+            return None
+        # The existing lifecycle pass needs a prospective root index. Share
+        # unaffected trees and copy only their indexing containers.
+        shape = Model()
+        shape.logger = self.logger
+        shape.set_downloaded_timestamp_overlay_generation(expected_timestamp_generation)
+        shape.__files_by_id = dict(self.__files_by_id)
+        shape.__ordered_file_ids = list(self.__ordered_file_ids)
+        shape.__file_ids_by_name = dict(self.__file_ids_by_name)
+        shape.__pairless_root_count = self.__pairless_root_count
+        shape.set_tree_file_count(self.__tree_file_count + count)
+        roots = copy.deepcopy(roots)
+        normalizer = Model()
+        published = {}
+        scope_versions = {}
+        notifications = []
+        for name in {root.name for root in roots}:
+            shape.__file_ids_by_name[name] = set(self.__file_ids_by_name.get(name, ()))
+        for offset, root in enumerate(roots, 1):
+            shape.__insert_candidate_file(root)
+            normalizer.add_file(root)
+            published[root.file_id] = normalizer.published_file(root.file_id)
+            scope_version = scope_versions.get(root.path_pair_id, self.scope_version(root.path_pair_id)) + 1
+            scope_versions[root.path_pair_id] = scope_version
+            notifications.append((root, normalizer.__full_effective_file(root), self.__version + offset, scope_version))
+        return _PreparedOwnerAdditions(self, self.__owner_addition_fence(), shape, published,
+                                       scope_versions, tuple(notifications))
+
+    def owner_additions_current(self, prepared: _PreparedOwnerAdditions) -> bool:
+        return (prepared.owner is self and not prepared.committed and len(self.__active_progress_overlays) <= 16
+                and prepared.fence == self.__owner_addition_fence())
+
+    def install_prevalidated_owner_additions(self, prepared: _PreparedOwnerAdditions) -> None:
+        """Owner-only install after both preparations pass under the same locks."""
+        self.__files_by_id = prepared.shape.__files_by_id
+        self.__ordered_file_ids = prepared.shape.__ordered_file_ids
+        self.__file_ids_by_name = prepared.shape.__file_ids_by_name
+        self.__tree_file_count = prepared.shape.__tree_file_count
+        self.__published_files_by_id.update(prepared.published)
+        self.__scope_versions.update(prepared.scope_versions)
+        self.__version = prepared.notifications[-1][2]
+        self.__structure_generation += len(prepared.notifications) + 1
+        prepared.committed = True
+
+    def dispatch_owner_additions(self, prepared: _PreparedOwnerAdditions) -> Optional[dict[str, int]]:
+        """Dispatch once after paired commit. Observer failure cannot undo publication."""
+        if prepared.owner is not self or not prepared.committed or prepared.dispatched:
+            return None
+        prepared.dispatched = True
+        legacy_failures = version_failures = 0
+        scoped_failures = [0]
+        for root, legacy, global_version, scope_version in prepared.notifications:
+            callback = self.__version_publication_callback
+            if callable(callback):
+                try:
+                    callback(global_version, scope_version)
+                except Exception:
+                    version_failures += 1
+            with self.__listeners_lock:
+                listeners = tuple(self.__listeners)
+            for listener in listeners:
+                try:
+                    listener.file_added(legacy)
+                except Exception:
+                    legacy_failures += 1
+            self.__notify_versioned_change(root, global_version, scope_version, isolated_failures=scoped_failures)
+        return {"version_hook": version_failures, "legacy": legacy_failures, "scoped": scoped_failures[0]}
+
     def __insert_candidate_file(self, file: ModelFile) -> None:
         """Insert a root reference without notifications/version mutation."""
         file_id = file.file_id
         if file_id in self.__files_by_id:
             raise ModelError("Duplicate root while composing model candidate")
         self.__files_by_id[file_id] = file
+        self.__pairless_root_count += file.path_pair_id is None
+        self.__structure_generation += 1
         insort(self.__ordered_file_ids, file_id)
         self.__file_ids_by_name.setdefault(file.name, set()).add(file_id)
 
     def __notify_versioned_change(
             self, file: ModelFile, global_version: int, scope_version: int,
+            *, isolated_failures: Optional[list[int]] = None,
     ) -> None:
         """Notify optional lightweight listeners after a model mutation.
 
@@ -547,14 +684,24 @@ class Model:
         with self.__listeners_lock:
             listeners = list(self.__listeners)
         for listener in listeners:
-            callback = getattr(listener, "model_version_changed", None)
-            if callable(callback):
-                callback(scope_version, scope_id, file_id)
+            try:
+                callback = getattr(listener, "model_version_changed", None)
+                if callable(callback):
+                    callback(scope_version, scope_id, file_id)
+            except Exception:
+                if isolated_failures is None:
+                    raise
+                isolated_failures[0] += 1
             # Optional additive atomic callback. Scoped consumers must receive
             # both captured versions before publishing event availability.
-            publication_callback = getattr(listener, "model_version_published", None)
-            if callable(publication_callback):
-                publication_callback(scope_version, global_version, scope_id, file_id)
+            try:
+                publication_callback = getattr(listener, "model_version_published", None)
+                if callable(publication_callback):
+                    publication_callback(scope_version, global_version, scope_id, file_id)
+            except Exception:
+                if isolated_failures is None:
+                    raise
+                isolated_failures[0] += 1
 
     def __notify_legacy_publication_change(
             self, old_file: Optional[ModelFile], new_file: ModelFile,
@@ -632,6 +779,27 @@ class Model:
         """Return the live overlay job identities for one updater transaction."""
         return dict(self.__active_progress_overlay_job_identities)
 
+    def matching_active_progress_overlays(
+            self, snapshots: Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]],
+            lifecycle_epoch_for: Callable[[str], object],
+    ) -> Set[str]:
+        """Check already-authorized older-row protection at the next Model boundary."""
+        matched: Set[str] = set()
+        for file_id, (overlay, identity) in snapshots.items():
+            file = self.__files_by_id.get(file_id)
+            epoch = self.__active_progress_overlay_lifecycle_epochs.get(file_id)
+            try:
+                current_epoch = lifecycle_epoch_for(file_id)
+            except Exception:
+                continue
+            if file is not None and type(epoch) is int and type(current_epoch) is int and epoch == current_epoch and \
+                    self.__active_progress_overlays.get(file_id) == overlay and \
+                    self.__active_progress_overlay_job_identities.get(file_id) == identity and \
+                    self.__published_file_job_identities.get(file_id) == identity and \
+                    self.__candidate_can_retain_active_projection(file, allow_empty_local=True, max_progress=100):
+                matched.add(file_id)
+        return matched
+
     def apply_with_active_progress_retained(
             self,
             operation: Callable[[], object],
@@ -695,6 +863,8 @@ class Model:
             operation: Callable[[], object],
             statuses_by_file_id: Dict[str, object],
             lifecycle_epoch_for: Callable[[str], object],
+            *,
+            protected_overlays: Optional[Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]] = None,
     ) -> object:
         """Apply reconciliation without letting a same-job root regress.
 
@@ -704,6 +874,7 @@ class Model:
         replacement, or epoch mismatch retires the projection before the
         candidate is visible.
         """
+        protected = self.matching_active_progress_overlays(protected_overlays or {}, lifecycle_epoch_for)
         retire: Set[str] = set()
         for file_id, identity in self.__active_progress_overlay_job_identities.items():
             status = statuses_by_file_id.get(file_id)
@@ -721,6 +892,16 @@ class Model:
             )
             state = getattr(status, "state", None)
             running = getattr(state, "name", None) == "RUNNING"
+            if file_id in protected:
+                # Only a missing filtered row or the independently admitted
+                # older counterless owner may fall back to the current overlay.
+                if status is None or (
+                    running and type(status_id) is int and 0 <= status_id < identity[0]
+                    and status_type == identity[1] and getattr(transfer, "size_local", None) is None
+                    and getattr(transfer, "percent_local", None) is None
+                ):
+                    continue
+                protected.discard(file_id)
             try:
                 epoch = lifecycle_epoch_for(file_id)
             except Exception:
@@ -732,6 +913,8 @@ class Model:
                     )):
                 retire.add(file_id)
         roots_before_replacement = dict(self.__files_by_id)
+        previous_protected = self.__authoritative_replacement_protected_progress
+        self.__authoritative_replacement_protected_progress = protected
         previous_physical_base_fallbacks = self.__authoritative_replacement_physical_base_fallbacks
         self.__authoritative_replacement_physical_base_fallbacks = {
             file_id: previous.transferred_size
@@ -748,6 +931,7 @@ class Model:
             finally:
                 self.__authoritative_replacement_depth -= 1
         finally:
+            self.__authoritative_replacement_protected_progress = previous_protected
             self.__authoritative_replacement_physical_base_fallbacks = previous_physical_base_fallbacks
         replaced_file_ids = {
             file_id for file_id, file in self.__files_by_id.items()
@@ -757,7 +941,7 @@ class Model:
         # the current status/candidate.  Keep the former monotonic while
         # publishing the latter from this replacement atomically.
         for file_id, overlay in tuple(self.__active_progress_overlays.items()):
-            if file_id in retire:
+            if file_id in retire or file_id in protected:
                 continue
             status = statuses_by_file_id.get(file_id)
             file = self.__files_by_id.get(file_id)
@@ -798,7 +982,9 @@ class Model:
         return result
 
     @staticmethod
-    def __candidate_can_retain_active_projection(file: ModelFile) -> bool:
+    def __candidate_can_retain_active_projection(
+            file: ModelFile, *, allow_empty_local: bool = False, max_progress: int = 99,
+    ) -> bool:
         """Require a replacement root to retain a live LFTP projection."""
         if file.state != ModelFile.State.DOWNLOADING or \
                 file.is_stoppable is not True or file.explicitly_stopped or \
@@ -811,10 +997,10 @@ class Model:
         transferred = file.transferred_size
         local_size = file.local_size
         remote_size = file.remote_size
-        if type(local_size) is int and local_size <= 0:
+        if type(local_size) is int and local_size <= 0 and not (allow_empty_local and local_size == 0):
             return False
         if progress is not None and (
-                type(progress) is not int or not 0 <= progress < 100
+                type(progress) is not int or not 0 <= progress <= max_progress
         ):
             return False
         if transferred is not None and (
@@ -822,7 +1008,7 @@ class Model:
                 (type(remote_size) is int and transferred > remote_size)
         ):
             return False
-        progress_valid = type(progress) is int and 0 <= progress < 100
+        progress_valid = type(progress) is int and 0 <= progress <= max_progress
         transferred_valid = type(transferred) is int and transferred >= 0 and (
             remote_size is None or
             type(remote_size) is int and transferred <= remote_size
@@ -835,7 +1021,16 @@ class Model:
         """Retire before an invalid candidate's normal mutation publishes."""
         if not self.__authoritative_replacement_depth or file.file_id not in self.__active_progress_overlays:
             return
-        if not self.__candidate_can_retain_active_projection(file):
+        previous = self.__files_by_id.get(file.file_id)
+        protected = file.file_id in self.__authoritative_replacement_protected_progress
+        same_empty_local = protected and previous is not None and previous.local_size == 0
+        replaced_source = protected and previous is not None and (
+            previous.is_dir != file.is_dir or previous.remote_size != file.remote_size
+            or previous.remote_present and not file.remote_present
+        )
+        if replaced_source or not self.__candidate_can_retain_active_projection(
+                file, allow_empty_local=same_empty_local, max_progress=100 if protected else 99,
+        ):
             self.__active_progress_overlays.pop(file.file_id, None)
             self.__active_progress_overlay_job_identities.pop(file.file_id, None)
             self.__active_progress_overlay_lifecycle_epochs.pop(file.file_id, None)
@@ -1162,6 +1357,8 @@ class Model:
         if file_id in self.__files_by_id:
             raise ModelError("File already exists in the model")
         self.__files_by_id[file_id] = file
+        self.__pairless_root_count += file.path_pair_id is None
+        self.__structure_generation += 1
         insort(self.__ordered_file_ids, file_id)
         if file.name not in self.__file_ids_by_name:
             self.__file_ids_by_name[file.name] = set()
@@ -1203,6 +1400,8 @@ class Model:
         legacy_published = self.__full_effective_file(file)
         self.logger.debug("LftpModel: Removing file '{}'".format(self.__format_file_for_log(file)))
         del self.__files_by_id[file_id]
+        self.__pairless_root_count -= file.path_pair_id is None
+        self.__structure_generation += 1
         self.__ordered_file_ids.remove(file_id)
         self.__file_ids_by_name[file.name].remove(file_id)
         if not self.__file_ids_by_name[file.name]:
@@ -1258,6 +1457,8 @@ class Model:
         legacy_old_published = self.__full_effective_file(old_file)
         new_file = file
         self.__files_by_id[file_id] = new_file
+        self.__pairless_root_count += (new_file.path_pair_id is None) - (old_file.path_pair_id is None)
+        self.__structure_generation += 1
         new_published = self.__refresh_published_file(
             new_file, structural_job_identity, caller="update_file_candidate",
             publication_context=publication_context,

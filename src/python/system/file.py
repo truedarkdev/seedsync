@@ -31,6 +31,7 @@ class SystemFile:
         "__timestamp_created",
         "__timestamp_modified",
         "__mtime_ns",
+        "active_stat_witness",
         "__children",
         "__path_pair_id",
         "__path_pair_name",
@@ -55,6 +56,8 @@ class SystemFile:
         self.__timestamp_created = time_created
         self.__timestamp_modified = time_modified
         self.__mtime_ns = mtime_ns
+        # In-process scan-to-owner evidence, excluded from payload and equality.
+        self.active_stat_witness: tuple[int, int, int, int, str] | None = None
         # Most scan nodes are leaves.  Preserve the mutable public ``children``
         # list, but allocate it only when a caller actually needs it.
         self.__children: list[SystemFile] | None = None
@@ -67,6 +70,10 @@ class SystemFile:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SystemFile):
             return NotImplemented
+        return SystemFile.same_entry_metadata(self, other) and (self.__children or []) == (other.__children or [])
+
+    def same_entry_metadata(self, other: "SystemFile") -> bool:
+        """Compare a scan entry without walking its children."""
         return (
             self.__name == other.__name
             and self.__size == other.__size
@@ -74,7 +81,6 @@ class SystemFile:
             and self.__timestamp_created == other.__timestamp_created
             and self.__timestamp_modified == other.__timestamp_modified
             and self.__mtime_ns == other.__mtime_ns
-            and (self.__children or []) == (other.__children or [])
             and self.__path_pair_id == other.__path_pair_id
             and self.__path_pair_name == other.__path_pair_name
             and self.is_staging == other.is_staging

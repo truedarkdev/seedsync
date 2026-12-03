@@ -391,21 +391,17 @@ class TestLftpStatusDiagnostics(unittest.TestCase):
                 lftp.set_breadcrumb_trace(trace)
                 lftp._Lftp__job_status_parser.parse.return_value = []
                 lftp._Lftp__run_command = MagicMock(return_value=payload)
-                writes = []
-                with patch("lftp.lftp.sys.stderr", MagicMock(fileno=MagicMock(return_value=2))), \
-                        patch("lftp.lftp.select.select",
-                              side_effect=OSError("unavailable") if failure == "select" else
-                              lambda _r, writable, _x, _timeout: ([], writable, [])), \
-                        patch("lftp.lftp.os.write",
-                              side_effect=OSError("unavailable") if failure == "write" else
-                              lambda fd, data: writes.append((fd, data)) or len(data)):
-                    self.assertEqual([], lftp.status("lftp-poll:0123456789abcdef"))
+                result, lines = self._capture_docker_lines(
+                    lambda: lftp.status("lftp-poll:0123456789abcdef"),
+                    failure=failure,
+                )
+                self.assertEqual([], result)
                 self.assertTrue(lftp._Lftp__job_status_parser.parse.called)
                 if failure == "recorder":
-                    self.assertEqual(1, len(writes))
-                    self.assertIn(b"result=error", writes[0][1])
+                    self.assertEqual(1, len(lines))
+                    self.assertIn("result=error", lines[0])
                 else:
-                    self.assertEqual([], writes)
+                    self.assertEqual([], lines)
 
     def test_capture_docker_lines_forwards_other_file_descriptors(self):
         import select
@@ -431,18 +427,28 @@ class TestLftpStatusDiagnostics(unittest.TestCase):
             os.close(read_fd)
 
     @staticmethod
-    def _capture_docker_lines(call):
+    def _capture_docker_lines(call, *, failure=None):
         writes = []
         original_write = os.write
+        original_select = lftp_mod.select.select
 
         def capture_stderr(fd, data):
             if fd != 2:
                 return original_write(fd, data)
+            if failure == "write":
+                raise OSError("unavailable")
             writes.append((fd, data))
             return len(data)
 
+        def select_stderr(readable, writable, exceptional, timeout):
+            if readable or writable != [2] or exceptional:
+                return original_select(readable, writable, exceptional, timeout)
+            if failure == "select":
+                raise OSError("unavailable")
+            return [], writable, []
+
         with patch("lftp.lftp.sys.stderr", MagicMock(fileno=MagicMock(return_value=2))), \
-                patch("lftp.lftp.select.select", return_value=([], [2], [])), \
+                patch("lftp.lftp.select.select", side_effect=select_stderr), \
                 patch("lftp.lftp.os.write", side_effect=capture_stderr):
             result = call()
         return result, [data.decode("ascii") for _fd, data in writes]

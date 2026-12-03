@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pexpect
 
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
+from controller.bounded_render import DetachedRender
 from controller.model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _ModelUpdateTimedModelLock,
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
@@ -3702,6 +3703,244 @@ class TestController(unittest.TestCase):
         self.controller._Controller__mp_logger.start.assert_called_once_with()
         preflight.assert_called_once_with([], {})
         self.assertTrue(self.controller._Controller__started)
+
+    def test_start_keeps_detached_render_off_without_explicit_opt_in(self):
+        controller = self.controller
+        controller._Controller__lftp.backend_name = "lftp"
+        with patch.dict(os.environ), patch.object(
+                controller, "_Controller__preflight_runtime_storage_roots"), patch.object(
+                controller, "_Controller__ensure_lftp_executor"):
+            os.environ.pop("SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER", None)
+            controller.start()
+
+        self.assertIsNone(getattr(controller, "_Controller__detached_render", None))
+        controller._Controller__model_builder.set_active_file_event_sink.assert_not_called()
+
+    def test_detached_render_uses_fresh_owner_status_with_diagnostics_disabled(self):
+        controller = self.controller
+        controller._Controller__lftp.backend_name = "lftp"
+        controller._Controller__context.breadcrumb_trace = BreadcrumbTraceCollector(lambda: False)
+        controller._Controller__context.performance_diagnostics = None
+        controller._Controller__progress_publication_epoch = 4
+        with patch.dict(os.environ, {"SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER": "1"}), patch.object(
+                controller, "_Controller__preflight_runtime_storage_roots"), patch.object(
+                controller, "_Controller__ensure_lftp_executor"):
+            controller.start()
+        lane = controller._Controller__detached_render
+        self.addCleanup(lane.close)
+        controller._Controller__model_builder.set_active_file_event_sink.assert_called_once_with(lane._events.append)
+        status = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "sample.bin", "")
+        statuses = [status]
+
+        def harvest(rows, healthy, submitted_epoch):
+            future = Future()
+            future.set_result((rows, healthy))
+            controller._Controller__lftp_status_future = future
+            controller._Controller__lftp_status_future_publication_epoch = submitted_epoch
+            controller._Controller__next_lftp_status_poll_at = None
+            controller._Controller__update_model()
+
+        with patch("controller.bounded_render.monotonic_ns", return_value=10_000_000_000) as clock:
+            harvest(statuses, True, 4)
+            admitted = lane.current_status_snapshot()
+            self.assertIsNotNone(admitted)
+            self.assertIs(admitted.rows, statuses)
+            self.assertEqual(admitted.publication_epoch, 4)
+
+            clock.return_value += 1_000_000_000
+            harvest([], False, 4)
+            self.assertIs(lane.current_status_snapshot(), admitted)
+            harvest([status], True, 3)
+            self.assertIs(lane.current_status_snapshot(), admitted)
+
+            controller._Controller__progress_publication_epoch += 1
+            self.assertIsNone(lane.current_status_snapshot())
+
+    def test_held_stop_carries_only_verified_live_peer_until_authority_changes(self):
+        controller = self.controller
+        builder, model = ModelBuilder(), Model()
+        controller._Controller__model_builder = builder
+        controller._Controller__model = model
+        controller._Controller__progress_publication_epoch = 4
+        controller._Controller__command_flow_sequence = 3
+        controller._Controller__path_pair_refresh_generation = 2
+        controller._Controller__collision_compare_epoch = 1
+        controller._Controller__lftp_status_cache_max_age_seconds = 3
+        scan = {"floor": 2}
+        local = SimpleNamespace(root_scan_admission_lock=RLock(),
+                                root_scan_authority_snapshot=lambda _pair: ("local", scan["floor"], scan["floor"]))
+        remote = SimpleNamespace(root_scan_admission_lock=RLock(),
+                                 root_scan_authority_snapshot=lambda _pair: ("remote", 2, 2))
+        controller._Controller__local_scan_process = local
+        controller._Controller__remote_scan_process = remote
+        controller._Controller__scan_authority_tokens = {
+            "local": {"second": ("local", 2)}, "remote": {"second": ("remote", 2)},
+        }
+        lane = DetachedRender(controller)
+        controller._Controller__detached_render = lane
+        self.addCleanup(lane.close)
+        future = Future()
+        lane.future = future
+        self.assertTrue(future.set_running_or_notify_cancel())
+        statuses, active, overlays, identities = [], [], {}, {}
+        for job, pair in enumerate(("first", "second"), 1):
+            root = ModelFile("folder", True)
+            root.path_pair_id = pair
+            root.state = ModelFile.State.DOWNLOADING
+            root.is_stoppable = True
+            root.local_size = 0
+            root.remote_size = 100
+            root.transferred_size = root.download_progress = 40
+            identity = (job, LftpJobStatus.Type.MIRROR.value)
+            model.add_file(root, structural_job_identity=identity)
+            status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, root.name,
+                                   "", f"/source/{pair}/folder", f"/staging/{pair}/folder")
+            status.path_pair_id = pair
+            status.total_transfer_state = LftpJobStatus.TransferState(70, 100, 70, None, None)
+            statuses.append(status)
+            scanned = SystemFile(root.name, 50, True, is_staging=True)
+            scanned.path_pair_id = pair
+            scanned.active_stat_witness = (1, job, 0o40755, 2, "named_ctime")
+            active.append(scanned)
+            overlays[root.file_id] = ActiveProgressOverlay(70, 70, None, None)
+            identities[root.file_id] = identity
+        builder.set_active_files(active)
+        controller._Controller__last_lftp_statuses = statuses
+        lane.accept_status_snapshot(statuses)
+        lane._jobs = identities
+        self.assertEqual((set(overlays), "accepted"), model.publish_active_lftp_root_counters(
+            overlays, identities, lambda _key: True, lambda _key: 0,
+        ))
+        stopped, peer = (status.file_id for status in statuses)
+        controller._Controller__persist.stopped_file_names.add(stopped)
+        with controller._Controller__model_lock:
+            controller._Controller__advance_transfer_lifecycle(stopped, explicit_stop=True)
+            self.assertIsNone(model.active_progress_overlay(stopped))
+            self.assertEqual(0, controller._Controller__transfer_lifecycle_epochs.get(peer, 0))
+            retained = lane.stop_peer_overlays(model, builder)
+            self.assertEqual({peer: (overlays[peer], identities[peer])}, retained)
+            published = copy.copy(model.get_file(peer))
+            published.transferred_size = published.download_progress = 50
+            model.apply_authoritative_root_replacement(
+                lambda: model.update_file(published), {}, lambda _key: 0, protected_overlays=retained,
+            )
+            self.assertEqual(70, model.published_file(peer).transferred_size)
+            self.assertEqual(identities[peer], model.published_file_job_identity(peer))
+            witness = lane._stop_peer
+            scan["floor"] = 3
+            self.assertEqual({}, lane.stop_peer_overlays(model, builder))
+            scan["floor"] = 2
+            lane._stop_peer = witness
+            active[1].active_stat_witness = (1, 999, 0o40755, 2, "named_ctime")
+            self.assertEqual({}, lane.stop_peer_overlays(model, builder))
+            active[1].active_stat_witness = (1, 2, 0o40755, 2, "named_ctime")
+            lane._stop_peer = witness
+            controller._Controller__last_lftp_statuses = [statuses[1]]
+            self.assertEqual({}, lane.stop_peer_overlays(model, builder))
+            reset = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+            reset.path_pair_id = "second"
+            reset.total_transfer_state = LftpJobStatus.TransferState(0, 100, 0, None, None)
+            stopped_progress = copy.copy(model.get_file(peer))
+            stopped_progress.transferred_size = stopped_progress.download_progress = 0
+            model.apply_authoritative_root_replacement(
+                lambda: model.update_file(stopped_progress), {peer: reset}, lambda _key: 0,
+                protected_overlays=retained,
+            )
+            self.assertEqual(0, model.published_file(peer).transferred_size)
+            self.assertIsNone(model.active_progress_overlay(peer))
+
+    def test_detached_history_witness_warms_in_bounded_steps_and_rechecks_values(self):
+        controller = self.controller
+        builder = ModelBuilder()
+        controller._Controller__model_builder = builder
+        persist = ControllerPersist()
+        controller._Controller__persist = persist
+        model = Model()
+        for index in range(150):
+            root = ModelFile(f"retained-{index:03d}.bin", False)
+            root.path_pair_id = "history"
+            root.state = ModelFile.State.DOWNLOADED
+            model.add_file(root)
+            persist.downloaded_file_names.add(root.file_id)
+            persist.downloaded_timestamps[root.file_id] = 1700000000.0 + index
+            persist.final_move_succeeded_file_names.add(root.file_id)
+        controller._Controller__model = model
+        builder.set_downloaded_files(persist.downloaded_file_names)
+        builder.set_downloaded_timestamps(persist.downloaded_timestamps)
+        builder.set_final_move_succeeded_files(persist.final_move_succeeded_file_names)
+        lane = DetachedRender(controller)
+        self.addCleanup(lane.close)
+
+        with patch.object(model, "get_file", wraps=model.get_file) as lookup:
+            self.assertFalse(lane.refresh_retained_history(model, builder, persist, []))
+            self.assertGreater(lookup.call_count, 0)
+            self.assertLess(lookup.call_count, len(persist.downloaded_timestamps))
+            eventually_ready = any(lane.refresh_retained_history(model, builder, persist, []) for _ in range(4))
+            self.assertTrue(eventually_ready)
+            lookups_after_warmup = lookup.call_count
+            self.assertTrue(lane.retained_history_current(model, builder, persist, []))
+            self.assertEqual(lookup.call_count, lookups_after_warmup)
+
+        file_id = next(iter(persist.downloaded_timestamps))
+        original = persist.downloaded_timestamps[file_id]
+        persist.downloaded_timestamps[file_id] = original + 1
+        self.assertFalse(lane.retained_history_current(model, builder, persist, []))
+        lane.select_source_pair("source")
+        with patch.object(lane, "_active_jobs", wraps=lane._active_jobs) as jobs:
+            self.assertFalse(lane.admit(model, builder, [], None))
+            jobs.assert_not_called()
+        persist.downloaded_timestamps[file_id] = original
+        self.assertTrue(lane.retained_history_current(model, builder, persist, []))
+        model.retain_unpublished_move_pending(file_id, True)
+        self.assertFalse(lane.retained_history_current(model, builder, persist, []))
+        self.assertFalse(lane.refresh_retained_history(model, builder, persist, []))
+
+    def test_detached_history_requires_ordinary_reconciliation_for_stale_marker(self):
+        controller = self.controller
+        builder, model, persist = ModelBuilder(), Model(), ControllerPersist()
+        controller._Controller__model_builder = builder
+        existing = ModelFile("existing.bin", False)
+        existing.path_pair_id = "history"
+        existing.state = ModelFile.State.DOWNLOADED
+        model.add_file(existing)
+        stale = ModelFile.build_file_id("missing.bin", "history")
+        persist.downloaded_file_names.update({existing.file_id, stale})
+        builder.set_downloaded_files(persist.downloaded_file_names)
+        lane = DetachedRender(controller)
+        self.addCleanup(lane.close)
+        self.assertFalse(lane.refresh_retained_history(model, builder, persist, []))
+        self.assertEqual(persist.downloaded_file_names, {existing.file_id, stale})
+
+        persist.downloaded_file_names.discard(stale)
+        builder.set_downloaded_files(persist.downloaded_file_names)
+        self.assertTrue(lane.refresh_retained_history(model, builder, persist, []))
+
+    def test_detached_render_deadline_retires_running_future_before_late_completion(self):
+        controller = self.controller
+        lane = DetachedRender(controller)
+        self.addCleanup(lane.close)
+        lane.select_source_pair("source")
+        future = Future()
+        self.assertTrue(future.set_running_or_notify_cancel())
+        lane.future = future
+        lane._deadline = 10.0
+
+        with patch("controller.bounded_render.monotonic", return_value=10.0):
+            self.assertEqual(lane.observe(Model(), ModelBuilder(), True, [], "fresh_healthy"), "ordinary")
+        self.assertEqual(lane.terminal, "deadline_expired")
+        self.assertTrue(future.running())
+        self.assertFalse(lane.in_use)
+
+        lane.select_source_pair("next")
+        self.assertEqual(lane.source_pair, "source")
+        self.assertFalse(lane.can_start)
+        future.set_result((ModelBuilder(), Model()))
+        self.assertIsNone(lane.prepare_return(Model(), ModelBuilder(), []))
+        self.assertIsNone(lane.result)
+
+        lane.select_source_pair("next")
+        self.assertEqual(lane.source_pair, "next")
+        self.assertTrue(lane.can_start)
 
     @patch.object(Controller, "_Controller__preflight_runtime_storage_roots")
     def test_start_leaves_started_false_if_child_start_fails(self, _preflight):
@@ -18917,6 +19156,9 @@ class TestController(unittest.TestCase):
             _, remote_only_inventory = builder.local_library_inventory_snapshot()
             self.assertEqual("scanning", remote_only_inventory[blocked_pair_id].state)
 
+            authority_tokens = controller._Controller__scan_authority_tokens
+            standing_local_token = authority_tokens["local"][healthy_pair_id]
+            standing_remote_token = authority_tokens["remote"][healthy_pair_id]
             selected_remote_root = os.path.normcase(os.path.abspath(
                 os.path.join(healthy_remote, "complete-root"),
             ))
@@ -18937,6 +19179,11 @@ class TestController(unittest.TestCase):
                 },
             )
 
+            self.assertEqual(
+                frozenset({blocked_pair_id, healthy_pair_id}),
+                builder.unknown_local_path_pair_ids_snapshot(),
+            )
+            failed_remote_generation = remote_process.generation
             stale_remote_root = SystemFile("stale-remote-root", 9, False)
             stale_remote_root.path_pair_id = healthy_pair_id
             remote_process._ScannerProcess__publish_result(ScannerResult(
@@ -18954,6 +19201,11 @@ class TestController(unittest.TestCase):
                 },
             )
 
+            self.assertEqual(
+                frozenset({blocked_pair_id, healthy_pair_id}),
+                builder.unknown_local_path_pair_ids_snapshot(),
+            )
+            self.assertEqual(standing_remote_token, authority_tokens["remote"][healthy_pair_id])
             blocked_roots.remove(selected_remote_root)
             for root_name in ("complete-root", "stage-root", "remote-added-root"):
                 shutil.rmtree(os.path.join(healthy_remote, root_name))
@@ -18977,9 +19229,17 @@ class TestController(unittest.TestCase):
                 },
             )
             self.assertEqual(
-                frozenset({blocked_pair_id, healthy_pair_id}),
+                frozenset({blocked_pair_id}),
                 builder.unknown_local_path_pair_ids_snapshot(),
             )
+            local_session, local_generation, local_floor = local_process.root_scan_authority_snapshot(healthy_pair_id)
+            self.assertEqual(standing_local_token, authority_tokens["local"][healthy_pair_id])
+            self.assertEqual(local_session, standing_local_token[0])
+            self.assertLessEqual(local_floor, standing_local_token[1])
+            self.assertLessEqual(standing_local_token[1], local_generation)
+            remote_session, remote_generation = authority_tokens["remote"][healthy_pair_id]
+            self.assertEqual(remote_process.session_token, remote_session)
+            self.assertGreater(remote_generation, failed_remote_generation)
             _, empty_remote_inventory = builder.local_library_inventory_snapshot()
             self.assertEqual("scanning", empty_remote_inventory[blocked_pair_id].state)
             self.assertEqual({"file_count": 3, "size": 22, "state": "up_to_date"}, {

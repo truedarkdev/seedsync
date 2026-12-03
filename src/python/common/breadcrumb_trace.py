@@ -25,6 +25,7 @@ from .redaction import redact_sensitive_text
 # Kept only in this process so correlations never disclose canonical runtime
 # identities.  Breadcrumbs are diagnostic hints, not a durable identity map.
 _OPAQUE_TRACE_CORRELATION_KEY = os.urandom(16)
+MODEL_TRACE_PROCESS_SCOPE = "model-api-completion-process"
 
 
 # This is deliberately a byte budget rather than a second implicit entry cap.
@@ -198,6 +199,8 @@ def is_critical_breadcrumb(
     # These are the approved informational LFTP lifecycle/membership records;
     # status polling, command and PTY traffic are deliberately not included.
     if category_text in {"transfer.lftp.executor", "transfer.lftp.membership"}:
+        return True
+    if category_text == "model.progress.owners" and message_text == "active_owner_terminal":
         return True
     if category_text == "transfer.lftp" and message_text in {
         "lifecycle", "lftp_lifecycle", "lftp_membership",
