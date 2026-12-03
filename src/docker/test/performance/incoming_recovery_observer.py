@@ -418,7 +418,7 @@ _ARTIFACT_ALLOWED_KEYS = frozenset({
     "target_max_observed_gap_ms", "target_expected_interval_ms", "target_max_gap_ms",
     "target_first_sample_monotonic_ms", "target_last_sample_monotonic_ms",
     "transport_timing",
-    "runtime_version",
+    "runtime_version", "custody",
 })
 _ARTIFACT_SAFE_REASONS = _QUEUE_PREFLIGHT_REASONS | frozenset({
     "queue_accepted", "success_response", "response_unavailable", "path_pair_relocation",
@@ -457,7 +457,7 @@ _CAPTURE_EVENTS = frozenset({
 })
 _CAPTURE_CATEGORIES = frozenset({
     "queue.lifecycle", "queue.admission", "queue.executor", "queue.authority", "queue.readiness", "queue.exclusion", "model_page_snapshot",
-    "model.lifecycle", "model.progress", "model.candidate", "model.publication", "model.finalization", "model.root_progress", "lifecycle.persist", "status",
+    "model.lifecycle", "model.progress", "model.candidate", "model.publication", "model.finalization", "model.root_progress", "model.progress.owners", "lifecycle.persist", "status",
     "transfer.lftp", "transfer.lftp.executor", "transfer.lftp.membership", "transfer.lftp.status", "transfer.stop",
     "scan.authority", "scan.adoption", "scan.failure", "scan.result", "scan.lifecycle", "scan.root_shape", "scan.terminal_publication", "final_move.publication",
     "finalization.child", "controller", "scanner_process", "lftp.sidecar", "lftp.command", "lftp.status",
@@ -1474,6 +1474,73 @@ def _queue_root_proof_gate_facts(value: object) -> dict[str, object]:
     return result
 
 
+def _sanitize_active_owner_progress(details: object, *, include_counters: bool) -> dict[str, object] | None:
+    if not isinstance(details, Mapping) or details.get("schema") != "active_progress_owner.v1":
+        return None
+    identity = details.get("owner_digest")
+    status, published = details.get("status"), details.get("publication")
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{16}", identity) or \
+            not isinstance(status, Mapping) or not isinstance(published, Mapping):
+        return None
+
+    def enum(fields, name, allowed):
+        value = fields.get(name)
+        return value if isinstance(value, str) and value in allowed else None
+
+    def decimal(fields, name):
+        value = fields.get(name)
+        if type(value) is int:
+            value = str(value)
+        return value if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", value) and int(value) < 2**63 else None
+
+    def counter(fields, name):
+        value = fields.get(name)
+        return value if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", value) and int(value) < 2**63 else None
+
+    def boolean(fields, name):
+        value = fields.get(name)
+        return value if type(value) is bool else None
+
+    def correlation(fields, name, pattern):
+        value = fields.get(name)
+        return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+    records = {"running", "queued", "not_observed", "absent_in_census", "duplicate", "unknown"}
+    relations = {"advance", "regress", "same", "unknown"}
+    status_facts = {name: decimal(status, name) for name in (
+        "epoch", "monotonic_ms", "input_age_ms", "owners_omitted", "retiring_omitted", "status_rows_omitted",
+    )}
+    status_facts.update({name: boolean(status, name) for name in ("fresh", "healthy", "has_counter")})
+    status_facts.update({name: correlation(status, name, r"lftp-poll:[0-9a-f]{16}")
+                         for name in ("poll", "input_poll", "inflight_poll")})
+    status_facts.update({name: enum(status, name, records) for name in ("polled_record", "intake_record", "filtered_record")})
+    status_facts["source"] = enum(status, "source", _CAPTURE_PROGRESS_LINEAGE_SOURCES)
+    status_facts["poll_census"] = enum(status, "poll_census", {"complete", "incomplete", "unavailable"})
+    status_facts["input_age_band"] = enum(status, "input_age_band", {"unknown", "recent", "over_5s", "over_30s"})
+    status_facts["counter_delta"] = enum(status, "counter_delta", relations)
+
+    publication_facts = {name: decimal(published, name) for name in (
+        "monotonic_ms", "model_before", "model_version", "scope_version",
+    )}
+    publication_facts.update({name: boolean(published, name) for name in ("has_counter", "move_pending", "job_match")})
+    publication_facts["state"] = enum(published, "state", {"default", "downloading", "queued", "downloaded",
+        "deleted", "extracting", "extracted", "validating", "validated", "corrupt", "move_failed"})
+    publication_facts["binding"] = enum(published, "binding", {"intake", "polled_only", "prior_only", "unknown"})
+    publication_facts["counter_delta"] = enum(published, "counter_delta", relations)
+    publication_facts["outcome"] = enum(published, "outcome", {"observed", "unavailable", "epoch_changed", "missing", "update_failed"})
+    if include_counters:
+        status_facts.update({name: counter(status, name) for name in ("polled_bytes", "intake_bytes", "filtered_bytes")})
+        publication_facts["bytes"] = counter(published, "bytes")
+
+    return {"schema": "active_progress_owner.v1", "owner_digest": identity,
+             "collector_version": decimal(details, "collector_version"),
+             "process_ref": correlation(details, "process_ref", r"[0-9a-f]{16}"),
+             "job": correlation(details, "job", r"[0-9a-f]{16}"),
+             "owner": enum(details, "owner", {"owner_active", "awaiting_terminal", "terminal", "retention_expired", "unconfirmed"}),
+             "producer_rejected": decimal(details, "producer_rejected"),
+             "status": status_facts, "publication": publication_facts}
+
+
 def _sanitize_numeric_progress(value: object) -> Optional[dict[str, object]]:
     if not isinstance(value, Mapping) or value.get("schema") != "model_numeric_progress.v1":
         return None
@@ -2037,6 +2104,13 @@ def _sanitize_capture_projection(value: object) -> Mapping[str, object]:
             "outcome": outcome if schema_known and isinstance(outcome, str)
             and outcome in _CAPTURE_MODEL_PUBLICATION_RETRY_OUTCOMES else "unknown",
         }
+    if result.get("category") == "model.progress.owners" and result.get("source") == "model_updater" and \
+            result.get("stage") == "publication":
+        active_owner = _sanitize_active_owner_progress(
+            value.get("active_owner_progress"), include_counters=result.get("level") == "debug",
+        )
+        if active_owner is not None:
+            result["active_owner_progress"] = active_owner
     lineage = value.get("model_progress_lineage")
     if isinstance(lineage, Mapping):
         safe_lineage = _sanitize_progress_lineage(lineage)
@@ -2263,6 +2337,15 @@ def _sanitize_capture(value: object) -> Mapping[str, object]:
         item = value.get(key)
         if isinstance(item, str) and len(item) == 16 and all(char in "0123456789abcdef" for char in item):
             result[key] = item
+    if result.get("state") == "stopped":
+        capture_ref = value.get("block_capture_ref")
+        count = value.get("committed_blocks")
+        digest = value.get("committed_block_sha256")
+        if (isinstance(capture_ref, str) and re.fullmatch(r"[0-9a-f]{32}", capture_ref)
+                and type(count) is int and 0 <= count <= 2**63 - 1
+                and ((count == 0 and digest is None) or
+                     (count > 0 and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)))):
+            result.update(block_capture_ref=capture_ref, committed_blocks=count, committed_block_sha256=digest)
     if "projection" in value:
         result["projection"] = _sanitize_capture_projection(value.get("projection"))
     budget = value.get("budget")
@@ -2341,6 +2424,25 @@ def _sanitize_artifact(value: object) -> Mapping[str, object]:
             sanitized[key] = nested
         elif key == "scan_lifecycle":
             sanitized[key] = _sanitize_scan_lifecycle(item)
+        elif key == "custody" and value.get("event") in {
+            "owner_window_custody_arm", "owner_window_custody_block", "owner_window_ready", "terminal",
+        }:
+            if isinstance(item, Mapping) and item.get("schema") == "owner-window-custody.v1":
+                receipt = {"schema": "owner-window-custody.v1"}
+                for field, width in (("admission_ref", 32), ("capture_ref", 32), ("config_sha256", 64),
+                                     ("writer_session_sha256", 64), ("block_sha256", 64), ("control_sha256", 64)):
+                    token = item.get(field)
+                    if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{" + str(width) + r"}", token):
+                        receipt[field] = token
+                for field in ("device", "inode"):
+                    token = item.get(field)
+                    if isinstance(token, str) and re.fullmatch(r"[0-9]{1,20}", token):
+                        receipt[field] = token
+                for field in ("index", "cursor"):
+                    number = item.get(field)
+                    if type(number) is int and 0 <= number <= 2**63 - 1:
+                        receipt[field] = number
+                sanitized[key] = receipt
         elif key == "root_state":
             sanitized[key] = item if isinstance(item, str) and item in _ARTIFACT_ROOT_STATES else "unknown"
         elif key == "body_reason":

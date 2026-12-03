@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -47,6 +48,7 @@ def _health(path: Path, session: str = "session-1", *, lost: int = 0) -> None:
         "unknown": 0, "unresolved": 0, "writer_failures": 0, "flush_failures": 0,
         "partial_write_failures": 0, "health_publish_failures": 0,
         "retention_prune_failures": 0, "rotation_count": 0,
+        "upstream_critical_ingress_rejected": 0, "upstream_normal_ingress_rejected": 0,
     }), encoding="utf-8")
 
 
@@ -426,6 +428,37 @@ def test_real_local_http_and_durable_writer_drain_while_one_leaf_get_waits(monke
     assert "private-correlation" not in config.artifact_path.read_text(encoding="utf-8")
 
 
+def test_ordinary_capture_excludes_owner_projection_and_keeps_regular_rows(tmp_path):
+    spool = _spool(tmp_path)
+    config = _config(tmp_path, spool)
+    normal = {"source": "controller", "category": "queue.readiness", "event_type": "callback",
+              "stage": "queue_readiness", "level": "info", "message": "queue_callback",
+              "details": {"schema": "queue_readiness.v1", "phase": "entry", "outcome": "accepted"}}
+    owner = {"source": "model_updater", "category": "model.progress.owners", "event_type": "breadcrumb",
+             "stage": "publication", "level": "debug", "message": "active_owner_detail", "version": 2,
+             "corr_id": "1" * 16, "details": {"schema": "active_progress_owner.v1", "owner_digest": "1" * 16,
+                                                 "process_ref": "2" * 16, "status": {}, "publication": {"bytes": "123"}}}
+    calls = []
+    get = _opener(calls)
+
+    def observe(request, timeout):
+        response = get(request, timeout)
+        if len(calls) == 2:
+            with (spool / "breadcrumbs.jsonl").open("a", encoding="utf-8") as handle:
+                for row in (normal, owner):
+                    handle.write(json.dumps(row) + "\n")
+        return response
+
+    result = runner.Runner(config, opener=observe).run()
+    assert result["reader_outcome"] == "healthy"
+    text = config.artifact_path.read_text(encoding="utf-8")
+    assert "active_owner_progress" not in text and "active_progress_owner.v1" not in text
+    spool_records = [row["capture"] for row in _trace(config.artifact_path) if row["event"] == "spool"]
+    assert any(row.get("projection", {}).get("queue_readiness", {}).get("event") == "queue_callback"
+               for row in spool_records)
+    assert sum(row.get("records", 0) for row in spool_records if row["state"] == "unsupported") == 1
+
+
 def test_failure_after_sink_creation_writes_fixed_terminal_without_raw_error(monkeypatch, tmp_path):
     spool = _spool(tmp_path)
     config = _config(tmp_path, spool)
@@ -474,6 +507,67 @@ def test_config_digest_is_immutable_during_passive_window(monkeypatch, tmp_path)
     with pytest.raises(runner.CaptureError, match="protected config changed"):
         runner.Runner(config, opener=opener).run()
     assert _trace(config.artifact_path)[-1]["event"] == "terminal"
+
+
+def test_owner_window_without_finalized_owner_samples_stays_incomplete(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "OWNER_WINDOW_SECONDS", 0.5)
+    monkeypatch.setattr(runner, "OWNER_READY_WAIT_SECONDS", 0.2)
+    spool = _spool(tmp_path)
+    health_path = spool / "breadcrumbs.health.json"
+    health = json.loads(health_path.read_bytes())
+    health["updated_ms"] = time.time_ns() // 1_000_000
+    health_path.write_text(json.dumps(health), encoding="utf-8")
+    blocks = tmp_path / "blocks"
+    blocks.mkdir(mode=0o700)
+    key = tmp_path / "key"
+    key.write_text("private-credential", encoding="utf-8")
+    key.chmod(0o600)
+    artifact = tmp_path / "capture.jsonl"
+    config_path = tmp_path / "config.json"
+    root = {"id": ROOT, "name": "Incoming"}
+    config_path.write_text(json.dumps({
+        "selector": {"pair": {"id": PAIR, "name": "Pair"}, "root": root, "leaf_id": ROOT, "leaf_name": "Incoming"},
+        "key_path": str(key), "spool_path": str(spool), "artifact_path": str(artifact),
+        "owner_window": {"mode": "owner-window.v1", "block_directory": str(blocks),
+                         "bindings": [{"pair_id": PAIR, "pair_name": "Pair", "root_id": ROOT,
+                                       "root_name": "Incoming", "owner_ref": "1" * 16, "process_ref": "2" * 16}],
+                         "custody": {"admission_ref": "3" * 32,
+                                     "writer_session_sha256": hashlib.sha256(b"session-1").hexdigest()}},
+    }), encoding="utf-8")
+    config_path.chmod(0o600)
+    calls = []
+    get = _opener(calls, expected_path=ROOTS_PATH, payload_factory=_root_payload)
+
+    def observe(request, timeout):
+        response = get(request, timeout)
+        if len(calls) == 2:
+            # A useful, finalized ordinary record cannot establish selected-owner readiness.
+            record = {"source": "controller", "category": "controller", "stage": "command", "level": "info",
+                      "event_type": "diagnostic", "message": "ordinary_status", "version": 1,
+                      "created_ms": time.time_ns() // 1_000_000, "session_id": "session-1", "details": {}}
+            with (spool / "breadcrumbs.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        return response
+
+    with pytest.raises(runner.CaptureError, match="cutoff before selected roots were ready"):
+        runner.Runner(runner.Config.from_path(config_path), opener=observe).run()
+    assert len(calls) >= 2 and not list(blocks.iterdir())
+    records = _trace(artifact)
+    assert not any(row["event"] == "owner_window_ready" for row in records)
+    assert records[-1]["event"] == "terminal" and records[-1]["outcome"] == "failure"
+    assert records[-1]["capture"]["bytes_read"] > 0
+    assert {path.name for path in tmp_path.iterdir()} == {"breadcrumbs", "blocks", "capture.jsonl", "config.json", "key"}
+
+    key.rename(tmp_path / "not-at-configured-path")
+    config = runner.Config.from_path(config_path, verify_only=True)
+    verified = runner.verify_output(config)
+    assert verified["outcome"] == "incomplete" and not verified["ready_record_verified"]
+    assert verified["acknowledged_blocks"] == verified["uncommitted_blocks"] == 0
+    original = artifact.read_bytes()
+    assert original.endswith(b"\n")
+    artifact.write_bytes(original[:-1])
+    with pytest.raises(runner.CaptureError, match="LF-terminated"):
+        runner.verify_output(config)
 
 
 def _target_payload(version: int, *, state: str, coverage: bool = False, progress: int = 0,

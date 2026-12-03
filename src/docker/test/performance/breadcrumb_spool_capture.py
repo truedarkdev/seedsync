@@ -19,7 +19,9 @@ import stat
 import time
 from typing import Mapping
 
-from incoming_recovery_observer import JsonArtifactSink, ObserverCaptureError, _sanitize_numeric_progress
+from incoming_recovery_observer import (
+    JsonArtifactSink, ObserverCaptureError, _sanitize_active_owner_progress, _sanitize_artifact, _sanitize_numeric_progress,
+)
 
 
 _ACTIVE_NAME = "breadcrumbs.jsonl"
@@ -36,7 +38,7 @@ _CATEGORIES = frozenset(
     {
         "queue.lifecycle", "queue.admission", "queue.executor", "queue.authority",
         "queue.readiness", "queue.exclusion", "model.lifecycle", "model.progress", "model.candidate", "model_page_snapshot",
-        "model.publication", "model.finalization", "model.root_progress", "lifecycle.persist", "status",
+        "model.publication", "model.finalization", "model.root_progress", "model.progress.owners", "lifecycle.persist", "status",
         "transfer.lftp", "transfer.lftp.executor", "transfer.lftp.membership",
         "transfer.lftp.status", "transfer.stop", "scan.authority", "scan.adoption", "scan.failure",
         "scan.result", "scan.terminal_publication", "scan.lifecycle", "scan.root_shape", "final_move.publication",
@@ -2060,7 +2062,30 @@ def _command_admission_timing_facts(details: Mapping[str, object]) -> dict[str, 
     return facts
 
 
-def _projection(row: Mapping[str, object]) -> tuple[dict[str, object] | None, bool]:
+def _active_owner_progress(row: Mapping[str, object], details: Mapping[str, object],
+                           source: str, stage: str, level: str, message: object) -> tuple[dict[str, object] | None, bool]:
+    events = {"active_owner_progress": "info", "active_owner_terminal": "info", "active_owner_detail": "debug"}
+    if source != "model_updater" or stage != "publication" or not isinstance(message, str) or events.get(message) != level:
+        return None, True
+    identity = details.get("owner_digest")
+    status, published = details.get("status"), details.get("publication")
+    if details.get("schema") != "active_progress_owner.v1" or not isinstance(identity, str) or \
+            not _OPAQUE_TOKEN.fullmatch(identity) or identity != row.get("corr_id") or \
+            not isinstance(status, Mapping) or not isinstance(published, Mapping):
+        return None, True
+
+    facts = _sanitize_active_owner_progress(details, include_counters=level == "debug")
+    version = row.get("version")
+    if facts is None or type(version) is not int or not 0 < version < 2**63:
+        return None, True
+    facts["collector_version"] = str(version)
+    return {"kind": "completion" if message == "active_owner_terminal" else "progress", "source": source,
+            "category": "model.progress.owners", "event_type": "breadcrumb", "stage": stage, "level": level,
+            "numbers": {}, "active_owner_progress": facts}, False
+
+
+def _projection(row: Mapping[str, object], *,
+                owner_bindings: Mapping[str, str] | None = None) -> tuple[dict[str, object] | None, bool]:
     metadata = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
     details = row.get("details") if isinstance(row.get("details"), Mapping) else {}
     assert isinstance(metadata, Mapping) and isinstance(details, Mapping)
@@ -2072,6 +2097,12 @@ def _projection(row: Mapping[str, object]) -> tuple[dict[str, object] | None, bo
     stage = _allowed_field(row, metadata, "stage", _STAGES)
     level = _allowed_field(row, metadata, "level", _LEVELS)
     message = row.get("message", metadata.get("message"))
+    if category == "model.progress.owners":
+        owner_ref = details.get("owner_digest")
+        process_ref = owner_bindings.get(owner_ref) if owner_bindings and isinstance(owner_ref, str) else None
+        if process_ref is None or details.get("process_ref") != process_ref:
+            return None, True
+        return _active_owner_progress(row, details, source, stage, level, message)
     numbers = _numeric_values(row, metadata, details)
     scanner_process_event = (
         _scanner_process_facts(details, message, row.get("corr_id", metadata.get("corr_id")))
@@ -2275,6 +2306,24 @@ class _FileState:
     tail: bytes
     active: bool
     last_seen: int
+    committed_cursor: int
+    predecessor: tuple[int, int] | None = None
+
+
+@dataclass
+class _BlockRange:
+    source: _FileState
+    start: int
+    end: int
+    count: int
+
+
+@dataclass
+class _PendingBlock:
+    ranges: list[_BlockRange]
+    rows: list[bytes]
+    row_bytes: int = 0
+    has_owner: bool = False
 
 
 class BreadcrumbSpoolCapture:
@@ -2291,6 +2340,11 @@ class BreadcrumbSpoolCapture:
         max_tail_bytes: int = 65536,
         max_files: int = 32,
         max_output_bytes: int = 262144,
+        block_directory: str | os.PathLike[str] | None = None,
+        max_blocks: int = 2,
+        max_health_age_ms: int = 2000,
+        pack_rotated_ranges: bool = False,
+        owner_bindings: Mapping[str, str] | None = None,
     ) -> None:
         if type(max_bytes) is not int or not 1 <= max_bytes <= 1048576:
             raise ObserverCaptureError("capture byte bound is invalid")
@@ -2304,7 +2358,13 @@ class BreadcrumbSpoolCapture:
             raise ObserverCaptureError("capture file bound is invalid")
         if type(max_output_bytes) is not int or not 1024 <= max_output_bytes <= 4 * 1024 * 1024:
             raise ObserverCaptureError("capture output bound is invalid")
+        if block_directory is not None and (type(max_blocks) is not int or max_blocks < 1
+                or type(max_health_age_ms) is not int or max_health_age_ms < 1):
+            raise ObserverCaptureError("capture block bounds are invalid")
+        if owner_bindings and block_directory is None:
+            raise ObserverCaptureError("selected owner projection requires capture blocks")
         self.sink = sink
+        self._owner_bindings = dict(owner_bindings or {})
         self.max_bytes = max_bytes
         self.max_millis = max_millis
         self.max_records = max_records
@@ -2313,6 +2373,30 @@ class BreadcrumbSpoolCapture:
         self.max_output_bytes = max_output_bytes
         self._directory_fd = self._take_directory_fd(spool)
         self._owns_directory_fd = True
+        self._block_fd: int | None = None
+        if block_directory is not None:
+            try:
+                self._block_fd = self._take_directory_fd(block_directory)
+                directory_info = os.fstat(self._block_fd)
+                source_info = os.fstat(self._directory_fd)
+                if stat.S_IMODE(directory_info.st_mode) & 0o077 or (
+                    directory_info.st_dev, directory_info.st_ino
+                ) == (source_info.st_dev, source_info.st_ino):
+                    raise ObserverCaptureError("capture block directory is not private and separate")
+            except BaseException:
+                if self._block_fd is not None:
+                    os.close(self._block_fd)
+                os.close(self._directory_fd)
+                raise
+        self._block_count = 0
+        self._block_digest: str | None = None
+        self._block_has_owner = False
+        self._max_blocks = max_blocks
+        self._max_health_age_ms = max_health_age_ms
+        self._pack_rotated_ranges = pack_rotated_ranges and block_directory is not None
+        self._verified_rotation_count = 0
+        self._block_capture_ref = os.urandom(16).hex() if self._block_fd is not None else None
+        self._pending_block: _PendingBlock | None = None
         self._files: OrderedDict[tuple[int, int], _FileState] = OrderedDict()
         self._session: str | None = None
         self._health_baseline: dict[str, int] = {}
@@ -2375,6 +2459,9 @@ class BreadcrumbSpoolCapture:
             except OSError:
                 pass
             self._owns_directory_fd = False
+        if self._block_fd is not None:
+            os.close(self._block_fd)
+            self._block_fd = None
 
     def __enter__(self) -> "BreadcrumbSpoolCapture":
         return self
@@ -2480,7 +2567,7 @@ class BreadcrumbSpoolCapture:
             os.close(fd)
             raise ObserverCaptureError("spool cursor is invalid")
         key = (int(info.st_dev), int(info.st_ino))
-        return _FileState(fd, key[0], key[1], name, cursor, b"", active, self._poll_index)
+        return _FileState(fd, key[0], key[1], name, cursor, b"", active, self._poll_index, cursor)
 
     def _close_file(self, key: tuple[int, int]) -> None:
         state = self._files.pop(key, None)
@@ -2493,6 +2580,7 @@ class BreadcrumbSpoolCapture:
     def _emit(self, state: str, *, cursor_start: int = 0, cursor_end: int = 0, bytes_read: int = 0,
               records: int = 0, reason: str | None = None, projection: Mapping[str, object] | None = None,
               health: Mapping[str, object] | None = None, budget: Mapping[str, object] | None = None,
+              input_file: _FileState | None = None,
               **extra: object) -> bool:
         if self._terminal and state != "stopped":
             return False
@@ -2525,6 +2613,10 @@ class BreadcrumbSpoolCapture:
             capture["budget"] = dict(budget)
         capture.update(extra)
         artifact = {"schema": "breadcrumb-spool-capture.v1", "event": "spool", "phase": state, "outcome": "success", "capture": capture}
+        if input_file is not None:
+            self._buffer_block_row(input_file, cursor_start, cursor_end, artifact,
+                                   projection is not None and "active_owner_progress" in projection)
+            return True
         encoded_size = len(json.dumps(artifact, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         # Leave room for one terminal receipt.  A minimal loss/terminal receipt
         # is still attempted when the ordinary output budget is exhausted.
@@ -2548,12 +2640,220 @@ class BreadcrumbSpoolCapture:
         self._emit("loss", reason=reason, health=health, **fields)
         self._terminal = True
 
+    def _block_health(self, health: Mapping[str, object], *, starting: bool = False) -> None:
+        updated = health.get("updated_ms")
+        states = {"RUNNING"} if starting else {"RUNNING", "TERMINAL"}
+        if health.get("state") not in states or type(updated) is not int or not (
+            0 <= time.time_ns() // 1_000_000 - updated <= self._max_health_age_ms
+        ):
+            raise ObserverCaptureError("capture block writer health is stale or unavailable")
+
+    def _block_writer_health(self) -> dict[str, object]:
+        health = self._read_health()
+        self._block_health(health)
+        if (self._marker_present() or health.get("session_id") != self._session
+                or _has_unaccounted_health_loss(_deltas(health, self._health_baseline))):
+            raise ObserverCaptureError("capture block writer session or loss changed")
+        return health
+
+    def _adopt_block_rotation(self, source: _FileState, inventory: Mapping[str, tuple[int, int, int]],
+                              health: Mapping[str, object]) -> tuple[int, int, int]:
+        source_key = (source.dev, source.ino)
+        active = inventory.get(_ACTIVE_NAME)
+        predecessors = [name for name, info in inventory.items()
+                        if _ROTATED_NAME.fullmatch(name) and info[:2] == source_key]
+        previous_rotation = (self._verified_rotation_count if self._pack_rotated_ranges else
+                             _counter(self._last_health.get("rotation_count")))
+        if (source.name != _ACTIVE_NAME or not source.active or self._active_key != source_key
+                or active is None or active[:2] in self._files or len(predecessors) != 1
+                or len(self._files) >= self.max_files
+                or _counter(health.get("rotation_count")) != previous_rotation + 1):
+            raise ObserverCaptureError("capture block rotation has no verified successor")
+        predecessor = predecessors[0]
+        for name, info in inventory.items():
+            if name in {_ACTIVE_NAME, predecessor}:
+                continue
+            previous = self._files.get(info[:2])
+            if previous is None or previous.name != name:
+                raise ObserverCaptureError("capture block rotation has an unobserved predecessor")
+        for previous in self._files.values():
+            if previous is not source and previous.name not in inventory:
+                if previous.tail or previous.committed_cursor != os.fstat(previous.fd).st_size:
+                    raise ObserverCaptureError("capture block rotation lost unread source")
+
+        successor = self._open_file(_ACTIVE_NAME, cursor=0, active=True)
+        try:
+            successor_info = os.fstat(successor.fd)
+            if (successor.dev, successor.ino, successor_info.st_size) != active or successor_info.st_nlink == 0:
+                raise ObserverCaptureError("capture block successor identity changed")
+            data = os.pread(successor.fd, min(active[2], self.max_tail_bytes + 1), 0)
+            first, separator, _ = data.partition(b"\n")
+            if not separator:
+                raise ObserverCaptureError("capture block successor has no complete row")
+            try:
+                row = json.loads(first.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise ObserverCaptureError("capture block successor row is invalid") from exc
+            if not isinstance(row, Mapping) or row.get("session_id") != self._session or _counter(row.get("version")) < 1:
+                raise ObserverCaptureError("capture block successor row does not match the writer")
+            confirmed = self._block_writer_health()
+            retained = os.fstat(source.fd)
+            if (confirmed.get("rotation_count") != health.get("rotation_count")
+                    or inventory != self._inventory() or retained.st_nlink == 0
+                    or (retained.st_dev, retained.st_ino, retained.st_size) != inventory[predecessor]):
+                raise ObserverCaptureError("capture block rotation changed during verification")
+        except BaseException:
+            os.close(successor.fd)
+            raise
+
+        source.name = predecessor
+        source.active = False
+        successor.predecessor = source_key
+        self._active_key = (successor.dev, successor.ino)
+        self._files[self._active_key] = successor
+        self._last_health = confirmed
+        self._verified_rotation_count = _counter(confirmed.get("rotation_count"))
+        return inventory[predecessor]
+
+    def _block_fence(self, block: _PendingBlock) -> None:
+        health = self._block_writer_health()
+        inventory = self._inventory()
+        for index, span in enumerate(block.ranges):
+            source = span.source
+            held = os.fstat(source.fd)
+            key = (source.dev, source.ino)
+            if (not stat.S_ISREG(held.st_mode) or held.st_nlink == 0 or (held.st_dev, held.st_ino) != key
+                    or held.st_size < max(span.end, source.cursor) or span.start != source.committed_cursor):
+                raise ObserverCaptureError("capture block source replaced, truncated or unavailable")
+            present = inventory.get(source.name)
+            if present is None or present[:2] != key:
+                present = self._adopt_block_rotation(source, inventory, health)
+            if present[2] < max(span.end, source.cursor):
+                raise ObserverCaptureError("capture block source replaced, truncated or unavailable")
+            if index + 1 < len(block.ranges):
+                following = block.ranges[index + 1]
+                if (source.active or source.tail or present[2] != held.st_size or held.st_size != span.end
+                        or following.start != 0 or following.source.predecessor != key):
+                    raise ObserverCaptureError("capture block ranges do not meet at a verified rotation")
+
+    def _block_prefix(self, ranges: list[_BlockRange]) -> bytes:
+        sources = [{"device": str(span.source.dev), "inode": str(span.source.ino),
+                    "start": span.start, "end": span.end, "count": span.count} for span in ranges]
+        schema = "breadcrumb-spool-block.v1"
+        if len(sources) == 1:
+            limits = sources[0]
+            del limits["count"]
+        else:
+            schema = "breadcrumb-spool-block.v2"
+            limits = {"ranges": sources}
+        header = {
+            "schema": schema, "capture_ref": self._block_capture_ref,
+            "block": self._block_count + 1, "previous_sha256": self._block_digest,
+            "session_hash": _hash(self._session), **limits,
+        }
+        return json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")[:-1] + b',"records":['
+
+    def _buffer_block_row(self, source: _FileState, start: int, end: int,
+                          artifact: Mapping[str, object], has_owner: bool) -> None:
+        encoded = json.dumps(_sanitize_artifact(artifact), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        block = self._pending_block
+        if end <= start:
+            raise ObserverCaptureError("capture block row is not contiguous")
+        first = _BlockRange(source, start, end, 1)
+        ranges = [first]
+        if block is not None:
+            previous = block.ranges[-1]
+            if previous.source is source:
+                if start != previous.end:
+                    raise ObserverCaptureError("capture block row is not contiguous")
+                ranges = [*block.ranges[:-1], _BlockRange(source, previous.start, end, previous.count + 1)]
+            elif self._pack_rotated_ranges:
+                predecessor = previous.source
+                if (source.predecessor != (predecessor.dev, predecessor.ino) or start != 0
+                        or predecessor.active or predecessor.tail or previous.end != os.fstat(predecessor.fd).st_size):
+                    raise ObserverCaptureError("capture block source continuation is unverified")
+                if len(block.ranges) == 1:
+                    ranges = [previous, first]
+            if (ranges[0] is first or len(block.rows) >= self.max_records or
+                    len(self._block_prefix(ranges)) + block.row_bytes + len(block.rows) + len(encoded) + 3
+                    > self.max_output_bytes):
+                self._seal_block()
+                block = None
+                ranges = [first]
+        if block is None:
+            if start != source.committed_cursor:
+                raise ObserverCaptureError("capture block row is not contiguous")
+            block = _PendingBlock(ranges, [])
+        if self._block_count >= self._max_blocks or len(self._block_prefix(ranges)) + len(encoded) + 3 > self.max_output_bytes:
+            raise ObserverCaptureError("capture block output bound exhausted")
+        block.rows.append(encoded)
+        block.row_bytes += len(encoded)
+        block.ranges = ranges
+        block.has_owner = block.has_owner or has_owner
+        self._pending_block = block
+
+    def _seal_block(self) -> None:
+        block = self._pending_block
+        if block is None:
+            return
+        directory = self._block_fd
+        assert directory is not None and self._block_capture_ref is not None
+        payload = self._block_prefix(block.ranges) + b",".join(block.rows) + b"]}\n"
+        if len(payload) > self.max_output_bytes:
+            raise ObserverCaptureError("capture block payload exceeds output bound")
+        name = f"{self._block_capture_ref}-{self._block_count + 1:04d}.json"
+        temporary = name + ".partial"
+        self._block_fence(block)
+        created = linked = False
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            created = True
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._block_fence(block)
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            linked = True
+            os.unlink(temporary, dir_fd=directory)
+            created = False
+            os.fsync(directory)
+            self._block_fence(block)
+        except Exception as exc:
+            for entry, owned in ((name, linked), (temporary, created)):
+                if owned:
+                    try:
+                        os.unlink(entry, dir_fd=directory)
+                    except OSError:
+                        pass
+            if linked:
+                try:
+                    os.fsync(directory)
+                except OSError:
+                    pass
+            raise ObserverCaptureError("capture block could not be committed") from exc
+        for span in block.ranges:
+            span.source.committed_cursor = span.end
+        self._block_count += 1
+        self._block_digest = hashlib.sha256(payload).hexdigest()
+        self._block_has_owner = self._block_has_owner or block.has_owner
+        self._pending_block = None
+
+    def _fail_blocks(self, health: Mapping[str, object]) -> None:
+        if not self._terminal:
+            try:
+                self._loss("unknown", health)
+            finally:
+                self._terminal = True
+
     def start(self) -> None:
         if self._armed:
             raise ObserverCaptureError("capture is already armed")
         if self._marker_present():
             raise ObserverCaptureError("spool marker is present")
         h0 = self._read_health()
+        if self._block_fd is not None:
+            self._block_health(h0, starting=True)
         i0 = self._inventory()
         if _ACTIVE_NAME not in i0:
             raise ObserverCaptureError("active spool file is missing")
@@ -2575,7 +2875,10 @@ class BreadcrumbSpoolCapture:
                 if size < state.cursor:
                     raise ObserverCaptureError("spool file changed while arming")
                 state.cursor = size
+                state.committed_cursor = size
             h1 = self._read_health()
+            if self._block_fd is not None:
+                self._block_health(h1, starting=True)
             i1 = self._inventory()
             if self._marker_present() or h1.get("session_id") != h0.get("session_id") or _loss_snapshot(h1) != _loss_snapshot(h0):
                 raise ObserverCaptureError("spool health changed while arming")
@@ -2586,6 +2889,7 @@ class BreadcrumbSpoolCapture:
             self._session = str(h1["session_id"])
             self._health_baseline = _loss_snapshot(h1)
             self._last_health = dict(h1)
+            self._verified_rotation_count = _counter(h1.get("rotation_count"))
             self._armed = True
             self._emit("armed", health=h1, budget=self._budget_snapshot())
         except Exception:
@@ -2612,6 +2916,11 @@ class BreadcrumbSpoolCapture:
             self._loss("missing", health)
             raise ObserverCaptureError("active spool file disappeared")
         current_active = (active_info[0], active_info[1])
+        if self._pack_rotated_ranges and current_active not in self._files:
+            predecessor = self._files.get(self._active_key)
+            if predecessor is None:
+                raise ObserverCaptureError("capture block rotation has no held predecessor")
+            self._adopt_block_rotation(predecessor, inventory, health)
         known_keys = set(self._files)
         # Existing descriptors are authoritative even after rename.  Refresh
         # their display names without reopening a path.
@@ -2664,7 +2973,9 @@ class BreadcrumbSpoolCapture:
             except OSError as exc:
                 self._loss("unread", health)
                 raise ObserverCaptureError("held spool file cannot be inspected") from exc
-            if state.cursor < size or state.tail:
+            if state.cursor < size or state.tail or (
+                self._block_fd is not None and state.committed_cursor < size
+            ):
                 self._loss("prune", health)
                 raise ObserverCaptureError("file cap would prune unread spool data")
             self._close_file((state.dev, state.ino))
@@ -2712,9 +3023,14 @@ class BreadcrumbSpoolCapture:
         state.tail = tail
         state.last_seen = self._poll_index
         parsed = emitted = irrelevant = 0
+        row_offset = start
         for raw in chunks:
+            row_start = row_offset
+            row_offset += len(raw) + 1
             line = raw[:-1] if raw.endswith(b"\r") else raw
             if not line:
+                if self._block_fd is not None:
+                    raise ObserverCaptureError("capture block source contains an empty row")
                 continue
             try:
                 value = json.loads(line.decode("utf-8"))
@@ -2724,9 +3040,17 @@ class BreadcrumbSpoolCapture:
             if not isinstance(value, Mapping):
                 self._loss("malformed", health, cursor_start=start, cursor_end=state.cursor, bytes_read=len(data))
                 raise ObserverCaptureError("breadcrumb row is not an object")
-            typed, is_irrelevant = _projection(value)
+            input_file = state if self._block_fd is not None else None
+            if input_file is not None and value.get("session_id") != self._session:
+                raise ObserverCaptureError("capture block row writer session does not match")
+            typed, is_irrelevant = _projection(value, owner_bindings=self._owner_bindings)
             if is_irrelevant or typed is None:
-                irrelevant += 1
+                if input_file is None:
+                    irrelevant += 1
+                else:
+                    self._emit("unsupported", reason="unsupported", cursor_start=row_start, cursor_end=row_offset,
+                               records=1, health=health, irrelevant=1, input_file=input_file)
+                    self._unsupported_records += 1
                 continue
             metadata = value.get("metadata") if isinstance(value.get("metadata"), Mapping) else {}
             details = value.get("details") if isinstance(value.get("details"), Mapping) else {}
@@ -2741,8 +3065,11 @@ class BreadcrumbSpoolCapture:
                 }
             )
             if not self._emit(
-                "record", cursor_start=start, cursor_end=state.cursor, bytes_read=len(data), records=1,
+                "record", cursor_start=start if input_file is None else row_start,
+                cursor_end=state.cursor if input_file is None else row_offset,
+                bytes_read=len(data) if input_file is None else len(raw) + 1, records=1,
                 health=health, projection=projection,
+                input_file=input_file,
                 created_ms=_counter(value.get("created_ms")),
                 created_ns=_counter(value.get("created_ns")),
             ):
@@ -2761,6 +3088,14 @@ class BreadcrumbSpoolCapture:
         return len(data), emitted, irrelevant, False
 
     def poll(self) -> int:
+        try:
+            return self._poll()
+        except (ObserverCaptureError, OSError):
+            if self._block_fd is not None:
+                self._fail_blocks(self._last_health)
+            raise
+
+    def _poll(self) -> int:
         if not self._armed:
             raise ObserverCaptureError("capture is not armed")
         if self._terminal:
@@ -2783,6 +3118,8 @@ class BreadcrumbSpoolCapture:
         if h0.get("session_id") != self._session:
             self._loss("session", h0)
             raise ObserverCaptureError("spool session changed")
+        if self._block_fd is not None:
+            self._block_health(h0)
         deltas = _deltas(h0, self._health_baseline)
         if _has_unaccounted_health_loss(deltas):
             self._loss("health", h0)
@@ -2830,6 +3167,8 @@ class BreadcrumbSpoolCapture:
         if marker_after or h1.get("session_id") != self._session:
             self._loss("marker" if marker_after else "session", h1, bytes_read=total)
             raise ObserverCaptureError("spool changed while reading")
+        if self._block_fd is not None:
+            self._block_health(h1)
         post_deltas = _deltas(h1, self._health_baseline)
         if _has_unaccounted_health_loss(post_deltas):
             self._loss("health", h1, bytes_read=total)
@@ -2845,7 +3184,7 @@ class BreadcrumbSpoolCapture:
 
     def projection(self) -> dict[str, object]:
         """Return bounded reader state without exposing source labels or paths."""
-        return {
+        result = {
             "armed": self._armed,
             "terminal": self._terminal,
             "session_hash": _hash(self._session),
@@ -2862,8 +3201,23 @@ class BreadcrumbSpoolCapture:
                 for key in ("lost", "unknown", "unresolved", "rotation_count")
             },
         }
+        if self._block_capture_ref is not None:
+            result.update(committed_blocks=self._block_count, committed_block_sha256=self._block_digest,
+                          block_ready=self._block_has_owner and not self._terminal)
+        return result
 
     def stop(self, *, health: Mapping[str, object] | None = None) -> None:
+        try:
+            self._stop(health=health)
+        except (ObserverCaptureError, OSError):
+            if self._block_fd is not None:
+                try:
+                    self._fail_blocks(self._last_health)
+                finally:
+                    self.close()
+            raise
+
+    def _stop(self, *, health: Mapping[str, object] | None = None) -> None:
         if self._terminal:
             self.close()
             return
@@ -2903,6 +3257,9 @@ class BreadcrumbSpoolCapture:
             self._loss("unknown", final_health)
             self.close()
             raise ObserverCaptureError("spool health state is invalid while stopping")
+        if self._block_fd is not None:
+            self._block_health(final_health)
+            self._discover(self._inventory(), final_health)
         for state in self._files.values():
             try:
                 size = int(os.fstat(state.fd).st_size)
@@ -2919,7 +3276,17 @@ class BreadcrumbSpoolCapture:
                 self.close()
                 raise ObserverCaptureError("partial spool data remains while stopping")
         self._last_health = dict(final_health)
+        block_stop: dict[str, object] = {}
+        if self._block_fd is not None:
+            self._seal_block()
+            final_health = self._block_writer_health()
+            self._discover(self._inventory(), final_health)
+            for state in self._files.values():
+                if state.tail or state.committed_cursor != os.fstat(state.fd).st_size:
+                    raise ObserverCaptureError("capture block stop found unread source")
+            block_stop = {"block_capture_ref": self._block_capture_ref, "committed_blocks": self._block_count,
+                          "committed_block_sha256": self._block_digest}
         try:
-            self._emit("stopped", health=final_health, budget=self._budget_snapshot())
+            self._emit("stopped", health=final_health, budget=self._budget_snapshot(), **block_stop)
         finally:
             self.close()
