@@ -1315,6 +1315,7 @@ class _RetryMoveCensus:
     publication_epoch: int
     previous_statuses: Optional[list[LftpJobStatus]]
     comparison_claim: Optional[tuple]
+    previous_status_witness: object
 
 
 class Controller:
@@ -15723,9 +15724,14 @@ class Controller:
                             _msg: str,
                             _error_code: int = 400,
                             _file: Optional[ModelFile] = None,
-                            *, retry_move_reason: Optional[str] = None):
+                            *, retry_move_reason: Optional[str] = None,
+                            retry_move_authority: Optional[dict[str, object]] = None):
             if retry_move_reason is None:
                 self.logger.warning("Command failed. {}".format(_msg))
+            elif retry_move_authority is not None:
+                self.logger.warning("Command failed. %s [retry_move_admission=%s retry_move_authority=%s]",
+                                    _msg, retry_move_reason,
+                                    json.dumps(retry_move_authority, sort_keys=True, separators=(",", ":")))
             else:
                 self.logger.warning("Command failed. %s [retry_move_admission=%s]", _msg, retry_move_reason)
             if _command.action == Controller.Command.Action.QUEUE and _file is not None:
@@ -17309,6 +17315,7 @@ class Controller:
                                     retry_move_reason="renewal_superseded")
                     continue
                 refusal = None
+                retry_move_authority = None
                 if has_unresolved_collision:
                     terminalizable_collision_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
                     collision_identity_check = getattr(
@@ -17436,6 +17443,7 @@ class Controller:
                                     getattr(self, "_Controller__lftp_operations", ()))
                         )
                     else:
+                        claim_can_renew = False
                         idle_collision_admissible = False
                     if renewal is not None:
                         if idle_collision_admissible and statuses is renewal.previous_statuses:
@@ -17452,6 +17460,7 @@ class Controller:
                             command.retry_move_census = _RetryMoveCensus(
                                 file.file_id, self.remote_delete_lifecycle_token(file),
                                 getattr(self, "_Controller__progress_publication_epoch", 0), statuses, prior_claim,
+                                getattr(self, "_Controller__status_diagnostic_snapshot", None),
                             )
                             # The updater owns the native poll and harvests its
                             # result after this drain releases the work lock.
@@ -17465,6 +17474,22 @@ class Controller:
                         )
                     if not collision_retry_authorized and refusal is None:
                         refusal = census_refusal or "competing_work"
+                        try:
+                            retry_move_authority = self.__retry_move_authority_details(
+                                file, active_file_ids, statuses, renewal, status_future is not None,
+                            )
+                            retry_move_authority.update({
+                                "cached_idle_renewal": cached_idle_renewal,
+                                "current_census_renewal": current_census_renewal,
+                                "renewal_due": idle_renewal_due,
+                                "claim_can_renew": claim_can_renew,
+                                "eligible_to_renew": idle_collision_admissible,
+                                "async_lftp_owner": self.__uses_async_lftp_owner(),
+                                "status_healthy": status_healthy,
+                                "status_expired": status_expired,
+                            })
+                        except Exception:
+                            retry_move_authority = {"available": False}
                 elif completed_root_retry:
                     proof = self.__completed_root_retry_proof(file, command.retry_move_census_deadline)
                     finalized_retry = proof is _CompletedRootRetryProof.FINAL_ONLY
@@ -17480,7 +17505,7 @@ class Controller:
                         refusal = "local_coverage_incomplete"
                 if not collision_retry_authorized:
                     _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                    retry_move_reason=refusal)
+                                    retry_move_reason=refusal, retry_move_authority=retry_move_authority)
                     continue
                 move_token = self._reserve_move_attempt(file.file_id)
                 if move_token is None:
@@ -17713,6 +17738,58 @@ class Controller:
             "active_download_count": len(self.__active_downloading_file_names),
             "active_extract_count": len(self.__active_extracting_file_names),
             "active_command_count": len(self.__active_command_processes),
+        }
+
+    def __retry_move_authority_details(
+            self, file: ModelFile, active_file_ids: set[str], statuses: Optional[list[LftpJobStatus]],
+            renewal: Optional[_RetryMoveCensus], poll_inflight: bool,
+    ) -> dict[str, object]:
+        """Explain a refused renewal without exposing file or pair identifiers."""
+        file_id, pair_id = file.file_id, file.path_pair_id
+        prefix = file.full_path + "/"
+
+        def summarize(ids: set[str]) -> dict[str, int | bool]:
+            same_pair = subtree = 0
+            for candidate in ids:
+                if not self.__file_id_targets_path_pair(candidate, pair_id):
+                    continue
+                same_pair += 1
+                path = json.loads(candidate)[1]
+                if isinstance(path, str) and path.startswith(prefix):
+                    subtree += 1
+            return {"total": len(ids), "same_pair": same_pair, "below_target": subtree, "exact": file_id in ids}
+
+        pending_completion = {
+            ModelFile.build_file_id(name, pair) for name, pair, _ in self.__pending_completion_file_names
+        }
+        with self.__move_attempt_lock:
+            move_reservations = set(self.__move_attempt_reservations)
+            deferred_moves = set(self.__deferred_move_file_ids)
+            pending_auto_purge = set(self.__pending_auto_purge_file_ids)
+        pair_busy = self.__path_pair_busy_file_ids_locked(pair_id, file_id)
+        cached_active = {
+            status.file_id for status in statuses or []
+            if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+        }
+        status_witness = getattr(self, "_Controller__status_diagnostic_snapshot", None)
+        return {
+            "active_owners": summarize(active_file_ids),
+            "cached_active": summarize(cached_active),
+            "pair_busy": summarize(pair_busy),
+            "pair_busy_outside_completion_registries": summarize(pair_busy - pending_completion - deferred_moves),
+            "pending_completion": summarize(pending_completion),
+            "deferred_move": summarize(deferred_moves),
+            "reserved_move": summarize(move_reservations),
+            "pending_auto_purge": summarize(pending_auto_purge),
+            "pending_extract": summarize(set(self.__pending_extract_file_ids)),
+            "pending_validation": summarize(set(self.__pending_validation_file_ids)),
+            "non_status_lftp_operation": any(operation.action != "status" for operation in self.__lftp_operations),
+            "poll_requested": renewal is not None,
+            "poll_inflight": poll_inflight,
+            "poll_result_observed": renewal is not None and status_witness is not None
+            and status_witness is not renewal.previous_status_witness,
+            "replacement_complete_empty": renewal is not None and statuses is not renewal.previous_statuses
+            and not statuses and self._has_current_complete_lftp_membership(statuses),
         }
 
     def __arm_manual_retry_status_refresh(self, claim: tuple) -> None:

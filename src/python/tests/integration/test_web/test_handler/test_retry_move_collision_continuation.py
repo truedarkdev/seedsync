@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 from threading import Event, RLock
@@ -25,6 +26,7 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     'renew-guard-no-idle-authority', 'renew-guard-no-idle-incomplete',
     'renew-guard-reuse-inflight', 'renew-guard-inflight-timeout', 'renew-guard-multi',
     'renew-ui-no-idle-authority', 'renew-ui-reuse-inflight',
+    'renew-guard-terminal-markers',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -179,6 +181,31 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan)
             if scenario == 'renew-guard-selected-scan-failure':
                 assert 'retry_move_admission=selected_scan_unreconciled' in caplog.text
+            if scenario in ('renew-guard-terminal-markers', 'renew-peer'):
+                records = [record.getMessage().split(' retry_move_authority=', 1)[1].removesuffix(']')
+                           for record in caplog.records if ' retry_move_authority=' in record.getMessage()]
+                assert len(records) == 1
+                assert name not in records[0] and pair not in records[0]
+                authority = json.loads(records[0])
+                if scenario == 'renew-guard-terminal-markers':
+                    assert 'retry_move_admission=native_census_expired' in caplog.text
+                    assert authority['renewal_due'] and authority['claim_can_renew']
+                    assert authority['async_lftp_owner'] and authority['status_healthy']
+                    assert not authority['eligible_to_renew'] and not authority['poll_requested']
+                    assert not authority['poll_inflight'] and not authority['poll_result_observed']
+                    assert authority['pending_completion'] == {
+                        'total': 1, 'same_pair': 1, 'below_target': 0, 'exact': True,
+                    }
+                    assert authority['deferred_move'] == {
+                        'total': 3, 'same_pair': 2, 'below_target': 1, 'exact': False,
+                    }
+                    assert authority['pair_busy_outside_completion_registries']['total'] == 0
+                    assert authority['active_owners']['total'] == 0
+                else:
+                    assert authority['poll_requested'] and authority['poll_result_observed']
+                    assert authority['replacement_complete_empty']
+                    assert authority['pending_validation']['same_pair'] == 1
+                    assert not authority['eligible_to_renew']
             return
 
         def drain_local_command(command):
@@ -318,6 +345,12 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
         mirror = controller.get_performance_diagnostic_runtime_counts()
         assert mirror['lftp_status']['reason'] == 'status_cache_expired_or_missing'
         assert all(mirror[group]['known'] is True for group in ('command_queue', 'dispatch', 'active_commands'))
+    if scenario == 'renew-guard-terminal-markers':
+        pair, name = json.loads(file_id)
+        controller._Controller__pending_completion_file_names.add((name, pair, None))
+        controller._Controller__deferred_move_file_ids.add(ModelFile.build_file_id(name + '/marker.bin', pair))
+        controller._Controller__deferred_move_file_ids.add(ModelFile.build_file_id('unrelated', 'another-pair'))
+        controller._Controller__deferred_move_file_ids.add(json.dumps([pair, None]))
 
     subject = hashlib.sha256(file_id.encode()).hexdigest()
 
@@ -457,7 +490,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 assert (response.status_code, response.text) == (200, 'Move retry completed')
                 assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts
                 assert rescan().state is ModelFile.State.DOWNLOADED
-        if scenario == 'renew-guard-selected-scan-failure':
+        if scenario in ('renew-guard-selected-scan-failure', 'renew-guard-terminal-markers'):
             backend._status_with_private_census.assert_not_called()
         else:
             backend._status_with_private_census.assert_called_once()
