@@ -1286,6 +1286,14 @@ _RETIREMENT_CLEANUP_REASONS = frozenset((
 ))
 
 
+@dataclass(frozen=True)
+class _RetryMoveCensus:
+    file_id: str
+    lifecycle: tuple[int, int]
+    publication_epoch: int
+    previous_statuses: list[LftpJobStatus]
+
+
 class Controller:
     """
     Top-level class that controls the behaviour of the app
@@ -1300,6 +1308,9 @@ class Controller:
 
     __MAX_MOVE_FAILURES = 4
     __MOVE_RETRY_DELAYS = (2, 10, 30)
+    # The HTTP caller may stop waiting at 30 seconds. Bound renewal from the
+    # time the command is created, including time spent waiting for dispatch.
+    _RETRY_MOVE_CENSUS_TIMEOUT_SECONDS = 20.0
     __AUXILIARY_WORKER_IDLE_GRACE_IN_SECS = 2.0
     _ACTIVE_PROCESS_INTERVAL_SECONDS = 0.1
     _IDLE_HEALTH_INTERVAL_SECONDS = 10.0
@@ -1502,6 +1513,11 @@ class Controller:
             self.delete_identity = filename
             self.lifecycle_token: Optional[tuple[int, int]] = None
             self.retry_move_guard: Optional[str] = None
+            self.retry_move_census_deadline = (
+                time.monotonic() + Controller._RETRY_MOVE_CENSUS_TIMEOUT_SECONDS
+                if action == Controller.Command.Action.RETRY_MOVE else 0.0
+            )
+            self.retry_move_census: Optional[_RetryMoveCensus] = None
 
         def add_callback(self, callback: ICallback) -> None:
             self.callbacks.append(callback)
@@ -1836,6 +1852,7 @@ class Controller:
         self.__lftp_status_future: Optional[Future[object]] = None
         self.__lftp_status_future_correlation: Optional[str] = None
         self.__lftp_status_future_publication_epoch: Optional[int] = None
+        self.__retry_move_census_owner: Optional[Controller.Command] = None
 
     def __init__(self,
                  context: Context,
@@ -5450,7 +5467,7 @@ class Controller:
             return self.__path_pair_busy_file_ids_locked(pair_id)
 
     def __path_pair_busy_file_ids_locked(
-            self, pair_id: str, ignored_dispatch_file_id: Optional[str] = None) -> set[str]:
+            self, pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None) -> set[str]:
         file_ids: set[str] = set()
         for name, entry_pair_id, _ in (
             list(self.__active_downloading_file_names) +
@@ -5515,7 +5532,7 @@ class Controller:
         with self.__work_state_lock:
             getattr(self, "_Controller__pending_command_dispatch_file_ids", set()).discard(file_id)
 
-    def __command_targets_path_pair(self, command: "Controller.Command", pair_id: str) -> bool:
+    def __command_targets_path_pair(self, command: "Controller.Command", pair_id: Optional[str]) -> bool:
         if self.__file_id_targets_path_pair(command.filename, pair_id):
             return True
         try:
@@ -5525,7 +5542,7 @@ class Controller:
         return getattr(file, "path_pair_id", None) == pair_id
 
     @staticmethod
-    def __file_id_targets_path_pair(file_id: object, pair_id: str) -> bool:
+    def __file_id_targets_path_pair(file_id: object, pair_id: Optional[str]) -> bool:
         if not isinstance(file_id, str):
             return False
         try:
@@ -13176,7 +13193,7 @@ class Controller:
             deferred_commands.append(command)
             self.__deferred_delete_commands().append(command)
 
-    def __requeue_deferred_delete_commands(self, deferred_commands: List["Controller.Command"]) -> None:
+    def __requeue_deferred_commands(self, deferred_commands: List["Controller.Command"]) -> None:
         with self.__command_state_lock():
             deferred_refs = self.__deferred_delete_commands()
             for deferred_command in deferred_commands:
@@ -15350,6 +15367,10 @@ class Controller:
         stopped_queue_lifecycle_ids: set[str] = set()
         while not self.__command_queue.empty():
             command = self.__command_queue.get()
+            if getattr(self, "_Controller__retry_move_census_owner", None) is command:
+                # The command must prove its ownership again on this turn.
+                # Clear it even if model resolution or relocation rejects it.
+                self.__retry_move_census_owner = None
             if command.action == Controller.Command.Action.QUEUE:
                 try:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
@@ -16901,6 +16922,9 @@ class Controller:
                 )
 
             elif command.action == Controller.Command.Action.RETRY_MOVE:
+                if getattr(self, "_Controller__retry_move_census_owner", None) is not None:
+                    _notify_failure(command, "Move retry is temporarily unavailable", 409, file)
+                    continue
                 if command.retry_move_guard is not None:
                     subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
                     observation = self.get_retry_move_claim_observation(subject)
@@ -16931,6 +16955,7 @@ class Controller:
                 # backed by fresh local+remote reconciliation with no active
                 # transfer or comparison claim.
                 prior_claim = getattr(self, "_Controller__collision_compare_claim", None)
+                guarded_initial = command.retry_move_guard is not None and prior_claim is None
                 collision_claim_in_scope = prior_claim is not None and self._has_active_collision_comparison(
                     file.full_path, file.path_pair_id,
                 )
@@ -16942,6 +16967,19 @@ class Controller:
                     continue
                 has_unresolved_collision = claimed_paths is not None or \
                     self.__model_builder.has_unresolved_staging_collision(file.file_id)
+                renewal = command.retry_move_census
+                if guarded_initial and (not has_unresolved_collision or
+                                        time.monotonic() >= command.retry_move_census_deadline):
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    continue
+                if renewal is not None and (
+                        not has_unresolved_collision or prior_claim is not None or
+                        renewal.file_id != file.file_id or
+                        renewal.lifecycle != self.remote_delete_lifecycle_token(file) or
+                        renewal.publication_epoch != getattr(self, "_Controller__progress_publication_epoch", 0) or
+                        time.monotonic() >= command.retry_move_census_deadline):
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    continue
                 if has_unresolved_collision:
                     terminalizable_collision_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
                     collision_identity_check = getattr(
@@ -16990,18 +17028,21 @@ class Controller:
                     status_cache_expires_at = getattr(
                         self, "_Controller__lftp_status_cache_expires_at", None
                     )
-                    current_status_authority = (
-                        getattr(self.__lftp, "last_status_poll_healthy", False) is True
-                        and not bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False))
-                        and isinstance(status_cache_expires_at, datetime)
-                        and datetime.now() <= status_cache_expires_at
+                    now = datetime.now()
+                    status_healthy = (
+                        getattr(self.__lftp, "last_status_poll_healthy", False) is True and
+                        not bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False))
                     )
-                    if command.retry_move_guard is not None:
+                    status_expired = not isinstance(status_cache_expires_at, datetime) or now > status_cache_expires_at
+                    statuses = getattr(self, "_Controller__last_lftp_statuses", None)
+                    status_future = getattr(self, "_Controller__lftp_status_future", None)
+                    current_status_authority = status_healthy and not status_expired
+                    if command.retry_move_guard is not None or renewal is not None:
                         current_status_authority = current_status_authority and (
-                            getattr(self, "_Controller__lftp_status_future", None) is None
-                            and self._has_current_complete_lftp_membership(self.__last_lftp_statuses)
+                            status_future is None
+                            and self._has_current_complete_lftp_membership(statuses)
                             and not any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                                        for status in self.__last_lftp_statuses or [])
+                                        for status in statuses or [])
                         )
                     pending_intents = getattr(self, "_Controller__deferred_queue_intents", {})
                     if isinstance(pending_intents, dict):
@@ -17011,15 +17052,52 @@ class Controller:
                         if claimed_paths is not None else file.file_id in terminalizable_collision_ids and
                         collision_identity_check(file.file_id) is True
                     )
-                    collision_retry_authorized = (
+                    collision_admissible = (
                         collision_proof
                         and bool(getattr(self, "_Controller__last_local_reconciliation_healthy", False))
                         and bool(getattr(self, "_Controller__last_remote_reconciliation_healthy", False))
                         and bool(self.is_path_pair_reconciled(file.path_pair_id))
-                        and current_status_authority
                         and file.file_id not in active_file_ids
                         and not self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
                     )
+                    initial_idle_renewal = (
+                        status_expired and status_future is None and isinstance(statuses, list) and not statuses and
+                        getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True and
+                        self.__uses_async_lftp_owner() and time.monotonic() < command.retry_move_census_deadline
+                    )
+                    if renewal is not None or guarded_initial or initial_idle_renewal:
+                        idle_collision_admissible = (
+                            collision_admissible and prior_claim is None and not active_file_ids and status_healthy and
+                            not self.__path_pair_busy_file_ids_locked(file.path_pair_id, file.file_id) and
+                            not any(operation.action != "status" for operation in
+                                    getattr(self, "_Controller__lftp_operations", ()))
+                        )
+                    else:
+                        idle_collision_admissible = False
+                    if renewal is not None:
+                        if idle_collision_admissible and statuses is renewal.previous_statuses:
+                            self.__retry_move_census_owner = command
+                            deferred_commands.append(command)
+                            continue
+                        # The accepted poll must replace the cached snapshot.
+                        # A new partial snapshot cannot authorize file effects.
+                        collision_retry_authorized = idle_collision_admissible and current_status_authority
+                    else:
+                        if idle_collision_admissible and initial_idle_renewal:
+                            command.retry_move_census = _RetryMoveCensus(
+                                file.file_id, self.remote_delete_lifecycle_token(file),
+                                getattr(self, "_Controller__progress_publication_epoch", 0), statuses,
+                            )
+                            # The updater owns the native poll and harvests its
+                            # result after this drain releases the work lock.
+                            self.__next_lftp_status_poll_at = now
+                            self.__retry_move_census_owner = command
+                            deferred_commands.append(command)
+                            continue
+                        collision_retry_authorized = (
+                            collision_admissible and current_status_authority and
+                            (not guarded_initial or idle_collision_admissible)
+                        )
                 else:
                     collision_retry_authorized = self.__model_builder.has_complete_local_coverage(file.file_id)
                 if not collision_retry_authorized:
@@ -17213,7 +17291,7 @@ class Controller:
                         file=file,
                     )
 
-        self.__requeue_deferred_delete_commands(deferred_commands)
+        self.__requeue_deferred_commands(deferred_commands)
 
     def __log_memory_usage(self):
         with self.__model_lock:
