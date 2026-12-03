@@ -13255,19 +13255,48 @@ class Controller:
             return "Final move reset is blocked by active transfer work"
         return None
 
-    def __finalized_retry_has_live_owner(self, file: ModelFile) -> bool:
+    def __has_current_lftp_ownership_census(self) -> bool:
         statuses = self.__last_lftp_statuses
         expiry = self.__lftp_status_cache_expires_at
         current = isinstance(expiry, datetime) and datetime.now() <= expiry
         # An empty same-epoch census remains authoritative while the single
         # backend owner is idle. Dispatch and lifecycle advance retire it.
         idle = self.__lftp_idle_status_authoritative and statuses == []
-        if not (isinstance(statuses, list) and (current or idle) and
+        return (isinstance(statuses, list) and (current or idle) and
                 getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self.__lftp_status_poll_retry_active and
                 self.__lftp_status_future is None and
-                (not isinstance(self.__lftp, Lftp) or self._has_current_complete_lftp_membership(statuses))):
-            return True
-        if any(status.path_pair_id not in self.__path_pairs_by_id for status in statuses):
+                (not isinstance(self.__lftp, Lftp) or self._has_current_complete_lftp_membership(statuses)) and
+                all(status.path_pair_id in self.__path_pairs_by_id for status in statuses))
+
+    def _partial_local_scan_protected_roots(self, pair_id: Optional[str]) -> Optional[set[str]]:
+        """Read exact root owners while the updater holds the work-state lock."""
+        if self.__path_pair_refresh_requested or pair_id in self.__path_pair_relocation_reservations or \
+                not self.__has_current_lftp_ownership_census():
+            return None
+        busy = self.__path_pair_busy_file_ids_locked(pair_id)
+        for file_ids in (self.__deferred_queue_intents_map(), self.__accepted_child_resumes,
+                         getattr(self, "_Controller__transient_final_sources", {}), self.__move_retry_due):
+            busy.update(file_id for file_id in file_ids if self.__file_id_targets_path_pair(file_id, pair_id))
+        for operation in self.__lftp_operations:
+            if operation.action == "status":
+                continue
+            if operation.file_id is None:
+                return None
+            if self.__file_id_targets_path_pair(operation.file_id, pair_id):
+                busy.add(operation.file_id)
+
+        protected = set()
+        for file_id in busy:
+            if not self.__file_id_targets_path_pair(file_id, pair_id):
+                return None
+            path = json.loads(file_id)[1]
+            if not isinstance(path, str) or not path:
+                return None
+            protected.add(path.replace("\\", "/").split("/", 1)[0])
+        return protected
+
+    def __finalized_retry_has_live_owner(self, file: ModelFile) -> bool:
+        if not self.__has_current_lftp_ownership_census():
             return True
 
         def overlaps(file_id: str) -> bool:

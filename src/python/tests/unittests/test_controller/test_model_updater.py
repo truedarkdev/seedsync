@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from copy import copy
 from concurrent.futures import Future
 from datetime import datetime, timedelta
@@ -62,6 +63,8 @@ from controller.model_updater import (
     _ensure_progressive_scan_state,
 )
 from web.serialize.serialize_model import SerializeModel
+from controller.scan.local_scanner import LocalScanner
+from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from controller.scan.scanner_process import _scan_pair_trace_token
 from common.performance_diagnostics import (
     CANDIDATE_LIFECYCLE_FALLBACK_REASON_EXCEPTION,
@@ -9001,6 +9004,157 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual((1, 13, "stale"), (
             inventory["pair-b"].file_count, inventory["pair-b"].size, inventory["pair-b"].state,
         ))
+
+    def test_recoverable_local_scan_retires_only_proven_missing_roots(self):
+        pair_id = "pair-a"
+        names = {"absent", "blocked", "checkpoint", "moving", "queued", "remote-only", "staged"}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            final = base / "final"
+            staging = base / "staging"
+            peer = base / "peer"
+            final.mkdir()
+            staging.mkdir()
+            peer.mkdir()
+            (peer / "absent").mkdir()
+            (peer / "absent" / "payload").write_bytes(b"data")
+            for name in sorted(names):
+                root = final / name
+                root.mkdir()
+                (root / "payload").write_bytes(b"data")
+            scanner = MultiPathLocalScanner([
+                LocalScanner(str(final), False, str(staging), path_pair_id=pair_id),
+                LocalScanner(str(peer), False, path_pair_id="pair-b"),
+            ])
+            local = ScannerProcess(scanner, interval_in_ms=0, verbose=False)
+            self.addCleanup(local.close_queues)
+            local.run_loop()
+
+            def remote_result(generation, names, scope=pair_id):
+                files = []
+                for name in names:
+                    file = SystemFile(name, 4, is_dir=True)
+                    file.children.append(SystemFile("payload", 4))
+                    file.path_pair_id = scope
+                    files.append(file)
+                return ScannerResult(
+                    datetime.now(), files, scanned_path_pair_ids={scope}, generation=generation,
+                    is_progress=True, completed_path_pair_ids={scope}, is_full_snapshot=True,
+                    full_snapshot_path_pair_ids={scope}, session_token="remote-session",
+                )
+
+            builder = ModelBuilder()
+            model = Model()
+            controller, _ = self._make_progressive_update_controller(
+                None, authoritative=False, model_builder=builder, model=model,
+            )
+            controller._Controller__path_pairs_by_id = {pair_id: MagicMock(), "pair-b": MagicMock()}
+            controller._partial_local_scan_protected_roots = (
+                Controller._partial_local_scan_protected_roots.__get__(controller, Controller)
+            )
+            controller._Controller__has_current_lftp_ownership_census = (
+                Controller._Controller__has_current_lftp_ownership_census.__get__(controller, Controller)
+            )
+            controller._Controller__path_pair_refresh_requested = False
+            controller._Controller__path_pair_relocation_reservations = {}
+            queued_child_id = ModelFile.build_file_id("queued/payload", pair_id)
+            controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
+            controller._Controller__deferred_queue_intents_map = dict
+            controller._Controller__accepted_child_resumes = {}
+            controller._Controller__lftp_status_future = None
+            controller._Controller__lftp_operations = []
+            controller._Controller__file_id_targets_path_pair = Controller._Controller__file_id_targets_path_pair
+            controller._Controller__local_scan_process = local
+            controller._Controller__remote_scan_process = self._progressive_process("remote-session", [
+                [remote_result(1, sorted(names)), remote_result(1, ("absent",), "pair-b")],
+                [remote_result(2, sorted(names - {"absent"}))], [], [], [], [], [],
+            ])
+            updater = ModelUpdater(controller)
+            updater.update()
+
+            def root_id(name):
+                return ModelFile.build_file_id(name, pair_id)
+
+            self.assertEqual(4, model.get_file(root_id("absent")).local_size)
+            peer_id = ModelFile.build_file_id("absent", "pair-b")
+            peer_source = next(root for root in builder.local_source_roots_snapshot() if root.path_pair_id == "pair-b")
+            accumulator = controller._Controller__progressive_local_scan_state
+            self.assertIsNotNone(accumulator.begin_root_invalidation(pair_id, "moving", local.generation))
+            for name in ("absent", "checkpoint", "moving", "queued", "remote-only"):
+                (final / name).rename(base / name)
+            (final / "staged").rename(staging / "staged")
+            checkpoint = staging / "checkpoint.lftp.lftp-pget-status"
+            checkpoint.write_bytes(b"size=4\n0.pos=2\n")
+            controller._Controller__persist.downloaded_file_names.add(root_id("absent"))
+            real_scandir = os.scandir
+
+            def scandir(path):
+                if Path(path) == final / "blocked":
+                    raise PermissionError(13, "permission denied", path)
+                return real_scandir(path)
+
+            with ExitStack() as error_injection:
+                if os.name == "posix" and os.geteuid() != 0:
+                    blocked = final / "blocked"
+                    blocked.chmod(0)
+                    error_injection.callback(blocked.chmod, 0o700)
+                    self.assertFalse(os.access(blocked, os.R_OK))
+                else:
+                    error_injection.enter_context(patch("system.scanner.os.scandir", side_effect=scandir))
+                local.run_loop()
+                second_scan = local.pop_results()
+                local.run_loop()
+                third_scan = local.pop_results()
+
+            # Retain only the early manifest and terminal failures. Neither
+            # lossy chunk delivery nor a completed healthy sibling is required.
+            stale_failure = second_scan[-1]
+            failure = third_scan[-1]
+            self.assertTrue(stale_failure.failed and failure.failed and failure.is_scan_final)
+            self.assertEqual({pair_id}, failure.recoverable_failure_path_pair_ids)
+            self.assertFalse(failure.files)
+            self.assertIn("blocked", failure.failed_local_namespace_by_pair[pair_id])
+            self.assertIn("staged", failure.failed_local_namespace_by_pair[pair_id])
+            self.assertNotIn("absent", failure.failed_local_namespace_by_pair[pair_id])
+            local._ScannerProcess__publish_result(next(event for event in second_scan
+                if event.root_names is not None and event.scanned_path_pair_ids == {pair_id}))
+            updater.update()
+            self.assertIn(root_id("absent"), model.get_file_ids())
+            wrong_session = copy(failure)
+            wrong_session.session_token = "replaced-session"
+            without_namespace = copy(failure)
+            without_namespace.failed_local_namespace_by_pair = {}
+            for rejected in (wrong_session, stale_failure, without_namespace):
+                local._ScannerProcess__publish_result(rejected)
+                updater.update()
+                self.assertIn(root_id("absent"), model.get_file_ids())
+            local._ScannerProcess__publish_result(failure)
+            set_local_files = builder.set_local_files
+
+            def guard_source_retirement(files):
+                previous_names = {root.name for root in builder.local_source_roots_snapshot()
+                                  if root.path_pair_id == pair_id}
+                if "absent" in previous_names and not any(root.path_pair_id == pair_id and root.name == "absent"
+                                                           for root in files):
+                    self.assertTrue(local.root_scan_admission_lock._is_owned())
+                return set_local_files(files)
+
+            with patch.object(builder, "set_local_files", side_effect=guard_source_retirement):
+                updater.update()
+            self.assertEqual({pair_id}, accumulator.incomplete_pairs())
+            self.assertEqual({"pair-b"}, accumulator.completed_pairs())
+            self.assertTrue(accumulator.has_root_move_invalidation(pair_id, "moving"))
+            for name in ("blocked", "checkpoint", "moving", "queued", "staged"):
+                self.assertEqual(4, model.get_file(root_id(name)).local_size, name)
+            self.assertIsNone(model.get_file(root_id("remote-only")).local_size)
+            self.assertNotIn(root_id("absent"), model.get_file_ids())
+            self.assertEqual(4, model.get_file(peer_id).local_size)
+            self.assertIs(peer_source, next(root for root in builder.local_source_roots_snapshot()
+                                            if root.path_pair_id == "pair-b"))
+            self.assertIn(root_id("absent"), controller._Controller__persist.downloaded_file_names)
+            self.assertTrue(checkpoint.is_file())
+            updater.update()
+            self.assertNotIn(root_id("absent"), model.get_file_ids())
 
     def test_local_root_scan_proof_requires_admitted_root_and_current_session_generation(self):
         root = SystemFile("selected", 1, is_dir=True)

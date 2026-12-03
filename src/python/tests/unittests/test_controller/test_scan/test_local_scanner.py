@@ -60,6 +60,38 @@ class TestLocalScanner(unittest.TestCase):
         self.assertEqual({"root-a", "root-b"}, {file.name for event in events[1:-1] for file in event[0]})
         self.assertTrue(events[-1][2])
 
+    def test_partial_scan_omits_namespace_when_either_listing_or_staging_binding_is_unknown(self):
+        final = os.path.join(self.temp_dir, "final")
+        blocked = os.path.join(final, "blocked")
+        staging = os.path.join(self.temp_dir, "staging")
+        os.mkdir(final)
+        os.mkdir(blocked)
+        os.mkdir(staging)
+        real_scandir = os.scandir
+
+        for failed_path, failed_read, staging_path in (
+            (final, 1, staging), (staging, 1, staging),
+            (final, 2, staging), (staging, 2, staging), (None, 0, "relative-staging"),
+        ):
+            with self.subTest(path=failed_path, listing=failed_read, staging=staging_path):
+                path_reads = 0
+
+                def scandir(path):
+                    nonlocal path_reads
+                    if path == failed_path:
+                        path_reads += 1
+                    if path == blocked or (path == failed_path and path_reads == failed_read):
+                        raise PermissionError(13, "permission denied", path)
+                    return real_scandir(path)
+
+                scanner = LocalScanner(final, use_temp_file=False, staging_path=staging_path, path_pair_id="pair")
+                scanner.set_progress_callback(MagicMock())
+                with patch("system.scanner.os.scandir", side_effect=scandir), self.assertRaises(ScannerError) as error:
+                    scanner.scan()
+                self.assertTrue(error.exception.recoverable)
+                self.assertEqual({}, error.exception.failed_local_namespace_by_pair)
+                self.assertEqual(failed_read, path_reads)
+
     def test_progressive_scan_fails_when_manifest_root_disappears_before_scan(self):
         target = os.path.join(self.temp_dir, "target")
         hidden = self.temp_dir + ".hidden"
@@ -88,6 +120,7 @@ class TestLocalScanner(unittest.TestCase):
 
         self.assertEqual(Localization.Error.LOCAL_SERVER_SCAN, str(error.exception))
         self.assertTrue(error.exception.recoverable)
+        self.assertEqual({}, error.exception.failed_local_namespace_by_pair)
         origin = error.exception.failure_origin
         self.assertEqual("missing_final_root", origin["failure_site"])
         self.assertTrue(origin["failure_recoverable"])

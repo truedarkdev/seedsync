@@ -3893,6 +3893,9 @@ class _ProgressiveScanAccumulator:
     def has_pair_move_invalidations(self, path_pair_id: str) -> bool:
         return any(pair_id == path_pair_id for pair_id, _ in self.__move_invalidations_by_root)
 
+    def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool:
+        return bool(self.__move_invalidations_by_root.get((path_pair_id, root_name)))
+
     def begin_root_invalidation(
             self, path_pair_id: Optional[str], root_name: str, generation: int,
     ) -> Optional[int]:
@@ -4329,6 +4332,7 @@ class _ProgressiveScanAccumulator:
         diagnostic_root_outcomes: dict[Optional[str], dict[str, tuple[bool, bool]]] = {}
         diagnostic_root_outcomes_omitted: set[Optional[str]] = set()
         failure_origin_candidates: list[tuple[Optional[str], int, dict[str, object]]] = []
+        failed_local_namespaces: dict[Optional[str], tuple[int, frozenset[str]]] = {}
         for event in accepted:
             event_stale_rejected = False
             malformed.extend(event.malformed_status_only_file_ids)
@@ -4488,6 +4492,7 @@ class _ProgressiveScanAccumulator:
                     publication_observer(event, pair_id, protected_root_names)
                 if generation > previous_generation:
                     self.__active_generation[pair_id] = generation
+                    failed_local_namespaces.pop(pair_id, None)
                     full_snapshot_completed.discard(pair_id)
                     self.__incomplete_pairs.add(pair_id)
                     self.__completed_pairs.discard(pair_id)
@@ -4570,6 +4575,14 @@ class _ProgressiveScanAccumulator:
                         self.__last_touched_keys.add((pair_id, root_name))
                     self.__root_scan_outcomes_by_pair[pair_id] = (generation, current_outcomes)
                 if event.failed:
+                    failed_local_namespaces.pop(pair_id, None)
+                    if event.is_scan_final and not event.is_full_snapshot and \
+                            pair_id in event.scanned_path_pair_ids and pair_id in event.unknown_path_pair_ids and \
+                            pair_id in event.recoverable_failure_path_pair_ids and \
+                            isinstance(self.__session_token, str) and type(event.generation) is int and generation > 0:
+                        namespace = event.failed_local_namespace_by_pair.get(pair_id)
+                        if isinstance(namespace, frozenset):
+                            failed_local_namespaces[pair_id] = (generation, namespace)
                     if ids == {None} and not configured_ids:
                         # Legacy pre-manifest transport failures have no
                         # concrete scope.  Retain inventory but force fresh
@@ -4721,6 +4734,7 @@ class _ProgressiveScanAccumulator:
                 # let it complete a pair or prove absence; the same scan's
                 # lossless full snapshot is the authority boundary.
                 if healthy_post_move_snapshot:
+                    failed_local_namespaces.pop(pair_id, None)
                     manifest_names = self.__manifests.get(generation, {}).get(pair_id)
                     if manifest_names is not None:
                         for name in list(working):
@@ -4899,6 +4913,10 @@ class _ProgressiveScanAccumulator:
             and self.__active_generation.get(path_pair_id) == generation
             and isinstance(self.__session_token, str)
             and type(generation) is int and 0 <= generation <= 2**63 - 1
+        }
+        result._failed_local_namespaces = {
+            pair_id: proof for pair_id, proof in failed_local_namespaces.items()
+            if pair_id in self.__recoverable_incomplete_pairs
         }
         return result
 
@@ -5595,6 +5613,62 @@ def _record_lifecycle_scan_breadcrumb(
         logger = getattr(controller, "logger", None)
         if logger is not None:
             logger.debug("Ignoring lifecycle scan breadcrumb failure", exc_info=True)
+
+
+def _retire_failed_local_scan_absences(
+        controller: "Controller", scan: Optional[ScannerResult],
+        builder: ModelBuilder, reconciler: _JointProgressiveReconciler,
+) -> None:
+    namespaces = getattr(scan, "_failed_local_namespaces", None)
+    if scan is None or not namespaces or not isinstance(builder, ModelBuilder):
+        return
+    process = controller._Controller__local_scan_process
+    accumulator = controller._Controller__progressive_local_scan_state
+    if not isinstance(process, ScannerProcess) or not isinstance(accumulator, _ProgressiveScanAccumulator):
+        return
+
+    roots = builder.local_source_roots_snapshot()
+    roots_by_pair: dict[Optional[str], list[SystemFile]] = {}
+    for root in roots:
+        if root.path_pair_id in namespaces:
+            roots_by_pair.setdefault(root.path_pair_id, []).append(root)
+    candidates: dict[Optional[str], set[tuple[Optional[str], str]]] = {}
+    for pair_id, (_, namespace) in namespaces.items():
+        protected = controller._partial_local_scan_protected_roots(pair_id)
+        if protected is None:
+            continue
+        protected_names = {os.path.normcase(name) for name in protected}
+        for root in roots_by_pair.get(pair_id, ()):
+            if not root.name or root.name in (".", "..") or "/" in root.name or "\\" in root.name or \
+                    accumulator.has_root_move_invalidation(pair_id, root.name):
+                continue
+            name = os.path.normcase(root.name)
+            temporary_name = name + os.path.normcase(Constants.LFTP_TEMP_FILE_SUFFIX)
+            if name in protected_names or any(candidate in namespace for candidate in (
+                name, temporary_name, name + ".lftp-pget-status", temporary_name + ".lftp-pget-status",
+            )):
+                continue
+            candidates.setdefault(pair_id, set()).add((pair_id, root.name))
+
+    retired: set[tuple[Optional[str], str]] = set()
+    if candidates:
+        # update() holds work-state ownership and has already captured the
+        # command/transfer fences. Bind the scanner floor through source
+        # adoption so a newly admitted generation cannot overtake the proof.
+        with process.root_scan_admission_lock:
+            for pair_id, pair_candidates in candidates.items():
+                generation, _ = namespaces[pair_id]
+                authority = process.root_scan_authority_snapshot(pair_id)
+                if authority is not None and authority[0] == scan.session_token and authority[2] == generation:
+                    retired.update(pair_candidates)
+            if retired:
+                builder.set_local_files([root for root in roots if (root.path_pair_id, root.name) not in retired])
+                for pair_id, root_name in retired:
+                    accumulator.prune_confirmed_local_deletion(pair_id, root_name, ())
+                    reconciler.prune_confirmed_local_deletion(pair_id, root_name, ())
+    _record_lifecycle_scan_breadcrumb(controller, "local", scan.session_token, "failed_local_namespace_reconciled", {
+        "pair_count": len(namespaces), "retired_root_count": len(retired),
+    })
 
 
 _SCAN_MARKER_TRACE_CATEGORY = "scan.result"
@@ -12181,6 +12255,8 @@ class ModelUpdater(_ControllerCoreAccess):
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILD_FINALIZATION)
         # Build the new model, if needed.
+        if isinstance(joint_reconciler, _JointProgressiveReconciler):
+            _retire_failed_local_scan_absences(controller, latest_local_scan, model_builder, joint_reconciler)
         auto_purge_candidate_ids: set[str] = set()
         # Result-dependent remote lifecycle work must only run on a tick that
         # actually delivered a remote result.  Accumulator state can remain

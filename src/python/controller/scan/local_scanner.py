@@ -31,6 +31,7 @@ from system import SystemScanner, SystemFile, SystemScannerError
 _SCAN_MISSING_ROOT_TRACE_CATEGORY = "scanner_process"
 _SCAN_MISSING_ROOT_TRACE_SCHEMA = "scan.missing_root.v1"
 _SCAN_MISSING_ROOT_ROLES = frozenset({"final", "staging"})
+_FAILED_LOCAL_NAMESPACE_MAX_NAMES = 65536
 
 
 class LocalScanner(IScanner):
@@ -731,11 +732,14 @@ class LocalScanner(IScanner):
             if self.__scanner.scan_had_errors or (
                     self.__staging_scanner is not None and self.__staging_scanner.scan_had_errors):
                 source_scanner = self.__scanner if self.__scanner.scan_had_errors else self.__staging_scanner
+                namespace = self.__completed_failed_scan_namespace(all_names)
                 raise ScannerError(
                     Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
                     failure_origin=self.__failure_origin(
                         "scan_had_errors", True, scanner=source_scanner,
                     ),
+                    failed_local_namespace_by_pair={self.__path_pair_id: namespace}
+                    if namespace is not None else None,
                 )
             progress_started = self.__begin_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
@@ -764,6 +768,37 @@ class LocalScanner(IScanner):
         except BaseException:
             finish_selected_failure("unexpected_error")
             raise
+
+    def __completed_failed_scan_namespace(self, observed_names: List[str]) -> Optional[frozenset[str]]:
+        """Recheck both top-level namespaces after all recursive visits return."""
+        paths = [self.__local_path]
+        if self.__staging_path is not None:
+            if self.__staging_scanner is None:
+                return None
+            paths.append(self.__staging_path)
+        if len(observed_names) > _FAILED_LOCAL_NAMESPACE_MAX_NAMES:
+            return None
+        names = {os.path.normcase(name) for name in observed_names}
+
+        def stamp(path: str) -> tuple[int, int, int, int]:
+            info = os.stat(path)
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+        try:
+            before = [stamp(path) for path in paths]
+            for path in paths:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        # Raw names also retain ignored links, temporary files
+                        # and status sidecars that cannot prove payload absence.
+                        names.add(os.path.normcase(entry.name))
+                        if len(names) > _FAILED_LOCAL_NAMESPACE_MAX_NAMES:
+                            return None
+            if before == [stamp(path) for path in paths]:
+                return frozenset(names)
+        except OSError:
+            pass
+        return None
 
     def pop_managed_extract_file_ids(self) -> List[str]:
         managed_extract_file_ids = sorted(self.__managed_extract_file_ids)

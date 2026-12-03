@@ -67,13 +67,15 @@ class ScannerError(AppError):
                  message: str,
                  recoverable: bool = False,
                  files: Optional[List[SystemFile]] = None,
-                 failure_origin: Optional[dict[str, object]] = None):
+                 failure_origin: Optional[dict[str, object]] = None,
+                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None):
         super().__init__(message)
         self.recoverable = recoverable
         self.files = files
         # LocalScanner supplies only a fixed, path-free diagnostic projection.
         # Keep it transient on the failure object; it is never scan authority.
         self.failure_origin = failure_origin
+        self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
 
 
 _SCAN_FAILURE_SITES = frozenset({
@@ -312,7 +314,8 @@ class ScannerResult:
                  diagnostic_terminal_source: Optional[dict[str, object]] = None,
                  regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None,
                  pending_regular_proofs: Optional[dict[str, dict[str, object]]] = None,
-                 diagnostic_sidecar: Optional[dict[str, object]] = None):
+                 diagnostic_sidecar: Optional[dict[str, object]] = None,
+                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None):
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
@@ -349,6 +352,7 @@ class ScannerResult:
         self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
         self.pending_regular_proofs = pending_regular_proofs or {}
         self.diagnostic_sidecar = diagnostic_sidecar
+        self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
 
 
 def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
@@ -862,6 +866,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 },
                 scan_started_at=scan_started_at,
                 failure_origin=_scan_failure_origin_fields(error) or None,
+                failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
                 diagnostic_terminal_source=_terminal_failure_lineage(
                     scanner, session_token, generation, scan_target_path_pair_ids, scan_started_monotonic_ns),
             )
@@ -890,6 +895,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             "unknown_pair_count": len(result.unknown_path_pair_ids),
             "root_count": sum(len(files) for files in progress_files_by_pair.values()),
             "file_count": len(result.files), "generation": generation,
+            "failed_local_namespace_pair_count": len(result.failed_local_namespace_by_pair),
             "session_digest": trace_session_digest(session_token),
             "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
         })
@@ -1383,6 +1389,7 @@ class ScannerProcess:
                                    },
                                    scan_started_at=scan_started_at,
                                    failure_origin=_scan_failure_origin_fields(error) or None,
+                                   failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
                                    diagnostic_terminal_source=_terminal_failure_lineage(
                                        self.__scanner, self.__session_token, generation, scan_target_path_pair_ids,
                                        scan_started_monotonic_ns))
@@ -1587,6 +1594,7 @@ class ScannerProcess:
                 "monotonic_ms": after_enqueue_monotonic_ms,
                 "utc": datetime.now(timezone.utc).isoformat(),
                 "file_count": len(result.files),
+                "failed_local_namespace_pair_count": len(result.failed_local_namespace_by_pair),
             }
             # The parent sees one emitted result at a time; unlike the old
             # inline path, it cannot report a scan-wide accumulated root_count.

@@ -149,6 +149,7 @@ class MultiPathLocalScanner(IScanner):
         all_files: List[SystemFile] = []
         recoverable_errors: List[str] = []
         failure_origin: Optional[dict[str, object]] = None
+        failed_local_namespace_by_pair: dict[Optional[str], frozenset[str]] = {}
         recoverable_error_count = 0
         self.__failed_path_pair_ids = set()
         scanners = [scanner for scanner in self.__scanners if self.__scan_target_path_pair_ids is None or
@@ -168,6 +169,9 @@ class MultiPathLocalScanner(IScanner):
             for scanner, files, err in scan_results:
                 if err is not None:
                     recoverable_error_count += 1
+                    namespace = err.failed_local_namespace_by_pair.get(scanner.path_pair_id)
+                    if namespace is not None:
+                        failed_local_namespace_by_pair[scanner.path_pair_id] = namespace
                     try:
                         child_failure_origin = getattr(err, "failure_origin", None)
                         if recoverable_error_count == 1 and isinstance(child_failure_origin, dict):
@@ -196,6 +200,7 @@ class MultiPathLocalScanner(IScanner):
                 recoverable=True,
                 files=all_files,
                 failure_origin=failure_origin if recoverable_error_count == 1 else None,
+                failed_local_namespace_by_pair=failed_local_namespace_by_pair,
             )
         return all_files
 
