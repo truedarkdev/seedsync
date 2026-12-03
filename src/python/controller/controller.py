@@ -1308,7 +1308,7 @@ class _RetryMoveCensus:
     file_id: str
     lifecycle: tuple[int, int]
     publication_epoch: int
-    previous_statuses: list[LftpJobStatus]
+    previous_statuses: Optional[list[LftpJobStatus]]
     comparison_claim: Optional[tuple]
 
 
@@ -17216,9 +17216,20 @@ class Controller:
                     elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
                         refusal = "target_stopped"
                     collision_admissible = refusal is None
-                    idle_renewal_due = (
+                    cached_idle_renewal = (
                         status_expired and status_future is None and isinstance(statuses, list) and not statuses and
-                        getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True and
+                        getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True
+                    )
+                    # A named initial retry or an exact guarded continuation
+                    # can request an inventory without cached idle authority.
+                    # Reuse any existing poll and require a replacement snapshot
+                    # with same-epoch empty membership before a move.
+                    current_census_renewal = (status_expired or status_future is not None) and (
+                        command.retry_move_guard is not None or
+                        (file.path_pair_id is not None and prior_claim is None)
+                    )
+                    idle_renewal_due = (
+                        (cached_idle_renewal or current_census_renewal) and
                         self.__uses_async_lftp_owner() and time.monotonic() < command.retry_move_census_deadline
                     )
                     if renewal is not None or guarded_initial or idle_renewal_due:
@@ -17244,7 +17255,9 @@ class Controller:
                             continue
                         # The accepted poll must replace the cached snapshot.
                         # A new partial snapshot cannot authorize file effects.
-                        collision_retry_authorized = idle_collision_admissible and current_status_authority
+                        collision_retry_authorized = (
+                            idle_collision_admissible and current_status_authority and not statuses
+                        )
                     else:
                         if idle_collision_admissible and idle_renewal_due:
                             command.retry_move_census = _RetryMoveCensus(

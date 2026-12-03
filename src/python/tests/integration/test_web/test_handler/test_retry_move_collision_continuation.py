@@ -22,6 +22,9 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     'renew-ui', 'renew-guard', 'renew-incomplete', 'renew-stale', 'renew-expired', 'renew-stop', 'renew-peer',
     'renew-guard-delayed', 'renew-cache-expired-after-poll', 'renew-guard-unrelated-scan-failure',
     'renew-guard-selected-scan-failure', 'renew-guard-held-expired', 'renew-guard-held-rotated',
+    'renew-guard-no-idle-authority', 'renew-guard-no-idle-incomplete',
+    'renew-guard-reuse-inflight', 'renew-guard-inflight-timeout', 'renew-guard-multi',
+    'renew-ui-no-idle-authority', 'renew-ui-reuse-inflight',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -84,7 +87,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         base_ns = 1_786_400_003_000_000_000
         expected = {}
         renew = scenario.startswith('renew-')
-        staged_count = 1 if renew else 22
+        staged_count = 1 if renew and scenario != 'renew-guard-multi' else 22
         for index in range(36):
             relative = f'season/pack/episode-{index:02}.bin'
             payload = bytes([index]) * (128 + index)
@@ -271,6 +274,9 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     updater = controller._Controller__updater
     builder = controller._Controller__model_builder
     held_renewal = scenario.startswith('renew-guard-held-')
+    no_idle = '-no-idle-' in scenario or scenario == 'renew-guard-multi'
+    incomplete = scenario in ('renew-incomplete', 'renew-guard-no-idle-incomplete')
+    reuse_inflight = scenario.endswith('-reuse-inflight') or scenario == 'renew-guard-inflight-timeout'
     backend = Lftp.__new__(Lftp)
     backend._Lftp__last_status_poll_healthy = True
     backend._Lftp__net_socket_buffer = ''
@@ -280,7 +286,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     def poll(**_kwargs):
         entered.set()
         assert release.wait(5)
-        return [], True, scenario != 'renew-incomplete'
+        return [], True, not incomplete
 
     backend._status_with_private_census = Mock(side_effect=poll)
     controller._Controller__lftp = backend
@@ -289,12 +295,29 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     controller._Controller__lftp_idle_status_authoritative = True
     controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
     controller._Controller__next_lftp_status_poll_at = None
-    if scenario == 'renew-guard-delayed':
+    if scenario in ('renew-guard-delayed', 'renew-guard-multi'):
         controller._Controller__lftp_status_cache_max_age_seconds = 180
     # An ordinary updater cycle deliberately leaves an already-known idle
     # inventory alone, even though its action-authority cache has expired.
     updater.update()
     backend._status_with_private_census.assert_not_called()
+    existing_poll = None
+    if no_idle:
+        # A healthy adapter with no current authoritative inventory exposes
+        # the same expired cache reason as a previously confirmed idle one.
+        controller._Controller__lftp_idle_status_authoritative = False
+        controller._Controller__last_lftp_statuses = None
+    elif reuse_inflight:
+        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        updater.update()
+        assert entered.wait(1)
+        existing_poll = controller._Controller__lftp_status_future
+        assert existing_poll is not None
+        assert not controller._Controller__lftp_idle_status_authoritative
+    if no_idle or reuse_inflight:
+        mirror = controller.get_performance_diagnostic_runtime_counts()
+        assert mirror['lftp_status']['reason'] == 'status_cache_expired_or_missing'
+        assert all(mirror[group]['known'] is True for group in ('command_queue', 'dispatch', 'active_commands'))
 
     subject = hashlib.sha256(file_id.encode()).hexdigest()
 
@@ -321,14 +344,27 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
             assert controller._Controller__retry_move_census_owner is command
             assert controller._Controller__collision_compare_claim is comparison_before
             assert stage.exists()
-            backend._status_with_private_census.assert_not_called()
+            if existing_poll is None:
+                backend._status_with_private_census.assert_not_called()
+            else:
+                backend._status_with_private_census.assert_called_once()
+                assert controller._Controller__lftp_status_future is existing_poll
             updater.update()
             assert entered.wait(1)
+            if existing_poll is not None:
+                assert controller._Controller__lftp_status_future is existing_poll
             controller._Controller__process_commands()
             assert not callback.wait(0)
             assert controller._Controller__retry_move_census_owner is command
             updater.update()
             backend._status_with_private_census.assert_called_once()
+            if scenario == 'renew-guard-inflight-timeout':
+                command.retry_move_census_deadline = time.monotonic() - 1
+                controller._Controller__process_commands()
+                assert callback.wait(0)
+                assert controller._Controller__retry_move_census_owner is None
+                assert controller._Controller__collision_compare_claim is None
+                assert controller._Controller__lftp_status_future is existing_poll
             release.set()
             future = controller._Controller__lftp_status_future
             future.result(timeout=2)
@@ -354,7 +390,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 assert (datetime.now() > accepted[0]) is (scenario == 'renew-cache-expired-after-poll')
             else:
                 updater.update()
-            if scenario != 'renew-incomplete':
+            if not incomplete:
                 assert controller._Controller__last_lftp_statuses is not statuses_before
                 assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
             if scenario == 'renew-stale':
@@ -374,8 +410,26 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     controller.queue_command = drain
     try:
         response = app.post(url, headers=headers(), expect_errors=True)
+        if scenario == 'renew-guard-multi':
+            for _ in range(22):
+                assert (response.status_code, response.text) == (409, 'Move retry is temporarily unavailable')
+                future = controller._Controller__collision_compare_future
+                assert future.result(timeout=3)[0] == 'equal'
+                assert rescan().state is ModelFile.State.MOVE_FAILED
+                response = app.post(url, headers=headers(), expect_errors=True)
+            assert (response.status_code, response.text) == (200, 'Move retry completed')
+            assert callback_counts == [1] * 23
+            assert controller._Controller__collision_compare_claim is None and not stage.exists()
+            assert file_id not in controller._Controller__persist.move_failure_counts
+            assert rescan().state is ModelFile.State.DOWNLOADED
+            backend._status_with_private_census.assert_called_once()
+            backend.queue.assert_not_called()
+            assert all((final / relative).read_bytes() == payload for relative, payload in expected.items())
+            return
         if not held_renewal and scenario not in (
-                'renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure'):
+                'renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure',
+                'renew-guard-no-idle-authority', 'renew-guard-reuse-inflight', 'renew-ui-no-idle-authority',
+                'renew-ui-reuse-inflight'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
             assert stage.exists() and controller._Controller__collision_compare_claim is None
