@@ -16084,6 +16084,35 @@ class TestModelUpdater(unittest.TestCase):
             ]["count"],
         )
 
+    def test_pending_folder_completion_does_not_discard_an_unscanned_staged_folder(self):
+        controller = self._make_v092_pending_completion_controller(directory_root=True)
+        builder = ModelBuilder()
+        remote = SystemFile("pending.bin", 10, True)
+        remote.add_child(SystemFile("full.bin", 10))
+        builder.set_remote_files([remote])
+        controller._Controller__model_builder = builder
+        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._Controller__local_scan_process.pop_latest_result.return_value = ScannerResult(
+            datetime.now(), [], scanned_path_pair_ids={None}, is_scan_final=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            staging = base / "staging"
+            final = base / "final"
+            payload = staging / "pending.bin"
+            payload.mkdir(parents=True)
+            final.mkdir()
+            (payload / "full.bin").write_bytes(b"0123456789")
+            controller._Controller__resolve_safe_final_move_paths = MagicMock(return_value=(
+                str(staging), str(final), str(payload), str(final / "pending.bin"),
+            ))
+
+            ModelUpdater(controller).update()
+
+            controller._Controller__resolve_safe_final_move_paths.assert_called_once_with("pending.bin", None)
+            self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+            controller._Controller__move_from_staging.assert_not_called()
+
     def test_v092_pending_completion_rejects_stale_builder_sidecar_checkpoint(self):
         """A retained candidate sidecar flag is not fresh physical release proof."""
         remote = SystemFile("pending.bin", 100, False, mtime_ns=1)

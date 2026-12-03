@@ -3406,11 +3406,16 @@ class _AutomaticMoveBoundary:
                 root_name == self.__file.name and type(generation) is int and type(token) is int:
             self.__own_fence = (pair_id, root_name, generation, token)
 
-    def record_final_publication(self, published: object, completed_at: datetime, *, recovered: bool = False) -> None:
-        """Capture a verified regular destination only after its fence commits."""
+    def record_final_publication(
+        self, published: object, completed_at: datetime, *, recovered: bool = False,
+        directory_manifest: Optional[tuple[tuple[object, ...], ...]] = None,
+    ) -> None:
+        """Capture a verified destination only after its fence commits."""
         try:
-            if self.__own_fence is None or not isinstance(published, os.stat_result) or \
-                    not stat.S_ISREG(published.st_mode):
+            if self.__own_fence is None or not isinstance(published, os.stat_result):
+                return
+            directory = stat.S_ISDIR(published.st_mode)
+            if directory != self.__file.is_dir or not (directory or stat.S_ISREG(published.st_mode)):
                 return
             if self.__requires_pending_regular and not recovered and (not isinstance(self.__pending_regular, dict) or
                     not isinstance(self.__pending_regular.get("root"), SystemFile) or
@@ -3427,10 +3432,15 @@ class _AutomaticMoveBoundary:
             if not isinstance(session, str) or not session:
                 return
             birth = getattr(published, "st_birthtime", published.st_ctime)
-            source = SystemFile(name, published.st_size, False,
-                                time_created=datetime.fromtimestamp(birth),
-                                time_modified=datetime.fromtimestamp(published.st_mtime),
-                                mtime_ns=published.st_mtime_ns, has_staging_origin=False)
+            if directory:
+                source = self._folder_source_from_manifest(name, directory_manifest)
+                if source is None:
+                    return
+            else:
+                source = SystemFile(name, published.st_size, False,
+                                    time_created=datetime.fromtimestamp(birth),
+                                    time_modified=datetime.fromtimestamp(published.st_mtime),
+                                    mtime_ns=published.st_mtime_ns, has_staging_origin=False)
             source.path_pair_id = pair_id
             source.path_pair_name = self.__file.path_pair_name
             self.__final_publication = (source, completed_at, self.__own_fence, session,
@@ -3439,6 +3449,35 @@ class _AutomaticMoveBoundary:
         except Exception:
             # Optional presentation evidence must never change move outcome.
             return
+
+    @staticmethod
+    def _folder_source_from_manifest(
+        name: str, manifest: Optional[tuple[tuple[object, ...], ...]],
+    ) -> Optional[SystemFile]:
+        if not manifest or manifest[0][:2] != (".", stat.S_IFDIR):
+            return None
+        children_by_path: dict[str, list[SystemFile]] = {}
+        for relative, kind, _, size, mtime_ns, _ in reversed(manifest):
+            if not isinstance(relative, str) or type(size) is not int or type(mtime_ns) is not int:
+                return None
+            directory = kind == stat.S_IFDIR
+            basename = name if relative == "." else os.path.basename(relative)
+            if (not directory and kind != stat.S_IFREG) or basename.endswith(
+                (".lftp-pget-status", Constants.LFTP_TEMP_FILE_SUFFIX),
+            ):
+                return None
+            children = children_by_path.pop(relative, [])
+            source = SystemFile(
+                basename, sum(child.size for child in children) if directory else size, directory,
+                time_modified=datetime.fromtimestamp(mtime_ns / 1_000_000_000) if mtime_ns >= 0 else None,
+                mtime_ns=mtime_ns if mtime_ns >= 0 else None, has_staging_origin=False,
+            )
+            for child in reversed(children):
+                source.add_child(child)
+            if relative == ".":
+                return source if not children_by_path else None
+            children_by_path.setdefault(os.path.dirname(relative) or ".", []).append(source)
+        return None
 
     def final_publication(self) -> Optional[tuple]:
         return self.__final_publication
@@ -14125,6 +14164,24 @@ class ModelUpdater(_ControllerCoreAccess):
                     ).discard(file_id)
                     self._clear_pending_completion_progress_floor(controller, file_id)
 
+                def pending_folder_absence_confirmed(file: ModelFile) -> bool:
+                    resolve = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
+                    if not callable(resolve):
+                        return False
+                    paths = resolve(file.full_path, file.path_pair_id)
+                    if not isinstance(paths, tuple) or len(paths) != 4:
+                        return False
+                    for target in paths[2:]:
+                        try:
+                            os.lstat(target)
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            return False
+                        else:
+                            return False
+                    return True
+
                 def accepted_active_progress_overlay(file: ModelFile) -> Optional[ActiveProgressOverlay]:
                     """Return an identity-paired live projection, if one was accepted.
 
@@ -15247,8 +15304,12 @@ class ModelUpdater(_ControllerCoreAccess):
                     elif completion_candidate:
                         if new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None and \
                                 new_file.file_id not in retirement_recovery_ids:
-                            discard_pending_completion_file(new_file.file_id)
-                            completion_reason = "discarded_missing_local"
+                            if new_file.is_dir and not pending_folder_absence_confirmed(new_file):
+                                # A missing model row can precede the local scan of a just-retired mirror.
+                                completion_reason = "folder_local_evidence_pending"
+                            else:
+                                discard_pending_completion_file(new_file.file_id)
+                                completion_reason = "discarded_missing_local"
                         if new_file.state in (
                             ModelFile.State.DOWNLOADED,
                             ModelFile.State.EXTRACTED,

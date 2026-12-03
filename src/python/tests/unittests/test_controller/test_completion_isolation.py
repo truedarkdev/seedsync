@@ -24,6 +24,65 @@ from tests.unittests.test_controller.test_model_updater import TestModelUpdater 
 from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
 
 
+def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_path):
+    from types import SimpleNamespace
+    from controller.model_builder import ModelBuilder
+    from controller.model_updater import _ProgressiveScanAccumulator
+
+    staging, final = tmp_path / "staging", tmp_path / "final"
+    staged_folder, final_folder = staging / "folder", final / "folder"
+    (staged_folder / "season").mkdir(parents=True)
+    (staged_folder / "season" / "file.bin").write_bytes(b"0123456789")
+    final.mkdir()
+    tracker = _MoveMutationTracker()
+
+    def publish(operation):
+        operation()
+        return True
+
+    accumulator = _ProgressiveScanAccumulator()
+    session = "folder-move-session"
+    accumulator.set_session_token(session)
+    token = accumulator.begin_root_invalidation("pair", "folder", 7)
+    Controller._Controller__publish_staging_no_replace(
+        str(staged_folder), str(final_folder), tracker, SimpleNamespace(publish_no_replace=publish),
+    )
+    assert not staged_folder.exists()
+    assert (final_folder / "season" / "file.bin").read_bytes() == b"0123456789"
+    assert tracker.published_directory is not None
+    path, destination, manifest = tracker.published_directory
+    assert path == str(final_folder)
+    completed = datetime.now()
+    accumulator.finish_root_invalidation("pair", "folder", token, True, completed)
+
+    owner = SimpleNamespace(_Controller__progressive_local_scan_state=accumulator,
+                            _Controller__local_scan_process=SimpleNamespace(session_token=session))
+    boundary = _AutomaticMoveBoundary.__new__(_AutomaticMoveBoundary)
+    boundary._AutomaticMoveBoundary__controller = owner
+    boundary._AutomaticMoveBoundary__file = ModelFile("folder", True)
+    boundary._AutomaticMoveBoundary__own_fence = ("pair", "folder", 7, token)
+    boundary._AutomaticMoveBoundary__requires_pending_regular = False
+    boundary._AutomaticMoveBoundary__publication_binding = (0, 0, str(final), str(staging))
+    boundary._AutomaticMoveBoundary__final_publication = None
+    boundary.record_final_publication(destination, completed, directory_manifest=manifest)
+    source, _, _, _, _, _ = boundary.final_publication()
+    assert source.path_pair_id == "pair" and source.size == 10
+    season, = source.iter_children()
+    leaf, = season.iter_children()
+    assert season.name == "season" and not leaf.is_staging and leaf.name == "file.bin" and leaf.size == 10
+
+    builder = ModelBuilder()
+    builder.set_remote_files([source])
+    file_id = ModelFile.build_file_id("folder", "pair")
+    builder.set_local_files([])
+    builder.set_downloaded_files({file_id})
+    builder.set_final_move_succeeded_files({file_id})
+    assert builder.build_model().get_file(file_id).state == ModelFile.State.DELETED
+    builder.set_transient_final_sources({file_id: source})
+    root = builder.build_model().get_file(file_id)
+    assert root.state == ModelFile.State.DOWNLOADED and root.complete_local_coverage
+
+
 @pytest.mark.parametrize("case", ["success", "temp_before", "temp_after", "direct_before", "direct_after", "replacement",
                                   "generation_reissue", "replacement_reissue", "changed_source", "cadence",
                                   "failed_result", "empty_result", "foreign_result", "old_result", "session_change",

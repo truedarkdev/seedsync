@@ -658,6 +658,7 @@ class _MoveMutationTracker:
         self.file_id = file_id
         self.breadcrumb_trace = breadcrumb_trace
         self.published_regular_stat: Optional[os.stat_result] = None
+        self.published_directory: Optional[tuple[str, os.stat_result, tuple[tuple[object, ...], ...]]] = None
 
     def capture_regular_destination(self, path: str, expected: object) -> None:
         """Retain optional metadata only for the exact verified final identity."""
@@ -9846,7 +9847,11 @@ class Controller:
             record_publication = getattr(automatic_move_boundary, "record_final_publication", None)
             if callable(record_publication):
                 try:
-                    record_publication(mutation_tracker.published_regular_stat, move_completed_at)
+                    folder = mutation_tracker.published_directory
+                    if folder is not None and folder[0] == dst:
+                        record_publication(folder[1], move_completed_at, directory_manifest=folder[2])
+                    else:
+                        record_publication(mutation_tracker.published_regular_stat, move_completed_at)
                 except Exception:
                     pass
             self.logger.info("Moved '%s' from staging '%s' to '%s'", name, staging_path, final_path)
@@ -12101,6 +12106,8 @@ class Controller:
             if cls.__publication_tree_manifest(dst) != expected_manifest:
                 raise OSError(errno.EAGAIN, "final directory tree changed during publication", dst)
             os.rmdir(temporary_path)
+            if mutation_tracker is not None and automatic_move_boundary is not None:
+                mutation_tracker.published_directory = (dst, published_stat, expected_manifest)
         except BaseException:
             raise
         finally:
@@ -12419,6 +12426,8 @@ class Controller:
                 )
                 mutation_tracker.capture_regular_destination(
                     dst, published_stat)
+                if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
+                    mutation_tracker.published_directory = (dst, published_stat, source_manifest)
             return
         except OSError as error:
             native_error = error
@@ -12551,6 +12560,8 @@ class Controller:
                 if mutation_tracker is not None:
                     mutation_tracker.capture_regular_destination(
                         dst, published_stat)
+                    if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
+                        mutation_tracker.published_directory = (dst, published_stat, temporary_manifest)
                 if mutation_tracker is not None:
                     mutation_tracker.record_publication(
                         "verify", "verify", "destination",
