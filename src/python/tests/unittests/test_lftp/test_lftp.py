@@ -2180,6 +2180,45 @@ for command in sys.stdin:
         self.assertTrue(all(call.kwargs.get("timeout") == 0 for call in process.expect.call_args_list))
         self.assertEqual([0.01], sleep_calls)
 
+    def test_status_poll_waits_for_buffer_progress_with_silence_and_total_bounds(self):
+        cases = (
+            ("prompt", ((0.4, True), (0.8, True), (1.2, True)), True, 4),
+            ("silence", ((0.5, True), (1.05, False), (1.51, False)), False, 3),
+            ("cap", ((0.4, True), (0.8, True), (1.2, True), (1.7, True), (2.01, True)), False, 5),
+        )
+        for case, reads, completes, expects in cases:
+            with self.subTest(case=case):
+                lftp = self._build_status_poll_test_lftp()
+                process = lftp._Lftp__process
+                process.before = b""
+                process._buffer = b""
+                pending = iter(reads)
+                now = 0.0
+
+                def expect_response(_pattern, timeout):
+                    nonlocal now
+                    self.assertEqual(0, timeout)
+                    current = next(pending, None)
+                    if current is None:
+                        self.assertTrue(completes, "read continued beyond its deadline")
+                        process.before = b"framed job rows"
+                        return 0
+                    now, progressed = current
+                    if progressed:
+                        process.before += b"row fragment "
+                        process._buffer = process.before
+                    raise pexpect.TIMEOUT("prompt not yet available")
+
+                process.expect.side_effect = expect_response
+                with patch("lftp.lftp.time.monotonic", side_effect=lambda: now), patch("lftp.lftp.time.sleep"):
+                    lftp.status()
+
+                process.send.assert_called_once_with("jobs -v\n")
+                self.assertEqual(expects, process.expect.call_count)
+                self.assertEqual(completes, lftp.last_status_poll_healthy)
+                self.assertEqual(not completes, lftp._Lftp__response_pending)
+                lftp._Lftp__job_status_parser.parse.assert_called_once_with("framed job rows" if completes else "")
+
     def test_run_command_status_poll_exhausts_to_empty_snapshot(self):
         lftp = Lftp.__new__(Lftp)
         lftp.logger = MagicMock()
@@ -2730,6 +2769,7 @@ for command in sys.stdin:
             "test_run_command_logs_warning_on_error_recovery_timeout",
             "test_queue_dir_uses_override_paths",
             "test_status_poll_loop_retries_until_deadline_on_timeouts",
+            "test_status_poll_waits_for_buffer_progress_with_silence_and_total_bounds",
             "test_status_restores_process_read_delays_after_poll",
             "test_status_returns_none_when_parser_error_is_tolerated_during_connection_grace_retry",
             "test_docker_runtime_user_ssh_config_guardrail",

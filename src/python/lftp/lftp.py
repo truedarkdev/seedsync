@@ -35,6 +35,7 @@ from .job_status_parser import (
 MAX_CONSECUTIVE_STATUS_ERRORS = 10
 MAX_KILL_MATCH_ATTEMPTS = 20
 STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS = 1.0
+STATUS_POLL_RESPONSE_MAX_SECONDS = 2.0
 STATUS_POLL_TERMINAL_DRAIN_MAX_BYTES = 256 * 1024
 STATUS_POLL_TERMINAL_DRAIN_READ_BYTES = 64 * 1024
 _SOURCE_FAILURE_PREFIX = r"(?:^|[\r\n])[ \t]*(?:get|pget|pget-chunk|mirror): Access failed:"
@@ -2668,8 +2669,11 @@ class Lftp:
                         status_poll_loop_last_monotonic = status_poll_loop_started
                         status_poll_prompt_completed = False
                         status_poll_deadline = status_poll_loop_started + status_poll_timeout_seconds
+                        response_deadline = None
                         if synchronization_deadline is not None:
                             status_poll_deadline = min(status_poll_deadline, synchronization_deadline)
+                        elif timeout_seconds == 0:
+                            response_deadline = status_poll_loop_started + STATUS_POLL_RESPONSE_MAX_SECONDS
                         while True:
                             structural_before = _lftp_status_structural_lengths(self.__process)
                             if status_metrics_enabled:
@@ -2703,6 +2707,12 @@ class Lftp:
                                     status_poll_loop_last_monotonic = status_poll_now
                                 if status_poll_now >= status_poll_deadline:
                                     break
+                                if iteration_progress == "progress" and response_deadline is not None:
+                                    # Preserve the quiet deadline while letting a bounded,
+                                    # still-arriving response reach its original prompt.
+                                    status_poll_deadline = min(
+                                        status_poll_now + status_poll_timeout_seconds, response_deadline,
+                                    )
                                 # Structural movement is not response completeness or
                                 # transfer/payload proof; quiet/unknown still yields to
                                 # bound CPU.
