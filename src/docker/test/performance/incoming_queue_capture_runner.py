@@ -1195,6 +1195,42 @@ def _checkpoint_matches(receipt: Mapping[str, object], proof: _OwnerWindowProof)
             and (receipt.get("device"), receipt.get("inode"), receipt.get("cursor")) == (*proof.last_input, proof.last_end))
 
 
+def _verify_target_terminal(config: Config, row: Mapping[str, object], observation: Mapping[str, object],
+                            responses: list[dict], started: int) -> bool:
+    keys = {"schema", "event", "phase", "outcome", "target_outcome", "target_visible_state", "target_explicitly_stopped",
+            "target_first_sample_monotonic_ms", "target_last_sample_monotonic_ms", "target_expected_interval_ms",
+            "target_max_gap_ms", "target_max_observed_gap_ms", "target_gap_count"}
+    allowed_states = {"completed": {"downloaded", "move_succeeded", "extracted"}, "stopped": {"stopped"},
+                      "rollback": {"default", "stopped", "deleted", "move_failed", "corrupt"}}
+    disposition = row.get("target_outcome")
+    if (row.keys() != keys or row.get("schema") != SCHEMA or row.get("phase") != "target_watch"
+            or disposition not in allowed_states or row.get("target_visible_state") not in allowed_states[disposition]
+            or row.get("outcome") != ("success" if disposition == "completed" else "failure")):
+        raise CaptureError("frozen target diagnostic shape is invalid")
+    last = _control_int(row.get("target_last_sample_monotonic_ms"))
+    first = _control_int(row.get("target_first_sample_monotonic_ms"))
+    version = _control_int(observation.get("model_version"))
+    snapshot = observation.get("model_snapshot", {})
+    def scoped(value):
+        return (value.get("schema") == SCHEMA and value.get("outcome") == "success" and value.get("phase") == "model_poll"
+                and value.get("selector_hash") == config.selector_hash and value.get("leaf_hash") == config.leaf_hash
+                and value.get("response_monotonic_ms") == last and value.get("model_version") == version)
+
+    if (observation.get("event") != "model_snapshot" or not scoped(observation)
+            or sum(response.get("status_code") == 200 and scoped(response) for response in responses) != 1
+            or snapshot.get("schema") != "incoming-recovery-model-snapshot.v1" or snapshot.get("kind") != "leaf"
+            or snapshot.get("leaf_hash") != config.leaf_hash
+            or snapshot.get("model_version") != version
+            or snapshot.get("visible_state") != row.get("target_visible_state")
+            or _visible_state(snapshot) != snapshot.get("visible_state")
+            or snapshot.get("explicitly_stopped") is not row.get("target_explicitly_stopped")
+            or not started <= first <= last
+            or not 0 < _control_int(row.get("target_expected_interval_ms")) <= _control_int(row.get("target_max_gap_ms"))
+            or _control_int(row.get("target_max_observed_gap_ms")) > last - first):
+        raise CaptureError("frozen target diagnostic does not bind to its scoped model observation")
+    return disposition != "completed" or row["target_explicitly_stopped"] is True
+
+
 def verify_output(config: Config) -> dict[str, object]:
     """Verify stopped files against separately retained protected pre-arm configuration."""
     mode = config.owner_window
@@ -1217,6 +1253,8 @@ def verify_output(config: Config) -> dict[str, object]:
         samples, final_samples = [], []
         charged = 0
         failure_seen = False
+        preceding = {}
+        responses = []
         diagnostic = {"runtime_verified", "leaf_receipt", "model_get_invoked", "model_get_response",
                       "model_get_failure", "model_snapshot", "owner_window_end_unresolved"}
         for line in data.splitlines(keepends=True):
@@ -1282,6 +1320,9 @@ def verify_output(config: Config) -> dict[str, object]:
                     raise CaptureError("frozen owner final samples are duplicated")
             elif event == "terminal" and proof is not None and row.get("outcome") in {"success", "failure"}:
                 terminal = row
+            elif event == "target_terminal" and proof is not None and stopped is None and receipt is None:
+                failure_seen |= _verify_target_terminal(config, row, preceding, responses,
+                                                        _control_int(start.get("capture_start_monotonic_ms")))
             elif (event in diagnostic or (event == "spool" and state in {"loss", "unsupported"})) and receipt is None:
                 pass
             else:
@@ -1289,6 +1330,10 @@ def verify_output(config: Config) -> dict[str, object]:
             if receipt is not None and row.get("outcome") != "success":
                 raise CaptureError("frozen owner custody receipt is not successful")
             prefix.update(line)
+            if event == "model_get_response":
+                # One pending model read can precede the synchronous reads of the selected roots.
+                responses = [*responses[-len(mode.bindings):], row]
+            preceding = row
 
         if proof is None:
             raise CaptureError("frozen owner arm receipt is missing")

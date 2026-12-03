@@ -39,6 +39,31 @@ LEAF_PATH = "/server/model/v1/pairs/pair-1/children?parent_file_id=root-1&limit=
 ROOTS_PATH = "/server/model/v1/pairs/pair-1/roots?limit=200"
 
 
+def _owner_capture_config(tmp_path, spool):
+    health_path = spool / "breadcrumbs.health.json"
+    health = json.loads(health_path.read_bytes())
+    health["updated_ms"] = time.time_ns() // 1_000_000
+    health_path.write_text(json.dumps(health), encoding="utf-8")
+    blocks = tmp_path / "blocks"
+    blocks.mkdir(mode=0o700)
+    key = tmp_path / "key"
+    key.write_text("private-credential", encoding="utf-8")
+    key.chmod(0o600)
+    config_path = tmp_path / "config.json"
+    root = {"id": ROOT, "name": "Incoming"}
+    config_path.write_text(json.dumps({
+        "selector": {"pair": {"id": PAIR, "name": "Pair"}, "root": root, "leaf_id": ROOT, "leaf_name": "Incoming"},
+        "key_path": str(key), "spool_path": str(spool), "artifact_path": str(tmp_path / "capture.jsonl"),
+        "owner_window": {"mode": "owner-window.v1", "block_directory": str(blocks),
+                         "bindings": [{"pair_id": PAIR, "pair_name": "Pair", "root_id": ROOT,
+                                       "root_name": "Incoming", "owner_ref": "1" * 16, "process_ref": "2" * 16}],
+                         "custody": {"admission_ref": "3" * 32,
+                                     "writer_session_sha256": hashlib.sha256(b"session-1").hexdigest()}},
+    }), encoding="utf-8")
+    config_path.chmod(0o600)
+    return config_path
+
+
 def _health(path: Path, session: str = "session-1", *, lost: int = 0) -> None:
     path.mkdir(parents=True, exist_ok=True)
     (path / "breadcrumbs.health.json").write_text(json.dumps({
@@ -513,28 +538,11 @@ def test_owner_window_without_finalized_owner_samples_stays_incomplete(monkeypat
     monkeypatch.setattr(runner, "OWNER_WINDOW_SECONDS", 0.5)
     monkeypatch.setattr(runner, "OWNER_READY_WAIT_SECONDS", 0.2)
     spool = _spool(tmp_path)
-    health_path = spool / "breadcrumbs.health.json"
-    health = json.loads(health_path.read_bytes())
-    health["updated_ms"] = time.time_ns() // 1_000_000
-    health_path.write_text(json.dumps(health), encoding="utf-8")
-    blocks = tmp_path / "blocks"
-    blocks.mkdir(mode=0o700)
+    config_path = _owner_capture_config(tmp_path, spool)
+    config = runner.Config.from_path(config_path)
     key = tmp_path / "key"
-    key.write_text("private-credential", encoding="utf-8")
-    key.chmod(0o600)
-    artifact = tmp_path / "capture.jsonl"
-    config_path = tmp_path / "config.json"
-    root = {"id": ROOT, "name": "Incoming"}
-    config_path.write_text(json.dumps({
-        "selector": {"pair": {"id": PAIR, "name": "Pair"}, "root": root, "leaf_id": ROOT, "leaf_name": "Incoming"},
-        "key_path": str(key), "spool_path": str(spool), "artifact_path": str(artifact),
-        "owner_window": {"mode": "owner-window.v1", "block_directory": str(blocks),
-                         "bindings": [{"pair_id": PAIR, "pair_name": "Pair", "root_id": ROOT,
-                                       "root_name": "Incoming", "owner_ref": "1" * 16, "process_ref": "2" * 16}],
-                         "custody": {"admission_ref": "3" * 32,
-                                     "writer_session_sha256": hashlib.sha256(b"session-1").hexdigest()}},
-    }), encoding="utf-8")
-    config_path.chmod(0o600)
+    blocks = config.owner_window.directory
+    artifact = config.artifact_path
     calls = []
     get = _opener(calls, expected_path=ROOTS_PATH, payload_factory=_root_payload)
 
@@ -550,7 +558,7 @@ def test_owner_window_without_finalized_owner_samples_stays_incomplete(monkeypat
         return response
 
     with pytest.raises(runner.CaptureError, match="cutoff before selected roots were ready"):
-        runner.Runner(runner.Config.from_path(config_path), opener=observe).run()
+        runner.Runner(config, opener=observe).run()
     assert len(calls) >= 2 and not list(blocks.iterdir())
     records = _trace(artifact)
     assert not any(row["event"] == "owner_window_ready" for row in records)
@@ -568,6 +576,94 @@ def test_owner_window_without_finalized_owner_samples_stays_incomplete(monkeypat
     artifact.write_bytes(original[:-1])
     with pytest.raises(runner.CaptureError, match="LF-terminated"):
         runner.verify_output(config)
+
+
+@pytest.mark.parametrize("case", ["completed-prefix", "wrong-selector", "stop-with-success", "clean-success"])
+def test_frozen_target_terminal_is_diagnostic_only(monkeypatch, tmp_path, case):
+    monkeypatch.setattr(runner, "OWNER_WINDOW_SECONDS", 1.0)
+    spool = _spool(tmp_path)
+    config_path = _owner_capture_config(tmp_path, spool)
+    config = runner.Config.from_path(config_path)
+    mode = config.owner_window
+    binding, = mode.bindings
+    sink = runner._OwnerWindowSink(config.artifact_path, custody=True)
+    capture = runner.Runner(config)
+    capture.sink = sink
+    started_utc = time.time_ns() // 1_000_000 - 20
+    started_mono = time.monotonic_ns() // 1_000_000 - 20
+    with runner.BreadcrumbSpoolCapture(spool, sink, max_records=config.max_records,
+                                       max_output_bytes=config.max_output_bytes, block_directory=mode.directory,
+                                       owner_bindings={binding.owner_ref: binding.process_ref}) as reader:
+        reader.start()
+        capture._event("capture_started", phase="capture", capture_start_utc_ms=started_utc,
+                       capture_start_monotonic_ms=started_mono)
+        proof = runner._OwnerWindowProof(mode, reader, started_utc)
+        try:
+            proof.bind_custody(config, sink)
+            owner = {"source": "model_updater", "category": "model.progress.owners", "event_type": "breadcrumb",
+                     "stage": "publication", "level": "info", "message": "active_owner_progress", "version": 1,
+                     "session_id": "session-1", "created_ms": started_utc + 1, "corr_id": binding.owner_ref,
+                     "details": {"schema": "active_progress_owner.v1", "owner": "owner_active",
+                                 "owner_digest": binding.owner_ref, "process_ref": binding.process_ref, "producer_rejected": 0,
+                                 "status": dict.fromkeys(("owners_omitted", "retiring_omitted", "status_rows_omitted"), 0),
+                                 "publication": {"monotonic_ms": started_mono + 1, "job_match": True}}}
+            (spool / "breadcrumbs.jsonl").write_bytes(runner._wire(owner))
+            assert reader.poll() == 1 and proof.try_commit_ready()
+            sample = {"selector_hash": config.selector_hash, "leaf_hash": config.leaf_hash, "model_version": 7,
+                      "target_verified": True, "request_index": proof.committed, "workload_hash": proof.digest[:16],
+                      "capture": proof.latest[binding.owner_ref]}
+            capture._event("owner_window_sample", phase="capture", response_monotonic_ms=started_mono + 5, **sample)
+            capture._event("owner_window_ready", phase="capture", target_verified=True, request_index=1,
+                           utc_ms=started_utc + 6, monotonic_ms=started_mono + 6, **proof.custody_checkpoint())
+
+            if case != "clean-success":
+                stopped = case == "stop-with-success"
+                identity = {"selector_hash": config.selector_hash, "leaf_hash": config.leaf_hash}
+                observed_at = started_mono + 100
+                capture._event("model_get_response", phase="model_poll", model_version=7, status_code=200,
+                               response_monotonic_ms=observed_at, **identity)
+                record, = _root_payload(state="default" if stopped else "downloaded",
+                                        explicitly_stopped=stopped)["records"]
+                snapshot = runner._model_snapshot(identity, 7, record)
+                snapshot["visible_state"] = runner._visible_state(snapshot)
+                if case == "wrong-selector":
+                    identity["selector_hash"] = "f" * 16
+                capture._event("model_snapshot", phase="model_poll", model_version=7, model_snapshot=snapshot,
+                               response_monotonic_ms=observed_at, **identity)
+                capture._event("target_terminal", phase="target_watch", outcome="failure" if stopped else "success",
+                               target_outcome="stopped" if stopped else "completed", target_visible_state=snapshot["visible_state"],
+                               target_explicitly_stopped=stopped, target_first_sample_monotonic_ms=observed_at,
+                               target_last_sample_monotonic_ms=observed_at, target_expected_interval_ms=10,
+                               target_max_gap_ms=5010, target_max_observed_gap_ms=0, target_gap_count=0)
+
+            if case in {"stop-with-success", "clean-success"}:
+                reader.stop()
+                stopped = proof.verify_stop(config.artifact_path)
+                capture._event("owner_window_final_sample", phase="capture", response_monotonic_ms=started_mono + 990, **sample)
+                capture._event("terminal", phase="finished", capture=stopped, capture_start_utc_ms=started_utc,
+                               capture_start_monotonic_ms=started_mono, capture_end_utc_ms=started_utc + 1000,
+                               capture_end_monotonic_ms=started_mono + 1000, model_outcome="observed", reader_outcome="healthy",
+                               target_gap_count=0, completion_proven=False, **proof.custody_checkpoint())
+            digest = proof.digest
+        finally:
+            proof.close()
+
+    config.key_path.rename(tmp_path / "unused-key")
+    spool.rename(tmp_path / "unused-spool")
+    frozen = runner.Config.from_path(config_path, verify_only=True)
+    if case == "wrong-selector":
+        with pytest.raises(runner.CaptureError, match="does not bind to its scoped model observation"):
+            runner.verify_output(frozen)
+    elif case == "stop-with-success":
+        with pytest.raises(runner.CaptureError, match="terminal does not prove complete coverage"):
+            runner.verify_output(frozen)
+    else:
+        verified = runner.verify_output(frozen)
+        assert verified["acknowledged_block_sha256"] == digest and verified["acknowledged_blocks"] == 1
+        assert verified["ready_record_verified"] is True and verified["uncommitted_blocks"] == 0
+        assert verified["completion_proven"] is False
+        assert verified["capture_complete"] is (case == "clean-success")
+        assert verified["outcome"] == ("success" if case == "clean-success" else "incomplete")
 
 
 def _target_payload(version: int, *, state: str, coverage: bool = False, progress: int = 0,
