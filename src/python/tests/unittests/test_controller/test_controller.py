@@ -13388,20 +13388,19 @@ class TestController(unittest.TestCase):
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
             file_id = ModelFile.build_file_id("sample-file.bin", None)
-            rename_calls = 0
-
-            def disappear_destination_parent(_source: str, _destination: str) -> None:
-                nonlocal rename_calls
-                rename_calls += 1
-                if rename_calls == 1:
-                    raise OSError(errno.EINVAL, "capability fallback")
+            def disappear_destination_parent(src: str, dst: str) -> None:
+                if (src, dst) == (source, destination):
+                    raise OSError(errno.EXDEV, "force private copy fallback")
+                self.assertEqual((temporary_path, destination), (src, dst))
                 os.rmdir(final_root)
                 raise OSError(errno.ENOENT, "destination parent disappeared")
+
+            original_unlink = os.unlink
 
             def preserve_temporary_residue(path: str) -> None:
                 if path == temporary_path:
                     raise OSError(errno.EACCES, "temporary cleanup denied")
-                os.unlink(path)
+                original_unlink(path)
 
             with patch.object(
                     Controller, "_Controller__rename_no_replace",
@@ -13413,11 +13412,12 @@ class TestController(unittest.TestCase):
                     patch("controller.controller.os.unlink", side_effect=preserve_temporary_residue):
                 result = self.controller._Controller__move_from_staging("sample-file.bin")
 
-            os.unlink(temporary_path)
-
             self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
-            self.assertTrue(os.path.exists(source))
+            self.assertEqual(b"payload", Path(source).read_bytes())
+            self.assertEqual(b"payload", Path(temporary_path).read_bytes())
+            self.assertFalse(os.path.exists(final_root))
             self.assertFalse(os.path.exists(destination))
+            os.unlink(temporary_path)
             entries = trace.snapshot()["entries"]
             self.assertEqual(
                 ["rename_attempt", "fallback", "reserve_start", "create_temporary", "copy", "publish", "cleanup"],

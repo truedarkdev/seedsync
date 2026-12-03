@@ -13369,6 +13369,9 @@ class ModelUpdater(_ControllerCoreAccess):
 
             def record_pending_completion_move_result(file_id: str, move_result: object) -> None:
                 try:
+                    selected = selected_pending_join is not None and file_id == selected_pending_id
+                    if not selected and not self._completion_gate_trace_enabled():
+                        return
                     move_result_name = getattr(move_result, "name", "unknown").lower()
                     move_result_values = {
                         "completed": ("result", "move_completed", "completed"),
@@ -13979,14 +13982,18 @@ class ModelUpdater(_ControllerCoreAccess):
                         if trace_pending_decision or file.file_id == selected_pending_id:
                             record_pending_completion_move_result(file.file_id, move_result)
                         if trace_completion_gate:
-                            self._record_completion_gate_breadcrumb(
-                                file.file_id, "completion_gate_move_result",
-                                {
-                                    "attempted": True,
-                                    "result": getattr(move_result, "name", "unknown").lower(),
-                                },
-                                poll_correlation=lftp_status_poll_correlation,
-                            )
+                            try:
+                                self._record_completion_gate_breadcrumb(
+                                    file.file_id, "completion_gate_move_result",
+                                    {
+                                        "attempted": True,
+                                        "result": getattr(move_result, "name", "unknown").lower(),
+                                    },
+                                    poll_correlation=lftp_status_poll_correlation,
+                                )
+                            except Exception:
+                                # Optional result metadata cannot change move ownership.
+                                pass
                         keep_reservation = move_result is not None
                         return move_result
                     finally:

@@ -17704,6 +17704,47 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, controller._release_move_attempt.call_count)
         self.assertFalse(controller._Controller__pending_completion_file_names)
 
+    def test_pending_completion_diff_result_diagnostic_failure_preserves_completion(self):
+        controller = self._make_v092_pending_completion_controller(complete=False)
+        controller._Controller__context.breadcrumb_trace = BreadcrumbTraceCollector(lambda: True)
+        builder = controller._Controller__model_builder
+        builder.set_local_files([
+            SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=1),
+        ])
+        builder.request_rebuild()
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        move_token = object()
+        controller._reserve_move_attempt.return_value = move_token
+        move_result = Controller.MoveFromStagingResult.COMPLETED
+        name_reads = []
+
+        def fail_move_result_name(obj, name, *default):
+            if obj is move_result and name == "name":
+                name_reads.append(name)
+                raise RuntimeError("completion result metadata unavailable")
+            return getattr(obj, name, *default)
+
+        releases_after_completion = []
+
+        def observe_release(_file_id, _token):
+            releases_after_completion.append(
+                file_id in controller._Controller__persist.downloaded_file_names
+                and not controller._Controller__pending_completion_file_names
+            )
+
+        controller._release_move_attempt.side_effect = observe_release
+        with patch("controller.model_updater.getattr", new=fail_move_result_name, create=True):
+            ModelUpdater(controller).update()
+
+        self.assertEqual(["name"], name_reads)
+        controller._reserve_move_attempt.assert_called_once_with(file_id)
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        controller._release_move_attempt.assert_called_once_with(file_id, move_token)
+        self.assertEqual([True], releases_after_completion)
+        published = controller._Controller__model.get_file(file_id)
+        self.assertFalse(published.final_move_pending)
+        self.assertEqual("downloaded", Controller._model_record_visible_state(published))
+
     def test_pending_completion_diff_waits_for_authority_before_terminal_publication(self):
         controller = self._make_v092_pending_completion_controller(complete=False)
         model = controller._Controller__model
