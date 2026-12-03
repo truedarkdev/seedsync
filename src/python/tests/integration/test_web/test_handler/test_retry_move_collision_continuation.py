@@ -30,6 +30,9 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings',
     'renew-guard-pending-overlap-case', 'renew-guard-same-id-reserved',
     'renew-guard-claim-scan-unavailable',
+    'renew-guard-held-late-sibling-scan', 'renew-guard-held-late-target-scan',
+    'renew-guard-held-late-stale-scan', 'renew-guard-held-late-overlap-scan',
+    'renew-guard-held-late-ordinary-scan', 'renew-guard-held-late-incomplete-census',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -150,6 +153,34 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             assert published.file_id == file_id and published.remote_present and published.local_present
             return published
 
+        late_scan = scenario.startswith('renew-guard-held-late-')
+        late_target_failure = scenario == 'renew-guard-held-late-target-scan'
+        if late_scan:
+            late_fault = final / 'season/pack' if late_target_failure else final.parent / 'Sibling' / 'blocked'
+            if not late_target_failure:
+                late_fault.mkdir(parents=True)
+                (late_fault / 'sibling.bin').write_bytes(b'local-only sibling payload')
+
+        def late_local_transition():
+            assert late_scan and controller.is_path_pair_reconciled(pair)
+            local_scan.force_scan(pair, caller='fixture_selected_pair_failure')
+            local_tick(late_fault)
+            updater.update()
+            updater.update()
+            assert not controller.is_path_pair_reconciled(pair)
+            assert pair in builder.unknown_local_path_pair_ids_snapshot()
+            assert pair in controller._Controller__reconciled_remote_path_pair_ids
+            file = controller._Controller__model.get_file(file_id)
+            proof = controller._Controller__current_local_root_scan_proof(file)
+            assert (proof is not None) is not late_target_failure
+            claim = controller._Controller__completed_manual_retry_collision_claim(file_id)
+            claimed_paths = controller._Controller__manual_retry_collision_paths(file, claim)
+            assert claimed_paths is not None
+            assert builder.has_verified_staging_collision_remote_identity(file_id, claimed_paths=claimed_paths)
+            if proof is not None:
+                _, session, generation = proof
+                assert local_scan.root_scan_authority_snapshot(pair) == (session, generation, generation)
+
         model = rescan()
         assert model.state is ModelFile.State.MOVE_FAILED
         collision_paths = set(builder.get_staging_collision_relative_paths(file_id))
@@ -181,11 +212,19 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 updater.update()
                 assert not controller.is_path_pair_reconciled(pair)
                 assert pair in builder.unknown_local_path_pair_ids_snapshot()
-            _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan)
+            _exercise_expired_idle_retry(
+                controller, app, url, file_id, scenario, final, stage, expected, rescan, late_local_transition,
+            )
             if scenario == 'renew-guard-selected-scan-failure':
                 assert 'retry_move_admission=selected_scan_unreconciled' in caplog.text
             if scenario == 'renew-guard-claim-scan-unavailable':
                 assert 'Unable to schedule the local scan for a held Retry Move claim' in caplog.text
+            if scenario in ('renew-guard-held-late-target-scan', 'renew-guard-held-late-stale-scan'):
+                assert 'retry_move_admission=selected_scan_unreconciled' in caplog.text
+            if scenario == 'renew-guard-held-late-overlap-scan':
+                assert 'retry_move_admission=competing_work' in caplog.text
+            if scenario == 'renew-guard-held-late-incomplete-census':
+                assert 'retry_move_admission=native_membership_incomplete' in caplog.text
             if scenario in ('renew-guard-terminal-markers', 'renew-peer'):
                 records = [record.getMessage().split(' retry_move_authority=', 1)[1].removesuffix(']')
                            for record in caplog.records if ' retry_move_authority=' in record.getMessage()]
@@ -316,10 +355,13 @@ def test_retry_move_pending_completion_scope_is_conservative(marker, target, ove
     assert Controller._Controller__pending_completion_overlaps_scope(marker, target) is overlap
 
 
-def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan):
+def _exercise_expired_idle_retry(
+        controller, app, url, file_id, scenario, final, stage, expected, rescan, late_local_transition,
+):
     updater = controller._Controller__updater
     builder = controller._Controller__model_builder
     held_renewal = scenario.startswith('renew-guard-held-')
+    ordinary_held = scenario in ('renew-guard-held-late-ordinary-scan', 'renew-guard-held-late-incomplete-census')
     no_idle = '-no-idle-' in scenario or scenario == 'renew-guard-multi'
     incomplete = scenario in ('renew-incomplete', 'renew-guard-no-idle-incomplete')
     reuse_inflight = scenario.endswith('-reuse-inflight') or scenario == 'renew-guard-inflight-timeout'
@@ -388,7 +430,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     subject = hashlib.sha256(file_id.encode()).hexdigest()
 
     def headers():
-        if not scenario.startswith('renew-guard'):
+        if not scenario.startswith('renew-guard') or ordinary_held:
             return {}
         claim = controller.get_retry_move_claim_observation(subject)
         token = claim['claim_token'] or 'initial'
@@ -403,6 +445,10 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
         callback.on_failure = Mock(wraps=callback.on_failure)
         comparison_before = controller._Controller__collision_compare_claim
         statuses_before = controller._Controller__last_lftp_statuses
+        if comparison_before is not None and ordinary_held:
+            late_local_transition()
+            if scenario == 'renew-guard-held-late-incomplete-census':
+                controller._Controller__private_status_census_snapshot = None
         original_queue(command)
         controller._Controller__process_commands()
         if not callback.wait(0):
@@ -467,9 +513,32 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 controller._Controller__persist.stopped_file_names.add(file_id)
             elif scenario == 'renew-peer':
                 controller._Controller__pending_validation_file_ids.add(ModelFile.build_file_id('peer', 'pair-a'))
+            if comparison_before is not None and scenario.startswith('renew-guard-held-late-'):
+                late_local_transition()
+                assert controller._Controller__collision_compare_claim is comparison_before
+                if scenario == 'renew-guard-held-late-overlap-scan':
+                    controller._Controller__pending_completion_file_names.add((name + '/season', pair, None))
             if comparison_before is not None and scenario == 'renew-guard-held-rotated':
                 controller._Controller__retry_move_incarnation = 'f' * 32
-            controller._Controller__process_commands()
+            if comparison_before is not None and scenario == 'renew-guard-held-late-stale-scan':
+                original_check = controller._Controller__has_current_local_root_scan_proof
+                checks = []
+
+                def check_and_admit_next_scan(file):
+                    current = original_check(file)
+                    checks.append(current)
+                    if len(checks) == 1:
+                        assert current
+                        with scanner.root_scan_admission_lock:
+                            scanner._ScannerProcess__admit_scan_generation_locked({pair})
+                    return current
+
+                with patch.object(controller, '_Controller__has_current_local_root_scan_proof',
+                                  side_effect=check_and_admit_next_scan):
+                    controller._Controller__process_commands()
+                assert checks == [True, False]
+            else:
+                controller._Controller__process_commands()
             assert controller._Controller__retry_move_census_owner is None
         callback_counts.append(callback.on_success.call_count + callback.on_failure.call_count)
 
@@ -531,10 +600,16 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 release.clear()
                 assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
                 assert controller._Controller__lftp_idle_status_authoritative
-                controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                if not ordinary_held:
+                    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
             response = app.post(url, headers=headers(), expect_errors=True)
             assert callback_counts == [1, 1]
-            if scenario == 'renew-guard-held-rotated':
+            if scenario in ('renew-guard-held-late-target-scan', 'renew-guard-held-late-stale-scan',
+                            'renew-guard-held-late-overlap-scan', 'renew-guard-held-late-incomplete-census'):
+                assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
+                assert stage.exists() and file_id in controller._Controller__persist.move_failure_counts
+                assert controller._Controller__collision_compare_future is future
+            elif scenario == 'renew-guard-held-rotated':
                 assert (response.status_code, response.text) == (409, 'Retry Move comparison changed')
                 assert stage.exists() and file_id in controller._Controller__persist.move_failure_counts
                 assert controller._Controller__collision_compare_future is future
@@ -543,7 +618,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts
                 assert rescan().state is ModelFile.State.DOWNLOADED
         if scenario in ('renew-guard-selected-scan-failure', 'renew-guard-terminal-markers',
-                        'renew-guard-pending-overlap-case', 'renew-guard-same-id-reserved'):
+                        'renew-guard-pending-overlap-case', 'renew-guard-same-id-reserved') or ordinary_held:
             backend._status_with_private_census.assert_not_called()
         else:
             backend._status_with_private_census.assert_called_once()

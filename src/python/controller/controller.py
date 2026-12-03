@@ -17339,6 +17339,7 @@ class Controller:
                     continue
                 refusal = None
                 retry_move_authority = None
+                held_root_scan_authority = False
                 if has_unresolved_collision:
                     terminalizable_collision_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
                     collision_identity_check = getattr(
@@ -17384,6 +17385,23 @@ class Controller:
                             file_id for file_id in pending_queue_dispatches
                             if isinstance(file_id, str)
                         )
+                    collision_proof = callable(collision_identity_check) and (
+                        collision_identity_check(file.file_id, claimed_paths=claimed_paths) is True
+                        if claimed_paths is not None else file.file_id in terminalizable_collision_ids and
+                        collision_identity_check(file.file_id) is True
+                    )
+                    pair_scan_authority = self.is_path_pair_reconciled(file.path_pair_id)
+                    # A directory whose exact comparison is already owned can
+                    # use the admitted root scan while another local root is
+                    # unreconciled. Remote and collision identity still apply.
+                    held_root_scan_authority = (
+                        not pair_scan_authority and file.path_pair_id is not None and
+                        claimed_paths is not None and owned_claim is prior_claim and collision_proof and
+                        self.__has_current_local_root_scan_proof(file)
+                    )
+                    if held_root_scan_authority and command.retry_move_guard is None:
+                        subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
+                        held_root_scan_authority = self.get_retry_move_claim_observation(subject)["state"] == "equal"
                     status_cache_expires_at = getattr(
                         self, "_Controller__lftp_status_cache_expires_at", None
                     )
@@ -17400,7 +17418,7 @@ class Controller:
                         census_refusal = "native_poll_unhealthy"
                     elif status_expired:
                         census_refusal = "native_census_expired"
-                    elif command.retry_move_guard is not None or renewal is not None:
+                    elif command.retry_move_guard is not None or renewal is not None or held_root_scan_authority:
                         if status_future is not None:
                             census_refusal = "native_poll_pending"
                         elif not self._has_current_complete_lftp_membership(statuses):
@@ -17408,21 +17426,15 @@ class Controller:
                         elif any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
                                  for status in statuses or []):
                             census_refusal = "native_membership_active"
+                        elif held_root_scan_authority and statuses:
+                            census_refusal = "native_membership_nonempty"
                     current_status_authority = census_refusal is None
                     pending_intents = getattr(self, "_Controller__deferred_queue_intents", {})
                     if isinstance(pending_intents, dict):
                         active_file_ids.update(pending_intents)
-                    collision_proof = callable(collision_identity_check) and (
-                        collision_identity_check(file.file_id, claimed_paths=claimed_paths) is True
-                        if claimed_paths is not None else file.file_id in terminalizable_collision_ids and
-                        collision_identity_check(file.file_id) is True
-                    )
-                    # Globally complete scans may be unavailable because a
-                    # different pair failed. A named collision already has
-                    # exact pair authority and an independently matched leaf
-                    # inventory. The unscoped legacy route still needs both
-                    # global scan-health checks.
-                    if not self.is_path_pair_reconciled(file.path_pair_id):
+                    # The unscoped legacy route still needs both global
+                    # scan-health checks.
+                    if not pair_scan_authority and not held_root_scan_authority:
                         refusal = "selected_scan_unreconciled"
                     elif file.path_pair_id is None and (
                             not getattr(self, "_Controller__last_local_reconciliation_healthy", False) or
@@ -17451,7 +17463,7 @@ class Controller:
                         (cached_idle_renewal or current_census_renewal) and
                         self.__uses_async_lftp_owner() and time.monotonic() < command.retry_move_census_deadline
                     )
-                    if renewal is not None or guarded_initial or idle_renewal_due:
+                    if renewal is not None or guarded_initial or idle_renewal_due or held_root_scan_authority:
                         # A held comparison can request another census only
                         # through the exact guarded continuation. The same
                         # completed claim must still own its files on every
@@ -17460,7 +17472,8 @@ class Controller:
                             command.retry_move_guard is not None and owned_claim is prior_claim
                         )
                         idle_collision_admissible = (
-                            collision_admissible and claim_can_renew and not active_file_ids and status_healthy and
+                            collision_admissible and (claim_can_renew or held_root_scan_authority) and
+                            not active_file_ids and status_healthy and
                             not self.__path_pair_busy_file_ids_locked(
                                 file.path_pair_id, file.file_id,
                                 pending_completion_scope=file.full_path if file.path_pair_id is not None else None,
@@ -17482,7 +17495,7 @@ class Controller:
                             idle_collision_admissible and current_status_authority and not statuses
                         )
                     else:
-                        if idle_collision_admissible and idle_renewal_due:
+                        if idle_collision_admissible and idle_renewal_due and claim_can_renew:
                             command.retry_move_census = _RetryMoveCensus(
                                 file.file_id, self.remote_delete_lifecycle_token(file),
                                 getattr(self, "_Controller__progress_publication_epoch", 0), statuses, prior_claim,
@@ -17496,7 +17509,7 @@ class Controller:
                             continue
                         collision_retry_authorized = (
                             collision_admissible and current_status_authority and
-                            (not guarded_initial or idle_collision_admissible)
+                            (not (guarded_initial or held_root_scan_authority) or idle_collision_admissible)
                         )
                     if not collision_retry_authorized and refusal is None:
                         refusal = census_refusal or "competing_work"
@@ -17533,7 +17546,24 @@ class Controller:
                     _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
                                     retry_move_reason=refusal, retry_move_authority=retry_move_authority)
                     continue
-                move_token = self._reserve_move_attempt(file.file_id)
+                if held_root_scan_authority:
+                    scanner = getattr(self, "_Controller__local_scan_process", None)
+                    admission_lock = getattr(scanner, "root_scan_admission_lock", None)
+                    root_current = False
+                    move_token = None
+                    if callable(getattr(admission_lock, "__enter__", None)):
+                        # Bind the in-process reservation to current scan
+                        # admission. Release it before any collision filesystem work.
+                        with admission_lock:
+                            root_current = self.__has_current_local_root_scan_proof(file)
+                            if root_current:
+                                move_token = self._reserve_move_attempt(file.file_id)
+                    if not root_current:
+                        _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
+                                        retry_move_reason="selected_scan_unreconciled")
+                        continue
+                else:
+                    move_token = self._reserve_move_attempt(file.file_id)
                 if move_token is None:
                     _notify_failure(command, "Move retry is already active", 409, file,
                                     retry_move_reason="move_already_owned")
