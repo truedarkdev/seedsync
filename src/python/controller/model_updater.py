@@ -14663,8 +14663,21 @@ class ModelUpdater(_ControllerCoreAccess):
                             publish_final_move_pending(file, False)
                             release_move_token(file.file_id)
 
-                def finish_reserved_automatic_move(file: ModelFile) -> None:
+                def finish_reserved_automatic_move(
+                        file: ModelFile, move_result: "Controller.MoveFromStagingResult",
+                ) -> None:
                     try:
+                        if move_result == controller.MoveFromStagingResult.DEFERRED:
+                            # The attempt ended, but staging still owns completion.
+                            # Keeping the existing phase prevents a false Downloaded edge.
+                            try:
+                                current = model.get_file(file.file_id)
+                            except ModelError:
+                                return
+                            if not current.explicitly_stopped and not controller._Controller__is_explicitly_stopped(
+                                    current.full_path, current.path_pair_id,
+                            ):
+                                return
                         publish_final_move_pending(file, False)
                     finally:
                         release_move_token(file.file_id)
@@ -15543,7 +15556,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                     move_result == controller.MoveFromStagingResult.COMPLETED,
                                 )
                         finally:
-                            finish_reserved_automatic_move(new_file)
+                            finish_reserved_automatic_move(new_file, move_result)
 
                     # Detect if a file was just downloaded through a direct state transition.
                     # Pending-completion files are handled above so disappearance does not
@@ -15602,7 +15615,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                     move_result == controller.MoveFromStagingResult.COMPLETED,
                                 )
                         finally:
-                            finish_reserved_automatic_move(new_file)
+                            finish_reserved_automatic_move(new_file, move_result)
 
                 # A pending file often has no subsequent model diff. Drive its
                 # initial attempt and retry budget from the durable pending
@@ -15717,7 +15730,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         else:
                             keep_completion_pending_after_failed_staging_move(pending_file, False)
                     finally:
-                        finish_reserved_automatic_move(pending_file)
+                        finish_reserved_automatic_move(pending_file, move_result)
 
                 for diff in model_diff:
                     new_file = getattr(diff, "new_file", None)
