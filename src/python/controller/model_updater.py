@@ -3720,7 +3720,8 @@ class _ProgressiveScanAccumulator:
                 "phase": phase,
                 "protection_reason": protection_reason if protection_reason in {
                     "move_pending", "confirmed_delete", "pre_move_generation",
-                    "scan_incomplete", "healthy_full_snapshot", "root_incomplete", "root_absent", "unknown",
+                    "scan_incomplete", "scan_start_not_after_completion", "healthy_full_snapshot",
+                    "root_incomplete", "root_absent", "unknown",
                 } else None,
                 "root_protected": root_protected if type(root_protected) is bool else None,
                 "captured_generation": captured_generation if captured_known else None,
@@ -4310,6 +4311,14 @@ class _ProgressiveScanAccumulator:
                 full_snapshot = bool(getattr(event, "is_full_snapshot", False)) \
                     and pair_id in full_snapshot_ids
                 healthy_post_move_snapshot = self.__is_authoritative_completion(event, pair_id)
+                started_at = getattr(event, "scan_started_at", None)
+
+                def full_scan_supersedes_move(captured_generation: int, completed_at: Optional[datetime]) -> bool:
+                    # The next scanner generation can start while a move is still copying.
+                    return healthy_post_move_snapshot and generation > captured_generation and (
+                        completed_at is None or _datetime_strictly_after(started_at, completed_at) is True
+                    )
+
                 previous_generation = self.__active_generation.get(pair_id, -1)
                 event_outcomes = getattr(event, "root_scan_outcomes_by_pair", {})
                 pair_outcomes = event_outcomes.get(pair_id) if isinstance(event_outcomes, dict) else None
@@ -4351,7 +4360,6 @@ class _ProgressiveScanAccumulator:
                             len(pair_outcomes[root_name]) == 2 and \
                             pair_outcomes[root_name][0] is True and pair_outcomes[root_name][1] is True:
                         root = event_root_objects.get(root_name)
-                        started_at = getattr(event, "scan_started_at", None)
                         if isinstance(root, SystemFile) and root.name == root_name and \
                                 self.__pair_for_file(root, event) == pair_id:
                             for token, (captured_generation, status, completed_at) in list(entries.items()):
@@ -4374,20 +4382,16 @@ class _ProgressiveScanAccumulator:
                 for (invalid_pair_id, root_name), entries in self.__move_invalidations_by_root.items():
                     if invalid_pair_id != pair_id:
                         continue
-                    is_protected = any(
-                        status == "confirmed_delete" or status == "pending" or
-                        generation <= captured_generation or not healthy_post_move_snapshot
-                        for captured_generation, status, _ in entries.values()
-                    )
+                    protected_entry = next((
+                        entry for entry in entries.values()
+                        if entry[1] != "committed" or not full_scan_supersedes_move(entry[0], entry[2])
+                    ), None)
+                    is_protected = protected_entry is not None
                     if is_protected:
                         protected_root_names.add(root_name)
                     if self.__fence_diagnostics_enabled():
                         try:
-                            diagnostic_entry = next((
-                                item for item in entries.values()
-                                if item[1] == "confirmed_delete" or item[1] == "pending" or
-                                generation <= item[0] or not healthy_post_move_snapshot
-                            ), None) if is_protected else next(iter(entries.values()), None)
+                            diagnostic_entry = protected_entry or next(iter(entries.values()), None)
                             if diagnostic_entry is not None:
                                 captured_generation, status, completed_at = diagnostic_entry
                                 if status == "confirmed_delete":
@@ -4398,11 +4402,12 @@ class _ProgressiveScanAccumulator:
                                     protection_reason = "pre_move_generation"
                                 elif not healthy_post_move_snapshot:
                                     protection_reason = "scan_incomplete"
+                                elif is_protected:
+                                    protection_reason = "scan_start_not_after_completion"
                                 else:
                                     protection_reason = "healthy_full_snapshot"
                                 root = event_root_objects.get(root_name)
                                 outcome = pair_outcomes.get(root_name) if isinstance(pair_outcomes, dict) else None
-                                started_at = getattr(event, "scan_started_at", None)
                                 self.__record_move_root_lifecycle(
                                     (pair_id, root_name), "protected" if is_protected else "evaluated",
                                     captured_generation,
@@ -4713,13 +4718,12 @@ class _ProgressiveScanAccumulator:
                         if key[0] != pair_id:
                             continue
                         for token, (captured_generation, status, completed_at) in list(entries.items()):
-                            if status == "committed" and generation > captured_generation:
+                            if status == "committed" and full_scan_supersedes_move(captured_generation, completed_at):
                                 entries.pop(token, None)
                                 if self.__fence_diagnostics_enabled():
                                     root = event_root_objects.get(key[1])
                                     outcome = pair_outcomes.get(key[1]) if isinstance(pair_outcomes, dict) else None
                                     started_after_move = None
-                                    started_at = getattr(event, "scan_started_at", None)
                                     started_after_move = _datetime_strictly_after(started_at, completed_at)
                                     self.__record_move_root_lifecycle(
                                         key, "released", captured_generation,

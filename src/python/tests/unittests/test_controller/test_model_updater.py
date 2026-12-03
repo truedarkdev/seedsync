@@ -4758,6 +4758,30 @@ class TestModelUpdater(unittest.TestCase):
         self.assertNotIn("moved", {file.name: file for file in deletion.files})
         self.assertNotIn(("pair", "moved"), accumulator.authority())
 
+    def test_progressive_accumulator_full_scan_started_during_move_preserves_root(self):
+        accumulator = _ProgressiveScanAccumulator()
+        moved = SystemFile("moved", 12, True)
+        moved.add_child(SystemFile("complete.bin", 12))
+        accumulator.apply([self._local_full_snapshot([moved, SystemFile("sibling", 1)], 10)])
+        token = accumulator.begin_root_invalidation("pair", "moved", 10)
+        completed_at = datetime(2026, 12, 3, 12, 0)
+        accumulator.finish_root_invalidation("pair", "moved", token, True, completed_at)
+
+        for generation, started_at in enumerate((completed_at - timedelta(seconds=1), completed_at, None), 11):
+            during_move = self._local_full_snapshot([SystemFile("sibling", generation)], generation)
+            during_move.scan_started_at = started_at
+            result = accumulator.apply([during_move])
+            roots = {file.name: file for file in result.files}
+            self.assertIs(moved, roots["moved"])
+            self.assertIs(moved, accumulator.authority()[("pair", "moved")])
+            self.assertEqual(generation, roots["sibling"].size)
+
+        confirmed_absence = self._local_full_snapshot([SystemFile("sibling", 14)], 14)
+        confirmed_absence.scan_started_at = completed_at + timedelta(seconds=1)
+        result = accumulator.apply([confirmed_absence])
+        self.assertEqual(["sibling"], [file.name for file in result.files])
+        self.assertNotIn(("pair", "moved"), accumulator.authority())
+
     def test_progressive_accumulator_failed_overlapping_move_keeps_prior_token(self):
         accumulator = _ProgressiveScanAccumulator()
         accumulator.apply([self._local_full_snapshot([SystemFile("moved", 1)], 56)])
