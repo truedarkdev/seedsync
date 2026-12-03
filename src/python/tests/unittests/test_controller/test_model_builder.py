@@ -10181,6 +10181,45 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual((10, 40), (result_a.transferred_size, result_a.remote_size))
         self.assertEqual((0, 40), (result_b.transferred_size, result_b.remote_size))
 
+    def test_empty_active_directory_does_not_replace_known_final_in_published_model(self):
+        pair_id = "pair-a"
+        file_id = ModelFile.build_file_id("release", pair_id)
+        epoch = 1_700_000_000_000_000_000
+        for case in ("known_final", "absent_final", "unknown_local", "explicit_stop", "running_zero",
+                     "zero_byte_stage_leaf"):
+            with self.subTest(case=case):
+                builder = ModelBuilder()
+                remote = SystemFile("release", 36, True, mtime_ns=epoch + 2_000_000_000)
+                remote.add_child(SystemFile("payload", 36, False, mtime_ns=epoch))
+                final = SystemFile("release", 77, True, mtime_ns=epoch)
+                final.add_child(SystemFile("old", 77, False, mtime_ns=epoch))
+                active = SystemFile("release", 0, True, mtime_ns=epoch)
+                if case == "zero_byte_stage_leaf":
+                    active.add_child(SystemFile("payload", 0, False, mtime_ns=epoch))
+                for root in (remote, final, active):
+                    root.path_pair_id = pair_id
+                builder.set_remote_files([remote])
+                builder.set_local_files([] if case == "absent_final" else [final])
+                builder.set_active_files([active])
+                if case == "unknown_local":
+                    builder.set_unknown_local_path_pair_ids({pair_id})
+                if case == "explicit_stop":
+                    builder.set_stopped_files({file_id})
+                if case == "running_zero":
+                    status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
+                                           "release", "")
+                    status.path_pair_id = pair_id
+                    status.total_transfer_state = LftpJobStatus.TransferState(0, 36, 0, None, None)
+                    builder.set_lftp_statuses([status])
+
+                model = builder.build_model()
+                row = model.published_file(file_id)
+                self.assertEqual(77 if case == "known_final" else 0, row.local_size)
+                self.assertFalse(row.complete_local_coverage)
+                self.assertFalse(row.final_move_pending)
+                self.assertEqual(case == "explicit_stop", row.explicitly_stopped)
+                self.assertIs(active, builder._ModelBuilder__build_effective_local_files()[file_id])
+
     def test_running_mirror_keeps_verified_excluded_final_credit(self):
         pair_id = "pair-a"
         file_id = ModelFile.build_file_id("release", pair_id)

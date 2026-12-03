@@ -5787,6 +5787,7 @@ class ModelBuilder:
             self, input_witness: Optional[dict] = None, *,
             local_scan_authority: Optional[tuple[str, int, frozenset[Optional[str]]]] = None,
             private_selection: Optional[dict] = None,
+            retain_final_for_model: bool = False,
     ) -> Dict[str, SystemFile]:
         if not self.__active_files:
             return self.__local_files()
@@ -5994,9 +5995,23 @@ class ModelBuilder:
                         remote_indicates_newer = self.__remote_indicates_newer_content(
                             existing_file, remote_file,
                         )
-                        if not remote_indicates_newer:
+                        # The active scanner sees only Stage. Once a mirror
+                        # retires, an empty Stage root cannot revoke the
+                        # retained Local scan's known Final directory.
+                        keep_final_after_retirement = remote_indicates_newer and retain_final_for_model and (
+                            existing_file.is_dir and existing_file.size > 0
+                            and active_file.is_dir and active_file.size == 0
+                            and next(active_file.iter_children(), None) is None
+                            and staging_descendant is False and collision_descendant is False
+                            and existing_file.path_pair_id is not None
+                            and existing_file.path_pair_id not in self.__unknown_local_path_pair_ids
+                            and file_id not in self.__lftp_statuses
+                            and not self.__is_stopped_file(file_id, remote_file, existing_file)
+                        )
+                        if not remote_indicates_newer or keep_final_after_retirement:
                             record_selection(
-                                file_id, "local_retained_over_active_staging",
+                                file_id, "local_retained_over_empty_active_staging" if keep_final_after_retirement
+                                else "local_retained_over_active_staging",
                                 local_staging_descendant=staging_descendant,
                                 local_staging_collision_descendant=collision_descendant,
                                 split_has_verified_leaf=verified_split_leaf,
@@ -8794,6 +8809,7 @@ class ModelBuilder:
             private_selection = {"root_id": private_selected_root_id, "reason": "retained_or_transient"}
         effective_local_files = self.__build_effective_local_files(
             input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
+            retain_final_for_model=True,
         )
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
