@@ -41,12 +41,14 @@ class LftpJobStatus:
                  name: str,
                  flags: str,
                  remote_path: Optional[str] = None,
-                 local_path: Optional[str] = None):
+                 local_path: Optional[str] = None,
+                 mirror_exclusion_patterns: frozenset[str] = frozenset()):
         self.__id = job_id
         self.__type = job_type
         self.__state = state
         self.__name = name
         self.__flags = flags
+        self.__mirror_exclusion_patterns = mirror_exclusion_patterns
         self.__remote_path = remote_path.strip() if remote_path is not None else None
         self.__local_path = local_path.strip() if local_path is not None else None
         self.__path_pair_id: str | None = None
@@ -90,6 +92,11 @@ class LftpJobStatus:
 
     @property
     def local_path(self) -> Optional[str]: return self.__local_path
+
+    @property
+    def mirror_exclusion_patterns(self) -> frozenset[str]:
+        """Anchored regex arguments on the parser's running mirror row."""
+        return self.__mirror_exclusion_patterns
 
     @property
     def path_pair_id(self) -> Optional[str]: return self.__path_pair_id

@@ -274,7 +274,7 @@ class LftpJobStatusParser:
     @classmethod
     def __parse_known_options_mirror_header(
             cls, line: str, prefix_pattern: re.Pattern[str],
-    ) -> tuple[int, str, str, str, tuple[str, str, str, str | None] | None] | None:
+    ) -> tuple[int, str, str, str, tuple[str, str, str, str | None] | None, frozenset[str]] | None:
         """Parse the directory form emitted by Queue without regex backtracking.
 
         Exact-final recovery emits many ``--exclude`` arguments.  Those status
@@ -294,6 +294,7 @@ class LftpJobStatusParser:
             return None
 
         positionals: list[tuple[str, int, int]] = []
+        exclusions: set[str] = set()
         index = 0
         separator: int | None = None
         while index < len(words):
@@ -318,6 +319,8 @@ class LftpJobStatusParser:
                     positionals.append(candidate)
                     index += 2
                     continue
+                if word == "--exclude" and candidate[0].startswith("^") and candidate[0].endswith("$"):
+                    exclusions.add(candidate[0])
                 index += 2
                 continue
             if word == "--" and len(positionals) >= 2:
@@ -361,7 +364,7 @@ class LftpJobStatusParser:
                 result.group("szlocal"), result.group("szremote"), result.group("pctlocal"), result.group("speed"),
             )
         flags = remainder[:positionals[0][1]].strip()
-        return int(prefix.group("id")), flags, positionals[0][0], positionals[1][0], progress
+        return int(prefix.group("id")), flags, positionals[0][0], positionals[1][0], progress, frozenset(exclusions)
 
     @property
     def last_census_complete(self) -> bool:
@@ -826,14 +829,15 @@ class LftpJobStatusParser:
 
             if known_options_mirror is not None:
                 census.running_headers.append(line)
-                id_, flags, remote_path, local_path, progress = known_options_mirror
+                id_, flags, remote_path, local_path, progress, exclusions = known_options_mirror
                 status = LftpJobStatus(job_id=id_,
                                        job_type=LftpJobStatus.Type.MIRROR,
                                        state=LftpJobStatus.State.RUNNING,
                                        name=os.path.basename(os.path.normpath(remote_path)),
                                        flags=flags,
                                        remote_path=remote_path,
-                                       local_path=local_path)
+                                       local_path=local_path,
+                                       mirror_exclusion_patterns=exclusions)
                 if progress is not None:
                     size_local = LftpJobStatusParser._mirror_size_to_bytes(progress[0])
                     size_remote = LftpJobStatusParser._mirror_size_to_bytes(progress[1])
@@ -1159,7 +1163,7 @@ class LftpJobStatusParser:
                             line, LftpJobStatusParser.__MIRROR_QUEUE_HEADER_PREFIX_REGEX,
                         )
                         if known_options_mirror is not None:
-                            id_, flags, remote, local, _ = known_options_mirror
+                            id_, flags, remote, local, _, _ = known_options_mirror
                             queue.append(LftpJobStatus(
                                 job_id=id_, job_type=LftpJobStatus.Type.MIRROR,
                                 state=LftpJobStatus.State.QUEUED,

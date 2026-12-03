@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
 import math
 import json
+import re
 import time
 from itertools import islice
 
@@ -2889,6 +2890,46 @@ class ModelBuilder:
             type(remote_mtime_ns) is int and \
             local_mtime_ns // 1_000_000_000 == remote_mtime_ns // 1_000_000_000
 
+    def __running_mirror_final_bytes(
+            self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
+    ) -> Optional[int]:
+        if status is None or status.type != LftpJobStatus.Type.MIRROR or \
+                status.state != LftpJobStatus.State.RUNNING or status.file_id != file_id or \
+                status.path_pair_id is None or not status.mirror_exclusion_patterns:
+            return None
+
+        # A partial denominator can be a discovery counter. Only matching the
+        # literal exclusions on this running job establishes disjoint credit.
+        subset_total = status.total_transfer_state.size_remote
+        scanned = self.__local_file(file_id)
+        if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir or \
+                status.path_pair_id in self.__unknown_local_path_pair_ids or \
+                subset_total is None or not 0 <= subset_total < remote.size:
+            return 0
+
+        patterns = status.mirror_exclusion_patterns
+
+        def credit(source: SystemFile, final: SystemFile,
+                   active: Optional[SystemFile], relative: str) -> int:
+            if source.is_dir != final.is_dir or final.has_staging_collision or \
+                    (active is not None and (active.has_staging_collision or not source.is_dir or
+                                             not active.is_dir)):
+                return 0
+            if not source.is_dir:
+                if f"^{re.escape(relative)}$" in patterns and not final.status_sidecar_ready and \
+                        self.__leaf_matches_remote_queue_exclusion_identity(source, final):
+                    return source.size
+                return 0
+            source_children = {child.name: child for child in source.iter_children()}
+            active_children = {child.name: child for child in active.iter_children()} if active else {}
+            prefix = relative + "/" if relative else ""
+            return sum(
+                credit(source_children[child.name], child, active_children.get(child.name), prefix + child.name)
+                for child in final.iter_children() if child.name in source_children
+            )
+
+        return credit(remote, scanned, self.__active_files.get(file_id), "")
+
     @staticmethod
     def __combine_split_root_transfer_state(transfer_state: _TransferState,
                                             remote_file: Optional[SystemFile],
@@ -2896,7 +2937,8 @@ class ModelBuilder:
                                             previous_snapshot: Optional[_RecentLiveTransferSnapshot] = None,
                                             lftp_job_id: Optional[int] = None,
                                             lftp_job_type: Optional[LftpJobStatus.Type] = None,
-                                            fresh_checkpoint_bytes: int = 0) -> _TransferState:
+                                            fresh_checkpoint_bytes: int = 0,
+                                            verified_mirror_final_bytes: Optional[int] = None) -> _TransferState:
         def has_staging_descendant(candidate: Optional[SystemFile]) -> bool:
             if candidate is None:
                 return False
@@ -3035,7 +3077,7 @@ class ModelBuilder:
                 transfer_state.size_local != 0:
             floor_size = previous_snapshot.size_local
             if lftp_job_type == LftpJobStatus.Type.MIRROR and \
-                    has_staging_descendant(local_file):
+                    (verified_mirror_final_bytes is not None or has_staging_descendant(local_file)):
                 # Mirror snapshots include verified final leaves in
                 # ``size_local``; the staged portion is added again below.
                 # Preserve only that raw subset floor at this boundary.
@@ -3050,7 +3092,7 @@ class ModelBuilder:
             )
             floor_percent = previous_snapshot.percent_local
             percent_local = transfer_state.percent_local
-            if floor_percent is not None and (
+            if verified_mirror_final_bytes is None and floor_percent is not None and (
                     current_percent is None or current_percent < floor_percent
             ):
                 percent_local = floor_percent
@@ -3062,9 +3104,12 @@ class ModelBuilder:
                 transfer_state.eta,
             )
 
-        if not has_staging_descendant(local_file):
+        if verified_mirror_final_bytes is None and not has_staging_descendant(local_file):
             return transfer_state
-        final_bytes = ModelBuilder.__trusted_final_leaf_bytes(remote_file, local_file)
+        if verified_mirror_final_bytes is not None and transfer_state.size_local is None:
+            return transfer_state
+        final_bytes = verified_mirror_final_bytes if verified_mirror_final_bytes is not None else \
+            ModelBuilder.__trusted_final_leaf_bytes(remote_file, local_file)
         # A scan may bootstrap a newly observed running owner, but must not
         # resurrect coverage after that owner's explicit reset or replacement.
         # Raw zero plus credited bytes identifies the still-resuming bootstrap
@@ -3093,7 +3138,8 @@ class ModelBuilder:
                 max(0, previous_snapshot.size_local - final_bytes))
         # Parsed coverage and current LFTP counters overlap: choose once.
         staged_bytes = max(transfer_state.size_local or 0, checkpoint_bytes)
-        if final_bytes == 0 and staged_bytes == (transfer_state.size_local or 0):
+        if verified_mirror_final_bytes is None and final_bytes == 0 and \
+                staged_bytes == (transfer_state.size_local or 0):
             return transfer_state
         size_local = final_bytes + staged_bytes
         if remote_file is not None:
@@ -7002,6 +7048,7 @@ class ModelBuilder:
                 current = self.__combine_split_root_transfer_state(
                     source, remote, local, previous, status.id, status.type,
                     self.__fresh_checkpoint_bytes(file_id, remote, local),
+                    self.__running_mirror_final_bytes(file_id, remote, status),
                 )
                 current = self.__coalesce_retained_stopped_transfer_state(
                     file_id, status.file_id, remote, local, current, source,
@@ -7209,6 +7256,7 @@ class ModelBuilder:
                 current = self.__combine_split_root_transfer_state(
                     source, remote, local, previous, status.id, status.type,
                     self.__fresh_checkpoint_bytes(file_id, remote, local),
+                    self.__running_mirror_final_bytes(file_id, remote, status),
                 )
                 current = self.__coalesce_retained_stopped_transfer_state(
                     file_id, status.file_id, remote, local, current, source,
@@ -9200,6 +9248,7 @@ class ModelBuilder:
                 status.id if status is not None else None,
                 status.type if status is not None else None,
                 self.__fresh_checkpoint_bytes(file_id, remote, local),
+                self.__running_mirror_final_bytes(file_id, remote, status),
             )
             raw_current_transfer_state = self.__apply_persisted_display_progress_floor(
                 file_id, raw_current_transfer_state, source_current_transfer_state,
@@ -9830,7 +9879,9 @@ class ModelBuilder:
         if remote is not None and model_file.is_dir and \
                 model_file.remote_has_transferable_content and local_only_size:
             model_file.display_size_total = (model_file.remote_size or 0) + local_only_size
-            model_file.display_transferred_size = (model_file.transferred_size or 0) + local_only_size
+            model_file.display_transferred_size = min(
+                (model_file.transferred_size or 0) + local_only_size, model_file.display_size_total,
+            )
         remote_children = {child.name: child for child in remote.iter_children()} if remote else {}
         local_children = {child.name: child for child in scanned_local.iter_children()} if scanned_local else {}
         for child in model_file.iter_children():
