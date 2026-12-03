@@ -99,6 +99,7 @@ from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, Model
 from .scan import ScannerProcess, ScannerResult
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
+from .private_move_copy import PrivateMoveCopy
 
 
 # This private, opt-in stream is separate from the lossy breadcrumb queue.
@@ -3261,6 +3262,10 @@ class _AutomaticMoveBoundary:
             paths.get(pair_id) if pair_id is not None and isinstance(paths, dict) else
                 getattr(controller, "_Controller__staging_path", None),
         )
+        provider = getattr(controller, "_automatic_move_copy", None)
+        copy_preparation = provider() if callable(provider) and pair_id is not None and not native_only else None
+        self.__private_copy = copy_preparation if isinstance(copy_preparation, PrivateMoveCopy) else None
+        self.__prepared_source_current: Optional[Callable[[], bool]] = None
         self.__snapshot = self.__capture_authority()
 
     @staticmethod
@@ -3518,6 +3523,57 @@ class _AutomaticMoveBoundary:
                 None if succeeded else "copy_failed", int(elapsed_ms),
             )
 
+    def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
+        if self.__private_copy is None or not self.__private_copy.available():
+            return None
+        _, _, final_root, staging_root = self.__publication_binding
+        name = self.__file.name
+        if not isinstance(final_root, str) or not isinstance(staging_root, str) or os.path.basename(name) != name:
+            return None
+        final_root, staging_root = os.path.realpath(final_root), os.path.realpath(staging_root)
+        relative = os.path.relpath(source, staging_root)
+        if relative != os.path.relpath(dest, final_root) or relative.split(os.sep, 1)[0] != name:
+            return None
+        if relative == name and not stat.S_ISDIR(source_kind):
+            # Keep the existing standalone regular publication path.
+            return None
+        if relative != name and not self.__file.is_dir:
+            return None
+        if os.path.realpath(os.path.dirname(source)) != os.path.dirname(source) or \
+                os.path.realpath(os.path.dirname(dest)) != os.path.dirname(dest):
+            return None
+        return os.path.dirname(dest)
+
+    def active_scratch_directory(self) -> Optional[str]:
+        return self.__private_copy.active_scratch_directory(self.__file.file_id) if self.__private_copy else None
+
+    def owns_prepared_copy(self, source: str, dest: str) -> bool:
+        return self.__private_copy is not None and self.__private_copy.owns_target(
+            self.__file.file_id, self.__publication_binding + (source, dest),
+        )
+
+    def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes, source_stat: os.stat_result,
+                     destination_parent: os.stat_result,
+                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
+        assert self.__private_copy is not None
+        key = self.__publication_binding + (
+            source, dest, snapshot, source_stat.st_dev, source_stat.st_ino,
+            destination_parent.st_dev, destination_parent.st_ino,
+        )
+        return self.__private_copy.request(self.__file.file_id, key, source, source_stat, parent, copy_file,
+                                           source_is_current)
+
+    def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
+        self.__prepared_source_current = is_current
+
+    def finish_prepared_copy(self) -> None:
+        self.__prepared_source_current = None
+        if self.__private_copy is not None:
+            self.__private_copy.discard(self.__file.file_id)
+
+    def verify_prepared_copy(self) -> bool:
+        return self.__private_copy is not None and self.__private_copy.verify_ready_directory(self.__file.file_id)
+
     def cleanup_private(self, operation: Callable[[], object]) -> object:
         """Yield only deletion of a validated, private source claim."""
         return self.__timed_model_lock.run_unlocked(operation)
@@ -3622,6 +3678,8 @@ class _AutomaticMoveBoundary:
                     with queue.mutex:
                         if self.__pending_control_intent_unlocked(queue.queue):
                             defer_reason = "stop_or_delete_pending"
+                        elif self.__prepared_source_current is not None and not self.__prepared_source_current():
+                            defer_reason = "stale_authority"
                         else:
                             try:
                                 if self.__requires_pending_regular:
@@ -12136,10 +12194,13 @@ class ModelUpdater(_ControllerCoreAccess):
             # authority becomes available.
             return True
 
+        prepare_provider = getattr(controller, "_automatic_move_copy", None)
+        preparation = prepare_provider() if callable(prepare_provider) else None
         authority_wake_ids: set[str] = set()
         for file_id in current_pending_completion_ids:
             if pending_completion_authority_available(file_id):
-                if file_id not in pending_authority_rebuild_ids:
+                preparation_ready = isinstance(preparation, PrivateMoveCopy) and preparation.take_ready_signal(file_id)
+                if file_id not in pending_authority_rebuild_ids or preparation_ready:
                     record_pending_completion_authority_wake(
                         file_id, "wake_allowed", "authority_available",
                     )

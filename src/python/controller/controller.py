@@ -44,6 +44,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
+from .private_move_copy import PrivateMoveCopy
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import ModelUpdater, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
@@ -4881,6 +4882,9 @@ class Controller:
         return {}
 
     def __advance_transfer_lifecycle(self, file_id: str, *, explicit_stop: bool = False) -> None:
+        copy_preparation = getattr(self, "_Controller__private_move_copy", None)
+        if copy_preparation is not None:
+            copy_preparation.discard(file_id)
         getattr(self, "_Controller__pending_regular_retirements", {}).pop(file_id, None)
         getattr(self, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
         retained = getattr(self, "_Controller__transient_final_sources", None)
@@ -5903,6 +5907,20 @@ class Controller:
             self.__process_wake_generation = getattr(self, "_Controller__process_wake_generation", 0) + 1
             condition.notify_all()
 
+    def _automatic_move_copy(self) -> Optional[PrivateMoveCopy]:
+        if getattr(self, "_Controller__private_move_copy", None) is None:
+            config = getattr(getattr(self, "_Controller__context", None), "config", None)
+            config_path = getattr(config, "file_path", None)
+            if isinstance(config_path, str) and config_path and PrivateMoveCopy.supported():
+                config_dir = os.path.dirname(os.path.abspath(config_path))
+                owner = PrivateMoveCopy(config_dir, self.wake_process, self.__has_linux_mountpoint_at_or_below)
+                self.__private_move_copy = owner
+                try:
+                    owner.recover({os.path.realpath(pair.local_path) for pair in self.__path_pairs_by_id.values()})
+                except OSError:
+                    self.logger.warning("Previous private move copy could not be recovered")
+        return getattr(self, "_Controller__private_move_copy", None)
+
     def process_wake_generation(self) -> int:
         condition = getattr(self, "_Controller__process_wake_condition", None)
         if condition is None:
@@ -6377,6 +6395,11 @@ class Controller:
                         self.__restore_lftp_reconfigure_request()
                         self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
+            copy_preparation = self._automatic_move_copy()
+            if copy_preparation is not None:
+                with self.__work_state_lock:
+                    copy_preparation.drop_unowned({ModelFile.build_file_id(name, pair_id)
+                                                   for name, pair_id, _ in self.__pending_completion_file_names})
             diagnostic_roots = self.__incoming_recovery_downloading_roots()
             status_snapshot_before = self.__last_lftp_statuses
             self.__updater.update()
@@ -6475,6 +6498,9 @@ class Controller:
 
     def exit(self):
         self.logger.debug("Exiting controller")
+        copy_preparation = getattr(self, "_Controller__private_move_copy", None)
+        if copy_preparation is not None:
+            copy_preparation.close()
         detached_render = getattr(self, "_Controller__detached_render", None)
         if isinstance(detached_render, DetachedRender):
             detached_render.close()
@@ -9402,7 +9428,9 @@ class Controller:
         owner_file_id = mutation_tracker.file_id if mutation_tracker is not None and \
             isinstance(mutation_tracker.file_id, str) else None
         self.__reject_nested_mounts_or_reparse_points(src)
-        self.__reject_nested_mounts_or_reparse_points(dst)
+        scratch_reader = getattr(automatic_move_boundary, "active_scratch_directory", None)
+        scratch = scratch_reader() if callable(scratch_reader) else None
+        self.__reject_nested_mounts_or_reparse_points(dst, ignored_private_directory=scratch if isinstance(scratch, str) else None)
         claim_before_settle = getattr(self, "_Controller__collision_compare_claim", None)
         settled_claim = self.__settle_collision_claim_for_tree(src, dst, mutation_tracker)
         if settled_claim == "equal" and required_collision_sources is not None and claim_before_settle is not None:
@@ -11758,7 +11786,7 @@ class Controller:
         return tuple(entries)
 
     @staticmethod
-    def __reject_nested_mounts_or_reparse_points(path: str) -> None:
+    def __reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directory: Optional[str] = None) -> None:
         """Fail closed before recursively copying or deleting a directory."""
         root_stat = os.lstat(path)
         reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
@@ -11776,6 +11804,8 @@ class Controller:
                               "could not inspect Linux mount boundaries", path) from error
             for mount_point in mount_points:
                 normalized_mount = os.path.normcase(os.path.abspath(mount_point))
+                if ignored_private_directory is not None and Controller.__path_is_within(normalized_mount, ignored_private_directory):
+                    continue
                 try:
                     nested = os.path.commonpath([root_path, normalized_mount]) == root_path
                 except ValueError:
@@ -11786,6 +11816,8 @@ class Controller:
         def visit(candidate: str) -> None:
             with os.scandir(candidate) as entries:
                 for entry in entries:
+                    if entry.path == ignored_private_directory:
+                        continue
                     child_stat = os.lstat(entry.path)
                     attributes = getattr(child_stat, "st_file_attributes", 0)
                     if reparse_point and attributes & reparse_point:
@@ -11979,13 +12011,14 @@ class Controller:
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             destination_path: Optional[str] = None,
             metrics_callback: Optional[Callable[[Optional[dict[str, int]]], None]] = None,
+            follow_source_descriptor: bool = False,
     ) -> str:
         """Copy and flush private content before source permissions are copied."""
         if not callable(metrics_callback) or mutation_tracker is None or \
                 not mutation_tracker.publication_diagnostics_enabled():
-            shutil.copyfile(src, dst, follow_symlinks=False)
+            shutil.copyfile(src, dst, follow_symlinks=follow_source_descriptor)
             cls.__sync_publish_temporary(dst)
-            shutil.copystat(src, dst, follow_symlinks=False)
+            shutil.copystat(src, dst, follow_symlinks=follow_source_descriptor)
             return dst
 
         operations = (
@@ -12427,6 +12460,11 @@ class Controller:
         except FileNotFoundError:
             # Missing public staging still requires exact journal recovery.
             source_kind = None
+        private_copy_root = getattr(automatic_move_boundary, "private_copy_root", None)
+        prepared_root = private_copy_root(src, dst, source_kind) if source_kind is not None and (
+            stat.S_ISDIR(source_kind) or stat.S_ISREG(source_kind)
+        ) and callable(private_copy_root) else None
+        prepare_copy = isinstance(prepared_root, str)
         journal_eligible = retirement_journal_enabled and (
             source_kind is None or stat.S_ISREG(source_kind) or stat.S_ISDIR(source_kind)
         )
@@ -12447,6 +12485,11 @@ class Controller:
         native_renamed = False
         native_error = None
         try:
+            if prepare_copy and (automatic_move_boundary.owns_prepared_copy(src, dst) is True or
+                                 source_stat.st_dev != os.stat(os.path.dirname(dst)).st_dev):
+                # A cross-device directory cannot reach Final by rename. The
+                # capability fallback would briefly create a public reservation.
+                raise OSError(errno.EXDEV, "staging source requires private copy")
             rename_source = lambda: cls.__rename_staging_no_replace(src, dst, mutation_tracker)
             if automatic_move_boundary is None:
                 rename_source()
@@ -12518,7 +12561,8 @@ class Controller:
             if mutation_tracker is not None:
                 # Capability fallback has begun destination-side private work.
                 # A later failure cannot prove the move was untouched.
-                mutation_tracker.uncertain()
+                if not prepare_copy:
+                    mutation_tracker.uncertain()
                 mutation_tracker.record_publication(
                     "fallback", "fallback", "destination", error,
                     source_path=src,
@@ -12555,6 +12599,7 @@ class Controller:
         source_claim_snapshot = cls.__source_tree_snapshot(src, ignore_root_ctime=True)
         temporary_path: Optional[str] = None
         temporary_root: Optional[str] = None
+        prepared = False
         temporary_created = False
         publication_error = False
         publication_metrics: Optional[dict[str, Optional[int]]] = None
@@ -12564,7 +12609,50 @@ class Controller:
             retirement_diagnostics = {"retirement_failure_phase": "none"}
         try:
             try:
-                if mutation_tracker is None:
+                if prepare_copy:
+                    destination_parent_stat = os.lstat(destination_parent)
+
+                    def source_is_current() -> bool:
+                        return cls.__source_tree_snapshot(src) == source_snapshot
+
+                    if stat.S_ISDIR(source_stat.st_mode):
+                        cls.__reject_nested_mounts_or_reparse_points(src)
+                        copy_file = cls.__copy_regular_file_to_temporary
+                    else:
+                        def copy_file(source, temporary):
+                            return cls.__copy_regular_file_to_temporary(
+                                source, temporary, follow_source_descriptor=True,
+                            )
+                    try:
+                        temporary_path = automatic_move_boundary.prepare_copy(
+                            src, dst, prepared_root, source_snapshot, source_stat, destination_parent_stat, copy_file,
+                            source_is_current,
+                        )
+                    except (FileNotFoundError, BlockingIOError) as error:
+                        raise _MovePublicationDeferred() from error
+                    except OSError as error:
+                        if error.errno == errno.EAGAIN:
+                            raise _MovePublicationDeferred() from error
+                        raise
+                    if temporary_path is None:
+                        raise _MovePublicationDeferred()
+                    prepared = True
+                    prepared_path = temporary_path
+                    prepared_stat = os.lstat(prepared_path)
+
+                    def prepared_source_current() -> bool:
+                        try:
+                            return (automatic_move_boundary.verify_prepared_copy() is True and
+                                    cls.__same_path_identity(prepared_path, prepared_stat) and
+                                    cls.__same_path_identity(destination_parent, destination_parent_stat) and
+                                    private_copy_root(src, dst, source_kind) == prepared_root and
+                                    source_is_current() and
+                                    (not journal_eligible or cls.__retirement_roots_proof(src, dst, retirement_roots) == root_authority))
+                        except OSError:
+                            return False
+
+                    automatic_move_boundary.bind_prepared_source(prepared_source_current)
+                elif mutation_tracker is None:
                     copy_operation = lambda: cls.__copy_to_publish_temporary(src, destination_parent)
                 else:
                     copy_operation = lambda: cls.__copy_to_publish_temporary(
@@ -12572,10 +12660,13 @@ class Controller:
                         mutation_tracker=mutation_tracker,
                         destination_path=dst,
                     )
-                if automatic_move_boundary is None:
-                    temporary_path, temporary_root = copy_operation()
-                else:
-                    temporary_path, temporary_root = automatic_move_boundary.copy_private(copy_operation)
+                if not prepare_copy:
+                    if automatic_move_boundary is None:
+                        temporary_path, temporary_root = copy_operation()
+                    else:
+                        temporary_path, temporary_root = automatic_move_boundary.copy_private(copy_operation)
+            except _MovePublicationDeferred:
+                raise
             except BaseException as error:
                 if mutation_tracker is not None:
                     mutation_tracker.record_publication(
@@ -12755,10 +12846,13 @@ class Controller:
             raise
         finally:
             cleanup_paths = []
-            if temporary_path is not None:
-                cleanup_paths.append(temporary_path)
-            if temporary_root is not None:
-                cleanup_paths.append(temporary_root)
+            if prepared:
+                automatic_move_boundary.finish_prepared_copy()
+            else:
+                if temporary_path is not None:
+                    cleanup_paths.append(temporary_path)
+                if temporary_root is not None:
+                    cleanup_paths.append(temporary_root)
             cleanup_recorded = False
             for cleanup_path in cleanup_paths:
                 try:
@@ -12807,7 +12901,7 @@ class Controller:
                             residue_path=cleanup_path,
                         )
                     cleanup_recorded = True
-            if mutation_tracker is not None and not cleanup_recorded:
+            if mutation_tracker is not None and not cleanup_recorded and not prepared:
                 mutation_tracker.record_publication(
                     "cleanup", "cleanup", "temporary",
                     source_path=src,

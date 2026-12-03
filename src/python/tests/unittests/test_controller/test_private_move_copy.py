@@ -1,0 +1,191 @@
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from threading import Event
+import time
+
+import pytest
+
+from controller.private_move_copy import PrivateMoveCopy
+from system import SystemScanner
+
+
+pytestmark = pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires Linux descriptor and lease support")
+
+
+def wait_for(predicate, seconds=4):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    pytest.fail("private copy did not reach the expected state")
+
+
+@pytest.fixture
+def layout(tmp_path):
+    source, final, config = (tmp_path / name for name in ("source", "final", "config"))
+    for path in (source, final, config):
+        path.mkdir()
+    (source / "payload").write_bytes(b"complete source")
+    user = final / ".seedsync-publish-not-private"
+    user.mkdir()
+    (user / "data").write_bytes(b"existing user data")
+    return source, final, config, user
+
+
+@pytest.mark.parametrize("cancelled_by", ["stop", "changed_source", "shutdown"])
+def test_inflight_private_copy_is_bounded_hidden_and_discarded(layout, cancelled_by):
+    source, final, config, user = layout
+    started, release = Event(), Event()
+    owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+
+    def blocked_copy(src, dst):
+        started.set()
+        assert release.wait(4)
+        return shutil.copy2(src, dst, follow_symlinks=False)
+
+    def request(target="one", token="first"):
+        return owner.request(target, (token,), str(source), source.stat(), str(final), blocked_copy)
+
+    try:
+        assert request() is None and started.wait(3)
+        assert request() is None and request("other") is None
+        assert len(list(final.glob("*.lftp-pget-status"))) == 1
+        assert [row.name for row in SystemScanner(str(final)).scan()] == [user.name]
+        if cancelled_by == "stop":
+            owner.discard("one")
+        elif cancelled_by == "changed_source":
+            (source / "payload").write_bytes(b"changed source")
+            assert request(token="changed") is None
+        else:
+            start = time.monotonic()
+            owner.close()
+            assert time.monotonic() - start < 1 and not release.is_set()
+        release.set()
+        wait_for(lambda: not owner.owns_target("one"))
+        assert not owner.take_ready_signal("one")
+        assert sorted(path.name for path in final.iterdir()) == [user.name]
+        assert (user / "data").read_bytes() == b"existing user data"
+        assert (source / "payload").read_bytes() == (b"changed source" if cancelled_by == "changed_source" else b"complete source")
+    finally:
+        release.set()
+        owner.close()
+
+
+def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
+    source, final, config, user = layout
+    owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+
+    def failure(src, dst):
+        Path(dst).write_bytes(b"partial bytes")
+        raise OSError(errno.ENOSPC, "synthetic full filesystem")
+
+    def request(target):
+        return owner.request(target, (target,), str(source), source.stat(), str(final), failure)
+
+    try:
+        assert request("one") is None
+        wait_for(lambda: owner.take_ready_signal("one"))
+        assert not owner.take_ready_signal("one")
+        assert not list(final.glob("*.lftp-pget-status"))
+        assert request("two") is None
+        wait_for(lambda: owner.take_ready_signal("two"))
+        for target in ("one", "two"):
+            with pytest.raises(OSError):
+                request(target)
+        wait_for(lambda: not owner.owns_target("one"))
+        assert not list(final.glob("*.lftp-pget-status"))
+        assert (source / "payload").read_bytes() == b"complete source"
+        assert (user / "data").read_bytes() == b"existing user data"
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("crash_state", ["ready", "empty_without_marker", "populated_without_marker", "substituted",
+                                         "reconfigured", "before_ticket"])
+def test_restart_removes_only_the_durable_owned_directory(layout, crash_state):
+    source, final, config, user = layout
+    child = r'''
+from threading import Event
+import os, shutil, sys, time
+from controller.private_move_copy import PrivateMoveCopy
+config, source, final, crash_boundary = sys.argv[1:]
+owner = PrivateMoveCopy(config, lambda: None, lambda _: False)
+if crash_boundary == "before_ticket":
+    owner._write_ticket = lambda _: os._exit(25)
+owner.request("one", ("first",), source, os.stat(source), final, shutil.copy2)
+for _ in range(300):
+    if owner.take_ready_signal("one"):
+        if crash_boundary not in {"ready", "reconfigured"}:
+            native_rmdir = os.rmdir
+            def rmdir(path, *, dir_fd=None):
+                if path.endswith(".lftp-pget-status"):
+                    os._exit(24)
+                native_rmdir(path, dir_fd=dir_fd)
+            os.rmdir = rmdir
+            owner.discard("one")
+            time.sleep(3)
+            raise RuntimeError("crash fixture never entered private cleanup")
+        os._exit(23)
+    time.sleep(.01)
+raise RuntimeError("crash fixture never prepared its payload")
+'''
+    app_root = Path(__file__).resolve().parents[3]
+    env = dict(os.environ, PYTHONPATH=str(app_root))
+    process = subprocess.run([sys.executable, "-B", "-c", child, str(config), str(source), str(final), crash_state],
+                             cwd=app_root, env=env, capture_output=True, timeout=8)
+    expected_exit = {"ready": 23, "reconfigured": 23, "before_ticket": 25}.get(crash_state, 24)
+    assert process.returncode == expected_exit, process.stderr
+    ticket_file = config / ".seedsync-prepared-copy.json"
+    if crash_state == "before_ticket":
+        retained, = final.glob("*.lftp-pget-status")
+        assert not ticket_file.exists() and [entry.name for entry in retained.iterdir()] == ["lease"]
+        assert [row.name for row in SystemScanner(str(final)).scan()] == [user.name]
+        owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+        owner.recover({str(final)})
+        assert owner.available() and retained.exists()
+        return
+    ticket = json.loads(ticket_file.read_bytes())
+    retained = final / ticket["name"]
+    if crash_state in {"ready", "reconfigured"}:
+        assert (retained / "payload/payload").read_bytes() == b"complete source"
+    else:
+        assert list(retained.iterdir()) == []
+        if crash_state == "populated_without_marker":
+            (retained / "new-user-data").write_bytes(b"not owned by the copy")
+        elif crash_state == "substituted":
+            retained.rename(final / "other-private-directory.lftp-pget-status")
+            retained.mkdir()
+    assert [row.name for row in SystemScanner(str(final)).scan()] == [user.name]
+    finished = Event()
+    owner = PrivateMoveCopy(str(config), finished.set, lambda _: False)
+    try:
+        if crash_state == "reconfigured":
+            with pytest.raises(OSError, match="parent no longer configured"):
+                owner.recover({str(final.parent / "different-final")})
+            assert not owner.available() and ticket_file.exists()
+            assert (retained / "payload/payload").read_bytes() == b"complete source"
+            return
+        owner.recover({str(final)})
+        assert finished.wait(2)
+        if crash_state in {"ready", "empty_without_marker"}:
+            assert owner.available()
+            assert not ticket_file.exists() and not retained.exists()
+            assert sorted(path.name for path in final.iterdir()) == [user.name]
+        else:
+            assert not owner.available()
+            assert ticket_file.exists() and retained.exists()
+            if crash_state == "populated_without_marker":
+                assert (retained / "new-user-data").read_bytes() == b"not owned by the copy"
+            else:
+                assert (final / "other-private-directory.lftp-pget-status").exists()
+        assert (source / "payload").read_bytes() == b"complete source"
+        assert (user / "data").read_bytes() == b"existing user data"
+    finally:
+        owner.close()

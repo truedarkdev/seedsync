@@ -28,6 +28,7 @@ from controller.model_updater import (
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
 )
 from controller.extract import ExtractRequest, ExtractStatus
+from controller.private_move_copy import PrivateMoveCopy
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -13558,6 +13559,39 @@ class TestController(unittest.TestCase):
                     self.assertEqual(["published"], results)
                     self.assertEqual([], errors)
                     self.assertFalse(os.path.lexists(claimed_paths[0]))
+
+    @unittest.skipUnless(PrivateMoveCopy.supported(), "requires Linux descriptor and lease support")
+    def test_private_move_copy_discarded_by_controller_lifecycle(self):
+        for explicit_stop in (False, True):
+            with self.subTest(explicit_stop=explicit_stop), tempfile.TemporaryDirectory() as temporary:
+                source, final = (Path(temporary) / name for name in ("stage", "final"))
+                source.mkdir()
+                final.mkdir()
+                (source / "payload").write_bytes(b"complete source")
+                entered, release, wake = threading.Event(), threading.Event(), threading.Event()
+                preparation = PrivateMoveCopy(temporary, wake.set, lambda _: False)
+                self.controller._Controller__private_move_copy = preparation
+                target = ModelFile.build_file_id("fixture-root", "pair-test")
+
+                def blocked_copy(src, dst):
+                    entered.set()
+                    self.assertTrue(release.wait(2))
+                    return shutil.copy2(src, dst)
+
+                try:
+                    self.assertIsNone(preparation.request(
+                        target, ("first",), str(source), source.stat(), str(final), blocked_copy,
+                    ))
+                    self.assertTrue(entered.wait(2))
+                    self.controller._Controller__advance_transfer_lifecycle(target, explicit_stop=explicit_stop)
+                    release.set()
+                    self.assertTrue(wake.wait(2))
+                    self.assertFalse(preparation.take_ready_signal(target))
+                    self.assertEqual(list(final.iterdir()), [])
+                    self.assertEqual((source / "payload").read_bytes(), b"complete source")
+                finally:
+                    release.set()
+                    preparation.close()
 
     def test_automatic_move_boundary_revalidates_committed_authority_not_worker_generation(self):
         race_cases = (
