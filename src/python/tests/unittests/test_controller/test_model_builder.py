@@ -6385,6 +6385,39 @@ class TestModelBuilder(unittest.TestCase):
 
         self.assertEqual(ModelFile.State.DOWNLOADED, model.get_file("release").state)
 
+    def test_cold_stage_phase_respects_final_stop_and_terminal_failure(self):
+        pair_id = "fixture-pair"
+        file_id = ModelFile.build_file_id("fixture-folder", pair_id)
+        for case in ("stage", "final", "stopped", "failed", "extracted", "placed"):
+            with self.subTest(case=case):
+                is_staging = case in ("stage", "stopped", "failed")
+                remote = SystemFile("fixture-folder", 10, True, mtime_ns=1_000_000_000)
+                local = SystemFile("fixture-folder", 10, True, is_staging=is_staging, mtime_ns=1_000_000_000)
+                for tree in (remote, local):
+                    tree.path_pair_id = pair_id
+                    child = SystemFile("payload.bin", 10, False, is_staging=tree.is_staging, mtime_ns=1_000_000_000)
+                    child.path_pair_id = pair_id
+                    tree.add_child(child)
+                builder = ModelBuilder()
+                builder.set_remote_files([remote])
+                builder.set_local_files([local])
+                if case == "stopped":
+                    builder.set_stopped_files({file_id})
+                elif case == "failed":
+                    builder.set_move_failed_files({file_id})
+                elif case == "extracted":
+                    builder.set_extracted_files({file_id})
+                elif case == "placed":
+                    builder.set_final_move_succeeded_files({file_id})
+
+                built = builder.build_model().get_file(file_id)
+                self.assertEqual(case == "stage", built.final_move_pending)
+                self.assertEqual(case == "stopped", built.explicitly_stopped)
+                self.assertEqual(case == "placed", built.final_move_succeeded)
+                if case != "stopped":
+                    expected = {"failed": ModelFile.State.MOVE_FAILED, "extracted": ModelFile.State.EXTRACTED}
+                    self.assertEqual(expected.get(case, ModelFile.State.DOWNLOADED), built.state)
+
     def test_build_state_dir_recent_snapshot_staging_root_stays_downloading_with_incomplete_remote_children(self):
         remote_root = SystemFile("release", 300, True)
         remote_root.add_child(SystemFile("part1.rar", 100, False))

@@ -8978,6 +8978,13 @@ class ModelBuilder:
                 model_file, remote, self.__local_file(file_id),
             )
             self.__determine_state(model_file, local, incomplete_children)
+            if (arbitration_source == "staging_completion_without_live_status" and
+                    candidate_local_source_origins[file_id] == "staging" and
+                    model_file.state == ModelFile.State.DOWNLOADED and
+                    model_file.complete_local_coverage and not model_file.final_move_succeeded):
+                # The internal Downloaded candidate still drives the normal
+                # placement route. Its visible phase follows the staging custody.
+                model_file.final_move_pending = True
             self.__apply_current_child_presentation(model_file)
             self.__record_input_witness(input_witness, input_facts, model_file)
             # Trace failed presentation/lifecycle decisions and explicit Stop

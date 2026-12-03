@@ -17824,6 +17824,44 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertFalse(controller._Controller__model.get_file(file_id).final_move_pending)
 
+    def test_cold_staged_directory_is_moving_before_the_first_placement_attempt(self):
+        pair_id = "fixture-pair"
+        file_id = ModelFile.build_file_id("fixture-folder", pair_id)
+        controller = self._make_v092_pending_completion_controller(path_pair_id=pair_id)
+        builder = controller._Controller__model_builder
+        model = controller._Controller__model = Model()
+        controller._Controller__prev_downloading_file_names.clear()
+
+        def scanned_folder(is_staging=False):
+            tree = SystemFile("fixture-folder", 10, True, is_staging=is_staging, mtime_ns=1_000_000_000)
+            tree.path_pair_id = pair_id
+            child = SystemFile("payload.bin", 10, False, is_staging=is_staging, mtime_ns=1_000_000_000)
+            child.path_pair_id = pair_id
+            tree.add_child(child)
+            return tree
+
+        builder.set_remote_files([scanned_folder()])
+        builder.set_local_files([scanned_folder(is_staging=True)])
+        builder.set_lftp_statuses([])
+        observed = []
+        listener = MagicMock()
+
+        def record_added(file):
+            if file.file_id == file_id:
+                observed.append((file.state, Controller._model_record_visible_state(file),
+                                 controller._reserve_move_attempt.call_count))
+
+        listener.file_added.side_effect = record_added
+        model.add_listener(listener)
+        updater = ModelUpdater(controller)
+        updater.update()
+
+        self.assertEqual([(ModelFile.State.DOWNLOADED, "moving", 0)], observed)
+        controller._Controller__move_from_staging.assert_called_once_with("fixture-folder", pair_id)
+        self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
+        self.assertIn(file_id, controller._Controller__persist.final_move_succeeded_file_names)
+        self.assertFalse(model.get_file(file_id).final_move_pending)
+
     def test_deferred_completion_does_not_repeat_the_same_local_scan_request(self):
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model
