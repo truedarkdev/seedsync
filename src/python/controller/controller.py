@@ -17614,6 +17614,15 @@ class Controller:
                             self.__manual_retry_collision_claim = claim
                             if command.retry_move_guard is not None:
                                 self.__arm_manual_retry_status_refresh(claim)
+                            if file.path_pair_id is not None:
+                                # A new claim changes staging after the prior scan.
+                                # The named request coalesces with pending scan work.
+                                try:
+                                    force_scan_with_caller(
+                                        self.__local_scan_process, file.path_pair_id, caller="manual_move_retry",
+                                    )
+                                except Exception:
+                                    self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
                         _notify_failure(command, "Move retry is temporarily unavailable", 409, file)
                         continue
                     else:

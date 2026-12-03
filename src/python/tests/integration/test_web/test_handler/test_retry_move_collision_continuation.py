@@ -29,6 +29,7 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     'renew-guard-terminal-markers',
     'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings',
     'renew-guard-pending-overlap-case', 'renew-guard-same-id-reserved',
+    'renew-guard-claim-scan-unavailable',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -183,6 +184,8 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan)
             if scenario == 'renew-guard-selected-scan-failure':
                 assert 'retry_move_admission=selected_scan_unreconciled' in caplog.text
+            if scenario == 'renew-guard-claim-scan-unavailable':
+                assert 'Unable to schedule the local scan for a held Retry Move claim' in caplog.text
             if scenario in ('renew-guard-terminal-markers', 'renew-peer'):
                 records = [record.getMessage().split(' retry_move_authority=', 1)[1].removesuffix(']')
                            for record in caplog.records if ' retry_move_authority=' in record.getMessage()]
@@ -472,16 +475,34 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
 
     controller.queue_command = drain
     try:
-        response = app.post(url, headers=headers(), expect_errors=True)
+        scanner = controller._Controller__local_scan_process
+        initial_headers = headers()
+        failure = RuntimeError('fixture scanner unavailable') if scenario == 'renew-guard-claim-scan-unavailable' else None
+        with patch.object(scanner, 'force_scan', wraps=scanner.force_scan, side_effect=failure) as requested_scan:
+            response = app.post(url, headers=initial_headers, expect_errors=True)
+        if scenario in ('renew-guard-multi', 'renew-ui', 'renew-guard-claim-scan-unavailable'):
+            counted = [call for call in requested_scan.call_args_list
+                       if call.kwargs.get('caller') == 'manual_move_retry']
+            assert len(counted) == 1 and counted[0].args == (json.loads(file_id)[0],)
         if scenario == 'renew-guard-multi':
-            for _ in range(22):
+            with patch.object(scanner, 'force_scan', wraps=scanner.force_scan) as repeated_scan:
+                replay = app.post(url, headers=initial_headers, expect_errors=True)
+            assert (replay.status_code, replay.text) == (409, 'Retry Move comparison changed')
+            assert not [call for call in repeated_scan.call_args_list
+                        if call.kwargs.get('caller') == 'manual_move_retry']
+            for index in range(22):
                 assert (response.status_code, response.text) == (409, 'Move retry is temporarily unavailable')
                 future = controller._Controller__collision_compare_future
                 assert future.result(timeout=3)[0] == 'equal'
                 assert rescan().state is ModelFile.State.MOVE_FAILED
-                response = app.post(url, headers=headers(), expect_errors=True)
+                with patch.object(scanner, 'force_scan', wraps=scanner.force_scan) as requested_scan:
+                    response = app.post(url, headers=headers(), expect_errors=True)
+                if index < 21:
+                    counted = [call for call in requested_scan.call_args_list
+                               if call.kwargs.get('caller') == 'manual_move_retry']
+                    assert len(counted) == 1 and counted[0].args == (json.loads(file_id)[0],)
             assert (response.status_code, response.text) == (200, 'Move retry completed')
-            assert callback_counts == [1] * 23
+            assert callback_counts == [1] * 24
             assert controller._Controller__collision_compare_claim is None and not stage.exists()
             assert file_id not in controller._Controller__persist.move_failure_counts
             assert rescan().state is ModelFile.State.DOWNLOADED
@@ -492,7 +513,8 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
         if not held_renewal and scenario not in (
                 'renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure',
                 'renew-guard-no-idle-authority', 'renew-guard-reuse-inflight', 'renew-ui-no-idle-authority',
-                'renew-ui-reuse-inflight', 'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings'):
+                'renew-ui-reuse-inflight', 'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings',
+                'renew-guard-claim-scan-unavailable'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
             assert stage.exists() and controller._Controller__collision_compare_claim is None
