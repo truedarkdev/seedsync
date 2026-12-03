@@ -4715,6 +4715,61 @@ class Controller:
         """Whether this exact directory root has current local and remote evidence."""
         return self.__current_local_root_scan_proof(file) is not None
 
+    def __queue_missing_root_token(
+            self, file: ModelFile, *, probe: bool,
+    ) -> Optional[tuple[str, int]]:
+        """Bind a fresh remote-only directory to exact local absence for manual Queue."""
+        pair_id = file.path_pair_id
+        if (
+            not pair_id or not file.is_dir or file.full_path != file.name
+            or "/" in file.name or "\\" in file.name
+            or file.state != ModelFile.State.DEFAULT or file.local_size is not None or file.local_present
+            or not file.remote_has_transferable_content or file.explicitly_stopped or file.final_move_pending
+            or pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ())
+            or os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")
+        ):
+            return None
+        state = getattr(self, "_Controller__progressive_local_scan_state", None)
+        read_token = getattr(state, "queue_missing_root_probe_token", None)
+        if not callable(read_token):
+            return None
+        token = read_token(pair_id, file.name)
+        if not isinstance(token, tuple) or len(token) != 2:
+            return None
+        scanner = getattr(self, "_Controller__local_scan_process", None)
+        read_scope = getattr(scanner, "root_scan_authority_snapshot", None)
+        scope = read_scope(pair_id) if callable(read_scope) else None
+        if not isinstance(scope, tuple) or len(scope) != 3 or token[0] != scope[0] \
+                or not scope[2] <= token[1] <= scope[1]:
+            return None
+        if not probe:
+            return token
+        try:
+            paths = self.__resolve_safe_final_move_paths(file.name, pair_id)
+            if paths is None:
+                return None
+            staging_root, final_root, staging, final = paths
+            journal, _ = self.__retirement_binding(file.name, pair_id, staging, final, paths[:2])
+            if self.__retirement_path_exists(journal):
+                return None
+            names = (file.name, file.name + Constants.LFTP_TEMP_FILE_SUFFIX,
+                     file.name + ".lftp-pget-status",
+                     file.name + Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status")
+            for root in (staging_root, final_root):
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    for name in names:
+                        try:
+                            os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        return None
+                finally:
+                    os.close(fd)
+            return token
+        except OSError:
+            return None
+
     def __has_fresh_local_root_scan_proof(
             self, file: ModelFile, intent: DeferredQueueIntent,
             diagnostic: Optional[dict[str, object]] = None,
@@ -4747,20 +4802,23 @@ class Controller:
                 type(baseline_generation) is not int or baseline_generation < 0:
             return reject("baseline_unavailable")
         proof = self.__current_local_root_scan_proof(file, diagnostic)
-        if proof is None:
+        token = proof[1:] if proof is not None else (
+            self.__queue_missing_root_token(file, probe=True) if intent.phase == "initial_rescan" else None
+        )
+        if token is None:
             return False
-        run_matches = proof[1] == baseline_session
+        run_matches = token[0] == baseline_session
         if diagnostic is not None:
             record_diagnostic(
                 run_matches_baseline=run_matches,
                 generation_vs_baseline=(
-                    "newer" if proof[2] > baseline_generation else
-                    "equal" if proof[2] == baseline_generation else "older"
-                ) if 0 <= proof[2] <= 2**63 - 1 and 0 <= baseline_generation <= 2**63 - 1 else "unknown",
+                    "newer" if token[1] > baseline_generation else
+                    "equal" if token[1] == baseline_generation else "older"
+                ) if 0 <= token[1] <= 2**63 - 1 and 0 <= baseline_generation <= 2**63 - 1 else "unknown",
             )
         if not run_matches:
             return reject("baseline_run_mismatch")
-        if proof[2] <= baseline_generation:
+        if token[1] <= baseline_generation:
             return reject("baseline_not_newer")
         record_diagnostic(result="accepted", reason="accepted")
         return True
@@ -15987,6 +16045,8 @@ class Controller:
                 except Exception:
                     collision_observation = "unknown"
                 local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
+                if command.origin == "manual" and not local_root_scan_proof_current:
+                    local_root_scan_proof_current = self.__queue_missing_root_token(file, probe=True) is not None
                 self.__record_queue_readiness_trace(file.file_id, "queue_model_boundary", {
                     "schema": "queue_readiness.v1",
                     "phase": "model_boundary",
@@ -16463,11 +16523,15 @@ class Controller:
                             admission_lock = getattr(process, "root_scan_admission_lock", None)
                             proof_current = False
                             if callable(getattr(admission_lock, "__enter__", None)):
+                                absence_token = self.__queue_missing_root_token(file, probe=True)
                                 # Recheck only the O(1) proof immediately at
                                 # in-memory dispatch admission; do not hold the
                                 # scanner lock across collision work or LFTP.
                                 with admission_lock:
-                                    proof_current = self.__has_current_local_root_scan_proof(file)
+                                    proof_current = self.__has_current_local_root_scan_proof(file) or (
+                                        absence_token is not None and
+                                        absence_token == self.__queue_missing_root_token(file, probe=False)
+                                    )
                                     if proof_current:
                                         pending_queue_dispatches[file.file_id] = dispatch
                             # If work was admitted before this check, retain

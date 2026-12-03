@@ -19997,6 +19997,93 @@ class TestController(unittest.TestCase):
         self.assertEqual("no_member", absent["local_flow_input"])
         self.assertEqual("accepted_current", absent["local_flow_basis"])
 
+    @unittest.skipUnless(os.stat in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"), "requires no-follow directory probes")
+    def test_manual_queue_verifies_missing_directory_with_unreadable_sibling(self):
+        pair_id = "pair-a"
+        file_id = ModelFile.build_file_id("selected", pair_id)
+        for conflict in (None, "final", "checkpoint", "stale_scan", "remote_unknown"):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                final, staging, remote = (root / name for name in ("final", "staging", "remote"))
+                for path in (final, staging, remote):
+                    path.mkdir()
+                unreadable = final / "unreadable"
+                unreadable.mkdir()
+                source = remote / "selected"
+                source.mkdir()
+                (source / "download.bin").write_bytes(b"download")
+
+                case = TestController()
+                case.setUp()
+                controller = case.controller
+                builder = ModelBuilder()
+                controller._Controller__model_builder = builder
+                controller._Controller__model = builder.build_model()
+                controller._Controller__path_pairs_by_id = {
+                    pair_id: SimpleNamespace(remote_path=str(remote), local_path=str(final)),
+                }
+                controller._Controller__path_pair_staging_paths = {pair_id: str(staging)}
+                controller._Controller__staging_path = str(staging)
+                controller._Controller__explicit_staging_path_configured = True
+                controller._Controller__startup_recovery_done = True
+                controller._Controller__context.config.general.exclude_patterns = ""
+                local_process = ScannerProcess(
+                    LocalScanner(str(final), use_temp_file=False, staging_path=str(staging),
+                                 path_pair_id=pair_id), interval_in_ms=0, verbose=False,
+                )
+                remote_process = ScannerProcess(
+                    LocalScanner(str(remote), use_temp_file=False, path_pair_id=pair_id),
+                    interval_in_ms=0, verbose=False,
+                )
+                self.addCleanup(local_process.close_queues)
+                self.addCleanup(remote_process.close_queues)
+                controller._Controller__local_scan_process = local_process
+                controller._Controller__remote_scan_process = remote_process
+
+                local_process.run_loop()
+                remote_process.run_loop()
+                ModelUpdater(controller).update()
+                self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                original_scandir = os.scandir
+
+                def scan(path):
+                    if os.fspath(path) == str(unreadable):
+                        raise PermissionError(errno.EACCES, "permission denied")
+                    return original_scandir(path)
+
+                with patch("system.scanner.os.scandir", side_effect=scan):
+                    local_process.run_loop()
+                ModelUpdater(controller).update()
+                self.assertFalse(controller.is_path_pair_reconciled(pair_id))
+                self.assertIn(pair_id, controller._Controller__reconciled_remote_path_pair_ids)
+                controller._Controller__model = builder.build_model()
+                file = controller._Controller__model.get_file(file_id)
+                self.assertIsNone(file.local_size)
+                self.assertTrue(file.remote_has_transferable_content)
+
+                if conflict == "final":
+                    (final / "selected").mkdir()
+                elif conflict == "checkpoint":
+                    (staging / "selected.lftp-pget-status").touch()
+                elif conflict == "stale_scan":
+                    local_process.run_loop()
+                elif conflict == "remote_unknown":
+                    controller._Controller__reconciled_remote_path_pair_ids.discard(pair_id)
+                callback = MagicMock()
+                command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
+                command.add_callback(callback)
+                controller.queue_command(command)
+                controller._Controller__process_commands()
+
+                if conflict is None:
+                    controller._Controller__lftp.queue.assert_called_once_with(
+                        "selected", True, remote_base_dir_path=str(remote), local_base_dir_path=str(staging),
+                    )
+                    callback.on_success.assert_called_once_with()
+                else:
+                    controller._Controller__lftp.queue.assert_not_called()
+                    callback.on_success.assert_not_called()
+
     def test_real_local_scan_failure_keeps_manual_directory_queue_pair_blocked(self):
         pair_id = "pair-a"
         fixed_mtime_ns = 1_780_000_000_000_000_000
