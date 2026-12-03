@@ -15539,8 +15539,12 @@ class Controller:
         def _notify_failure(_command: Controller.Command,
                             _msg: str,
                             _error_code: int = 400,
-                            _file: Optional[ModelFile] = None):
-            self.logger.warning("Command failed. {}".format(_msg))
+                            _file: Optional[ModelFile] = None,
+                            *, retry_move_reason: Optional[str] = None):
+            if retry_move_reason is None:
+                self.logger.warning("Command failed. {}".format(_msg))
+            else:
+                self.logger.warning("Command failed. %s [retry_move_admission=%s]", _msg, retry_move_reason)
             if _command.action == Controller.Command.Action.QUEUE and _file is not None:
                 deferred_intent = self.__deferred_queue_intents_map().get(_file.file_id)
                 if deferred_intent is not None and deferred_intent.command is _command:
@@ -15557,6 +15561,7 @@ class Controller:
                     "error_code": _error_code,
                     "file_name": _file.name if _file is not None else _command.filename,
                     "lifecycle_phase": "dispatch",
+                    **({"retry_move_admission_reason": retry_move_reason} if retry_move_reason else {}),
                 },
                 event_type="failure",
                 file=_file,
@@ -17049,7 +17054,8 @@ class Controller:
 
             elif command.action == Controller.Command.Action.RETRY_MOVE:
                 if getattr(self, "_Controller__retry_move_census_owner", None) is not None:
-                    _notify_failure(command, "Move retry is temporarily unavailable", 409, file)
+                    _notify_failure(command, "Move retry is temporarily unavailable", 409, file,
+                                    retry_move_reason="renewal_pending")
                     continue
                 if command.retry_move_guard is not None:
                     subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
@@ -17064,11 +17070,13 @@ class Controller:
                         elif state == "equal" and isinstance(claim_token, str):
                             observed_guard = incarnation + ":" + subject + ":" + claim_token
                     if observed_guard != command.retry_move_guard:
-                        _notify_failure(command, "Retry Move comparison changed", 409, file)
+                        _notify_failure(command, "Retry Move comparison changed", 409, file,
+                                        retry_move_reason="claim_changed")
                         continue
                 if file.state != ModelFile.State.MOVE_FAILED or \
                         self.__persist.move_failure_counts.get(file.file_id, 0) < Controller.__MAX_MOVE_FAILURES:
-                    _notify_failure(command, "Final move is not failed for this file", 409, file)
+                    _notify_failure(command, "Final move is not failed for this file", 409, file,
+                                    retry_move_reason="terminal_state_unavailable")
                     continue
                 # Manual retries are allowed only after current scanner/model
                 # evidence proves the staging tree still matches the remote
@@ -17089,14 +17097,16 @@ class Controller:
                 claimed_paths = self.__manual_retry_collision_paths(file, owned_claim) \
                     if owned_claim is not None and file.is_dir else None
                 if collision_claim_in_scope and (owned_claim is None or file.is_dir and claimed_paths is None):
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
+                                    retry_move_reason="claim_conflict")
                     continue
                 has_unresolved_collision = claimed_paths is not None or \
                     self.__model_builder.has_unresolved_staging_collision(file.file_id)
                 renewal = command.retry_move_census
                 if guarded_initial and (not has_unresolved_collision or
                                         time.monotonic() >= command.retry_move_census_deadline):
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
+                                    retry_move_reason="initial_expired" if has_unresolved_collision else "collision_missing")
                     continue
                 if renewal is not None and (
                         not has_unresolved_collision or prior_claim is not None or
@@ -17104,8 +17114,10 @@ class Controller:
                         renewal.lifecycle != self.remote_delete_lifecycle_token(file) or
                         renewal.publication_epoch != getattr(self, "_Controller__progress_publication_epoch", 0) or
                         time.monotonic() >= command.retry_move_census_deadline):
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
+                                    retry_move_reason="renewal_superseded")
                     continue
+                refusal = None
                 if has_unresolved_collision:
                     terminalizable_collision_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
                     collision_identity_check = getattr(
@@ -17162,14 +17174,20 @@ class Controller:
                     status_expired = not isinstance(status_cache_expires_at, datetime) or now > status_cache_expires_at
                     statuses = getattr(self, "_Controller__last_lftp_statuses", None)
                     status_future = getattr(self, "_Controller__lftp_status_future", None)
-                    current_status_authority = status_healthy and not status_expired
-                    if command.retry_move_guard is not None or renewal is not None:
-                        current_status_authority = current_status_authority and (
-                            status_future is None
-                            and self._has_current_complete_lftp_membership(statuses)
-                            and not any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                                        for status in statuses or [])
-                        )
+                    census_refusal = None
+                    if not status_healthy:
+                        census_refusal = "native_poll_unhealthy"
+                    elif status_expired:
+                        census_refusal = "native_census_expired"
+                    elif command.retry_move_guard is not None or renewal is not None:
+                        if status_future is not None:
+                            census_refusal = "native_poll_pending"
+                        elif not self._has_current_complete_lftp_membership(statuses):
+                            census_refusal = "native_membership_incomplete"
+                        elif any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+                                 for status in statuses or []):
+                            census_refusal = "native_membership_active"
+                    current_status_authority = census_refusal is None
                     pending_intents = getattr(self, "_Controller__deferred_queue_intents", {})
                     if isinstance(pending_intents, dict):
                         active_file_ids.update(pending_intents)
@@ -17178,14 +17196,24 @@ class Controller:
                         if claimed_paths is not None else file.file_id in terminalizable_collision_ids and
                         collision_identity_check(file.file_id) is True
                     )
-                    collision_admissible = (
-                        collision_proof
-                        and bool(getattr(self, "_Controller__last_local_reconciliation_healthy", False))
-                        and bool(getattr(self, "_Controller__last_remote_reconciliation_healthy", False))
-                        and bool(self.is_path_pair_reconciled(file.path_pair_id))
-                        and file.file_id not in active_file_ids
-                        and not self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
-                    )
+                    # Globally complete scans may be unavailable because a
+                    # different pair failed. A named collision already has
+                    # exact pair authority and an independently matched leaf
+                    # inventory. The unscoped legacy route still needs both
+                    # global scan-health checks.
+                    if not self.is_path_pair_reconciled(file.path_pair_id):
+                        refusal = "selected_scan_unreconciled"
+                    elif file.path_pair_id is None and (
+                            not getattr(self, "_Controller__last_local_reconciliation_healthy", False) or
+                            not getattr(self, "_Controller__last_remote_reconciliation_healthy", False)):
+                        refusal = "legacy_scan_unhealthy"
+                    elif not collision_proof:
+                        refusal = "collision_identity_unverified"
+                    elif file.file_id in active_file_ids:
+                        refusal = "target_work_active"
+                    elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
+                        refusal = "target_stopped"
+                    collision_admissible = refusal is None
                     initial_idle_renewal = (
                         status_expired and status_future is None and isinstance(statuses, list) and not statuses and
                         getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True and
@@ -17224,14 +17252,20 @@ class Controller:
                             collision_admissible and current_status_authority and
                             (not guarded_initial or idle_collision_admissible)
                         )
+                    if not collision_retry_authorized and refusal is None:
+                        refusal = census_refusal or "competing_work"
                 else:
                     collision_retry_authorized = self.__model_builder.has_complete_local_coverage(file.file_id)
+                    if not collision_retry_authorized:
+                        refusal = "local_coverage_incomplete"
                 if not collision_retry_authorized:
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file)
+                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
+                                    retry_move_reason=refusal)
                     continue
                 move_token = self._reserve_move_attempt(file.file_id)
                 if move_token is None:
-                    _notify_failure(command, "Move retry is already active", 409, file)
+                    _notify_failure(command, "Move retry is already active", 409, file,
+                                    retry_move_reason="move_already_owned")
                     continue
                 try:
                     if has_unresolved_collision:

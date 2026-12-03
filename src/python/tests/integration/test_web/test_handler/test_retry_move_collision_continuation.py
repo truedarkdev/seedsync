@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta
+import errno
 import hashlib
 import os
 from pathlib import Path
 from threading import Event, RLock
 import time
+from types import SimpleNamespace
 from urllib.parse import quote
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from controller import Controller
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
@@ -18,9 +20,10 @@ from tests.integration.test_web.test_handler import test_controller as controlle
 @pytest.mark.parametrize('scenario', [
     'equal', 'unequal', 'changed', 'other-owner', 'source-changed', 'extra-stage', 'background-dirty',
     'renew-ui', 'renew-guard', 'renew-incomplete', 'renew-stale', 'renew-expired', 'renew-stop', 'renew-peer',
-    'renew-guard-delayed', 'renew-cache-expired-after-poll',
+    'renew-guard-delayed', 'renew-cache-expired-after-poll', 'renew-guard-unrelated-scan-failure',
+    'renew-guard-selected-scan-failure',
 ])
-def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario):
+def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
     fixture.setUp()
     try:
@@ -40,6 +43,8 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         name = 'Nested release'
         file_id = ModelFile.build_file_id(name, pair)
         paths = controller._Controller__path_pairs_by_id[pair]
+        scoped_failure = scenario in ('renew-guard-unrelated-scan-failure', 'renew-guard-selected-scan-failure')
+        peer = 'pair-b'
         if scenario != 'background-dirty':
             paths.local_path = str(Path(fixture.temp_dir) / 'selected-final')
             paths.remote_path = str(Path(fixture.temp_dir) / 'selected-remote')
@@ -47,8 +52,26 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             controller._Controller__path_pair_staging_paths[pair] = stage_path
             local = LocalScanner(paths.local_path, use_temp_file=False, staging_path=stage_path, path_pair_id=pair)
             remote_reader = LocalScanner(paths.remote_path, use_temp_file=False, path_pair_id=pair)
-            local_scan = ScannerProcess(MultiPathLocalScanner([local]), interval_in_ms=0, verbose=False)
-            remote_scan = ScannerProcess(MultiPathLocalScanner([remote_reader]), interval_in_ms=0, verbose=False)
+            locals_to_scan, remotes_to_scan = [local], [remote_reader]
+            if scoped_failure:
+                peer_final = Path(fixture.temp_dir) / 'peer-final'
+                blocked = peer_final / 'blocked'
+                peer_remote = Path(fixture.temp_dir) / 'peer-remote'
+                peer_stage = Path(fixture.temp_dir) / 'peer-stage'
+                blocked.mkdir(parents=True)
+                (blocked / 'peer.bin').write_bytes(b'peer payload')
+                peer_remote.mkdir()
+                peer_stage.mkdir()
+                controller._Controller__path_pairs_by_id[peer] = SimpleNamespace(
+                    local_path=str(peer_final), remote_path=str(peer_remote),
+                )
+                controller._Controller__path_pair_staging_paths[peer] = str(peer_stage)
+                locals_to_scan.append(LocalScanner(str(peer_final), use_temp_file=False,
+                                                   staging_path=str(peer_stage), path_pair_id=peer))
+                remotes_to_scan.append(LocalScanner(str(peer_remote), use_temp_file=False, path_pair_id=peer))
+
+            local_scan = ScannerProcess(MultiPathLocalScanner(locals_to_scan), interval_in_ms=0, verbose=False)
+            remote_scan = ScannerProcess(MultiPathLocalScanner(remotes_to_scan), interval_in_ms=0, verbose=False)
             controller._Controller__local_scan_process = local_scan
             controller._Controller__remote_scan_process = remote_scan
             fixture.addCleanup(local_scan.close_queues)
@@ -84,9 +107,23 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
         controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=30)
 
+        def local_tick(denied_path):
+            if denied_path is None:
+                local_scan.run_loop()
+                return
+            real_scandir = os.scandir
+
+            def scan(path):
+                if os.path.normcase(os.fspath(path)) == os.path.normcase(str(denied_path)):
+                    raise PermissionError(errno.EACCES, 'fixture denied scan directory', path)
+                return real_scandir(path)
+
+            with patch('system.scanner.os.scandir', side_effect=scan):
+                local_scan.run_loop()
+
         def rescan():
             remote_scan.run_loop()
-            local_scan.run_loop()
+            local_tick(blocked if scoped_failure else None)
             updater.update()
             updater.update()
             for _ in range(4):
@@ -94,8 +131,13 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                     break
                 updater.update()
             assert controller.is_path_pair_reconciled(pair)
-            assert controller._Controller__last_local_reconciliation_healthy
-            assert controller._Controller__last_remote_reconciliation_healthy
+            if scoped_failure:
+                assert not controller.is_path_pair_reconciled(peer)
+                assert peer in builder.unknown_local_path_pair_ids_snapshot()
+                assert not controller._Controller__last_local_reconciliation_healthy
+            else:
+                assert controller._Controller__last_local_reconciliation_healthy
+                assert controller._Controller__last_remote_reconciliation_healthy
             published = controller._Controller__model.get_file(file_id)
             assert published.file_id == file_id and published.remote_present and published.local_present
             return published
@@ -124,7 +166,16 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         original_queue = controller.queue_command
 
         if renew:
+            if scenario == 'renew-guard-selected-scan-failure':
+                local_scan.force_scan(pair, caller='fixture_selected_pair_failure')
+                local_tick(final)
+                updater.update()
+                updater.update()
+                assert not controller.is_path_pair_reconciled(pair)
+                assert pair in builder.unknown_local_path_pair_ids_snapshot()
             _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan)
+            if scenario == 'renew-guard-selected-scan-failure':
+                assert 'retry_move_admission=selected_scan_unreconciled' in caplog.text
             return
 
         def drain_local_command(command):
@@ -318,7 +369,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     controller.queue_command = drain
     try:
         response = app.post(url, headers=headers(), expect_errors=True)
-        if scenario not in ('renew-ui', 'renew-guard', 'renew-guard-delayed'):
+        if scenario not in ('renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
             assert stage.exists() and controller._Controller__collision_compare_claim is None
@@ -333,7 +384,10 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
             assert callback_counts == [1, 1]
             assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts
             assert rescan().state is ModelFile.State.DOWNLOADED
-        backend._status_with_private_census.assert_called_once()
+        if scenario == 'renew-guard-selected-scan-failure':
+            backend._status_with_private_census.assert_not_called()
+        else:
+            backend._status_with_private_census.assert_called_once()
         backend.queue.assert_not_called()
         assert all((final / relative).read_bytes() == payload for relative, payload in expected.items())
     finally:
