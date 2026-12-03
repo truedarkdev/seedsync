@@ -3217,6 +3217,7 @@ class _AutomaticMoveBoundary:
             self, updater: "ModelUpdater", controller: object,
             timed_model_lock: _ModelUpdateTimedModelLock, file: ModelFile,
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
+            native_only: bool = False,
     ) -> None:
         self.__updater = updater
         self.__controller = controller
@@ -3224,6 +3225,7 @@ class _AutomaticMoveBoundary:
         self.__file = file
         self.__poll_correlation = poll_correlation
         self.__requires_pending_regular = require_pending_regular
+        self.native_only = native_only
         self.__own_fence: Optional[tuple[object, str, int, int]] = None
         self.__final_publication: Optional[tuple] = None
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
@@ -12064,6 +12066,16 @@ class ModelUpdater(_ControllerCoreAccess):
                 details,
             )
 
+        def pending_regular_peer_proof(file: ModelFile) -> Optional[dict[str, object]]:
+            if file.is_dir or file.path_pair_id is None:
+                return None
+            independent = _pending_regular_proof_current(controller, file.file_id)
+            if independent is None or model_builder.has_verified_pending_regular_source(
+                    file.file_id, independent["root"]) is not True:
+                return None
+            ownership_clear = getattr(controller, "_pending_regular_completion_ownership_clear", None)
+            return independent if callable(ownership_clear) and ownership_clear(file) is True else None
+
         def pending_completion_authority_available(file_id: str) -> bool:
             try:
                 pending_file = model.get_file(file_id)
@@ -12087,7 +12099,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     file_id, "blocked", "lftp_status_poll_unhealthy",
                 )
                 return False
-            if not bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False)):
+            if not bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False)) and \
+                    pending_regular_peer_proof(pending_file) is None:
                 record_pending_completion_authority_wake(
                     file_id, "blocked", "lftp_idle_status_unauthoritative",
                 )
@@ -13977,6 +13990,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 retirement_recovery_ids = set()
 
             independent_authorized_ids: set[str] = set()
+            peer_authorized_regular_ids: set[str] = set()
 
             def selected_completion_proof_path(file_id: str, path: str,
                                                evaluated_proof: object = None) -> None:
@@ -14037,8 +14051,9 @@ class ModelUpdater(_ControllerCoreAccess):
                 quiet model build can finish it.  It is not, however, durable
                 proof that the cached local tree is still current.  A complete
                 staging root becomes move-authoritative only after both scan
-                sides reconciled its exact Path Pair and an authoritative idle
-                LFTP snapshot confirms no active transfer remains.  In
+                sides reconciled its exact Path Pair and the LFTP census
+                authorizes completion. A verified retired regular file can
+                use scoped ownership for native publication. In
                 particular, a legacy (``None``) scope is not a wildcard: both
                 sides must have reconciled that exact legacy scope.
                 """
@@ -14083,9 +14098,11 @@ class ModelUpdater(_ControllerCoreAccess):
                             "authority", "skipped", "poll_unhealthy", "lftp_status",
                         )
                     return False
-                if not bool(getattr(
-                        controller, "_Controller__lftp_idle_status_authoritative", False
-                )):
+                globally_idle = bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False))
+                peer_proof = None
+                if not globally_idle and file_id not in retirement_recovery_ids:
+                    peer_proof = pending_regular_peer_proof(pending_file)
+                if not globally_idle and peer_proof is None:
                     pending_authority_rebuild_ids.discard(file_id)
                     if trace_pending_decision or file_id == selected_pending_id:
                         record_authority(
@@ -14125,10 +14142,11 @@ class ModelUpdater(_ControllerCoreAccess):
                     selected_completion_proof_path(file_id, "journal")
                     selected_pending_event(file_id, "authority", "allowed", "retirement_journal", "retirement_recovery")
                     return True
-                independent = _pending_regular_proof_current(controller, file_id)
-                independent_complete = authoritative_pair_build is None and independent is not None and model_builder.has_verified_pending_regular_source(
-                    file_id, independent["root"],
-                ) is True
+                independent = peer_proof if peer_proof is not None else _pending_regular_proof_current(controller, file_id)
+                independent_complete = peer_proof is not None or (
+                    authoritative_pair_build is None and independent is not None and
+                    model_builder.has_verified_pending_regular_source(file_id, independent["root"]) is True
+                )
                 if not independent_complete and not candidate_verified_staging_identity(file_id):
                     if trace_pending_decision or file_id == selected_pending_id:
                         record_authority(
@@ -14145,6 +14163,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     return False
                 if independent_complete:
                     independent_authorized_ids.add(file_id)
+                if peer_proof is not None:
+                    peer_authorized_regular_ids.add(file_id)
                 selected_completion_proof_path(file_id, "independent" if independent_complete else "ordinary", independent)
                 selected_pending_event(file_id, "authority", "allowed", "staging_authorized", "staging_remote_identity")
                 return True
@@ -14583,6 +14603,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 self, controller, timed_model_lock, file,
                                 lftp_status_poll_correlation,
                                 require_pending_regular=require_pending_regular,
+                                native_only=file.file_id in peer_authorized_regular_ids,
                             )
                             move_result = move_from_staging(
                                 file.name,

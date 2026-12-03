@@ -86,6 +86,8 @@ class LftpJobStatusParser:
     )
     __STATUS_COMMAND_ECHO_TOKEN_REGEX = re.compile(r"(?<![\w/])jobs -v(?![\w/])")
     __MIRROR_HEADER_PREFIX_REGEX = re.compile(r"^\[(?P<id>\d+)\]\s+mirror\s+")
+    __PGET_HEADER_PREFIX_REGEX = re.compile(r"^\[\d+\]\s+pget\s+")
+    __PGET_TITLE_RATE_REGEX = re.compile(r"^ \d+(?:\.\d+)? (?:{})/s$".format(__SIZE_UNITS_REGEX))
     __MIRROR_QUEUE_HEADER_PREFIX_REGEX = re.compile(r"^(?P<id>\d+)\.\s+mirror\s+")
     __MIRROR_PROGRESS_SUFFIX_REGEX = re.compile(
         r"^\s+(?P<szlocal>\d+\.?\d*\s?(?:{msz})?)\/"
@@ -482,7 +484,10 @@ class LftpJobStatusParser:
             repeated_mirrors and executing is not None and not census.terminal_controls
             and all(posixpath.isabs(row.remote_path) and posixpath.isabs(row.local_path) for row in statuses)
         )
-        self.__last_census_complete = known_membership and (legacy_match or complete_repeated_summary)
+        complete_repeated_pget = known_membership and census.complete and self.__single_repeated_pget(census, statuses)
+        self.__last_census_complete = known_membership and (
+            legacy_match or complete_repeated_summary or complete_repeated_pget
+        )
         if running_ids and (self.__last_census_complete or repeated_mirrors):
             self.__last_running_row_provenance = LftpRunningRowProvenance.UNAMBIGUOUS
         return statuses
@@ -504,6 +509,21 @@ class LftpJobStatusParser:
                 return False
             targets.add(target)
         return True
+
+    @classmethod
+    def __single_repeated_pget(cls, census: _MembershipParse, statuses: list[LftpJobStatus]) -> bool:
+        """Verify the native one-job summary whose rate separator adds one space."""
+        summary = census.executing
+        if (len(statuses) != 1 or len(census.running_headers) != 1 or census.repeats or summary is None or
+                not cls.__PGET_HEADER_PREFIX_REGEX.match(summary)):
+            return False
+        status = statuses[0]
+        if (status.type != LftpJobStatus.Type.PGET or status.state != LftpJobStatus.State.RUNNING or
+                not posixpath.isabs(status.remote_path) or not posixpath.isabs(status.local_path)):
+            return False
+        title, separator, rate = summary.rpartition(" --")
+        return (bool(separator) and title.endswith("/") and cls.__PGET_TITLE_RATE_REGEX.fullmatch(rate) is not None
+                and census.running_headers[0] == title + " " + separator + rate)
 
     @classmethod
     def __only_repeated_mirror_rows(cls, census: _MembershipParse) -> bool:

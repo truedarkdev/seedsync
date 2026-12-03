@@ -5754,7 +5754,8 @@ class Controller:
 
     def __path_pair_busy_file_ids_locked(
             self, pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
-            *, pending_completion_scope: Optional[str] = None) -> set[str]:
+            *, pending_completion_scope: Optional[str] = None,
+            ignored_pending_completion_file_id: Optional[str] = None) -> set[str]:
         file_ids: set[str] = set()
         for name, entry_pair_id, _ in (
             list(self.__active_downloading_file_names) +
@@ -5766,7 +5767,9 @@ class Controller:
             if entry_pair_id == pair_id and (
                     pending_completion_scope is None or
                     self.__pending_completion_overlaps_scope(name, pending_completion_scope)):
-                file_ids.add(ModelFile.build_file_id(name, entry_pair_id))
+                file_id = ModelFile.build_file_id(name, entry_pair_id)
+                if file_id != ignored_pending_completion_file_id:
+                    file_ids.add(file_id)
         file_ids.update(file_id for file_id in self.__queue_dispatch_pending() if self.__file_id_targets_path_pair(file_id, pair_id))
         file_ids.update(
             file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
@@ -9729,6 +9732,7 @@ class Controller:
             trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
         )
         journal_path, retirement_context = None, None
+        native_only = getattr(automatic_move_boundary, "native_only", False) is True
         if retirement_journal_enabled:
             try:
                 journal_path, retirement_context = self.__retirement_binding(
@@ -9739,6 +9743,8 @@ class Controller:
                 )
                 result_holder = []
                 if automatic_move_boundary is not None and self.__retirement_path_exists(journal_path):
+                    if native_only:
+                        return Controller.MoveFromStagingResult.DEFERRED
                     if automatic_move_boundary.publish_no_replace(lambda: result_holder.append(operation())) is not True:
                         return Controller.MoveFromStagingResult.DEFERRED
                     recovered = result_holder[0]
@@ -9778,7 +9784,8 @@ class Controller:
                         except Exception:
                             pass
                 return Controller.MoveFromStagingResult.COMPLETED if recovered else Controller.MoveFromStagingResult.DEFERRED
-            self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
+            if not native_only:
+                self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
         if not os.path.exists(src):
             if require_collision_proof:
                 if self.__completed_owned_collision_claim_matches(src, dst):
@@ -11791,21 +11798,26 @@ class Controller:
         visit(path)
 
     @staticmethod
-    def __linux_mountinfo_mountpoints() -> List[str]:
-        """Read Linux mount points, preserving kernel mountinfo path escapes."""
+    def __linux_mountinfo_roots() -> list[tuple[str, str, str]]:
+        """Read each mount's device, filesystem-relative root and mount point."""
         escape_values = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
 
         def decode_mountinfo_path(value: str) -> str:
             return re.sub(r"\\(040|011|012|134)", lambda match: escape_values[match.group(1)], value)
 
-        mount_points = []
+        roots = []
         with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
             for line in mountinfo:
                 fields = line.rstrip("\n").split(" ")
                 if len(fields) < 6:
                     raise ValueError("malformed /proc/self/mountinfo entry")
-                mount_points.append(decode_mountinfo_path(fields[4]))
-        return mount_points
+                roots.append((fields[2], decode_mountinfo_path(fields[3]), decode_mountinfo_path(fields[4])))
+        return roots
+
+    @staticmethod
+    def __linux_mountinfo_mountpoints() -> List[str]:
+        """Read Linux mount points, preserving kernel mountinfo path escapes."""
+        return [point for _, _, point in Controller.__linux_mountinfo_roots()]
 
     @staticmethod
     def __has_linux_mountpoint_at_or_below(path: str) -> bool:
@@ -12423,6 +12435,9 @@ class Controller:
             root_authority = cls.__retirement_roots_proof(src, dst, retirement_roots)
             if pending_regular is not None and pending_regular.get("root_authority") != root_authority:
                 raise OSError(errno.EAGAIN, "pending regular roots changed", src)
+            if getattr(automatic_move_boundary, "native_only", False) is True and \
+                    cls.__retirement_path_exists(journal_path or cls.__retirement_journal_path(src)):
+                raise _MovePublicationDeferred()
             recovered = cls.__settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
             if recovered is not None:
                 if recovered:
@@ -12496,6 +12511,10 @@ class Controller:
                         temporary_created=False,
                     )
                 raise
+            if getattr(automatic_move_boundary, "native_only", False) is True:
+                # Scoped completion cannot copy payloads on the controller owner
+                # while a peer still needs progress publication.
+                raise _MovePublicationDeferred() from error
             if mutation_tracker is not None:
                 # Capability fallback has begun destination-side private work.
                 # A later failure cannot prove the move was untouched.
@@ -13267,6 +13286,90 @@ class Controller:
                 self.__lftp_status_future is None and
                 (not isinstance(self.__lftp, Lftp) or self._has_current_complete_lftp_membership(statuses)) and
                 all(status.path_pair_id in self.__path_pairs_by_id for status in statuses))
+
+    def _pending_regular_completion_ownership_clear(self, file: ModelFile) -> bool:
+        """Use the updater's work-state transaction to disprove overlapping work."""
+        pair_id = file.path_pair_id
+        if (file.is_dir or file.full_path != file.name or pair_id is None or pair_id not in self.__path_pairs_by_id or
+                self.__path_pair_refresh_requested or pair_id in self.__path_pair_relocation_reservations or
+                not isinstance(self.__lftp, Lftp) or not self.__has_current_lftp_ownership_census()):
+            return False
+
+        def overlaps_or_unknown(file_id: object) -> bool:
+            try:
+                scoped = json.loads(file_id) if isinstance(file_id, str) else None
+            except ValueError:
+                return True
+            if not isinstance(scoped, list) or len(scoped) != 2 or not isinstance(scoped[0], str) or \
+                    scoped[0] not in self.__path_pairs_by_id or not isinstance(scoped[1], str):
+                return True
+            return scoped[0] == pair_id and self.__pending_completion_overlaps_scope(scoped[1], file.name)
+
+        busy = self.__path_pair_busy_file_ids_locked(
+            pair_id, ignored_pending_completion_file_id=file.file_id,
+        )
+        # A queued command may still carry a relative alias instead of a
+        # canonical ID. The pair-specific busy snapshot resolved its scope.
+        if any(self.__pending_completion_overlaps_scope(
+                json.loads(file_id)[1] if self.__file_id_targets_path_pair(file_id, pair_id) else file_id,
+                file.name,
+        ) for file_id in busy):
+            return False
+        if any(overlaps_or_unknown(file_id) for file_id in self.__deferred_queue_intents_map()) or \
+                any(overlaps_or_unknown(file_id) for file_id in self.__accepted_child_resumes):
+            return False
+        if any(operation.action != "status" and overlaps_or_unknown(operation.file_id)
+               for operation in self.__lftp_operations):
+            return False
+        return self.__pending_regular_scope_is_disjoint(pair_id)
+
+    def __pending_regular_scope_is_disjoint(self, pair_id: str) -> bool:
+        """Prove staging and Final separation, including Linux bind aliases."""
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            roots = self.__child_census_roots()
+            inventory = _child_census_inventory(self.__last_lftp_statuses, roots)
+            if inventory is None:
+                return False
+            mounts = self.__linux_mountinfo_roots()
+
+            def contains(parent: str, child: str) -> bool:
+                return os.path.commonpath((parent, child)) == parent
+
+            def backing_dir(path: str) -> tuple[str, str, str]:
+                canonical = os.path.realpath(path, strict=True)
+                identity = os.stat(canonical)
+                if not stat.S_ISDIR(identity.st_mode):
+                    raise ValueError("completion root is not a directory")
+                device = f"{os.major(identity.st_dev)}:{os.minor(identity.st_dev)}"
+                covering = [(root, point) for dev, root, point in mounts if dev == device and contains(point, canonical)]
+                depth = max(len(point) for _, point in covering)
+                (root, point), = {(root, point) for root, point in covering if len(point) == depth}
+                if any(point != candidate and canonical != candidate and contains(canonical, candidate)
+                       for _, _, candidate in mounts):
+                    raise ValueError("nested mount under a completion root")
+                backing = posixpath.normpath(posixpath.join(root, os.path.relpath(canonical, point)))
+                return canonical, device, backing
+
+            locations = {key: (backing_dir(staging), backing_dir(self.__path_pairs_by_id[key].local_path))
+                         for key, (_, staging) in roots.items()}
+            for key, location in locations.items():
+                if key == pair_id:
+                    continue
+                for _, target_device, target_backing in locations[pair_id]:
+                    if any(device != target_device or contains(target_backing.casefold(), backing.casefold()) or
+                           contains(backing.casefold(), target_backing.casefold())
+                           for _, device, backing in location):
+                        return False
+            for (key, relative), statuses in inventory.items():
+                stage = locations[key][0][0]
+                if not contains(stage, os.path.realpath(os.path.join(stage, relative))) or any(
+                        not contains(stage, os.path.realpath(status.local_path)) for status in statuses):
+                    return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        return True
 
     def _partial_local_scan_protected_roots(self, pair_id: Optional[str]) -> Optional[set[str]]:
         """Read exact root owners while the updater holds the work-state lock."""

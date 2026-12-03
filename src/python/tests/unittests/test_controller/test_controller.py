@@ -9811,6 +9811,94 @@ class TestController(unittest.TestCase):
         self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_publications)
         self.assertNotIn((file.name, None, None), self.controller._Controller__pending_completion_file_names)
 
+    def test_pending_regular_peer_completion_requires_current_exhaustive_nonoverlapping_ownership(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Physical scope proof uses Linux mountinfo")
+        controller = self.controller
+        file = ModelFile("complete.bin", False)
+        file.path_pair_id = "first-pair"
+        self._seed_pending_completion_command_recovery(file)
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        first_root = Path(fixture.name) / "first"
+        peer_root = Path(fixture.name) / "peer"
+        first_stage = first_root / "incomplete"
+        peer_stage = peer_root / "incomplete"
+        first_stage.mkdir(parents=True)
+        peer_stage.mkdir(parents=True)
+        controller._Controller__path_pairs_by_id = {
+            "first-pair": SimpleNamespace(local_path=str(first_root), remote_path="/remote/first"),
+            "peer-pair": SimpleNamespace(local_path=str(peer_root), remote_path="/remote/peer"),
+        }
+        controller._Controller__path_pair_staging_paths = {"first-pair": str(first_stage), "peer-pair": str(peer_stage)}
+        controller._Controller__lftp = MagicMock(spec=Lftp)
+        controller._Controller__lftp.last_status_poll_healthy = True
+        controller._Controller__lftp_operations = []
+        controller._Controller__accepted_child_resumes = {}
+        epoch = 5
+        poll = "lftp-poll:" + "a" * 16
+        peer = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "peer.bin", "",
+                             remote_path="/remote/peer/peer.bin", local_path=str(peer_stage))
+        peer.path_pair_id = "peer-pair"
+        overlapping = LftpJobStatus(3, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "/first/stage")
+        overlapping.path_pair_id = file.path_pair_id
+        unscoped = LftpJobStatus(4, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "/first/stage")
+
+        cases = (
+            "clear", "expired", "retry", "inflight", "incomplete", "wrong_epoch", "wrong_snapshot",
+            "exact_owner", "unscoped_owner", "scheduled_dispatch", "descendant_dispatch", "own_operation",
+            "unknown_operation", "scope_refresh", "shared_final", "shared_staging", "outside_peer_staging", "bind_alias",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                status = overlapping if case == "exact_owner" else unscoped if case == "unscoped_owner" else peer
+                statuses = [status]
+                rows = ((status.file_id, status.path_pair_id, status.name, status.id, status.type, status.state, None),)
+                census = (rows, True, case != "incomplete", epoch, poll)
+                controller._Controller__private_status_census_snapshot = census
+                controller._Controller__status_diagnostic_snapshot = {
+                    "statuses": list(statuses) if case == "wrong_snapshot" else statuses,
+                    "epoch": epoch,
+                    "poll": poll,
+                    "membership_census": census,
+                }
+                controller._Controller__last_lftp_statuses = statuses
+                controller._Controller__progress_publication_epoch = epoch + (case == "wrong_epoch")
+                controller._Controller__lftp_status_cache_expires_at = (
+                    datetime.now() + timedelta(seconds=-1 if case == "expired" else 60)
+                )
+                controller._Controller__lftp_status_poll_retry_active = case == "retry"
+                controller._Controller__lftp_status_future = Future() if case == "inflight" else None
+                controller._Controller__path_pair_refresh_requested = case == "scope_refresh"
+                controller._Controller__path_pairs_by_id["peer-pair"].local_path = str(
+                    first_root if case == "shared_final" else peer_root
+                )
+                controller._Controller__path_pair_staging_paths["peer-pair"] = str(
+                    first_stage if case == "shared_staging" else peer_stage
+                )
+                if case == "outside_peer_staging":
+                    unbound = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "peer.bin", "",
+                                           remote_path="/remote/peer/peer.bin", local_path=str(first_stage))
+                    unbound.path_pair_id = "peer-pair"
+                    statuses[0] = unbound
+                controller._Controller__pending_command_dispatch_file_ids = {
+                    file.file_id if case == "scheduled_dispatch" else
+                    ModelFile.build_file_id(file.name + "/child", file.path_pair_id)
+                } if case in {"scheduled_dispatch", "descendant_dispatch"} else set()
+                controller._Controller__lftp_operations = [SimpleNamespace(
+                    action="queue", file_id=file.file_id if case == "own_operation" else None,
+                )] if case in {"own_operation", "unknown_operation"} else []
+                mount_scope = nullcontext()
+                if case == "bind_alias":
+                    device = first_root.stat().st_dev
+                    dev = f"{os.major(device)}:{os.minor(device)}"
+                    mount_scope = patch.object(controller, "_Controller__linux_mountinfo_roots", return_value=[
+                        (dev, "/backing/selected", str(first_root)),
+                        (dev, "/backing/selected/peer", str(peer_root)),
+                    ])
+                with controller._Controller__work_state_lock, mount_scope:
+                    self.assertIs(controller._pending_regular_completion_ownership_clear(file), case == "clear")
+
     def test_pending_completion_row_stop_consumes_without_lftp_kill(self):
         file = ModelFile("pending-recovery", False)
         file.remote_size = 1000
@@ -13018,6 +13106,35 @@ class TestController(unittest.TestCase):
             tuple(os.path.normpath(path) for path in move.call_args.args[:2])
         )
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with("movies")
+
+    def test_native_only_completion_defers_before_cross_device_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            final_root = Path(directory) / "final"
+            final_root.mkdir()
+            staging_root = final_root / "incomplete"
+            staging_root.mkdir()
+            staged = staging_root / "sample.bin"
+            staged.write_bytes(b"complete payload")
+            self.controller._Controller__legacy_local_path = str(final_root)
+            self.controller._Controller__staging_path = str(staging_root)
+
+            boundary = MagicMock(native_only=True)
+            boundary.pending_regular_proof.return_value = None
+
+            def publish(operation):
+                operation()
+                return True
+
+            boundary.publish_no_replace.side_effect = publish
+            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EXDEV, "different device")), \
+                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                result = self.controller._Controller__move_from_staging("sample.bin", automatic_move_boundary=boundary)
+
+            self.assertIs(result, Controller.MoveFromStagingResult.DEFERRED)
+            copy.assert_not_called()
+            boundary.copy_private.assert_not_called()
+            self.assertEqual(staged.read_bytes(), b"complete payload")
+            self.assertEqual(list(final_root.iterdir()), [staging_root])
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_move_from_staging_invalidates_current_generation_before_rescan(self, move):

@@ -110,6 +110,46 @@ def test_complete_summary_uses_unique_standalone_jobs_and_keeps_distinct_queued_
     assert [row.id for row in statuses if row.state is LftpJobStatus.State.QUEUED] == queued
 
 
+@pytest.mark.parametrize('summary,standalone,extra,expected', [
+    ('[2] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s', '', True),
+    ('[3] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s', '', False),
+    ('[2] pget -c /remote/peer -o /other/ -- 768.3 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s', '', False),
+    ('[2] pget -c /remote/peer -o /stage/ -- 1 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s', '', False),
+    ('[2] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/   -- 768.3 KiB/s', '', False),
+    ('[2] pget -c remote/peer -o /stage/ -- 768.3 KiB/s',
+     '[2] pget -c remote/peer -o /stage/  -- 768.3 KiB/s', '', False),
+    ('[2] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s',
+     '-[2] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s\n', False),
+    ('[2] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s',
+     '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s',
+     'Commands queued:\n1. pget -c /remote/target -o /stage/\n', False),
+])
+def test_native_pget_rate_title_requires_one_exact_supported_peer(summary, standalone, extra, expected):
+    parser = LftpJobStatusParser()
+    frame = f'{PREFIX}Now executing: {summary}\n{extra}{standalone}\nsftp://user:@host/remote\n'
+    rows = parser.parse(frame)
+    assert rows[-1].id == 2
+    assert parser.last_census_complete is expected
+    assert parser.last_running_row_provenance is (
+        LftpRunningRowProvenance.UNAMBIGUOUS if expected else LftpRunningRowProvenance.UNAVAILABLE
+    )
+
+
+def test_native_pget_rate_title_cannot_authorize_terminal_control_frame():
+    parser = LftpJobStatusParser()
+    frame = (f'\x1b[?2004h\n{PREFIX}Now executing: [2] pget -c /remote/peer -o /stage/ -- 768.3 KiB/s\n'
+             '[2] pget -c /remote/peer -o /stage/  -- 768.3 KiB/s\nsftp://user:@host/remote\n')
+    assert len(parser.parse(frame)) == 1
+    assert parser.last_census_complete is False
+    assert parser.last_running_row_provenance is LftpRunningRowProvenance.UNAVAILABLE
+
+
 @pytest.mark.parametrize('lead,rows,count', [
     (SUMMARY, RUNNING.replace('  --', '   --'), 2),
     (SUMMARY.replace('Now executing: ', 'Now executing:'), RUNNING, 2),
