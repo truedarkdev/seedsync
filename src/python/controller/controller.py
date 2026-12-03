@@ -1309,6 +1309,7 @@ class _RetryMoveCensus:
     lifecycle: tuple[int, int]
     publication_epoch: int
     previous_statuses: list[LftpJobStatus]
+    comparison_claim: Optional[tuple]
 
 
 class Controller:
@@ -17109,7 +17110,8 @@ class Controller:
                                     retry_move_reason="initial_expired" if has_unresolved_collision else "collision_missing")
                     continue
                 if renewal is not None and (
-                        not has_unresolved_collision or prior_claim is not None or
+                        not has_unresolved_collision or renewal.comparison_claim is not prior_claim or
+                        (prior_claim is not None and owned_claim is not prior_claim) or
                         renewal.file_id != file.file_id or
                         renewal.lifecycle != self.remote_delete_lifecycle_token(file) or
                         renewal.publication_epoch != getattr(self, "_Controller__progress_publication_epoch", 0) or
@@ -17214,14 +17216,21 @@ class Controller:
                     elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
                         refusal = "target_stopped"
                     collision_admissible = refusal is None
-                    initial_idle_renewal = (
+                    idle_renewal_due = (
                         status_expired and status_future is None and isinstance(statuses, list) and not statuses and
                         getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True and
                         self.__uses_async_lftp_owner() and time.monotonic() < command.retry_move_census_deadline
                     )
-                    if renewal is not None or guarded_initial or initial_idle_renewal:
+                    if renewal is not None or guarded_initial or idle_renewal_due:
+                        # A held comparison can request another census only
+                        # through the exact guarded continuation. The same
+                        # completed claim must still own its files on every
+                        # deferred command turn.
+                        claim_can_renew = prior_claim is None or (
+                            command.retry_move_guard is not None and owned_claim is prior_claim
+                        )
                         idle_collision_admissible = (
-                            collision_admissible and prior_claim is None and not active_file_ids and status_healthy and
+                            collision_admissible and claim_can_renew and not active_file_ids and status_healthy and
                             not self.__path_pair_busy_file_ids_locked(file.path_pair_id, file.file_id) and
                             not any(operation.action != "status" for operation in
                                     getattr(self, "_Controller__lftp_operations", ()))
@@ -17237,10 +17246,10 @@ class Controller:
                         # A new partial snapshot cannot authorize file effects.
                         collision_retry_authorized = idle_collision_admissible and current_status_authority
                     else:
-                        if idle_collision_admissible and initial_idle_renewal:
+                        if idle_collision_admissible and idle_renewal_due:
                             command.retry_move_census = _RetryMoveCensus(
                                 file.file_id, self.remote_delete_lifecycle_token(file),
-                                getattr(self, "_Controller__progress_publication_epoch", 0), statuses,
+                                getattr(self, "_Controller__progress_publication_epoch", 0), statuses, prior_claim,
                             )
                             # The updater owns the native poll and harvests its
                             # result after this drain releases the work lock.

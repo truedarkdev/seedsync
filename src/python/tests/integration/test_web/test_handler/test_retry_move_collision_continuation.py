@@ -21,7 +21,7 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     'equal', 'unequal', 'changed', 'other-owner', 'source-changed', 'extra-stage', 'background-dirty',
     'renew-ui', 'renew-guard', 'renew-incomplete', 'renew-stale', 'renew-expired', 'renew-stop', 'renew-peer',
     'renew-guard-delayed', 'renew-cache-expired-after-poll', 'renew-guard-unrelated-scan-failure',
-    'renew-guard-selected-scan-failure',
+    'renew-guard-selected-scan-failure', 'renew-guard-held-expired', 'renew-guard-held-rotated',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -270,6 +270,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
 def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final, stage, expected, rescan):
     updater = controller._Controller__updater
     builder = controller._Controller__model_builder
+    held_renewal = scenario.startswith('renew-guard-held-')
     backend = Lftp.__new__(Lftp)
     backend._Lftp__last_status_poll_healthy = True
     backend._Lftp__net_socket_buffer = ''
@@ -311,12 +312,14 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
         callback = command.callbacks[0]
         callback.on_success = Mock(wraps=callback.on_success)
         callback.on_failure = Mock(wraps=callback.on_failure)
+        comparison_before = controller._Controller__collision_compare_claim
+        statuses_before = controller._Controller__last_lftp_statuses
         original_queue(command)
         controller._Controller__process_commands()
         if not callback.wait(0):
             assert callback.on_success.call_count + callback.on_failure.call_count == 0
             assert controller._Controller__retry_move_census_owner is command
-            assert controller._Controller__collision_compare_claim is None
+            assert controller._Controller__collision_compare_claim is comparison_before
             assert stage.exists()
             backend._status_with_private_census.assert_not_called()
             updater.update()
@@ -336,7 +339,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 def slow_build(**kwargs):
                     if not accepted:
                         assert controller._Controller__work_state_lock._is_owned()
-                        assert controller._Controller__last_lftp_statuses is not prior_statuses
+                        assert controller._Controller__last_lftp_statuses is not statuses_before
                         accepted.append(controller._Controller__lftp_status_cache_expires_at)
                         time.sleep(5.1)
                     return original_build(**kwargs)
@@ -352,7 +355,7 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
             else:
                 updater.update()
             if scenario != 'renew-incomplete':
-                assert controller._Controller__last_lftp_statuses is not prior_statuses
+                assert controller._Controller__last_lftp_statuses is not statuses_before
                 assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
             if scenario == 'renew-stale':
                 controller._Controller__advance_transfer_lifecycle(file_id)
@@ -362,6 +365,8 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
                 controller._Controller__persist.stopped_file_names.add(file_id)
             elif scenario == 'renew-peer':
                 controller._Controller__pending_validation_file_ids.add(ModelFile.build_file_id('peer', 'pair-a'))
+            if comparison_before is not None and scenario == 'renew-guard-held-rotated':
+                controller._Controller__retry_move_incarnation = 'f' * 32
             controller._Controller__process_commands()
             assert controller._Controller__retry_move_census_owner is None
         callback_counts.append(callback.on_success.call_count + callback.on_failure.call_count)
@@ -369,7 +374,8 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
     controller.queue_command = drain
     try:
         response = app.post(url, headers=headers(), expect_errors=True)
-        if scenario not in ('renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure'):
+        if not held_renewal and scenario not in (
+                'renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
             assert stage.exists() and controller._Controller__collision_compare_claim is None
@@ -379,11 +385,24 @@ def _exercise_expired_idle_retry(controller, app, url, file_id, scenario, final,
             future = controller._Controller__collision_compare_future
             assert future.result(timeout=3)[0] == 'equal'
             rescan()
+            if held_renewal:
+                backend._status_with_private_census.assert_called_once()
+                backend._status_with_private_census.reset_mock()
+                entered.clear()
+                release.clear()
+                assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
+                assert controller._Controller__lftp_idle_status_authoritative
+                controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
             response = app.post(url, headers=headers(), expect_errors=True)
-            assert (response.status_code, response.text) == (200, 'Move retry completed')
             assert callback_counts == [1, 1]
-            assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts
-            assert rescan().state is ModelFile.State.DOWNLOADED
+            if scenario == 'renew-guard-held-rotated':
+                assert (response.status_code, response.text) == (409, 'Retry Move comparison changed')
+                assert stage.exists() and file_id in controller._Controller__persist.move_failure_counts
+                assert controller._Controller__collision_compare_future is future
+            else:
+                assert (response.status_code, response.text) == (200, 'Move retry completed')
+                assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts
+                assert rescan().state is ModelFile.State.DOWNLOADED
         if scenario == 'renew-guard-selected-scan-failure':
             backend._status_with_private_census.assert_not_called()
         else:
