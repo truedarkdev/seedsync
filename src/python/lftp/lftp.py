@@ -36,6 +36,7 @@ MAX_CONSECUTIVE_STATUS_ERRORS = 10
 MAX_KILL_MATCH_ATTEMPTS = 20
 STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS = 1.0
 STATUS_POLL_RESPONSE_MAX_SECONDS = 2.0
+STATUS_POLL_PENDING_DRAIN_SECONDS = 2.0
 STATUS_POLL_TERMINAL_DRAIN_MAX_BYTES = 256 * 1024
 STATUS_POLL_TERMINAL_DRAIN_READ_BYTES = 64 * 1024
 _SOURCE_FAILURE_PREFIX = r"(?:^|[\r\n])[ \t]*(?:get|pget|pget-chunk|mirror): Access failed:"
@@ -4290,11 +4291,33 @@ class Lftp:
         finally:
             self.__clear_status_timeout_predecessor()
 
-    def _status_with_private_census(self, **kwargs: object) -> tuple[Optional[List[LftpJobStatus]], bool, bool]:
+    def __settle_timed_out_status_reply(self) -> None:
+        """Drain the previously sent reply on its existing PTY owner."""
+        if self.last_status_poll_failure_reason != "timeout" or not self.__response_pending:
+            return
+        try:
+            self.__process.expect(self.__expect_pattern, timeout=STATUS_POLL_PENDING_DRAIN_SECONDS)
+        except (pexpect.exceptions.TIMEOUT, pexpect.exceptions.EOF, OSError):
+            return
+        self.__response_pending = False
+        self.__clear_status_timeout_predecessor()
+        reply = self.__normalize_output(self.__decode_spawn_output(self.__process.before))
+        if self.__detect_ssh_host_key_prompt(reply) or self.__detect_errors_from_output(reply):
+            self.__pending_error = "Lftp status terminal reported a backend error"
+            if _SOURCE_READ_DENIED.search(reply):
+                self.__record_source_read_denied()
+
+    def _status_with_private_census(
+            self, *, settle_timed_out_reply: bool = False, **kwargs: object,
+    ) -> tuple[Optional[List[LftpJobStatus]], bool, bool]:
         """Return membership authority with the exact poll result, fail closed."""
         self.__positive_running_rows = None
         statuses = self.status(**kwargs)
         healthy = self.last_status_poll_healthy is True
+        if settle_timed_out_reply and not healthy:
+            # Free the terminal even if the controller cannot schedule the next
+            # poll. The discarded reply cannot make this snapshot authoritative.
+            self.__settle_timed_out_status_reply()
         try:
             alive = self.__process.isalive() is True
             complete = self.__job_status_parser.last_census_complete is True

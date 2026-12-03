@@ -48,6 +48,33 @@ def test_actual_status_private_census_preserves_normal_health():
     statuses, healthy, census = backend._status_with_private_census()
     assert statuses == [] and healthy is True and census is True
 
+
+@pytest.mark.parametrize("prompt_arrives", [True, False])
+def test_owned_status_timeout_drains_without_another_command_or_census(prompt_arrives):
+    from unittest.mock import MagicMock
+    from pexpect import TIMEOUT
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+
+    backend = TestLftp._build_status_poll_test_lftp()
+    process = backend._Lftp__process
+
+    def failed_status():
+        backend._Lftp__response_pending = True
+        backend._Lftp__last_status_poll_healthy = False
+        backend._Lftp__last_status_poll_failure_reason = "timeout"
+        return []
+
+    backend.status = MagicMock(side_effect=failed_status)
+    process.expect.side_effect = None if prompt_arrives else TIMEOUT("pending reply still incomplete")
+    process.before = b""
+
+    assert backend._status_with_private_census(settle_timed_out_reply=True) == ([], False, False)
+    process.expect.assert_called_once()
+    process.send.assert_not_called()
+    process.sendline.assert_not_called()
+    assert backend._Lftp__response_pending is (not prompt_arrives)
+    assert backend.last_status_poll_failure_reason == "timeout"
+
 @pytest.mark.parametrize('announced,rows,expected', [
     ('[1] mirror -c /remote/a /local/a', '[1] mirror -c /remote/a /local/a\nGetting file list\n', True),
     ('[1] mirror -c /remote/a /local/a', '[2] mirror -c /remote/b /local/b\nGetting file list\n', False),

@@ -3906,7 +3906,9 @@ class Controller:
                         status_kwargs: dict[str, object] = {}
                         if isinstance(correlation, str) and command_trace_enabled:
                             status_kwargs["trace_poll_correlation"] = correlation
-                        statuses, healthy, census = self.__lftp._status_with_private_census(**status_kwargs)
+                        statuses, healthy, census = self.__lftp._status_with_private_census(
+                            settle_timed_out_reply=True, **status_kwargs,
+                        )
                         positive = (statuses is not None and len(statuses) == 2 and
                                     self.__lftp._running_row_provenance(statuses) is
                                     LftpRunningRowProvenance.UNAMBIGUOUS)
