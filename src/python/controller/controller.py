@@ -4725,23 +4725,20 @@ class Controller:
             or "/" in file.name or "\\" in file.name
             or file.state != ModelFile.State.DEFAULT or file.local_size is not None or file.local_present
             or not file.remote_has_transferable_content or file.explicitly_stopped or file.final_move_pending
+            or (file.name, pair_id, file.path_pair_name) in
+            getattr(self, "_Controller__pending_completion_file_names", ())
             or pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ())
-            or os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")
+            or os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
         ):
-            return None
-        state = getattr(self, "_Controller__progressive_local_scan_state", None)
-        read_token = getattr(state, "queue_missing_root_probe_token", None)
-        if not callable(read_token):
-            return None
-        token = read_token(pair_id, file.name)
-        if not isinstance(token, tuple) or len(token) != 2:
             return None
         scanner = getattr(self, "_Controller__local_scan_process", None)
         read_scope = getattr(scanner, "root_scan_authority_snapshot", None)
         scope = read_scope(pair_id) if callable(read_scope) else None
-        if not isinstance(scope, tuple) or len(scope) != 3 or token[0] != scope[0] \
-                or not scope[2] <= token[1] <= scope[1]:
+        if not isinstance(scope, tuple) or len(scope) != 3:
             return None
+        # Use the current scanner identity to fence admission. Only the
+        # no-follow filesystem checks below prove absence for the selected root.
+        token = scope[:2]
         if not probe:
             return token
         try:
@@ -15075,9 +15072,8 @@ class Controller:
                 # authoritative even when this controller turn reached the
                 # deadline.  Admit it into the ordinary collision preflight
                 # rather than turning a healthy handoff into a timeout.
-                # The exact absence probe can succeed as soon as both local
-                # root listings arrive. The remote acknowledgement and probe
-                # still have to pass the deferred action's scan fences.
+                # The exact native probe can supply local readiness while the
+                # rest of the scan runs. Require the deferred action's fences.
                 if not allow_local_root_proof and intent.command.origin == "manual":
                     allow_local_root_proof = self.__queue_missing_root_token(deferred_file, probe=False) is not None
                 if self.__queue_scoped_rescan_ready(
@@ -16050,7 +16046,8 @@ class Controller:
                 except Exception:
                     collision_observation = "unknown"
                 local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
-                if command.origin == "manual" and not local_root_scan_proof_current:
+                if command.origin == "manual" and not local_root_scan_proof_current and file.is_dir and \
+                        not self.is_path_pair_reconciled(file.path_pair_id):
                     local_root_scan_proof_current = self.__queue_missing_root_token(file, probe=True) is not None
                 self.__record_queue_readiness_trace(file.file_id, "queue_model_boundary", {
                     "schema": "queue_readiness.v1",

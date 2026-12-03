@@ -5197,24 +5197,6 @@ class _ProgressiveScanAccumulator:
     def incomplete_pairs(self) -> set[Optional[str]]:
         return set(self.__incomplete_pairs)
 
-    def queue_missing_root_probe_token(self, pair_id: str, root_name: str) -> Optional[tuple[str, int]]:
-        """Allow a native absence probe once a partial scan listed both roots."""
-        generation = self.__active_generation.get(pair_id)
-        if (
-            not self.__session_token or generation is None
-            or pair_id not in self.__incomplete_pairs
-            or ((generation, pair_id) in self.__failed_pairs and pair_id not in self.__recoverable_incomplete_pairs)
-            or root_name in self.__committed_by_pair.get(pair_id, {})
-            or self.__move_invalidations_by_root.get((pair_id, root_name))
-        ):
-            return None
-        # A progress manifest can select a target to verify, but it does not
-        # itself prove absence. Queue must check both filesystem roots.
-        manifest = self.__manifests.get(generation, {}).get(pair_id)
-        if manifest is None or root_name in manifest:
-            return None
-        return self.__session_token, generation
-
     def completed_pair_token(self, pair_id) -> Optional[tuple[str, int]]:
         generation = self.__active_generation.get(pair_id)
         if (isinstance(self.__session_token, str) and type(generation) is int and generation >= 0
