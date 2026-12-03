@@ -50,6 +50,64 @@ def test_authenticated_queue_request_emits_three_private_boundaries():
         web.doCleanups()
 
 
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "sink_failure"])
+def test_authenticated_bulk_queue_traces_each_item_without_changing_results(mode):
+    web = web_fixtures.TestControllerHandler()
+    web.setUp()
+    owner = controller_fixtures.TestController()
+    owner.setUp()
+    controller = owner.controller
+    rules = {"queue.admission": "info", "queue.readiness": "info"} if mode != "disabled" else {}
+    collector = BreadcrumbTraceCollector(lambda: True, policy={"default": "off", "rules": rules})
+
+    def fail_record(*args, **kwargs):
+        raise RuntimeError("diagnostic failure")
+
+    if mode == "sink_failure":
+        collector.record = fail_record
+    controller._Controller__context.breadcrumb_trace = collector
+    controller.get_model_file_command_identities = lambda: ()
+    queue_command = controller.queue_command
+
+    def submit(command):
+        queue_command(command)
+        if command.filename == "private-success":
+            controller._Controller__record_queue_callback_trace(command, 0, "success")
+            command.callbacks[0].on_success()
+
+    controller.queue_command = submit
+    web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
+    web.web_app = web.web_app_builder.build()
+    web.test_app = web.build_browser_test_app(auth_secret=web.integration_admin_secret)
+    try:
+        with patch.object(ControllerHandler, "_QUEUE_ACTION_TIMEOUT", 0.01):
+            response = web.test_app.post_json("/server/command/bulk/queue", {
+                "filenames": ["private-timeout", "private-success", "private-success"],
+            }, status=400)
+        assert "1 succeeded, 1 failed" in response.text
+        assert "'private-timeout': Operation timed out" in response.text
+        commands = [controller._Controller__command_queue.get_nowait() for _ in range(2)]
+        assert [command.filename for command in commands] == ["private-timeout", "private-success"]
+        assert controller._Controller__command_queue.empty()
+
+        entries = collector.snapshot()["entries"]
+        ingress = [entry for entry in entries if entry["message"] == "queue_ingress"]
+        waits = [entry for entry in entries if entry["message"] == "queue_http_wait"]
+        if mode != "enabled":
+            assert not ingress and not waits
+            return
+        assert "private-" not in repr(ingress + waits)
+        assert len({entry["corr_id"] for entry in ingress}) == 2
+        assert [entry["details"]["outcome"] for entry in ingress
+                if entry["details"]["phase"] == "wait_return"] == ["timeout", "success"]
+        assert [entry["details"]["outcome"] for entry in waits] == ["timeout", "success"]
+        assert all(type(entry["details"].get("duration_ms")) is int for entry in waits)
+    finally:
+        owner.doCleanups()
+        web.tearDown()
+        web.doCleanups()
+
+
 def test_coalesced_callbacks_keep_their_own_request_tokens():
     owner = controller_fixtures.TestController()
     owner.setUp()

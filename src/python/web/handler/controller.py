@@ -351,19 +351,18 @@ class ControllerHandler(IHandler):
         except BaseException:
             return {"handler_entry_ns": started_ns, "handler_resolved_ns": None}
 
-    def __handle_action_queue(self, file_name: str) -> HTTPResponse:
-        """
-        Request a QUEUE action
-        :param file_name:
-        :return:
-        """
-        ingress_token = None
+    def __begin_queue_ingress_trace(self) -> str | None:
         try:
             value = self.__controller.begin_queue_ingress_trace()
             if type(value) is str:
-                ingress_token = value
+                return value
         except BaseException:
             pass
+        return None
+
+    def __handle_action_queue(self, file_name: str) -> HTTPResponse:
+        """Request a Queue action for one file."""
+        ingress_token = self.__begin_queue_ingress_trace()
         handler_entry_ns = self.__command_timing_started()
 
         # value is double encoded
@@ -378,22 +377,7 @@ class ControllerHandler(IHandler):
             return error_response
         assert file_identifier is not None
 
-        timing_context = self.__command_timing_context(handler_entry_ns)
-
-        wait_measurement: dict[str, int] = {}
-        callback, completed = self.__execute_action(
-            Controller.Command.Action.QUEUE,
-            file_identifier,
-            timeout=self._queue_action_timeout(),
-            timing_context=timing_context,
-            wait_measurement=wait_measurement,
-            ingress_token=ingress_token,
-        )
-        self.__controller.record_queue_http_wait_trace(
-            file_identifier, completed, callback.success,
-            flow_id=callback.queue_trace_flow_id,
-            duration_ms=wait_measurement.get("duration_ms"),
-        )
+        callback, completed = self.__execute_queue(file_identifier, handler_entry_ns, ingress_token)
         headers = self.__queue_trace_headers(callback)
         if not completed:
             return HTTPResponse(body="Operation timed out", status=504, headers=headers)
@@ -401,6 +385,29 @@ class ControllerHandler(IHandler):
             return HTTPResponse(body="Queued file '{}'".format(file_name), headers=headers)
         else:
             return HTTPResponse(body=callback.error, status=callback.error_code, headers=headers)
+
+    def __execute_queue(
+        self, file_identifier: str, handler_entry_ns: int | None, ingress_token: str | None,
+    ) -> tuple[WebResponseActionCallback, bool]:
+        wait_measurement: dict[str, int] = {}
+        callback, completed = self.__execute_action(
+            Controller.Command.Action.QUEUE,
+            file_identifier,
+            timeout=self._queue_action_timeout(),
+            timing_context=self.__command_timing_context(handler_entry_ns),
+            wait_measurement=wait_measurement,
+            ingress_token=ingress_token,
+        )
+        try:
+            self.__controller.record_queue_http_wait_trace(
+                file_identifier, completed, callback.success,
+                flow_id=callback.queue_trace_flow_id,
+                duration_ms=wait_measurement.get("duration_ms"),
+            )
+        except BaseException:
+            # A diagnostic failure cannot change the completed command's response.
+            pass
+        return callback, completed
 
     def __handle_action_stop(self, file_name: str) -> HTTPResponse:
         """
@@ -615,6 +622,8 @@ class ControllerHandler(IHandler):
         command_action = self.__get_action(action)
         if command_action is None:
             return HTTPResponse(body="Unsupported bulk action '{}'".format(action), status=404)
+        is_queue = command_action is Controller.Command.Action.QUEUE
+        handler_entry_ns = self.__command_timing_started() if is_queue else None
 
         payload_value = bottle.request.json
         payload = payload_value if _is_string_object_dict(payload_value) else {}
@@ -691,15 +700,15 @@ class ControllerHandler(IHandler):
                         failures.append("'{}': Invalid file path".format(display_name))
                         continue
 
-                callback, completed = self.__execute_action(
-                    command_action,
-                    identifier,
-                    timeout=(
-                        self._queue_action_timeout()
-                        if command_action == Controller.Command.Action.QUEUE
-                        else self._ACTION_TIMEOUT
+                if is_queue:
+                    # A bulk request has one callback and ingress trace per resolved item.
+                    callback, completed = self.__execute_queue(
+                        identifier, handler_entry_ns, self.__begin_queue_ingress_trace(),
                     )
-                )
+                else:
+                    callback, completed = self.__execute_action(
+                        command_action, identifier, timeout=self._ACTION_TIMEOUT,
+                    )
                 if not completed:
                     failures.append("'{}': Operation timed out".format(display_name))
                 elif callback.success:
