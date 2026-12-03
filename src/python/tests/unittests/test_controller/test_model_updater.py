@@ -16086,6 +16086,11 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_pending_folder_completion_does_not_discard_an_unscanned_staged_folder(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        previous = controller._Controller__model.get_file(file_id)
+        previous.state = ModelFile.State.DOWNLOADING
+        previous.download_progress = None
+        previous.transferred_size = None
         builder = ModelBuilder()
         remote = SystemFile("pending.bin", 10, True)
         remote.add_child(SystemFile("full.bin", 10))
@@ -16112,6 +16117,11 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__resolve_safe_final_move_paths.assert_called_once_with("pending.bin", None)
             self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
             controller._Controller__move_from_staging.assert_not_called()
+            published = controller._Controller__model.get_file(file_id)
+            self.assertEqual(published.state, ModelFile.State.DOWNLOADING)
+            self.assertFalse(published.complete_local_coverage)
+            self.assertIsNone(published.local_size)
+            self.assertIsNone(published.downloading_speed)
 
     def test_v092_pending_completion_rejects_stale_builder_sidecar_checkpoint(self):
         """A retained candidate sidecar flag is not fresh physical release proof."""

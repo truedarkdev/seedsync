@@ -14164,23 +14164,29 @@ class ModelUpdater(_ControllerCoreAccess):
                     ).discard(file_id)
                     self._clear_pending_completion_progress_floor(controller, file_id)
 
-                def pending_folder_absence_confirmed(file: ModelFile) -> bool:
+                def pending_folder_path_evidence(file: ModelFile) -> tuple[bool, bool]:
+                    """Return whether staging is a directory and whether both paths are absent."""
                     resolve = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
                     if not callable(resolve):
-                        return False
+                        return False, False
                     paths = resolve(file.full_path, file.path_pair_id)
                     if not isinstance(paths, tuple) or len(paths) != 4:
-                        return False
-                    for target in paths[2:]:
-                        try:
-                            os.lstat(target)
-                        except FileNotFoundError:
-                            continue
-                        except OSError:
-                            return False
-                        else:
-                            return False
-                    return True
+                        return False, False
+                    try:
+                        staged = os.lstat(paths[2])
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        return False, False
+                    else:
+                        return stat.S_ISDIR(staged.st_mode), False
+                    try:
+                        os.lstat(paths[3])
+                    except FileNotFoundError:
+                        return False, True
+                    except OSError:
+                        pass
+                    return False, False
 
                 def accepted_active_progress_overlay(file: ModelFile) -> Optional[ActiveProgressOverlay]:
                     """Return an identity-paired live projection, if one was accepted.
@@ -14955,6 +14961,30 @@ class ModelUpdater(_ControllerCoreAccess):
                             published_before = None
                             published_before_version = None
 
+                    folder_missing_from_scan = (
+                        isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
+                        and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
+                        and candidate_lifecycle_allows(new_file.file_id)
+                        and (new_file.name, new_file.path_pair_id, new_file.path_pair_name)
+                        in controller._Controller__pending_completion_file_names
+                        and new_file.file_id not in retirement_recovery_ids
+                    )
+                    staging_directory, folder_absent = (
+                        pending_folder_path_evidence(new_file) if folder_missing_from_scan else (False, False)
+                    )
+                    if (
+                        staging_directory and old_file is not None
+                        and old_file.state == ModelFile.State.DOWNLOADING
+                        and new_file.remote_size is not None and new_file.remote_size == old_file.remote_size
+                        and not new_file.explicitly_stopped
+                        and not controller._Controller__is_explicitly_stopped(
+                            new_file.full_path, new_file.path_pair_id,
+                        )
+                    ):
+                        # Keep the existing completion presentation across a scan miss.
+                        # The candidate still has no authoritative local coverage or live speed.
+                        new_file.state = ModelFile.State.DOWNLOADING
+
                     if (
                         diff.change == ModelDiff.Change.UPDATED
                         and old_file is not None
@@ -15302,14 +15332,12 @@ class ModelUpdater(_ControllerCoreAccess):
                             ) else "complete_local_coverage"
                         )
                     elif completion_candidate:
-                        if new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None and \
+                        if folder_missing_from_scan and not folder_absent:
+                            completion_reason = "folder_local_evidence_pending"
+                        elif new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None and \
                                 new_file.file_id not in retirement_recovery_ids:
-                            if new_file.is_dir and not pending_folder_absence_confirmed(new_file):
-                                # A missing model row can precede the local scan of a just-retired mirror.
-                                completion_reason = "folder_local_evidence_pending"
-                            else:
-                                discard_pending_completion_file(new_file.file_id)
-                                completion_reason = "discarded_missing_local"
+                            discard_pending_completion_file(new_file.file_id)
+                            completion_reason = "discarded_missing_local"
                         if new_file.state in (
                             ModelFile.State.DOWNLOADED,
                             ModelFile.State.EXTRACTED,
