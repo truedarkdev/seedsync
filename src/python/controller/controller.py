@@ -18156,7 +18156,10 @@ class Controller:
                 return "status_unhealthy"
             if getattr(self, "_Controller__lftp_status_poll_retry_active", None) is not False:
                 return "status_unhealthy"
-            if not isinstance(expires_at, datetime) or expires_at <= datetime.now():
+            # The controller stops polling an idle owner until work or a
+            # lifecycle change invalidates its complete empty census.
+            idle_empty = getattr(self, "_Controller__lftp_idle_status_authoritative", None) is True and statuses == []
+            if not idle_empty and (not isinstance(expires_at, datetime) or expires_at <= datetime.now()):
                 return "status_cache_expired_or_missing"
             if getattr(self, "_Controller__lftp_status_future", None) is not None:
                 return "status_poll_inflight_or_unharvested"

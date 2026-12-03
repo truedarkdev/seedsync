@@ -178,14 +178,50 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertNotIn("private-name", json.dumps(fresh))
 
         controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+        controller._Controller__lftp_idle_status_authoritative = True
         stale = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertFalse(stale["known"])
+        self.assertEqual("status_cache_expired_or_missing", stale["reason"])
 
         controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
         controller._Controller__lftp_status_future = Future()
         inflight = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertFalse(inflight["known"])
         self.assertEqual("status_poll_inflight_or_unharvested", inflight["reason"])
+
+    def test_idle_status_keeps_only_the_current_complete_empty_census(self):
+        controller = _controller()
+        controller._Controller__lftp = SimpleNamespace(last_status_poll_healthy=True)
+        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(minutes=5)
+        controller._Controller__progress_publication_epoch = 7
+        statuses = controller._Controller__last_lftp_statuses
+        poll = "idle-poll"
+        census = ((), True, True, 7, poll)
+        controller._Controller__private_status_census_snapshot = census
+        controller._Controller__status_diagnostic_snapshot = {
+            "statuses": statuses, "poll": poll, "epoch": 7, "membership_census": census,
+        }
+
+        def status():
+            return controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+
+        self.assertEqual("status_cache_expired_or_missing", status()["reason"])
+        controller._Controller__lftp_idle_status_authoritative = True
+        idle = status()
+        self.assertTrue(idle["known"])
+        self.assertEqual((0, 0), (idle["queued"], idle["running"]))
+
+        controller._Controller__lftp_status_future = Future()
+        self.assertEqual("status_poll_inflight_or_unharvested", status()["reason"])
+        controller._Controller__lftp_status_future = None
+
+        controller._Controller__progress_publication_epoch = 8
+        self.assertEqual("status_membership_incomplete", status()["reason"])
+        controller._Controller__model = MagicMock()
+        controller._Controller__model_lock = RLock()
+        controller.request_lftp_reconfigure()
+        self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
+        self.assertEqual("status_cache_expired_or_missing", status()["reason"])
 
 
 class TestPerformanceDiagnosticsHandler(unittest.TestCase):
