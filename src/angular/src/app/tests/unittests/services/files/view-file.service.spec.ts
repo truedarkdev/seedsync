@@ -86,6 +86,32 @@ describe("Testing view file service", () => {
         storageService = TestBed.get(LOCAL_STORAGE);
     });
 
+    it("shows current child activity without changing root actions", fakeAsync(() => {
+        let current: ViewFile;
+        viewService.files.subscribe(list => { if (list.size) { current = list.get(0); } });
+        const file = new ModelFile({file_id: "root", name: "root", is_dir: true,
+            state: ModelFile.State.DEFAULT, remote_size: 100, local_size: 20,
+            remote_present: true, local_present: true, remote_has_transferable_content: true,
+            complete_local_coverage: false, is_stoppable: false});
+        mockModelService._files.next(Immutable.Map<string, ModelFile>().set("root", file));
+        tick();
+        expect(current.status).toBe(ViewFile.Status.STOPPED);
+        const queueable = current.isQueueable;
+        const stoppable = current.isStoppable;
+        const locallyDeletable = current.isLocallyDeletable;
+        const sseRecord = {...file.toJS(), state: "default", children: [], current_child_active: true};
+        mockModelService._files.next(Immutable.Map<string, ModelFile>().set("root",
+            ModelFile.fromJson(sseRecord)));
+        tick();
+        expect(current.status).toBe(ViewFile.Status.DOWNLOADING);
+        expect(current.isQueueable).toBe(queueable);
+        expect(current.isStoppable).toBe(stoppable);
+        expect(current.isLocallyDeletable).toBe(locallyDeletable);
+        mockModelService._files.next(Immutable.Map<string, ModelFile>().set("root", file));
+        tick();
+        expect(current.status).toBe(ViewFile.Status.STOPPED);
+    }));
+
     it("should create an instance", () => {
         expect(viewService).toBeDefined();
     });

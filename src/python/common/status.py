@@ -1,13 +1,20 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 from abc import ABC, abstractmethod
-from typing import Any, TypeVar, Type
+from dataclasses import dataclass
+from typing import Any, Literal, TypeVar, Type
 from threading import Lock
 
 from common import overrides
 
 
 T = TypeVar('T', bound='StatusComponent')
+
+
+@dataclass(frozen=True)
+class TransferIssue:
+    code: Literal["source_read_denied"]
+    reported_at_ms: int
 
 
 class IStatusComponentListener(ABC):
@@ -116,6 +123,7 @@ class Status(BaseStatus):
         latest_remote_scan_time = StatusComponent._create_property("latest_remote_scan_time")
         latest_remote_scan_failed = StatusComponent._create_property("latest_remote_scan_failed")
         latest_remote_scan_error = StatusComponent._create_property("latest_remote_scan_error")
+        latest_transfer_issue = StatusComponent._create_property("latest_transfer_issue")
 
         def __init__(self):
             super().__init__()
@@ -123,6 +131,7 @@ class Status(BaseStatus):
             self.latest_remote_scan_time = None
             self.latest_remote_scan_failed = None
             self.latest_remote_scan_error = None
+            self.latest_transfer_issue = None
 
     # ----- End of component definition -----
 

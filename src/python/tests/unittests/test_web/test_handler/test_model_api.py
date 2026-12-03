@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 from webtest import TestApp
 
 from common import BreadcrumbTraceCollector, Config, Status
-from common.breadcrumb_trace import opaque_trace_correlation
+from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller
 from controller.controller import MODEL_LEGACY_SCOPE_ID
@@ -1120,7 +1120,7 @@ class TestModelApi(unittest.TestCase):
             "completion_correlation": producer["corr_id"],
             "model_version": request["expected_model_version"],
             "global_model_version": version_before_ack,
-            "process_session": opaque_trace_correlation("model-api-completion-process"),
+            "process_session": opaque_trace_correlation(MODEL_TRACE_PROCESS_SCOPE),
         }, response.json)
         self.assertNotIn(root.file_id, response.text)
         self.assertNotIn("file_id", response.json)

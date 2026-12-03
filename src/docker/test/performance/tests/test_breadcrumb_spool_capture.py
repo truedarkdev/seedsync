@@ -344,6 +344,74 @@ def _prepare(tmp_path: Path) -> tuple[Path, Path]:
     return spool, tmp_path / "capture.jsonl"
 
 
+def test_queue_ingress_actual_producer_survives_full_capture_window(tmp_path: Path) -> None:
+    spool, artifact = _prepare(tmp_path)
+    trace = BreadcrumbTraceCollector(
+        lambda: True, policy={"default": "off", "rules": {"queue.admission": "info", "controller": "info"}},
+        durable_enabled=True, durable_path=str(spool), max_entries=128,
+    )
+    controller = Controller.__new__(Controller)
+    controller._Controller__context = SimpleNamespace(breadcrumb_trace=trace)
+    trace.record("controller", "seed", category="controller", level="info")
+    assert trace.wait_for_ingress(2) and trace.flush_durable(2)
+    reader = _reader(spool, artifact, max_records=128, max_output_bytes=65536)
+    base = 2**53 + 117
+    try:
+        reader.start()
+        with patch("controller.controller.time.monotonic_ns", return_value=base):
+            token = controller.begin_queue_ingress_trace()
+        assert token is not None
+        assert trace.wait_for_ingress(2) and trace.flush_durable(2)
+        assert reader.poll() == 1
+        for _ in range(8):
+            trace.record("controller", "ordinary", category="controller", stage="ordinary", level="info")
+        with patch("controller.controller.time.monotonic_ns", return_value=base + 1):
+            controller.record_queue_ingress_phase(token, "queue_put")
+        with patch("controller.controller.time.monotonic_ns", return_value=base + 2):
+            controller.record_queue_ingress_phase(token, "before_wait")
+        with patch("controller.controller.time.monotonic_ns", return_value=base + 3):
+            controller.record_queue_ingress_phase(token, "dequeued")
+        with patch("controller.controller.time.monotonic_ns", return_value=base + 4):
+            controller.record_queue_ingress_phase(token, "callback", outcome="failure")
+        with patch("controller.controller.time.monotonic_ns", return_value=base + 5):
+            controller.record_queue_ingress_phase(token, "wait_return", outcome="timeout")
+        assert trace.wait_for_ingress(2) and trace.flush_durable(2)
+        assert reader.poll() >= 2
+        assert reader.projection()["loss"]["count"] == 0
+        reader.stop()
+    finally:
+        reader.close()
+        trace.close(timeout=2)
+    rows = [item["capture"]["projection"] for item in _artifacts(artifact)
+            if item.get("capture", {}).get("state") == "record"]
+    selected = [row for row in rows if "queue_ingress" in row]
+    assert [row["queue_ingress"]["phase"] for row in selected] == [
+        "handler_enter", "queue_put", "before_wait", "dequeued", "callback", "wait_return",
+    ]
+    assert [row["queue_ingress"]["monotonic_ns"] for row in selected] == [str(base + n) for n in range(6)]
+    assert selected[-2]["queue_ingress"]["outcome"] == "failure"
+    assert selected[-1]["queue_ingress"]["outcome"] == "timeout"
+    assert len({row["corr_hash"] for row in selected}) == 1
+    assert token not in json.dumps(rows)
+    assert not any(item.get("capture", {}).get("state") == "loss" for item in _artifacts(artifact))
+    for bad in (True, -1, 2**63, "9007199254741110"):
+        facts, irrelevant = capture._projection({
+            "source": "controller", "category": "queue.admission", "stage": "queue_ingress",
+            "event_type": "diagnostic", "level": "info", "message": "queue_ingress",
+            "details": {"schema": "queue_ingress.v1", "phase": "handler_enter", "monotonic_ns": bad},
+        })
+        assert irrelevant and facts is None
+    for phase, timestamp in (("private-phase", "1"), ("queue_put", str(2**63)),
+                             ("queue_put", "01"), ("queue_put", "private-value")):
+        sanitized = observer._sanitize_capture_projection({
+            "source": "controller", "category": "queue.admission", "stage": "queue_ingress",
+            "event_type": "diagnostic", "level": "info",
+            "queue_ingress": {"schema": "queue_ingress.v1", "phase": phase, "monotonic_ns": timestamp},
+        })
+        assert "queue_ingress" not in sanitized
+        assert "private-" not in json.dumps(sanitized)
+
+
 def test_fd_reader_excludes_prearm_and_completes_partial_rows_across_rename(tmp_path: Path) -> None:
     spool, artifact = _prepare(tmp_path)
     active = spool / "breadcrumbs.jsonl"

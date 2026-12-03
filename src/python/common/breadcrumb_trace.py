@@ -25,6 +25,7 @@ from .redaction import redact_sensitive_text
 # Kept only in this process so correlations never disclose canonical runtime
 # identities.  Breadcrumbs are diagnostic hints, not a durable identity map.
 _OPAQUE_TRACE_CORRELATION_KEY = os.urandom(16)
+MODEL_TRACE_PROCESS_SCOPE = "model-api-completion-process"
 
 
 # This is deliberately a byte budget rather than a second implicit entry cap.
@@ -198,6 +199,8 @@ def is_critical_breadcrumb(
     # These are the approved informational LFTP lifecycle/membership records;
     # status polling, command and PTY traffic are deliberately not included.
     if category_text in {"transfer.lftp.executor", "transfer.lftp.membership"}:
+        return True
+    if category_text == "model.progress.owners" and message_text == "active_owner_terminal":
         return True
     if category_text == "transfer.lftp" and message_text in {
         "lifecycle", "lftp_lifecycle", "lftp_membership",
@@ -5714,11 +5717,16 @@ class BreadcrumbTraceCollector:
     def __record_gap_range(self, start: int, end: int, reason: str) -> None:
         if start < 1 or end < start:
             return
-        if self.__lost_ranges:
+        # Retention can evict an older version after newer versions.
+        while self.__lost_ranges:
             previous = self.__lost_ranges[-1]
-            if previous["reason"] == reason and start <= int(previous["to_version"]) + 1:
-                previous["to_version"] = max(int(previous["to_version"]), end)
-                return
+            previous_start = int(previous["from_version"])
+            previous_end = int(previous["to_version"])
+            if previous["reason"] != reason or start > previous_end + 1 or end + 1 < previous_start:
+                break
+            start = min(start, previous_start)
+            end = max(end, previous_end)
+            self.__lost_ranges.pop()
         while len(self.__lost_ranges) >= 512:
             removed = self.__lost_ranges.popleft()
             self.__gap_watermark_to = max(self.__gap_watermark_to, int(removed["to_version"]))

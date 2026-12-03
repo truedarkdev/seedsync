@@ -146,6 +146,7 @@ class ModelFile:
             self.eta,
             self.is_extractable,
             self.is_stoppable,
+            self.current_child_active,
             self.explicitly_stopped,
             self.complete_local_coverage,
             self.__local_created_timestamp,
@@ -400,6 +401,16 @@ class ModelFile:
     @complete_local_coverage.setter
     def complete_local_coverage(self, complete_local_coverage: bool):
         self.__set_runtime("complete_local_coverage", complete_local_coverage, False)
+
+    @property
+    def current_child_active(self) -> bool:
+        return self.__runtime_value("current_child_active", False)  # type: ignore[return-value]
+
+    @current_child_active.setter
+    def current_child_active(self, value: bool):
+        if type(value) is not bool:
+            raise TypeError
+        self.__set_runtime("current_child_active", value, False)
 
     @property
     def resume_checkpoint_present(self) -> bool:

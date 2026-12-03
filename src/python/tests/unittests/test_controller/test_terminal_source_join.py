@@ -690,3 +690,303 @@ def test_selected_effective_build_records_nested_source_and_publication(tmp_path
     assert after_leaf["basis"] == "child_api_live"
     assert after_leaf["local_size"] == "7"
     assert after_leaf["remote_size"] == "7"
+
+
+@pytest.mark.parametrize("mode", ["enabled", "failure", "disabled", "unselected", "malformed", "stat_failure", "hook_failure", "wide", "collision", "collision_failed_stage"])
+def test_selected_regular_scanner_stat_to_publication(tmp_path, mode):
+    from controller import Controller
+    from common.path_pair import PathPair
+    from tests.unittests.test_controller.test_model_updater import TestModelUpdater
+    from types import MethodType
+    pair = "fixture-pair"
+    target = ModelFile.build_file_id("root", pair)
+    final, stage, remote, capture = (tmp_path / name for name in ("final", "stage", "remote", "capture"))
+    for path in (final, stage, remote, capture):
+        path.mkdir()
+    (final / "root").write_bytes(b"payload")
+    (remote / "root").write_bytes(b"payload")
+    if mode in ("collision", "collision_failed_stage"):
+        (stage / "root").write_bytes(b"staged!")
+
+    scan_fs = Path(updater.__file__).resolve().parent.parent / "scan_fs.py"
+    remote_bytes = subprocess.check_output([
+        sys.executable, str(scan_fs), str(remote), "--stream", "--stream-batch-size", "64",
+    ])
+    local_scanner = MultiPathLocalScanner([
+        LocalScanner(str(final), False, str(stage), path_pair_id=pair, path_pair_name=pair),
+    ])
+    local_process = ScannerProcess(local_scanner, 0, False)
+    local_admitted = []
+    original_local_pop = local_process.pop_results
+    def pop_local(*args, **kwargs):
+        result = original_local_pop(*args, **kwargs)
+        local_admitted.extend(result)
+        return result
+    local_process.pop_results = pop_local
+
+    fixture = TestModelUpdater("test_joint_noop_successor_records_fresh_pair_authority_tokens")
+    controller = fixture._make_v092_pending_completion_controller(path_pair_id=pair)
+    builder = controller._Controller__model_builder
+    controller._Controller__path_pairs_by_id = {pair: PathPair(str(remote), str(final), name=pair, id=pair)}
+    controller._Controller__path_pair_staging_paths = {pair: str(stage)}
+    controller._Controller__reconciled_local_path_pair_ids = set()
+    controller._Controller__reconciled_remote_path_pair_ids = {pair}
+    controller._Controller__local_scan_process = local_process
+    controller._has_active_collision_comparison = lambda *_args: False
+    controller._model_file_page_record = Controller._model_file_page_record
+    controller._model_file_progress_presentation = MethodType(Controller._model_file_progress_presentation, controller)
+    controller._model_file_page_record_with_overlay = MethodType(Controller._model_file_page_record_with_overlay, controller)
+    env = {
+        "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
+        "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
+        "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": (ModelFile.build_file_id("root", "other-pair")
+            if mode == "unselected" else "invalid" if mode == "malformed" else target),
+    }
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    remote_process = None
+    stream_calls = []
+    try:
+        original_emit = updater._private_terminal_emit
+        def emit(owner, target_id, phase, details):
+            if mode == "failure" and phase == "effective_build":
+                raise OSError("synthetic recorder failure")
+            return original_emit(owner, target_id, phase, details)
+        from system import SystemScanner
+        original_create = SystemScanner._SystemScanner__create_system_file
+        class StatProxy:
+            def __init__(self, wrapped):
+                self.wrapped = wrapped
+            def __getattr__(self, name):
+                if name == "st_ino":
+                    if mode == "hook_failure":
+                        raise ValueError("synthetic diagnostic observation failure")
+                    if mode == "wide":
+                        return 2 ** 53 + 13
+                return getattr(self.wrapped, name)
+        class EntryProxy:
+            def __init__(self, wrapped):
+                self.wrapped = wrapped
+            def __getattr__(self, name):
+                return getattr(self.wrapped, name)
+            def stat(self, *args, **kwargs):
+                return StatProxy(self.wrapped.stat(*args, **kwargs))
+        def create(scanner, entry):
+            if mode in ("hook_failure", "wide") and os.path.dirname(entry.path) == str(final):
+                entry = EntryProxy(entry)
+            return original_create(scanner, entry)
+        original_stat = SystemScanner.private_terminal_stat
+        def stat_observation(scanner):
+            if mode == "stat_failure":
+                raise OSError("synthetic diagnostic failure")
+            if mode == "collision_failed_stage" and scanner.path_to_scan == str(stage):
+                return {"state": "observation_failed"}
+            return original_stat(scanner)
+        with patch("controller.scan.remote_scanner.Sshcp") as ssh, patch.dict(os.environ, env), \
+                patch.object(updater, "_private_terminal_emit", side_effect=emit), \
+                patch.object(SystemScanner, "private_terminal_stat", stat_observation), \
+                patch.object(SystemScanner, "_SystemScanner__create_system_file", create):
+            ssh.return_value.shell.return_value = b""
+
+            def shell_stream(command, on_chunk, *, retain_output=True):
+                assert "--stream" in command
+                assert "--stream-batch-size 64" in command
+                assert retain_output is False
+                stream_calls.append(command)
+                for offset in range(0, len(remote_bytes), 37):
+                    on_chunk(remote_bytes[offset:offset + 37])
+                return b""
+
+            ssh.return_value.shell_stream = shell_stream
+            remote_scanner = RemoteScanner("fixture", "fixture", None, 22, str(remote), str(scan_fs), "/tmp/scan_fs.py",
+                                           path_pair_id=pair, path_pair_name=pair)
+            remote_scanner._RemoteScanner__first_run = False
+            remote_process = ScannerProcess(MultiPathRemoteScanner([remote_scanner]), 0, False)
+            remote_admitted = []
+            original_remote_pop = remote_process.pop_results
+            def pop_remote(*args, **kwargs):
+                result = original_remote_pop(*args, **kwargs)
+                remote_admitted.extend(result)
+                return result
+            remote_process.pop_results = pop_remote
+            controller._Controller__remote_scan_process = remote_process
+            local_process.run_init()
+            remote_process.run_init()
+            local_process._ScannerProcess__run_inline_scan()
+            remote_process._ScannerProcess__run_inline_scan()
+            assert local_process.has_pending_results()
+            assert remote_process.has_pending_results()
+            updater.ModelUpdater(controller).update()
+            assert len(stream_calls) == 1
+    finally:
+        local_process.close_queues()
+        if remote_process is not None:
+            remote_process.close_queues()
+
+    assert local_admitted and remote_admitted
+    final_results = {"local": local_admitted[-1], "remote": remote_admitted[-1]}
+    for side, result in final_results.items():
+        assert result.is_scan_final is True
+        assert result.scanned_path_pair_ids == {pair}
+        assert result.completed_path_pair_ids == {pair}
+        assert len(result.files) == 1 and result.files[0].name == "root"
+        assert result.files[0].is_dir is False
+        assert result.files[0].size == 7
+        assert result.files[0].is_staging is False
+        assert result.files[0].status_sidecar_ready is False
+        if side == "local":
+            assert result.files[0].has_staging_collision is (mode in ("collision", "collision_failed_stage"))
+        assert result.files[0].path_pair_id == pair
+
+    records = rows(capture)
+    assert str(final) not in repr(records) and pair not in repr(records)
+    root_id = ModelFile.build_file_id("root", pair)
+    final_root = controller._Controller__model.get_file(root_id)
+    assert final_root.name == "root" and not final_root.is_dir
+    final_leaf = final_root
+    assert final_leaf.local_size == 7 and final_leaf.remote_size == 7
+    if mode in ("collision", "collision_failed_stage"):
+        assert final_leaf.state != ModelFile.State.DOWNLOADED
+        selected = [row["source"] for row in records if row.get("phase") == "terminal_scan_event" and
+                    isinstance(row.get("source"), dict) and
+                    isinstance(row["source"].get("scanner_merge"), dict)]
+        assert selected
+        merge = selected[-1]["scanner_merge"]
+        assert merge["state"] == ("final_clone_collision" if mode == "collision" else "unknown")
+        assert merge["staging_presence"] == "present"
+        assert merge["builder_source_identity"] == "not_established"
+        builder_rows = [row for row in records if row.get("phase") == "terminal_regular_builder"]
+        scan_rows = [row for row in records if row.get("phase") == "terminal_scan_event" and
+                     isinstance(row.get("source"), dict) and row["source"].get("scanner_merge") == merge]
+        assert scan_rows
+        assert builder_rows, [(row.get("phase"), row.get("decision")) for row in records]
+        joined = builder_rows[-1]
+        assert joined.get("source_session") == scan_rows[-1]["scan_session"]
+        assert joined.get("source_generation") == scan_rows[-1]["generation"]
+        assert joined.get("builder_object_match") in (True, None)
+        return
+    assert final_leaf.state == ModelFile.State.DOWNLOADED
+    assert final_leaf.complete_local_coverage is True
+    if mode in ("disabled", "unselected", "malformed"):
+        assert not any(isinstance(row.get("source"), dict) and
+                       isinstance(row["source"].get("scanner_stat"), dict) and
+                       row["source"]["scanner_stat"].get("state") == "present" for row in records)
+        return
+    if mode == "failure":
+        assert any(row["phase"] == "capture_incomplete" and
+                   row.get("failed_phase") == "terminal_effective_build" for row in records)
+        return
+    if mode == "hook_failure":
+        assert any(row.get("phase") == "terminal_scan_event" and
+                   isinstance(row.get("source"), dict) and
+                   row["source"].get("scanner_stat", {}).get("state") == "observation_failed"
+                   for row in records)
+        return
+    if mode == "stat_failure":
+        assert any(row.get("phase") == "terminal_scan_event" and
+                   row.get("source", {}).get("outcome") == "capture_failed" for row in records
+                   if isinstance(row.get("source"), dict))
+        return
+    intake = {row["phase"]: row for row in records if row["phase"] in {
+        "terminal_local_scan_intake", "terminal_remote_scan_intake",
+    }}
+    assert intake["terminal_local_scan_intake"]["selected_tree"]["state"] == "present"
+    assert intake["terminal_local_scan_intake"]["selected_tree"]["size"] == "7"
+    assert intake["terminal_remote_scan_intake"]["selected_tree"]["state"] == "present"
+    assert intake["terminal_remote_scan_intake"]["selected_tree"]["size"] == "7"
+
+    effective = [row for row in records if row["phase"] == "terminal_effective_build"]
+    after = [row for row in records if row["phase"] == "terminal_effective_after"]
+    assert len(effective) == 1, [row["phase"] for row in records]
+    assert len(after) == 1, [row["phase"] for row in records]
+    before = effective[0]
+    assert before["selection"] != "root_unobserved", before
+    assert before["local_leaf"]["size"] == "7"
+    assert before["remote_leaf"]["size"] == "7"
+    assert before["built_leaf"]["local_size"] == "7"
+    assert before["built_leaf"]["remote_size"] == "7"
+    assert after[0]["join"] == before["join"]
+    after_view = after[0]["after"]
+    assert type(after_view["version"]) is int
+    assert after_view["version"] >= before["built_version"]
+    after_leaf = after_view["leaf"]
+    assert after_leaf["state"] == "present"
+    assert after_leaf["local_size"] == "7"
+    assert after_leaf["remote_size"] == "7"
+
+    observed = [row for row in records if row.get("phase") == "terminal_scan_event" and
+                isinstance(row.get("source"), dict) and
+                isinstance(row["source"].get("scanner_stat"), dict) and
+                row["source"]["scanner_stat"].get("state") == "present"]
+    assert observed
+    record = observed[-1]
+    expected = os.stat(final / "root")
+    assert record["source"]["scanner_stat"]["inode"] == str(2 ** 53 + 13 if mode == "wide" else expected.st_ino)
+    assert record["source"]["scanner_stat"]["device"] == str(expected.st_dev)
+    assert record["source"]["scanner_stat"]["size"] == str(expected.st_size)
+    assert record["source"]["scanner_stat"]["mtime_ns"] == str(expected.st_mtime_ns)
+    assert record["decision"] == "admitted"
+    assert record["source"]["producer_lineage"]["generation"] == record["generation"]
+    assert record["source"]["producer_lineage"]["session"] == record["scan_session"]
+    assert any(row.get("phase") == "terminal_regular_builder" and row.get("builder_object_match") is True and
+               row.get("source_generation") == record["generation"] and
+               row.get("source_session") == record["scan_session"] for row in records)
+    assert any(row.get("phase") == "terminal_publication" and row.get("published_present") is True
+               for row in records)
+
+
+@pytest.mark.parametrize("kind", ["both", "stage_only", "stage_wide"])
+def test_selected_regular_final_and_staging_stat_at_actual_admission(tmp_path, kind):
+    final, stage, capture = (tmp_path / name for name in ("final", "stage", "capture"))
+    for directory in (final, stage, capture):
+        directory.mkdir()
+    if kind == "both":
+        (final / "root").write_bytes(b"final")
+    (stage / "root").write_bytes(b"stage-data")
+    pair = "fixture-pair"
+    target = ModelFile.build_file_id("root", pair)
+    env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
+           "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target}
+    scanner = MultiPathLocalScanner([LocalScanner(str(final), False, str(stage), path_pair_id=pair)])
+    process = ScannerProcess(scanner, 0, False)
+    controller = SimpleNamespace(logger=logging.getLogger("test"),
+        _Controller__context=SimpleNamespace(breadcrumb_trace=None),
+        _Controller__path_pairs_by_id={pair: object()})
+    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    from system import SystemScanner
+    original_create = SystemScanner._SystemScanner__create_system_file
+    class WideStat:
+        def __init__(self, value): self.value = value
+        def __getattr__(self, name):
+            return 2 ** 53 + 21 if name == "st_ino" else getattr(self.value, name)
+    class WideEntry:
+        def __init__(self, value): self.value = value
+        def __getattr__(self, name): return getattr(self.value, name)
+        def stat(self, *args, **kwargs): return WideStat(self.value.stat(*args, **kwargs))
+    def create(owner, entry):
+        return original_create(owner, WideEntry(entry) if kind == "stage_wide" and
+                               os.path.dirname(entry.path) == str(stage) else entry)
+    try:
+        with patch.dict(os.environ, env), patch.object(
+                SystemScanner, "_SystemScanner__create_system_file", create):
+            process.run_init()
+            process._ScannerProcess__run_inline_scan()
+            result = _pop_scan_updates(controller, "local", process)
+            assert result is not None
+    finally:
+        process.close_queues()
+    records = rows(capture)
+    source = next(row["source"] for row in records if row.get("phase") == "terminal_scan_event"
+                  and isinstance(row.get("source"), dict)
+                  and row["source"].get("scanner_staging_stat", {}).get("state") == "present")
+    staged = os.stat(stage / "root")
+    assert source["scanner_staging_stat"]["inode"] == str(2 ** 53 + 21 if kind == "stage_wide" else staged.st_ino)
+    assert source["scanner_staging_stat"]["size"] == str(staged.st_size)
+    assert source["scanner_staging_stat"]["alias"] == "direct"
+    if kind == "both":
+        assert source["scanner_stat"]["inode"] == str(os.stat(final / "root").st_ino)
+        assert source["scanner_merge"]["state"] == "final_clone_collision"
+    else:
+        assert source["scanner_stat"]["state"] == "unobserved"
+        assert source["scanner_merge"]["state"] == "staging_only"
+    assert source["scanner_merge"]["builder_source_identity"] == "not_established"
+    assert str(final) not in repr(records) and pair not in repr(records)

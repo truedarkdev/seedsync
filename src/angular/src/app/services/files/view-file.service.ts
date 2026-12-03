@@ -655,6 +655,14 @@ export class ViewFileService {
                                     && localPresent && remoteHasTransferableContent;
         const isMoveRetryable = status === ViewFile.Status.MOVE_FAILED;
 
+        // Descendant ownership changes only the visible label; action eligibility
+        // above remains based on the actual root state.
+        if (modelFile.current_child_active === true && modelFile.is_dir &&
+            modelFile.state === ModelFile.State.DEFAULT && !modelFile.explicitly_stopped &&
+            [ViewFile.Status.DEFAULT, ViewFile.Status.STOPPED].includes(status)) {
+            status = ViewFile.Status.DOWNLOADING;
+        }
+
         return new ViewFile({
             fileId: modelFile.file_id,
             pathPairId: modelFile.path_pair_id,

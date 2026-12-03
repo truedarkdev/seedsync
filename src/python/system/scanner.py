@@ -229,8 +229,16 @@ class SystemScanner:
         self.__first_scan_error: tuple[str, int | None, str | None] | None = None
         self.__breadcrumb_trace: object = None
         self.__scan_role = "system"
+        self.__active_stat_witness_remaining = 0
         self.__private_sidecar_name: Optional[str] = None
         self.__private_sidecar_observation: Optional[dict[str, object]] = None
+
+    def begin_private_terminal_stat(self, name: Optional[str]) -> None:
+        self.__private_terminal_stat_name = name
+        self.__private_terminal_stat = None
+
+    def private_terminal_stat(self) -> object:
+        return getattr(self, "_SystemScanner__private_terminal_stat", None)
 
     def begin_private_sidecar_observation(self, name: Optional[str]) -> None:
         self.__private_sidecar_name = name
@@ -399,6 +407,10 @@ class SystemScanner:
         else:
             raise SystemScannerError("Path does not exist: {}".format(path))
 
+        previous_budget = self.__active_stat_witness_remaining
+        self.__active_stat_witness_remaining = (
+            64 if self.__scan_role in {"active", "multipath_active"} else 0
+        )
         try:
             return self.__create_system_file(
                 PseudoDirEntry(
@@ -413,6 +425,8 @@ class SystemScanner:
             # requested a specific root; optional progressive scans use
             # scan_single_if_present() instead.
             raise SystemScannerError("Failed to scan '{}': {}".format(path, error)) from error
+        finally:
+            self.__active_stat_witness_remaining = previous_budget
 
     def __excluded(self, name: str) -> bool:
         return any(name.startswith(prefix) for prefix in self.exclude_prefixes) or \
@@ -462,6 +476,22 @@ class SystemScanner:
             The SystemFile object
         """
         entry_stat = entry.stat()
+        try:
+            selected = getattr(self, "_SystemScanner__private_terminal_stat_name", None)
+            if selected is not None and entry.name == selected and \
+                    os.path.dirname(os.path.abspath(entry.path)) == os.path.abspath(self.path_to_scan) and \
+                    stat.S_ISREG(entry_stat.st_mode):
+                self.__private_terminal_stat = {
+                    "state": "present", "device": str(entry_stat.st_dev),
+                    "inode": str(entry_stat.st_ino), "size": str(entry_stat.st_size),
+                    "mtime_ns": str(entry_stat.st_mtime_ns),
+                    "mode": stat.S_IFMT(entry_stat.st_mode),
+                    "alias": "temporary" if self.__lftp_temp_file_suffix and
+                        entry.path.endswith(self.__lftp_temp_file_suffix) else "direct",
+                    "wall_ns": str(time.time_ns()), "monotonic_ns": str(time.monotonic_ns()),
+                }
+        except Exception:
+            self.__private_terminal_stat = {"state": "observation_failed"}
         # Preserve a no-follow witness while the temporary name still exists.
         # A later sibling lookup is safe only if it is this same regular file.
         temp_witness = None
@@ -628,6 +658,26 @@ class SystemScanner:
                                   time_modified=time_modified,
                                   mtime_ns=mtime_ns)
             sys_file.status_sidecar_ready = status_sidecar_ready
+        # This is the same already-read stat used by the timestamp renderer.
+        # The tuple never authorizes move/delete or crosses a JSON boundary.
+        if self.__active_stat_witness_remaining:
+            self.__active_stat_witness_remaining -= 1
+            mode = entry_stat.st_mode
+            temporary = bool(suffix and entry.path.endswith(suffix) and os.path.basename(entry.path) != suffix)
+            birthtime = getattr(entry_stat, "st_birthtime", None)
+            if (not isinstance(birthtime, (int, float))
+                    and type(getattr(entry_stat, "st_ctime_ns", None)) is int
+                    and time_created is not None
+                    and all(type(value) is int and value >= 0 for value in
+                            (entry_stat.st_dev, entry_stat.st_ino, mode, entry_stat.st_nlink))
+                    and entry_stat.st_ino > 0 and entry_stat.st_nlink > 0
+                    and ((sys_file.is_dir and stat.S_ISDIR(mode))
+                         or (not sys_file.is_dir and stat.S_ISREG(mode)))
+                    and (not temporary or temp_witness is not None)):
+                sys_file.active_stat_witness = (
+                    entry_stat.st_dev, entry_stat.st_ino, mode, entry_stat.st_nlink,
+                    "temporary_ctime" if temporary else "named_ctime",
+                )
         return sys_file
 
     def __create_children(self, path: str) -> List[SystemFile]:

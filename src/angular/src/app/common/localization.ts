@@ -26,6 +26,8 @@ export class Localization {
         public static readonly STATUS_CONNECTION_WAITING = "Waiting for SeedSync service to respond...";
         public static readonly STATUS_LOG_WAITING = "Connected to SeedSync service. Waiting for log events...";
         public static readonly STATUS_REMOTE_SCAN_WAITING = "Waiting for remote server to respond...";
+        public static readonly DOWNLOAD_SOURCE_READ_DENIED =
+            "A download could not read its source files. On the remote server, grant the account configured in SeedSync read access to the files, then queue the download again.";
         public static readonly STATUS_REMOTE_SERVER_ERROR = (error: string) =>
             `Lost connection to remote server. Retrying automatically. \
              ${error ? "<br />" + error : ""}`

@@ -6,10 +6,24 @@ from datetime import datetime, timezone
 
 from .test_serialize import parse_stream
 from common import Status
+from common.status import TransferIssue
 from web.serialize import SerializeStatus
 
 
 class TestSerializeStatus(unittest.TestCase):
+    def test_controller_transfer_issue_contains_only_safe_metadata(self):
+        status = Status()
+        status.controller.latest_transfer_issue = TransferIssue("source_read_denied", 1700000000000)
+
+        out = parse_stream(SerializeStatus().status(status.copy()))
+        controller = json.loads(out["data"])["controller"]
+
+        self.assertEqual(
+            {"code": "source_read_denied", "reported_at_ms": 1700000000000},
+            controller["latest_transfer_issue"],
+        )
+        self.assertIsNone(controller["latest_remote_scan_failed"])
+
     def test_event_names(self):
         serialize = SerializeStatus()
         status = Status()

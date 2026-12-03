@@ -31,6 +31,10 @@ class SshcpError(AppError):
     pass
 
 
+class RemoteRemovePermissionError(SshcpError):
+    """Remote rm reported a permission failure."""
+
+
 TRANSIENT_ERROR_PATTERNS = ("Timed out", "Connection refused by server")
 
 
@@ -143,6 +147,7 @@ class Sshcp:
         r"^scp:\s+(?:dest open\s+)?(?P<path>.+):\s+(?:-\s+)?permission denied$",
         re.IGNORECASE
     )
+    __RM_PERMISSION_DENIED = re.compile(r"^rm: cannot remove .+: Permission denied$")
 
     def __init__(self,
                  host: Optional[str],
@@ -491,6 +496,11 @@ class Sshcp:
                 if self.__is_scp_destination_permission_denied(scp_error):
                     raise SshcpError(scp_error)
                 raise SshcpError("connection closed")
+            if command == "ssh" and scp_permission_denied_is_destination_error:
+                output = self.__format_spawn_error(sp.before, sp.after)
+                for line in output.splitlines():
+                    if self.__RM_PERMISSION_DENIED.match(line.strip()):
+                        raise RemoteRemovePermissionError("Remote remove permission denied")
             raise SshcpError("Incorrect password")
 
     def detect_shell(self) -> str:

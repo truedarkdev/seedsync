@@ -30,6 +30,8 @@ export class HeaderComponent implements OnInit {
     private _prevServerNotification: Notification;
     private _prevWaitingForRemoteScanNotification: Notification;
     private _prevRemoteServerErrorNotification: Notification;
+    private _transferIssueNotification: Notification;
+    private _lastTransferIssueTime: number;
 
     constructor(private _logger: LoggerService,
                 _streamServiceRegistry: StreamServiceRegistry,
@@ -110,6 +112,28 @@ export class HeaderComponent implements OnInit {
                         this._prevWaitingForRemoteScanNotification = null;
                     }
                 }
+            }
+        });
+
+        this._serverStatusService.status.subscribe({
+            next: status => {
+                const issue = status.controller.latestTransferIssue;
+                if (!status.server.up || issue?.code !== "source_read_denied" ||
+                        !Number.isSafeInteger(issue.reported_at_ms) ||
+                        issue.reported_at_ms === this._lastTransferIssueTime) {
+                    return;
+                }
+
+                if (this._transferIssueNotification) {
+                    this._notificationService.hide(this._transferIssueNotification);
+                }
+                this._lastTransferIssueTime = issue.reported_at_ms;
+                this._transferIssueNotification = new Notification({
+                    level: Notification.Level.WARNING,
+                    text: Localization.Notification.DOWNLOAD_SOURCE_READ_DENIED,
+                    dismissible: true
+                });
+                this._notificationService.show(this._transferIssueNotification);
             }
         });
 

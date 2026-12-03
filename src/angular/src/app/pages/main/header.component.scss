@@ -6,6 +6,10 @@
         margin-bottom: 0;
         border-radius: 0;
 
+        &.alert-dismissible {
+            padding-inline-end: 2rem;
+        }
+
         button.close {
             top: 5px;
             right: 5px;

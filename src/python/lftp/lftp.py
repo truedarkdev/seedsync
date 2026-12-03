@@ -25,7 +25,10 @@ from common.config import Checkers
 from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.redaction import redact_sensitive_text
-from .job_status_parser import LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError
+from common.status import TransferIssue
+from .job_status_parser import (
+    LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError, LftpRunningRowProvenance,
+)
 
 
 # How many status errors are allowed before error propagates out
@@ -34,6 +37,11 @@ MAX_KILL_MATCH_ATTEMPTS = 20
 STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS = 1.0
 STATUS_POLL_TERMINAL_DRAIN_MAX_BYTES = 256 * 1024
 STATUS_POLL_TERMINAL_DRAIN_READ_BYTES = 64 * 1024
+_SOURCE_FAILURE_PREFIX = r"(?:^|[\r\n])[ \t]*(?:get|pget|pget-chunk|mirror): Access failed:"
+_SOURCE_READ_DENIED = re.compile(
+    _SOURCE_FAILURE_PREFIX + r" Permission denied(?:[ \t]*\(|[ \t]*(?=[\r\n]|$))"
+)
+_SOURCE_FAILURE_TAIL = re.compile(_SOURCE_FAILURE_PREFIX + r"([^\r\n]*)\Z")
 LFTP_STATUS_POLL_FAILURE_REASONS = frozenset({
     "timeout", "eof", "command_error", "parser_error", "terminal_backlog", "unhealthy_snapshot",
 })
@@ -1710,6 +1718,7 @@ class Lftp:
 
         self.__log_command_output = False
         self.__pending_error = None
+        self.__last_transfer_issue: Optional[TransferIssue] = None
 
         spawn_env = os.environ.copy()
         spawn_env["COLUMNS"] = "10000"
@@ -2068,6 +2077,7 @@ class Lftp:
         fresh_saw_error = False
         mirror_evidence = ""
         mirror_evidence_truncated = False
+        saw_source_read_denied = False
         mirror_evidence_enabled = _safe_lftp_status_poll_correlation(correlation) is not None and \
             _breadcrumb_effectively_enabled(
                 getattr(self, "_Lftp__breadcrumb_trace", None),
@@ -2075,6 +2085,7 @@ class Lftp:
             )
 
         def observe(value: object, *, fresh: bool = False) -> None:
+            nonlocal saw_source_read_denied
             nonlocal evidence_tail, fresh_evidence_tail, mirror_evidence, mirror_evidence_truncated, saw_backend_error, saw_host_key_prompt, saw_queue_done, \
                 saw_job_or_progress, saw_prompt_or_echo, drained_byte_count, drained_line_count, \
                 retained_byte_count, retained_line_count, fresh_byte_count, fresh_line_count, \
@@ -2094,6 +2105,7 @@ class Lftp:
             combined = evidence_tail + text
             saw_host_key_prompt = saw_host_key_prompt or self.__detect_ssh_host_key_prompt(combined)
             saw_backend_error = saw_backend_error or self.__detect_errors_from_output(combined)
+            saw_source_read_denied = saw_source_read_denied or _SOURCE_READ_DENIED.search(combined) is not None
             # Keep only enough private in-memory context to recognize an
             # existing error across a chunk boundary.  Never log this output.
             evidence_tail = combined[-1024:]
@@ -2260,8 +2272,16 @@ class Lftp:
                 # though this boundary intentionally discards the raw frame.
                 self.logger.error("Lftp status terminal reported a backend error")
                 self.__pending_error = "Lftp status terminal reported a backend error"
+                if saw_source_read_denied:
+                    self.__record_source_read_denied()
                 return "command_error"
             return None
+
+        def needs_source_error_tail() -> bool:
+            if saw_host_key_prompt or not saw_backend_error or saw_source_read_denied:
+                return False
+            match = _SOURCE_FAILURE_TAIL.search(evidence_tail)
+            return match is not None and " Permission denied".startswith(match.group(1))
 
         def replace_retained(value: Union[str, bytes]) -> None:
             """Keep pexpect's public and private retained input state aligned."""
@@ -2288,10 +2308,11 @@ class Lftp:
         else:
             replace_retained(process.buffer_type().getvalue())
         process.after = None
-        if terminal_error() is not None:
+        if not needs_source_error_tail() and terminal_error() is not None:
             return finish("command_error", "command_error")
         if remaining <= 0:
-            return finish("terminal_backlog", "terminal_backlog")
+            failure = terminal_error() or "terminal_backlog"
+            return finish(failure, failure)
 
         while remaining > 0:
             try:
@@ -2304,17 +2325,20 @@ class Lftp:
                 # prompt mismatch.
                 return finish(terminal_error(), "quiet_timeout")
             except pexpect.exceptions.EOF:
-                return finish("eof", "eof")
+                return finish(terminal_error() or "eof", "eof")
             if not isinstance(chunk, (str, bytes)) or not chunk:
                 return finish(terminal_error(), "empty_read")
             observe(chunk, fresh=True)
             remaining -= len(chunk)
+            if needs_source_error_tail():
+                continue
             error = terminal_error()
             if error is not None:
                 return finish(error, "command_error")
         # Cap exhaustion proves only that this bounded drain ended at its
         # safety limit; it is not proof of root backpressure.
-        return finish("terminal_backlog", "terminal_backlog")
+        failure = terminal_error() or "terminal_backlog"
+        return finish(failure, failure)
 
     @with_check_process
     def __run_command(self,
@@ -2484,6 +2508,8 @@ class Lftp:
                         # Match the terminal-drain rejection contract, without
                         # publishing the predecessor's private output.
                         self.__pending_error = "Lftp status terminal reported a backend error"
+                        if _SOURCE_READ_DENIED.search(predecessor):
+                            self.__record_source_read_denied()
                         self.__last_command_timed_out = True
                         self.__last_status_poll_failure_reason = "command_error"
                         record_diagnostic_child(classification="command_error", phase="drain")
@@ -2929,6 +2955,8 @@ class Lftp:
 
             # let's try and detect some errors
             if self.__detect_errors_from_output(out):
+                if _SOURCE_READ_DENIED.search(out):
+                    self.__record_source_read_denied()
                 if status_poll and status_trace_enabled:
                     status_boundary["prompt_outcome"] = "error"
                     status_boundary["error_class"] = "command_error"
@@ -3180,6 +3208,13 @@ class Lftp:
     @property
     def last_status_poll_healthy(self) -> bool:
         return self.__last_status_poll_healthy
+
+    @property
+    def last_transfer_issue(self) -> Optional[TransferIssue]:
+        return getattr(self, "_Lftp__last_transfer_issue", None)
+
+    def __record_source_read_denied(self) -> None:
+        self.__last_transfer_issue = TransferIssue("source_read_denied", time.time_ns() // 1_000_000)
 
     @property
     def last_command_timed_out(self) -> bool:
@@ -4247,6 +4282,7 @@ class Lftp:
 
     def _status_with_private_census(self, **kwargs: object) -> tuple[Optional[List[LftpJobStatus]], bool, bool]:
         """Return membership authority with the exact poll result, fail closed."""
+        self.__positive_running_rows = None
         statuses = self.status(**kwargs)
         healthy = self.last_status_poll_healthy is True
         try:
@@ -4254,9 +4290,18 @@ class Lftp:
             complete = self.__job_status_parser.last_census_complete is True
         except Exception:
             alive = complete = False
-        census = (statuses is not None and healthy and alive and complete and
+        usable = (statuses is not None and healthy and alive and
                   getattr(self, "_Lftp__last_command_timed_out", None) is False)
-        return statuses, healthy, census
+        if usable and getattr(self.__job_status_parser, "last_running_row_provenance", None) is \
+                LftpRunningRowProvenance.UNAMBIGUOUS:
+            self.__positive_running_rows = statuses
+        return statuses, healthy, usable and complete
+
+    def _running_row_provenance(self, statuses: Optional[List[LftpJobStatus]]) -> LftpRunningRowProvenance:
+        """Return display evidence only for the exact result of the same poll."""
+        if statuses is not None and statuses is getattr(self, "_Lftp__positive_running_rows", None):
+            return LftpRunningRowProvenance.UNAMBIGUOUS
+        return LftpRunningRowProvenance.UNAVAILABLE
 
     def force_close(self) -> None:
         """Interrupt a blocked PTY operation during controller teardown only."""

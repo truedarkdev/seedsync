@@ -234,6 +234,29 @@ class TestLftp(unittest.TestCase):
         lftp.logger.error.assert_called_once_with("Lftp status terminal reported a backend error")
         with self.assertRaisesRegex(LftpError, "Lftp status terminal reported a backend error"):
             lftp.raise_pending_error()
+        self.assertIsNone(lftp.last_transfer_issue)
+
+    def test_status_poll_retains_safe_source_permission_issue(self):
+        lftp = self._build_status_poll_test_lftp()
+        process = lftp._Lftp__process
+        process.read_nonblocking.side_effect = [
+            "pget-chunk: Access failed: Perm",
+            "ission denied (/private/source.bin)\r\n",
+            pexpect.exceptions.TIMEOUT("empty terminal"),
+        ]
+
+        self.assertEqual([], lftp.status())
+        process.send.assert_not_called()
+        self.assertFalse(lftp.last_status_poll_healthy)
+        issue = lftp.last_transfer_issue
+        self.assertIsNotNone(issue)
+        self.assertEqual("source_read_denied", issue.code)
+        self.assertNotIn("/private/source.bin", repr(issue))
+
+        process.read_nonblocking.side_effect = pexpect.exceptions.TIMEOUT("empty terminal")
+        self.assertEqual([], lftp.status())
+        self.assertTrue(lftp.last_status_poll_healthy)
+        self.assertEqual(issue, lftp.last_transfer_issue)
 
     def test_status_poll_terminal_host_key_error_spanning_chunks_does_not_send(self):
         lftp = self._build_status_poll_test_lftp()

@@ -29,6 +29,14 @@ class _BreadcrumbEmitter(Protocol):
     def record(self, source: str, message: str, details: object = None, **metadata: object) -> str: ...
 
 
+def force_scan_with_caller(process: object, *args: object, caller: str) -> None:
+    """Annotate the native scanner while preserving legacy adapter signatures."""
+    if type(process) is ScannerProcess:
+        process.force_scan(*args, caller=caller)
+    else:
+        getattr(process, "force_scan")(*args)
+
+
 def _breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
     """Check the cheap breadcrumb gate before constructing scan evidence."""
     if trace is None:
@@ -1743,13 +1751,21 @@ class ScannerProcess:
                 break
         return results
 
-    def force_scan(self, path_pair_id: Optional[str] = None) -> None:
+    def force_scan(self, path_pair_id: Optional[str] = None, *, caller: str = "unspecified") -> None:
         """Force process to wake and do an immediate scan"""
         target_queue = self.__scan_target_queue
         assert target_queue is not None
-        requested_utc = datetime.now(timezone.utc).isoformat()
-        requested_monotonic_ms = int(time.monotonic_ns() / 1_000_000)
-        requested_generation = self.__scan_generation
+        try:
+            trace_enabled = _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info")
+        except Exception:
+            trace_enabled = False
+        if trace_enabled:
+            try:
+                requested_utc = datetime.now(timezone.utc).isoformat()
+                requested_monotonic_ms = int(time.monotonic_ns() / 1_000_000)
+                requested_generation = self.__scan_generation
+            except Exception:
+                trace_enabled = False
         # Coalesce force requests while a scan is active.  The queue is only
         # used by this coordinator thread, but its mutex gives the producer
         # side an atomic inspect/merge boundary with the drain at scan start.
@@ -1776,18 +1792,27 @@ class ScannerProcess:
                 decision = "coalesced_pair"
         assert self.__wake_event is not None
         self.__wake_event.set()
-        if _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
-            scan_run_ref = trace_session_digest(self.__session_token)
-            self.__record_breadcrumb("force_scan", {
-                "decision": decision,
-                "request_correlation": _scan_pair_trace_token(path_pair_id),
-                "scanner_side": _scanner_side(self.__scanner),
-                "session_digest": scan_run_ref,
-                "scan_run_ref": scan_run_ref,
-                "current_generation": requested_generation,
-                "utc": requested_utc,
-                "monotonic_ms": requested_monotonic_ms,
-            })
+        if trace_enabled:
+            try:
+                scan_run_ref = trace_session_digest(self.__session_token)
+                caller = caller if isinstance(caller, str) and caller in {
+                    "path_pair_refresh", "debug_full_scan", "priority_fallback",
+                    "final_move", "queue_rescan", "delete_local", "manual_move_retry",
+                    "transfer_retirement", "failed_completion_move", "auto_purge",
+                } else "unspecified"
+                self.__record_breadcrumb("force_scan", {
+                    "decision": decision,
+                    "request_correlation": _scan_pair_trace_token(path_pair_id),
+                    "scanner_side": _scanner_side(self.__scanner),
+                    "session_digest": scan_run_ref,
+                    "scan_run_ref": scan_run_ref,
+                    "current_generation": requested_generation,
+                    "utc": requested_utc,
+                    "monotonic_ms": requested_monotonic_ms,
+                    "caller": caller,
+                })
+            except Exception:
+                pass
 
     def set_accepted_root_fingerprints(self, fingerprints: object) -> None:
         """Stage model-owned accepted root digests for the next scan admission."""

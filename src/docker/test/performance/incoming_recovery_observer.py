@@ -466,7 +466,7 @@ _CAPTURE_CATEGORIES = frozenset({
 _CAPTURE_STAGES = frozenset({
     "root_progress_numeric_status", "root_progress_numeric_builder", "root_progress_numeric_builder_leaf",
     "root_progress_numeric_publication", "root_progress_numeric_json", "root_progress_numeric_sse",
-    "admission", "dispatch", "publication", "terminal", "queue_lifecycle", "queue_authority_handoff", "queue_readiness",
+    "admission", "dispatch", "publication", "terminal", "queue_lifecycle", "queue_authority_handoff", "queue_readiness", "queue_ingress",
     "queue_exclusion", "model", "model_progress", "model_delta", "model_update", "model_publication", "model_summary",
     "model_builder_input_arbitration", "remote_scanner_stream",
     "model_finalization", "model_page_snapshot", "scan", "scan_adoption", "scan_authority", "scan_accumulator", "extract", "controller",
@@ -1592,6 +1592,27 @@ def _sanitize_capture_projection(value: object) -> Mapping[str, object]:
     ):
         item = value.get(key)
         result[key] = item if isinstance(item, str) and item in allowed else "unknown"
+    ingress = value.get("queue_ingress")
+    if result["source"] == "controller" and result["category"] == "queue.admission" and \
+            result["stage"] == "queue_ingress" and result["event_type"] == "diagnostic" and \
+            result["level"] == "info" and isinstance(ingress, Mapping) and \
+            ingress.get("schema") == "queue_ingress.v1":
+        phase = ingress.get("phase")
+        timestamp = ingress.get("monotonic_ns")
+        if isinstance(phase, str) and phase in {"handler_enter", "queue_put", "before_wait", "dequeued", "callback", "wait_return"} and \
+                isinstance(timestamp, str) and len(timestamp) <= 19 and \
+                re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", timestamp) and int(timestamp) <= 2**63 - 1:
+            safe_ingress = {
+                "schema": "queue_ingress.v1", "phase": phase, "monotonic_ns": timestamp,
+            }
+            outcome = ingress.get("outcome")
+            if phase in {"callback", "wait_return"}:
+                allowed = {"success", "failure"} if phase == "callback" else {"success", "failure", "timeout", "unknown"}
+                if isinstance(outcome, str) and outcome in allowed:
+                    safe_ingress["outcome"] = outcome
+                    result["queue_ingress"] = safe_ingress
+            else:
+                result["queue_ingress"] = safe_ingress
     numbers = value.get("numbers")
     if isinstance(numbers, Mapping):
         bounded: dict[str, int | float] = {}

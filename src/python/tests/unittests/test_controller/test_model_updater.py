@@ -12631,6 +12631,43 @@ class TestModelUpdater(unittest.TestCase):
         # The established stop/reconciliation tests cover B's lifecycle state
         # once the builder's stopped-file marker is consumed.
 
+    def test_late_older_counterless_status_preserves_peer_during_full_fallback_publication(self):
+        controller, builder, model = self._make_late_older_multi_root_fixture()
+        peer_name, stopped_name = "active-a.bin", "active-b.bin"
+        peer_id, stopped_id = (ModelFile.build_file_id(name, None) for name in (peer_name, stopped_name))
+        first = [self._multi_root_status(name, 2, 95, 95) for name in (peer_name, stopped_name)]
+        older = self._multi_root_status(peer_name, 1, None, None)
+        older.total_transfer_state = LftpJobStatus.TransferState(None, None, None, None, None)
+        controller._Controller__lftp.status.side_effect = [
+            first, [older, self._multi_root_status(stopped_name, 2, 80, 80)],
+        ]
+        updater = ModelUpdater(controller)
+        updater.update()
+        job = (2, first[0].type.value)
+        self.assertEqual(({peer_id, stopped_id}, "accepted"), model.publish_active_lftp_root_counters(
+            {file_id: ActiveProgressOverlay(99, 99, 0, 3) for file_id in (peer_id, stopped_id)},
+            {file_id: job for file_id in (peer_id, stopped_id)},
+            lambda _file_id: True, lambda _file_id: 0,
+        ))
+        self.assertLess(model.get_file(peer_id).transferred_size, 99)
+        published = []
+        listener = MagicMock()
+        listener.model_version_published.side_effect = lambda _scope, _version, _pair, _file: published.append(
+            (model.published_file(peer_id).transferred_size, model.published_file_job_identity(peer_id)),
+        )
+        model.add_listener(listener)
+        controller._Controller__is_explicitly_stopped.side_effect = (
+            lambda full_path, _path_pair_id: full_path == stopped_name
+        )
+        controller._Controller__next_lftp_status_poll_at = None
+        controller._Controller__lftp_idle_status_authoritative = False
+        with patch.object(builder, "build_model", wraps=builder.build_model) as build:
+            updater.update()
+        build.assert_called_once()
+        self.assertTrue(published)
+        self.assertEqual({(99, job)}, set(published))
+        self.assertIsNone(model.active_progress_overlay(stopped_id))
+
     def test_filtered_malformed_older_status_does_not_preserve_overlay(self):
         controller, builder, model = self._make_late_older_multi_root_fixture()
         first_a = self._multi_root_status("active-a.bin", 2, 100, 100)
@@ -15947,6 +15984,63 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertTrue(result["details"]["attempt_failure"])
                 self.assertNotIn("terminal_failure", result["details"])
 
+    def test_pending_completion_requires_a_current_complete_native_empty_poll(self):
+        from tests.unittests.test_lftp.test_lftp import TestLftp
+        from lftp import LftpJobStatusParser
+
+        terminal_notice = "[1] Done (queue (sftp://user:@host))\n"
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        pending = {("pending.bin", None, None)}
+        for frame, superseded in ((terminal_notice, False), ("", True), ("", False)):
+            with self.subTest(frame=frame, superseded=superseded):
+                controller = self._make_v092_pending_completion_controller()
+                controller._Controller__pending_completion_file_names = set(pending)
+                controller._Controller__progress_publication_epoch = 3
+                backend = TestLftp._build_status_poll_test_lftp()
+                backend._Lftp__job_status_parser = LftpJobStatusParser()
+                backend._Lftp__run_command = MagicMock(return_value=frame)
+                controller._Controller__lftp = backend
+                controller._Controller__uses_async_lftp_owner = (
+                    Controller._Controller__uses_async_lftp_owner.__get__(controller, Controller)
+                )
+                controller._Controller__settle_stops_from_snapshot = MagicMock()
+                controller._Controller__observe_child_resume_census = MagicMock()
+                controller._get_lftp_status_snapshot = Controller._get_lftp_status_snapshot.__get__(
+                    controller, Controller,
+                )
+                controller._has_current_complete_lftp_membership = (
+                    Controller._has_current_complete_lftp_membership.__get__(controller, Controller)
+                )
+
+                def submit_status(operation_type, operation):
+                    self.assertEqual("status", operation_type)
+                    result = Future()
+                    result.set_result(operation())
+                    controller._Controller__lftp_status_future = result
+                    return True
+
+                controller._Controller__submit_lftp_operation = submit_status
+                updater = ModelUpdater(controller)
+                updater.update()
+                if superseded:
+                    controller._Controller__progress_publication_epoch += 1
+                updater.update()
+                self.assertTrue(backend.last_status_poll_healthy)
+                self.assertEqual(not frame, backend._Lftp__job_status_parser.last_census_complete)
+                if frame or superseded:
+                    self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
+                    self.assertEqual(pending, controller._Controller__pending_completion_file_names)
+                    self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
+                    controller._reserve_move_attempt.assert_not_called()
+                    controller._Controller__move_from_staging.assert_not_called()
+                    controller._record_download_completion.assert_not_called()
+                else:
+                    self.assertTrue(controller._Controller__lftp_idle_status_authoritative)
+                    controller._reserve_move_attempt.assert_called_once_with(file_id)
+                    controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+                    self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
+                    self.assertFalse(controller._Controller__pending_completion_file_names)
+
     def test_v092_pending_completion_waits_for_authoritative_local_coverage(self):
         controller = self._make_v092_pending_completion_controller(complete=False)
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)
@@ -17703,6 +17797,47 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("downloaded", Controller._model_record_visible_state(final_file))
         self.assertEqual(1, controller._release_move_attempt.call_count)
         self.assertFalse(controller._Controller__pending_completion_file_names)
+
+    def test_pending_completion_diff_result_diagnostic_failure_preserves_completion(self):
+        controller = self._make_v092_pending_completion_controller(complete=False)
+        controller._Controller__context.breadcrumb_trace = BreadcrumbTraceCollector(lambda: True)
+        builder = controller._Controller__model_builder
+        builder.set_local_files([
+            SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=1),
+        ])
+        builder.request_rebuild()
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        move_token = object()
+        controller._reserve_move_attempt.return_value = move_token
+        move_result = Controller.MoveFromStagingResult.COMPLETED
+        name_reads = []
+
+        def fail_move_result_name(obj, name, *default):
+            if obj is move_result and name == "name":
+                name_reads.append(name)
+                raise RuntimeError("completion result metadata unavailable")
+            return getattr(obj, name, *default)
+
+        releases_after_completion = []
+
+        def observe_release(_file_id, _token):
+            releases_after_completion.append(
+                file_id in controller._Controller__persist.downloaded_file_names
+                and not controller._Controller__pending_completion_file_names
+            )
+
+        controller._release_move_attempt.side_effect = observe_release
+        with patch("controller.model_updater.getattr", new=fail_move_result_name, create=True):
+            ModelUpdater(controller).update()
+
+        self.assertEqual(["name"], name_reads)
+        controller._reserve_move_attempt.assert_called_once_with(file_id)
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        controller._release_move_attempt.assert_called_once_with(file_id, move_token)
+        self.assertEqual([True], releases_after_completion)
+        published = controller._Controller__model.get_file(file_id)
+        self.assertFalse(published.final_move_pending)
+        self.assertEqual("downloaded", Controller._model_record_visible_state(published))
 
     def test_pending_completion_diff_waits_for_authority_before_terminal_publication(self):
         controller = self._make_v092_pending_completion_controller(complete=False)

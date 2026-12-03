@@ -162,6 +162,81 @@ class _ActiveTransferRootBuild:
     retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
 
 
+_FALLBACK_COVERAGE_PAIRS = 16
+_FALLBACK_COVERAGE_ROOTS = 64
+_FALLBACK_REPLACEMENT_COMPARE_NODES = 512
+_FALLBACK_COVERAGE_PENDING = 128
+_FALLBACK_COVERAGE_EVENTS = 16
+_FALLBACK_ID_BYTES = 1024
+_ACTIVE_FILE_EVENT_ROOT_LIMIT = 8
+_ACTIVE_FILE_EVENT_NODE_LIMIT = 64
+
+
+@dataclass(frozen=True)
+class FallbackScanAuthority:
+    session_token: str
+    generation: int
+    admission_floor: int
+
+    @property
+    def token(self) -> tuple[str, int]:
+        return self.session_token, self.generation
+
+    @property
+    def is_standing(self) -> bool:
+        return self.generation < self.admission_floor
+
+
+@dataclass(frozen=True)
+class FallbackSourceAuthority:
+    """Controller-observed final scanner authority for the supplied sides."""
+    path_pair_id: str
+    local: Optional[FallbackScanAuthority]
+    remote: Optional[FallbackScanAuthority]
+    path_generation: int
+    model_identity: int
+    model_generation: int
+
+
+@dataclass(frozen=True)
+class _FallbackSourceCoverage:
+    """Private source dependency evidence, independent of invalidation authority."""
+    path_pair_id: Optional[str]
+    replace_local: bool
+    replace_remote: bool
+    authority: Optional[FallbackSourceAuthority]
+    pending_before: Optional[frozenset[int]]
+    pending_count: int
+    unknown_local_before: Optional[frozenset[Optional[str]]]
+    unknown_local_after: Optional[frozenset[Optional[str]]]
+    before_sources: Optional[tuple[frozenset[str], frozenset[str]]] = None
+    after_sources: Optional[tuple[frozenset[str], frozenset[str]]] = None
+    affected_file_ids: Optional[frozenset[str]] = None
+    alias_members: tuple[tuple[str, str, frozenset[str], frozenset[str]], ...] = ()
+    unscoped_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _ActiveRenderEvent:
+    token: int
+    status_epoch: int
+    jobs: tuple[tuple[str, tuple[int, str]], ...]
+    reconcile_timestamps: bool
+
+
+@dataclass(frozen=True)
+class _PreparedGlobalSourceSubset:
+    owner: "ModelBuilder"
+    pair: str
+    selected_roots: frozenset[str]
+    covered: tuple[int, int]
+    evidence: tuple
+    fence: tuple
+    pending_after: dict
+    reasons_after: set
+    collision_cache_after: tuple
+
+
 @dataclass
 class _AuthoritativePairBuild:
     """Staged replacement for one fully-covered scan pair."""
@@ -279,10 +354,16 @@ class ModelBuilder:
         # been applied.  This deliberately fails closed: a new setter must be
         # explicitly classified before it can participate in a partial build.
         self.__invalidation_reasons: set[str] = set()
+        self.__current_child_ownership: set[str] = set()
+        self.__current_child_directories: set[str] = set()
         self.__active_transfer_delta_selector_failure: Optional[str] = None
         self.__active_transfer_delta_status_missing_match: dict[str, bool] | None = None
         self.__active_progress_overlay_admission_outcome = "not_attempted"
         self.__next_invalidation_token = 0
+        self.__active_file_event_sink = None
+        self.__active_file_event_input_complete = None
+        self.__active_scan_status_epoch: Optional[int] = None
+        self.__fallback_source_coverage: OrderedDict[int, _FallbackSourceCoverage] = OrderedDict()
         self.__pending_invalidation_tokens: dict[
             int, tuple[str, Optional[frozenset[str]]]
         ] = {}
@@ -590,6 +671,7 @@ class ModelBuilder:
             touched_lftp_root_file_ids: Optional[Set[str]] = None,
             touched_active_root_file_ids: Optional[Set[str]] = None,
             affected_file_ids: Optional[Set[str]] = None,
+            *, fallback_coverage: Optional[_FallbackSourceCoverage] = None,
     ) -> int:
         self.__cached_model = None
         self.__invalidation_reasons.add(counter)
@@ -609,6 +691,10 @@ class ModelBuilder:
             None if affected_file_ids is None else frozenset(affected_file_ids),
         )
         self.__record_cache_invalidation(counter)
+        if fallback_coverage is not None:
+            self.__fallback_source_coverage[token] = fallback_coverage
+            if len(self.__fallback_source_coverage) > _FALLBACK_COVERAGE_EVENTS:
+                self.__fallback_source_coverage.popitem(last=False)
         return token
 
     def __refresh_source_name_counts(self) -> None:
@@ -2150,6 +2236,54 @@ class ModelBuilder:
             if child is not None and not child.is_dir:
                 candidates.append(root_file_id)
         return candidates[0] if len(candidates) == 1 else None
+
+    def set_current_child_ownership(self, file_ids: set[str]) -> None:
+        """Publish only changed ancestor membership as presentation evidence."""
+        self.__current_child_ownership = set(file_ids)
+        directories: set[str] = set()
+        for file_id in file_ids:
+            status = self.__lftp_statuses.get(file_id)
+            if status is None or status.state != LftpJobStatus.State.RUNNING or \
+                    status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET) or \
+                    "\\" in status.name:
+                continue
+            parts = status.name.split("/")
+            if len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
+                continue
+            root_id = ModelFile.build_file_id(parts[0], status.path_pair_id)
+            source = self.__remote_file(root_id)
+            if source is None or not source.is_dir:
+                continue
+            ancestors = [root_id]
+            path = parts[0]
+            for part in parts[1:]:
+                matches = [child for child in source.iter_children() if child.name == part] if source.is_dir else []
+                if len(matches) != 1:
+                    break
+                source = matches[0]
+                path += "/" + part
+                if source.is_dir:
+                    ancestors.append(ModelFile.build_file_id(path, status.path_pair_id))
+            else:
+                if source.is_dir or self.__is_stopped_file(file_id, status=status) or \
+                        any(self.__is_stopped_file(item) for item in ancestors):
+                    continue
+                directories.update(ancestors)
+        if directories != self.__current_child_directories:
+            self.__current_child_directories = directories
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT)
+
+    def __apply_current_child_presentation(self, root: ModelFile) -> None:
+        if root.file_id not in self.__current_child_directories:
+            return
+        frontier = [root]
+        while frontier:
+            current = frontier.pop()
+            if current.is_dir and current.file_id in self.__current_child_directories and \
+                    current.state == ModelFile.State.DEFAULT:
+                current.current_child_active = True
+            frontier.extend(child for child in current.iter_children() if child.is_dir and
+                            child.file_id in self.__current_child_directories)
 
     def __nested_active_file_root_file_id(
             self,
@@ -4741,6 +4875,9 @@ class ModelBuilder:
         started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
         try:
             previous_active_files = self.__active_files
+            active_event = None
+            previous_input_complete = self.__active_file_event_input_complete
+            self.__active_file_event_input_complete = None
             next_active_file_ids: set[str] = set()
             next_active_files: dict[str, SystemFile] = {}
             numeric_active_roots = []
@@ -4783,7 +4920,7 @@ class ModelBuilder:
                     self.__active_progress_equivalent_root_file_ids = set(touched_file_ids)
                 else:
                     self.__active_progress_equivalent_root_file_ids.clear()
-                    self.__invalidate_cache(
+                    active_event = self.__invalidate_cache(
                         MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
                         touched_active_root_file_ids=touched_file_ids,
                     )
@@ -4808,6 +4945,15 @@ class ModelBuilder:
                         self.__direct_progress_structural_blocked_root_file_ids.update(touched_file_ids)
                     self.__direct_progress_equivalent_root_file_ids.clear()
                     self.__direct_progress_deferred_active_scan_root_file_ids.clear()
+            if self.__active_file_event_sink is not None:
+                input_complete = type(active_files) in (list, tuple) and len(active_files) == len(next_active_files)
+                self.__active_file_event_input_complete = input_complete
+                if active_event is not None:
+                    self.__record_active_file_event(
+                        active_event, "scan_setter", previous_active_files, next_active_files,
+                        current_input_complete=input_complete,
+                        previous_input_complete=previous_input_complete,
+                    )
             try:
                 tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
                 for digest, size in numeric_active_roots[:8]:
@@ -4968,6 +5114,101 @@ class ModelBuilder:
         """Return the last fixed active-scan comparator classification."""
         return self.__direct_progress_active_scan_equivalence_failure
 
+    def set_active_file_event_sink(self, sink: Optional[Callable[[_ActiveRenderEvent], None]]) -> None:
+        self.__active_file_event_input_complete = None
+        self.__active_file_event_sink = sink
+
+    def set_active_scan_status_epoch(self, epoch: Optional[int]) -> None:
+        self.__active_scan_status_epoch = epoch
+
+    def pending_invalidation_events_for_detached_render(self):
+        if len(self.__pending_invalidation_tokens) > _FALLBACK_COVERAGE_PENDING:
+            return None
+        return tuple(self.__pending_invalidation_tokens.items())
+
+    @staticmethod
+    def __compare_active_file_event_nodes(before, after, remaining):
+        """Compare bounded in-memory inputs; an incomplete comparison proves nothing."""
+        changes = set()
+        work = [(before, after)]
+        while work:
+            remaining -= 1
+            if remaining < 0:
+                return None, remaining
+            old, new = work.pop()
+            if old is None or new is None:
+                changes.add("membership")
+                continue
+            if type(old) is not SystemFile or type(new) is not SystemFile:
+                return None, remaining
+            old_witness, new_witness = old.active_stat_witness, new.active_stat_witness
+            if old_witness is None or new_witness is None:
+                # Preserve the old view-candidate contract when optional
+                # evidence is unavailable, but never attest a creation delta.
+                changes.add("active_stat_unavailable")
+            elif old_witness != new_witness:
+                changes.add("physical_input_changed")
+            for name, old_value, new_value in (
+                ("identity", (old.name, old.is_dir, old.path_pair_id, old.path_pair_name),
+                             (new.name, new.is_dir, new.path_pair_id, new.path_pair_name)),
+                ("size", old.size, new.size),
+                ("mtime", (old.timestamp_modified, old.mtime_ns), (new.timestamp_modified, new.mtime_ns)),
+                ("creation", old.timestamp_created, new.timestamp_created),
+                ("staging", (old.is_staging, old.has_staging_origin), (new.is_staging, new.has_staging_origin)),
+                ("collision", old.has_staging_collision, new.has_staging_collision),
+                ("sidecar", old.status_sidecar_ready, new.status_sidecar_ready),
+            ):
+                if old_value != new_value:
+                    changes.add(name)
+            slots = remaining - len(work)
+            old_children = tuple(islice(old.iter_children(), slots + 1))
+            new_children = tuple(islice(new.iter_children(), slots + 1))
+            if max(len(old_children), len(new_children)) > slots:
+                return None, remaining
+            old_names = tuple(child.name for child in old_children)
+            new_names = tuple(child.name for child in new_children)
+            if len(set(old_names)) != len(old_names) or len(set(new_names)) != len(new_names):
+                return None, remaining
+            if old_names != new_names:
+                changes.add("topology")
+            else:
+                work.extend(zip(old_children, new_children))
+        return changes, remaining
+
+    def __record_active_file_event(self, token: int, producer: str, previous=None, current=None, *,
+                                   current_input_complete=False, previous_input_complete=None) -> None:
+        """Record internal evidence for same-job work that must stay pending."""
+        sink = self.__active_file_event_sink
+        if sink is None or producer != "scan_setter" or not current_input_complete or previous_input_complete is not True:
+            return
+        try:
+            _, scope = self.__pending_invalidation_tokens[token]
+            if not scope or len(scope) > _ACTIVE_FILE_EVENT_ROOT_LIMIT:
+                return
+            epoch = self.__active_scan_status_epoch
+            if type(epoch) is not int:
+                return
+            jobs = []
+            timestamp_update = False
+            remaining = _ACTIVE_FILE_EVENT_NODE_LIMIT
+            for key in sorted(scope):
+                if self.__file_id_path_pair_id(key) is None:
+                    return
+                changes, remaining = self.__compare_active_file_event_nodes(previous.get(key), current.get(key), remaining)
+                status = self.__lftp_statuses.get(key)
+                if (not changes or changes - {"creation", "mtime", "size"} or status is None
+                        or status.file_id != key or status.state is not LftpJobStatus.State.RUNNING
+                        or key in self.__ambiguous_lftp_status_file_ids):
+                    return
+                timestamp_update |= "creation" in changes
+                jobs.append((key, (status.id, status.type.value)))
+            if not timestamp_update and scope != self.__direct_progress_equivalent_root_file_ids:
+                return
+            sink(_ActiveRenderEvent(token, epoch, tuple(jobs), timestamp_update))
+        except Exception:
+            # Missing evidence leaves the render on its ordinary route.
+            pass
+
     def evict_active_file_ids(self, file_ids: Set[str]) -> None:
         """Drop exact active-scan roots during a completed move handoff."""
         if not file_ids:
@@ -4990,6 +5231,7 @@ class ModelBuilder:
         )
         for file_id in removed_active_file_ids:
             self.__update_active_only_name_count(file_id)
+        self.__active_file_event_input_complete = None
 
     @staticmethod
     def __prune_confirmed_local_descendant(
@@ -6002,6 +6244,8 @@ class ModelBuilder:
         while its local/remote maps contain only roots touched by this wave.
         """
         partial = ModelBuilder()
+        partial.__current_child_ownership = set(self.__current_child_ownership)
+        partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
         partial.__target_archive_trace_logger = self.__target_archive_trace_logger
         partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
@@ -6186,6 +6430,8 @@ class ModelBuilder:
         ):
             return None
         partial = ModelBuilder()
+        partial.__current_child_ownership = set(self.__current_child_ownership)
+        partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
         partial.__target_archive_trace_logger = self.__target_archive_trace_logger
         partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
@@ -6367,8 +6613,96 @@ class ModelBuilder:
         self.__active_transfer_delta_selector_failure = None
         self.__active_transfer_delta_status_missing_match = None
 
+
+    def fallback_source_coverage(self, token: int) -> Optional[_FallbackSourceCoverage]:
+        if token not in self.__pending_invalidation_tokens:
+            return None
+        return self.__fallback_source_coverage.get(token)
+
+    @staticmethod
+    def __standing_fallback_sources_equal(before_local, after_local, before_remote, after_remote) -> bool:
+        """Bound the value comparison only where a scan replaced source objects."""
+        remaining = _FALLBACK_REPLACEMENT_COMPARE_NODES
+        for before, after in ((before_local, after_local), (before_remote, after_remote)):
+            for key, old in before.items():
+                work = [(old, after[key])]
+                while work:
+                    left, right = work.pop()
+                    if left is right:
+                        continue
+                    remaining -= 1
+                    if (remaining < 0 or type(left) is not SystemFile or type(right) is not SystemFile
+                            or not left.same_entry_metadata(right)):
+                        return False
+                    slots = max(0, remaining - len(work))
+                    left_children = tuple(islice(left.iter_children(), slots + 1))
+                    right_children = tuple(islice(right.iter_children(), slots + 1))
+                    if len(left_children) > slots or len(left_children) != len(right_children):
+                        return False
+                    work.extend(zip(left_children, right_children))
+        return True
+
+    def __prepare_detached_source_coverage(
+            self, pair_build: _AuthoritativePairBuild, authority: Optional[FallbackSourceAuthority],
+            *, replace_local: bool, replace_remote: bool,
+    ) -> Optional[_FallbackSourceCoverage]:
+        pair = pair_build.path_pair_id
+        before, after = pair_build.previous_local_files, pair_build.local_files
+        prior_remote, remote = pair_build.previous_remote_files, pair_build.remote_files
+        pending = self.__pending_invalidation_tokens
+        if (self.__active_file_event_sink is None or authority is None or authority.path_pair_id != pair
+                or not isinstance(pair, str) or len(pair) > _FALLBACK_ID_BYTES
+                or authority.local is None or authority.remote is None
+                or authority.local.is_standing or authority.remote.is_standing
+                or self.__unknown_local_path_pair_ids or pair_build.unknown_local_path_pair_ids
+                or not before.keys() <= after.keys() or prior_remote.keys() != remote.keys()
+                or len(pending) >= _FALLBACK_COVERAGE_PENDING):
+            return None
+        additions = frozenset(after.keys() - before.keys())
+        if not additions:
+            # Equal inputs can accompany a distinct accepted source event.
+            # An exact pending predecessor is required to name the same cut.
+            predecessors = [proof for token in pending if (proof := self.fallback_source_coverage(token)) is not None
+                            and proof.path_pair_id == pair and proof.unscoped_reason is None]
+            if len(predecessors) != 1:
+                return None
+            additions = predecessors[0].affected_file_ids
+        if (not additions or len(additions) > _ACTIVE_FILE_EVENT_ROOT_LIMIT or not additions <= after.keys()
+                or additions.intersection(remote)
+                or not self.__standing_fallback_sources_equal(before, after, prior_remote, remote)):
+            return None
+        paths = self.__projection_pair_paths(pair)
+        configured = self.__local_root_paths.keys() | self.__local_staging_paths.keys()
+        if paths is None or len(configured) > _FALLBACK_COVERAGE_PAIRS:
+            return None
+        # Controller also configures a legacy fallback location with no
+        # path-pair ID. It is not a competing source until actual input
+        # owns it. A real or ambiguous legacy input still refuses the cut.
+        if None in configured:
+            dynamic = (self.__active_files, self.__lftp_statuses, self.__transient_final_sources)
+            if (self.__local_files_by_pair.get(None) or self.__remote_files_by_pair.get(None)
+                    or sum(map(len, dynamic)) > _FALLBACK_COVERAGE_ROOTS
+                    or any(self.__file_id_path_pair_id(key) is None for bucket in dynamic for key in bucket)):
+                return None
+            configured.remove(None)
+        for other in configured - {pair}:
+            other_paths = self.__projection_pair_paths(other)
+            if other_paths is None:
+                return None
+            try:
+                if any(os.path.commonpath((left, right)) in (left, right)
+                       for left in paths for right in other_paths):
+                    return None
+            except ValueError:
+                return None
+        return _FallbackSourceCoverage(
+            pair, replace_local, replace_remote, authority, frozenset(pending), len(pending), frozenset(), frozenset(),
+            (additions.intersection(before), frozenset()), (additions, frozenset()), additions,
+        )
+
     def commit_authoritative_pair_sources_for_full_rebuild(
-            self, pair_build: _AuthoritativePairBuild,
+            self, pair_build: _AuthoritativePairBuild, *,
+            source_authority: Optional[FallbackSourceAuthority] = None,
     ) -> bool:
         """Keep a final scan authoritative when its live delta is rejected."""
         pair_id = pair_build.path_pair_id
@@ -6379,18 +6713,25 @@ class ModelBuilder:
         ):
             self.request_rebuild()
             return False
+        coverage = self.__prepare_detached_source_coverage(
+            pair_build, source_authority, replace_local=True, replace_remote=True,
+        )
         local_sources_changed = self.__replace_authoritative_pair_sources(pair_build)
         self.__record_local_inventory_after_pair_source_commit(
             pair_build.path_pair_id, local_sources_changed,
         )
         self.__unknown_local_path_pair_ids = set(pair_build.unknown_local_path_pair_ids)
-        self.request_rebuild()
+        if coverage is None:
+            self.request_rebuild()
+        else:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT, fallback_coverage=coverage)
         return True
 
     def replace_completed_pair_sources_for_full_rebuild(
             self, path_pair_id: Optional[str], local_files: Optional[List[SystemFile]],
             remote_files: Optional[List[SystemFile]],
-            unknown_local_path_pair_ids: Optional[Set[Optional[str]]],
+            unknown_local_path_pair_ids: Optional[Set[Optional[str]]], *,
+            source_authority: Optional[FallbackSourceAuthority] = None,
     ) -> None:
         """Commit final source authority for either completed side of one pair.
 
@@ -6415,7 +6756,7 @@ class ModelBuilder:
             }
         next_unknown_local_path_pair_ids = set(self.__unknown_local_path_pair_ids) \
             if unknown_local_path_pair_ids is None else set(unknown_local_path_pair_ids)
-        local_sources_changed = self.__replace_authoritative_pair_sources(_AuthoritativePairBuild(
+        replacement = _AuthoritativePairBuild(
             path_pair_id,
             dict(self.__local_files_by_pair.get(path_pair_id, {})),
             dict(self.__remote_files_by_pair.get(path_pair_id, {})),
@@ -6430,11 +6771,21 @@ class ModelBuilder:
             set(),
             frozenset(),
             self.__downloaded_timestamp_overlay_generation,
-        ))
+        )
+        coverage = None
+        if local_files is not None or remote_files is not None:
+            coverage = self.__prepare_detached_source_coverage(
+                replacement, source_authority, replace_local=local_files is not None,
+                replace_remote=remote_files is not None,
+            )
+        local_sources_changed = self.__replace_authoritative_pair_sources(replacement)
         if local_files is not None:
             self.__record_local_inventory_after_pair_source_commit(path_pair_id, local_sources_changed)
         self.__unknown_local_path_pair_ids = next_unknown_local_path_pair_ids
-        self.request_rebuild()
+        if coverage is None:
+            self.request_rebuild()
+        else:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT, fallback_coverage=coverage)
 
     def __replace_authoritative_pair_sources(self, pair_build: _AuthoritativePairBuild) -> bool:
         """Replace one source bucket and maintain bounded global name counts."""
@@ -6526,6 +6877,71 @@ class ModelBuilder:
             MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
             MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
         }))
+
+    @staticmethod
+    def __projection_path(path: object) -> Optional[str]:
+        if not isinstance(path, str) or not path or len(path) > _FALLBACK_ID_BYTES:
+            return None
+        return os.path.normcase(os.path.normpath(path.replace(chr(92), "/")))
+
+    def __projection_pair_paths(self, pair: str) -> Optional[tuple[str, str]]:
+        final = self.__projection_path(self.__local_root_paths.get(pair))
+        stage = self.__projection_path(self.__local_staging_paths.get(pair))
+        return (final, stage) if final and stage and os.path.isabs(final) and os.path.isabs(stage) else None
+
+    def can_project_during_source_render(
+            self, token: int, peers: frozenset[str], model: Model, path_generation: int,
+            *, equivalent_successor: Optional[int] = None,
+    ) -> bool:
+        """Check exact disjoint provenance without clearing any pending event."""
+        proof = self.fallback_source_coverage(token)
+        if equivalent_successor is not None:
+            successor = self.fallback_source_coverage(equivalent_successor)
+            if (proof is None or proof.authority is None or successor is None or successor.authority is None
+                    or equivalent_successor <= token or successor.unscoped_reason
+                    or successor.path_pair_id != proof.path_pair_id
+                    or successor.affected_file_ids != proof.affected_file_ids
+                    or successor.after_sources != proof.after_sources
+                    or successor.unknown_local_after != proof.unknown_local_after
+                    or (successor.authority.model_identity, successor.authority.model_generation,
+                        successor.authority.path_generation) !=
+                       (proof.authority.model_identity, proof.authority.model_generation,
+                        proof.authority.path_generation)):
+                return False
+        if (proof is None or not proof.affected_file_ids or proof.authority is None
+                or proof.authority.model_identity != id(model)
+                or proof.authority.model_generation != model.structure_generation
+                or proof.authority.path_generation != path_generation
+                or not peers or len(peers) > _FALLBACK_COVERAGE_PAIRS
+                or self.__lftp_touched_root_file_ids != peers
+                or len(self.__pending_invalidation_tokens) > _FALLBACK_COVERAGE_PENDING):
+            return False
+        peer_pairs = {self.__file_id_path_pair_id(key) for key in peers}
+        if None in peer_pairs or self.__unknown_local_path_pair_ids.intersection(peer_pairs):
+            return False
+        peer_paths = [self.__projection_pair_paths(pair) for pair in peer_pairs]
+        if not all(peer_paths):
+            return False
+
+        def paths_disjoint(paths: tuple[str, str]) -> bool:
+            try:
+                return all(os.path.commonpath((current, peer)) not in (current, peer)
+                           for current in paths for pair_paths in peer_paths for peer in pair_paths)
+            except ValueError:
+                return False
+
+        for event_token, (reason, affected) in self.__pending_invalidation_tokens.items():
+            if reason in (MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES):
+                if affected is None or not affected.issubset(peers):
+                    return False
+            elif event_token in (token, equivalent_successor):
+                source_paths = self.__projection_pair_paths(proof.path_pair_id)
+                if (proof.affected_file_ids.intersection(peers) or source_paths is None
+                        or not paths_disjoint(source_paths)):
+                    return False
+            else:
+                return False
+        return True
 
     def has_only_live_progress_inputs(self) -> bool:
         """Whether no non-progress authority is pending.
@@ -7096,6 +7512,8 @@ class ModelBuilder:
 
         started_ns = time.monotonic_ns() if timing is not None else 0
         partial = ModelBuilder()
+        partial.__current_child_ownership = set(self.__current_child_ownership)
+        partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
         partial.__target_archive_trace_logger = self.__target_archive_trace_logger
         partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
@@ -7142,7 +7560,10 @@ class ModelBuilder:
             partial.__collect_active_file_ids(active_file, partial.__active_file_ids)
         partial.__lftp_statuses = {
             file_id: status for file_id, status in self.__lftp_statuses.items()
-            if file_id in root_file_ids
+            if file_id in root_file_ids or (
+                file_id in self.__current_child_ownership and
+                self.__nested_lftp_status_root_file_id(status) in root_file_ids
+            )
         }
         partial.__ambiguous_lftp_status_file_ids = {
             file_id for file_id in self.__ambiguous_lftp_status_file_ids
@@ -7588,6 +8009,12 @@ class ModelBuilder:
             claims_by_legacy_root.setdefault(aliases[-1], set()).add(file_id)
         return claims_by_legacy_root
 
+    def retained_marker_inputs(self):
+        """Borrow exact owner-side history inputs, which setters replace rather than mutate."""
+        terminal = (self.__downloaded_files or frozenset(), self.__extracted_files,
+                    self.__final_move_succeeded_files)
+        return terminal, self.__downloaded_timestamps
+
     def set_downloaded_files(self, downloaded_files: Set[str]) -> Optional[int]:
         prev_downloaded_files = self.__downloaded_files
         self.__downloaded_files = set(downloaded_files)
@@ -7657,7 +8084,7 @@ class ModelBuilder:
 
     def set_extracted_files(self, extracted_files: Set[str]) -> None:
         prev_extracted_files = self.__extracted_files
-        self.__extracted_files = extracted_files
+        self.__extracted_files = set(extracted_files)
         # Invalidate the cache
         if self.__extracted_files != prev_extracted_files:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXTRACTED_FILES)
@@ -7718,6 +8145,8 @@ class ModelBuilder:
         self.__active_only_name_counts.clear()
         self.__active_file_ids.clear()
         self.__lftp_statuses.clear()
+        self.__current_child_ownership.clear()
+        self.__current_child_directories.clear()
         self.__ambiguous_lftp_status_file_ids.clear()
         self.__recent_live_transfer_snapshots.clear()
         self.__retained_stopped_transfer_snapshots.clear()
@@ -7726,13 +8155,13 @@ class ModelBuilder:
         self.__downloaded_files = None
         if self.__downloaded_timestamps:
             self.__downloaded_timestamp_overlay_generation += 1
-        self.__downloaded_timestamps.clear()
+        self.__downloaded_timestamps = {}
         self.__extract_statuses.clear()
-        self.__extracted_files.clear()
+        self.__extracted_files = set()
         self.__stopped_files.clear()
         self.__validation_statuses.clear()
         self.__move_failed_files.clear()
-        self.__final_move_succeeded_files.clear()
+        self.__final_move_succeeded_files = set()
         self.__suppressed_ambiguous_extracted_file_names.clear()
         self.__stop_resume_trace_last_signatures.clear()
         self.__direct_progress_deferred_active_scan_root_file_ids.clear()
@@ -7757,10 +8186,200 @@ class ModelBuilder:
     def request_rebuild(self) -> None:
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT)
 
+    def pending_invalidation_token_ids(self) -> frozenset[int]:
+        return frozenset(self.__pending_invalidation_tokens)
+
     def invalidation_token_matches_file(self, token: int, file_id: str) -> bool:
         """Return whether a token changed exactly one known file identity."""
         event = self.__pending_invalidation_tokens.get(token)
         return event is not None and event[1] == frozenset({file_id})
+
+    def active_staging_custody(self, file_id: str) -> Optional[tuple]:
+        """Use the already-scanned inode membership of one exact staged root."""
+        return self.scanned_staging_custody(self.__active_files.get(file_id))
+
+    @staticmethod
+    def scanned_staging_custody(root: Optional[SystemFile]) -> Optional[tuple]:
+        """Return the bounded inode membership from the supplied scan root."""
+        if root is None:
+            return None
+        work = [((), root)]
+        identities = set()
+        entries = []
+        while work:
+            path, node = work.pop()
+            witness = node.active_stat_witness
+            if (not node.is_staging or node.has_staging_collision or witness is None
+                    or witness[:2] in identities or len(entries) + len(work) >= 64):
+                return None
+            identities.add(witness[:2])
+            entries.append((path, witness))
+            children = tuple(islice(node.iter_children(), 64 - len(entries) - len(work) + 1))
+            if len(entries) + len(work) + len(children) > 64:
+                return None
+            work.extend(((*path, child.name), child) for child in children)
+        return tuple(sorted(entries))
+
+    def owner_source_shape(self, pair: str, selected_roots: frozenset[str]) -> Optional[tuple]:
+        """Bounded structural witness only. Scan authority is a separate fence."""
+        local = self.__local_files_by_pair.get(pair, {})
+        if (not selected_roots or len(selected_roots) > 8 or not selected_roots <= local.keys()
+                or selected_roots.intersection(self.__remote_files_by_pair.get(pair, {}))
+                or self.__unknown_local_path_pair_ids or len(self.__local_root_paths) > 16
+                or len(self.__local_staging_paths) > 16):
+            return None
+        # A local-only addition has no live, transient, or legacy writer in
+        # the selected pair. These are owner working sets, not library roots.
+        dynamic_sources = (self.__active_files, self.__lftp_statuses, self.__transient_final_sources)
+        if (sum(map(len, dynamic_sources)) > 64
+                or any(self.__file_id_path_pair_id(key) in (None, pair)
+                       for group in dynamic_sources for key in group)):
+            return None
+        root_keys = tuple(self.__local_root_name_key(local[key], pair) for key in selected_roots)
+        if any(key is None or self.__local_root_name_counts.get(key) != 1 for key in root_keys):
+            return None
+        marker_groups = (
+            self.__downloaded_files or set(), self.__downloaded_timestamps, self.__extracted_files,
+            self.__stopped_files, self.__move_failed_files, self.__final_move_succeeded_files,
+            self.__extract_statuses, self.__validation_statuses, self.__persisted_display_progress_floors,
+            self.__lifecycle_revoked_status_identities,
+        )
+        work = [(0, "", local[key]) for key in sorted(selected_roots, reverse=True)]
+        values = []
+        while work:
+            depth, parent, node = work.pop()
+            if (type(node) is not SystemFile or node.is_staging or node.has_staging_origin is True
+                    or node.has_staging_collision or node.status_sidecar_ready or len(values) + len(work) >= 64
+                    or node.name in ("", ".", "..") or "/" in node.name or "\\" in node.name):
+                return None
+            path = os.path.join(parent, node.name)
+            file_id = ModelFile.build_file_id(path, pair)
+            if node.name in self.__extracted_files or any(file_id in group for group in marker_groups):
+                return None
+            children = tuple(islice(node.iter_children(), 65 - len(values) - len(work)))
+            if (len(children) + len(values) + len(work) >= 64
+                    or len({child.name for child in children}) != len(children)):
+                return None
+            if depth and node.path_pair_id not in (None, pair):
+                return None
+            values.append((depth, node.name, node.size, node.is_dir, node.path_pair_id, node.path_pair_name,
+                           node.has_staging_origin,
+                           node.timestamp_created, node.timestamp_modified, node.mtime_ns))
+            work.extend((depth + 1, path, child) for child in reversed(children))
+        return (tuple(values), tuple(self.__local_root_paths.items()), tuple(self.__local_staging_paths.items()))
+
+    def snapshot_detached_local_renderer(self, pair: str, selected_roots: frozenset[str], copy_roots):
+        """Construct an isolated renderer from the established final-only source slice."""
+        if self.owner_source_shape(pair, selected_roots) is None:
+            return None
+        renderer = ModelBuilder()
+        renderer.logger = self.__build_dummy_model_logger()
+        renderer.__target_archive_trace_logger = renderer.logger
+        renderer.__local_root_paths = dict(self.__local_root_paths)
+        renderer.__local_staging_paths = dict(self.__local_staging_paths)
+        renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
+        inventory = self.__local_library_inventory_by_pair.get(pair)
+        if inventory is None:
+            return None
+        renderer.__local_library_inventory_by_pair[pair] = inventory
+        sources = self.__local_files_by_pair[pair]
+        renderer.__local_files_by_pair[pair] = copy_roots({key: sources[key] for key in selected_roots})
+        renderer.__refresh_local_root_name_counts()
+        return renderer
+
+    def __owner_subset_cache_fence(self, pair: str, selected: frozenset[str]) -> Optional[tuple]:
+        collisions = (self.__cached_unresolved_staging_collision_file_ids,
+                      self.__cached_terminalizable_staging_collision_file_ids)
+        snapshots = (self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots)
+        if any(len(entries) > 64 for entries in (*collisions, *snapshots)):
+            return None
+        if any(key in selected or self.__file_id_path_pair_id(key) == pair
+               for group in collisions for key in group):
+            return None
+        if any(snapshot.root_file_id in selected or self.__file_id_path_pair_id(snapshot.root_file_id) == pair
+               for group in snapshots for snapshot in group.values()):
+            return None
+        inventory = self.__local_library_inventory_by_pair.get(pair)
+        return (tuple(frozenset(group) for group in collisions), tuple(tuple(group.items()) for group in snapshots),
+                inventory, self.__cached_model_local_scan_authority)
+
+    def __owner_source_subset_fence(self, pair: str, selected: frozenset[str], covered: tuple[int, int]) -> Optional[tuple]:
+        if len(self.__pending_invalidation_tokens) > 128:
+            return None
+        shape = self.owner_source_shape(pair, selected)
+        cache = self.__owner_subset_cache_fence(pair, selected)
+        if shape is None or cache is None:
+            return None
+        return (tuple(self.__pending_invalidation_tokens.items()), shape, cache, self.__cached_model,
+                tuple(self.fallback_source_coverage(token) for token in covered))
+
+    @staticmethod
+    def __rendered_owner_source_projection(full: Model, selected: frozenset[str]) -> Optional[tuple]:
+        try:
+            roots = tuple(full.get_file(key) for key in selected)
+        except ModelError:
+            return None
+        if frozenset(root.file_id for root in roots) != selected:
+            return None
+        work = [((), root) for root in roots]
+        output = []
+        while work:
+            parent, node = work.pop()
+            if len(output) + len(work) + node.child_count >= 64:
+                return None
+            path = parent + (node.name,)
+            output.append((path, node.local_size, node.is_dir))
+            work.extend((path, child) for child in node.iter_children())
+        return tuple(sorted(output, key=lambda row: row[0]))
+
+    def prepare_global_source_subset(
+            self, completed_renderer: "ModelBuilder", full: Model, pair: str, selected: frozenset[str],
+            covered: tuple[int, ...], retained: tuple[int, ...],
+    ) -> Optional[_PreparedGlobalSourceSubset]:
+        """Prepare a narrow selected delta from a full render with other obligations retained."""
+        if (completed_renderer is self or completed_renderer.__cached_model is not full
+                or self.__cached_model is not None or len(covered) not in (1, 2)
+                or len(covered) == 2 and covered[0] >= covered[1]):
+            return None
+        fence = self.__owner_source_subset_fence(pair, selected, covered)
+        if fence is None or fence[1] != completed_renderer.owner_source_shape(pair, selected):
+            return None
+        if any(proof is None or proof.path_pair_id != pair or proof.affected_file_ids != selected
+               or proof.authority is None or proof.unscoped_reason for proof in fence[4]):
+            return None
+        origins = getattr(full, "_model_builder_candidate_local_source_origins", None)
+        if not isinstance(origins, dict) or any(origins.get(key) != "final" for key in selected):
+            return None
+        source_path = ()
+        expected_projection = []
+        for depth, name, size, is_dir, *_ in fence[1][0]:
+            source_path = source_path[:depth] + (name,)
+            expected_projection.append((source_path, size, is_dir))
+        if self.__rendered_owner_source_projection(full, selected) != tuple(sorted(expected_projection)):
+            return None
+        rendered_cache = completed_renderer.__owner_subset_cache_fence(pair, selected)
+        if rendered_cache is None or rendered_cache[2] is None or rendered_cache[2] != fence[2][2]:
+            return None
+        upcoming = {token: event for token, event in fence[0] if token not in covered}
+        if not upcoming or tuple(upcoming) != retained:
+            return None
+        # A local-only addition is effect-free only if both selected collision
+        # and transfer cache slices are empty. Preserve unrelated cache values.
+        collisions = tuple(set(group) for group in fence[2][0])
+        return _PreparedGlobalSourceSubset(self, pair, selected, covered, fence[4], fence,
+                                           upcoming, {reason for reason, _ in upcoming.values()}, collisions)
+
+    def global_source_subset_current(self, prepared: _PreparedGlobalSourceSubset) -> bool:
+        return (prepared.owner is self and prepared.fence == self.__owner_source_subset_fence(
+            prepared.pair, prepared.selected_roots, prepared.covered,
+        ))
+
+    def install_prevalidated_global_source_subset(self, prepared: _PreparedGlobalSourceSubset) -> None:
+        """Owner-only install after both preparations pass under the same locks."""
+        self.__pending_invalidation_tokens = prepared.pending_after
+        self.__invalidation_reasons = prepared.reasons_after
+        (self.__cached_unresolved_staging_collision_file_ids,
+         self.__cached_terminalizable_staging_collision_file_ids) = prepared.collision_cache_after
 
     def adopt_applied_model(
             self,
@@ -8355,6 +8974,7 @@ class ModelBuilder:
                 model_file, remote, self.__local_file(file_id),
             )
             self.__determine_state(model_file, local, incomplete_children)
+            self.__apply_current_child_presentation(model_file)
             self.__record_input_witness(input_witness, input_facts, model_file)
             # Trace failed presentation/lifecycle decisions and explicit Stop
             # boundaries; successful, unstopped roots without a marker remain

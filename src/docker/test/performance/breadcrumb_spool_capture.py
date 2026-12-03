@@ -57,7 +57,7 @@ _STAGES = frozenset(
         "root_progress_numeric_status", "root_progress_numeric_builder", "root_progress_numeric_builder_leaf",
         "root_progress_numeric_publication", "root_progress_numeric_json", "root_progress_numeric_sse",
         "admission", "dispatch", "publication", "terminal", "queue_lifecycle", "queue_authority_handoff",
-        "queue_readiness", "queue_exclusion", "model", "model_progress", "model_delta", "model_update",
+        "queue_readiness", "queue_ingress", "queue_exclusion", "model", "model_progress", "model_delta", "model_update",
         "model_publication", "model_summary", "model_finalization", "scan", "scan_adoption", "scan_authority",
         "model_builder_input_arbitration", "remote_scanner_stream",
         "scan_accumulator", "extract", "controller", "controller_boundary", "persist_transaction", "lifecycle",
@@ -2062,6 +2062,24 @@ def _command_admission_timing_facts(details: Mapping[str, object]) -> dict[str, 
     return facts
 
 
+def _queue_ingress_facts(details: Mapping[str, object]) -> dict[str, object] | None:
+    if details.get("schema") != "queue_ingress.v1":
+        return None
+    phase = details.get("phase")
+    timestamp = details.get("monotonic_ns")
+    if not isinstance(phase, str) or phase not in {"handler_enter", "queue_put", "before_wait", "dequeued", "callback", "wait_return"} or \
+            type(timestamp) is not int or not 0 <= timestamp <= 2**63 - 1:
+        return None
+    result = {"schema": "queue_ingress.v1", "phase": phase, "monotonic_ns": str(timestamp)}
+    if phase in {"callback", "wait_return"}:
+        allowed = {"success", "failure"} if phase == "callback" else {"success", "failure", "timeout", "unknown"}
+        outcome = details.get("outcome")
+        if not isinstance(outcome, str) or outcome not in allowed:
+            return None
+        result["outcome"] = outcome
+    return result
+
+
 def _active_owner_progress(row: Mapping[str, object], details: Mapping[str, object],
                            source: str, stage: str, level: str, message: object) -> tuple[dict[str, object] | None, bool]:
     events = {"active_owner_progress": "info", "active_owner_terminal": "info", "active_owner_detail": "debug"}
@@ -2103,6 +2121,13 @@ def _projection(row: Mapping[str, object], *,
         if process_ref is None or details.get("process_ref") != process_ref:
             return None, True
         return _active_owner_progress(row, details, source, stage, level, message)
+    queue_ingress = (
+        _queue_ingress_facts(details)
+        if source == "controller" and category == "queue.admission" and stage == "queue_ingress"
+        and event_type == "diagnostic" and level == "info" and message == "queue_ingress" else None
+    )
+    if details.get("schema") == "queue_ingress.v1" and queue_ingress is None:
+        return None, True
     numbers = _numeric_values(row, metadata, details)
     scanner_process_event = (
         _scanner_process_facts(details, message, row.get("corr_id", metadata.get("corr_id")))
@@ -2242,6 +2267,8 @@ def _projection(row: Mapping[str, object], *,
     }
     if lifecycle is not None:
         result["lifecycle"] = lifecycle
+    if queue_ingress is not None:
+        result["queue_ingress"] = queue_ingress
     if lftp_status_authority is not None:
         result["lftp_status_authority"] = lftp_status_authority
     if lftp_status_membership is not None:

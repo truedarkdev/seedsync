@@ -147,7 +147,13 @@ class LocalScanner(IScanner):
                         "candidates_omitted": manifest["candidates_omitted"] if manifest is not None else True,
                         "candidate_outcome": manifest["candidate_outcome"] if manifest is not None else "not_observed"}
 
-            return {"outcome": "captured", "final": location(self.__local_path, "final"),
+            return {"outcome": "captured",
+                    "scanner_stat": self.__scanner.private_terminal_stat() or {"state": "unobserved"},
+                    "scanner_staging_stat": self.__staging_scanner.private_terminal_stat()
+                        if self.__staging_scanner is not None and self.__staging_scanner.private_terminal_stat()
+                        else {"state": "unobserved"},
+                    "scanner_merge": getattr(self, "_LocalScanner__private_terminal_merge", {"state": "unknown"}),
+                    "final": location(self.__local_path, "final"),
                     "staging": location(self.__staging_path, "staging"), "candidate_scope": "top_level_manifest",
                     "regular_lineage": dict(self.__terminal_regular_lineage)
                         if self.__terminal_regular_lineage is not None else {"state": "not_visited"}}
@@ -317,6 +323,23 @@ class LocalScanner(IScanner):
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         self.__managed_extract_file_ids = set()
+        try:
+            selected_name = None
+            if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1" and \
+                    os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
+                target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
+                parts = json.loads(target) if target else None
+                if isinstance(parts, list) and len(parts) == 2 and parts[0] == self.__path_pair_id and \
+                        type(parts[1]) is str and parts[1] not in ("", ".", "..") and \
+                        os.path.basename(parts[1]) == parts[1] and "/" not in parts[1] and \
+                        "\\" not in parts[1] and ModelFile.build_file_id(parts[1], parts[0]) == target:
+                    selected_name = parts[1]
+            self.__scanner.begin_private_terminal_stat(selected_name)
+            if self.__staging_scanner is not None:
+                self.__staging_scanner.begin_private_terminal_stat(selected_name)
+            self.__private_terminal_merge = {"state": "unobserved"}
+        except Exception:
+            pass
         if not self.__is_valid_scan_path(self.__local_path):
             raise ScannerError(
                 Localization.Error.LOCAL_SERVER_SCAN, recoverable=False,
@@ -629,6 +652,34 @@ class LocalScanner(IScanner):
                                 )
                             finally:
                                 self.__finish_stage(DURATION_LOCAL_SCAN_STAGING_MERGE, staging_started)
+                if diagnostic_root_active:
+                    try:
+                        final_stat = self.__scanner.private_terminal_stat()
+                        staged_stat = self.__staging_scanner.private_terminal_stat() \
+                            if self.__staging_scanner is not None else None
+                        if isinstance(final_stat, dict) and final_stat.get("state") == "present" and \
+                                isinstance(staged_stat, dict) and staged_stat.get("state") == "present":
+                            choice = "final_clone_collision" if result is not None and \
+                                not result.is_dir and result.has_staging_collision else "unknown"
+                        elif isinstance(final_stat, dict) and final_stat.get("state") == "present":
+                            choice = "final_only" if result is not None and not result.is_staging and \
+                                not result.has_staging_collision and staging_root_complete and \
+                                root_name not in staging_names else "unknown"
+                        elif isinstance(staged_stat, dict) and staged_stat.get("state") == "present":
+                            choice = "staging_only" if result is not None and result.is_staging and \
+                                not result.has_staging_collision and final_root_complete and \
+                                root_name not in root_names else "unknown"
+                        else:
+                            choice = "unknown"
+                        self.__private_terminal_merge = {"state": choice,
+                            "final_presence": "present" if root_name in root_names else
+                                "absent" if final_root_complete else "unknown",
+                            "staging_presence": "present" if root_name in staging_names else
+                                "absent" if staging_root_complete else "unknown",
+                            "builder_source_identity": "not_established"}
+                    except Exception:
+                        self.__private_terminal_merge = {"state": "observation_failed",
+                            "builder_source_identity": "not_established"}
                 if result is not None:
                     aggregation_started = self.__begin_stage(DURATION_LOCAL_SCAN_AGGREGATION)
                     try:

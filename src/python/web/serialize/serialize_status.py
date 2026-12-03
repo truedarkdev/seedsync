@@ -19,6 +19,7 @@ class SerializeStatusJson:
 
     @staticmethod
     def status(status: Status) -> str:
+        issue = status.controller.latest_transfer_issue
         json_dict: dict[str, object] = {
             SerializeStatusJson.__KEY_SERVER: {
                 SerializeStatusJson.__KEY_SERVER_UP: status.server.up,
@@ -35,6 +36,10 @@ class SerializeStatusJson:
                     status.controller.latest_remote_scan_failed,
                 SerializeStatusJson.__KEY_CONTROLLER_LATEST_REMOTE_SCAN_ERROR:
                     status.controller.latest_remote_scan_error,
+                "latest_transfer_issue": (
+                    {"code": issue.code, "reported_at_ms": issue.reported_at_ms}
+                    if issue is not None else None
+                ),
             },
         }
 

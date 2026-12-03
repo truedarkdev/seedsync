@@ -127,6 +127,21 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
         controller._Controller__lftp.last_status_poll_healthy = True
 
+        unproven = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        self.assertFalse(unproven["known"])
+        self.assertEqual("status_membership_incomplete", unproven["reason"])
+
+        statuses = controller._Controller__last_lftp_statuses
+        rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
+                      status.local_path, status.type, status.state, status.job_correlation)
+                     for status in statuses)
+        poll = "synthetic-poll"
+        census = (rows, True, True, 0, poll)
+        controller._Controller__private_status_census_snapshot = census
+        controller._Controller__status_diagnostic_snapshot = {
+            "statuses": statuses, "poll": poll, "epoch": 0, "membership_census": census,
+        }
+
         fresh = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertTrue(fresh["known"])
         self.assertEqual(1, fresh["queued"])

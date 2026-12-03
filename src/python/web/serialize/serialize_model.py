@@ -156,6 +156,7 @@ class SerializeModel(Serialize):
         json_dict[SerializeModel.__KEY_FILE_ETA] = model_file.eta
         json_dict[SerializeModel.__KEY_FILE_IS_EXTRACTABLE] = model_file.is_extractable
         json_dict[SerializeModel.__KEY_FILE_IS_STOPPABLE] = model_file.is_stoppable
+        json_dict["current_child_active"] = model_file.current_child_active
         json_dict[SerializeModel.__KEY_FILE_EXPLICITLY_STOPPED] = model_file.explicitly_stopped
         json_dict[SerializeModel.__KEY_FILE_COMPLETE_LOCAL_COVERAGE] = model_file.complete_local_coverage
         json_dict[SerializeModel.__KEY_FILE_LOCAL_CREATED_TIMESTAMP] = \

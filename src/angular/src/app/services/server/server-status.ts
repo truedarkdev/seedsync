@@ -1,5 +1,10 @@
 import {Record} from "immutable";
 
+interface TransferIssue {
+    code: "source_read_denied";
+    reported_at_ms: number;
+}
+
 /**
  * ServerStatus immutable
  */
@@ -14,6 +19,7 @@ interface IServerStatus {
         latestRemoteScanTime: Date;
         latestRemoteScanFailed: boolean;
         latestRemoteScanError: string;
+        latestTransferIssue?: TransferIssue;
     };
 }
 const DefaultServerStatus: IServerStatus = {
@@ -40,6 +46,7 @@ export class ServerStatus extends ServerStatusRecord implements IServerStatus {
         latestRemoteScanTime: Date;
         latestRemoteScanFailed: boolean;
         latestRemoteScanError: string;
+        latestTransferIssue?: TransferIssue;
     };
 
     constructor(props) {
@@ -71,7 +78,8 @@ export module ServerStatus {
                 latestLocalScanTime: latestLocalScanTime,
                 latestRemoteScanTime: latestRemoteScanTime,
                 latestRemoteScanFailed: json.controller.latest_remote_scan_failed,
-                latestRemoteScanError: json.controller.latest_remote_scan_error
+                latestRemoteScanError: json.controller.latest_remote_scan_error,
+                latestTransferIssue: json.controller.latest_transfer_issue
             }
         });
     }
@@ -92,5 +100,6 @@ export interface ServerStatusJson {
         latest_remote_scan_time: string;
         latest_remote_scan_failed: boolean;
         latest_remote_scan_error: string;
+        latest_transfer_issue?: TransferIssue;
     };
 }

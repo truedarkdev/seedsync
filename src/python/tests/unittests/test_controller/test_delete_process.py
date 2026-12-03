@@ -5,11 +5,12 @@ import tempfile
 import unittest
 import logging
 import multiprocessing
+import pickle
 from unittest.mock import MagicMock, patch
 
 from controller.delete.delete_process import DeleteLocalProcess, DeleteRemoteProcess
 from common import escape_remote_path_for_shell, MultiprocessingLogger
-from ssh import SshcpError
+from ssh import RemoteRemovePermissionError, SshcpError
 
 
 class TestDeleteProcessSpawn(unittest.TestCase):
@@ -164,6 +165,15 @@ class TestDeleteRemoteProcess(unittest.TestCase):
         ssh.shell.assert_called_once_with(
             "rm -rf " + escape_remote_path_for_shell(posixpath.join("/remote", "normal.mkv"))
         )
+
+    @patch("controller.delete.delete_process.Sshcp")
+    def test_run_once_preserves_serializable_remote_permission_classification(self, sshcp_cls):
+        sshcp_cls.return_value.shell.side_effect = RemoteRemovePermissionError("remote detail")
+        process = DeleteRemoteProcess("remote", "user", None, 22, "/remote", "file")
+        process.logger = MagicMock()
+        with self.assertRaises(RemoteRemovePermissionError) as ctx:
+            process.run_once()
+        self.assertIsInstance(pickle.loads(pickle.dumps(ctx.exception)), RemoteRemovePermissionError)
 
     @patch("controller.delete.delete_process.Sshcp")
     def test_run_once_blocks_remote_traversal_filename(self, sshcp_cls):

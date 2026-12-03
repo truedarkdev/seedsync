@@ -20,7 +20,7 @@ from parameterized import parameterized
 
 from tests.utils import TestUtils, requires_live_ssh
 from common import overrides
-from ssh import Sshcp, SshcpError
+from ssh import RemoteRemovePermissionError, Sshcp, SshcpError
 from ssh.sshcp import _linux_master_parent_death_preexec, _multiplexed_stream_command
 from common.performance_diagnostics import DURATION_REMOTE_SCAN_TRANSPORT_READ
 
@@ -133,6 +133,59 @@ class TestSshcp(unittest.TestCase):
 
         self.assertEqual("Incorrect password", str(ctx.exception))
         spawn.sendline.assert_not_called()
+
+    @patch.object(Sshcp, "_Sshcp__spawn_process")
+    def test_shell_rm_permission_denied_reports_fixed_error(self, mock_spawn_process):
+        sshcp = Sshcp(host=self.host, port=self.port, user=self.user, password=_PASSWORD)
+        spawn = MagicMock()
+        spawn.expect.side_effect = [0, 9]
+        spawn.before = b"rm: cannot remove '/remote/file': "
+        spawn.after = b"Permission denied"
+        mock_spawn_process.return_value = (spawn, False)
+
+        with self.assertRaises(RemoteRemovePermissionError) as ctx:
+            sshcp._Sshcp__run_command("ssh", [], ["host", "rm /remote/file"])
+        self.assertEqual("Remote remove permission denied", str(ctx.exception))
+        spawn.sendline.assert_called_once_with(_PASSWORD)
+
+    @patch.object(Sshcp, "_Sshcp__spawn_process")
+    def test_shell_key_auth_rm_permission_denied_is_classified(self, mock_spawn_process):
+        sshcp = Sshcp(host=self.host, port=self.port, user=self.user, password=None)
+        spawn = MagicMock()
+        spawn.expect.return_value = 9
+        spawn.before = b"rm: cannot remove '/remote/file': "
+        spawn.after = b"Permission denied"
+        mock_spawn_process.return_value = (spawn, False)
+
+        with self.assertRaises(RemoteRemovePermissionError):
+            sshcp._Sshcp__run_command("ssh", [], ["host", "rm /remote/file"])
+        spawn.sendline.assert_not_called()
+
+    @patch.object(Sshcp, "_Sshcp__spawn_process")
+    def test_shell_auth_permission_denied_after_prompt_remains_auth_failure(self, mock_spawn_process):
+        sshcp = Sshcp(host=self.host, port=self.port, user=self.user, password=_PASSWORD)
+        spawn = MagicMock()
+        spawn.expect.side_effect = [0, 9]
+        spawn.before = b""
+        spawn.after = b"Permission denied"
+        mock_spawn_process.return_value = (spawn, False)
+
+        with self.assertRaises(SshcpError) as ctx:
+            sshcp._Sshcp__run_command("ssh", [], ["host", "rm /remote/file"])
+        self.assertEqual("Incorrect password", str(ctx.exception))
+
+    @patch.object(Sshcp, "_Sshcp__spawn_process")
+    def test_shell_rm_error_omits_private_path_and_password(self, mock_spawn_process):
+        sshcp = Sshcp(host=self.host, port=self.port, user=self.user, password=_PASSWORD)
+        spawn = MagicMock()
+        spawn.expect.side_effect = [0, 9]
+        spawn.before = ("rm: cannot remove '/remote/{}': ".format(_PASSWORD)).encode()
+        spawn.after = b"Permission denied"
+        mock_spawn_process.return_value = (spawn, False)
+
+        with self.assertRaises(RemoteRemovePermissionError) as ctx:
+            sshcp._Sshcp__run_command("ssh", [], ["host", "rm /remote/file"])
+        self.assertEqual("Remote remove permission denied", str(ctx.exception))
 
     def _control_master(self, password=_PASSWORD, port=None):
         sshcp = Sshcp(host=self.host, port=self.port if port is None else port,

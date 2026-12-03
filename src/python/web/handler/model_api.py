@@ -17,7 +17,7 @@ import bottle
 from bottle import HTTPResponse
 
 from common import BreadcrumbTraceCollector, PerformanceDiagnosticsCollector, overrides
-from common.breadcrumb_trace import opaque_trace_correlation
+from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.root_progress_trace import duration_bucket, root_progress_tracer
 from common.performance_diagnostics import (
     DURATION_MODEL_SCOPED_SERIALIZATION,
@@ -436,7 +436,7 @@ class ModelApiHandler(IHandler):
         if expected_version is not None and expected_version != model_version:
             return self.__json_response({"error": "model_version_stale"}, 409)
 
-        process_session = opaque_trace_correlation("model-api-completion-process")
+        process_session = opaque_trace_correlation(MODEL_TRACE_PROCESS_SCOPE)
         if expected_process_session is not None and expected_process_session != process_session:
             return self.__json_response({"error": "process_session_stale"}, 409)
         global_version = snapshot.get("_global_model_version")

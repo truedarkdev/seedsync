@@ -860,6 +860,27 @@ class TestBreadcrumbTraceCollector(unittest.TestCase):
         self.assertTrue(any(gap["reason"] == "oversized" for gap in payload["gaps"]))
         self.assertTrue(any(gap["reason"] == "evicted" for gap in payload["gaps"]))
 
+    def test_cursor_gaps_include_eviction_of_an_older_version(self):
+        collector = BreadcrumbTraceCollector(lambda: True, max_entries=2)
+        self.addCleanup(collector.close)
+        collector.record("worker", "rare-1", category="rare")
+        collector.record("worker", "hot-2", category="hot")
+        collector.record("worker", "hot-3", category="hot")
+
+        first = collector.query_events(since_version=0)
+        self.assertEqual([1, 3], [entry["version"] for entry in first["events"]])
+        self.assertEqual([{"from_version": 2, "to_version": 2, "reason": "evicted"}], first["gaps"])
+
+        collector.record("worker", "third-4", category="third")
+        second = collector.query_events(since_version=0)
+        self.assertEqual([3, 4], [entry["version"] for entry in second["events"]])
+        self.assertEqual(2, second["evictions"])
+        self.assertEqual([{"from_version": 1, "to_version": 2, "reason": "evicted"}], second["gaps"])
+
+        filtered = collector.query_events(since_version=1, category="rare")
+        self.assertEqual([], filtered["events"])
+        self.assertEqual(first["gaps"], filtered["gaps"])
+
     def test_eviction_removes_coalescing_identity_and_preserves_ranges(self):
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=2)
         collector.record("worker", "first", category="alpha", _coalesce_key="stable")

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from threading import BoundedSemaphore, Event
 from typing import Optional, TypeGuard
@@ -39,6 +40,7 @@ class WebResponseActionCallback(Controller.Command.ICallback):
         # Transient diagnostic transport from the admitted Queue command;
         # never derive this from the request file identity or retained state.
         self.queue_trace_flow_id: str | None = None
+        self.queue_ingress_token: str | None = None
         self.completion_trace_correlation: str | None = None
 
     @overrides(Controller.Command.ICallback)
@@ -186,11 +188,19 @@ class ControllerHandler(IHandler):
         timeout: float | None = None,
         timing_context: dict[str, object] | None = None,
         wait_measurement: dict[str, int] | None = None,
+        ingress_token: str | None = None,
+        retry_move_guard: str | None = None,
     ) -> tuple[WebResponseActionCallback, bool]:
         command = Controller.Command(action, file_name)
+        if retry_move_guard is not None:
+            command.retry_move_guard = retry_move_guard
+        if ingress_token is not None:
+            command.queue_ingress_token = ingress_token
         if timing_context is not None:
             command.diagnostic_timing = timing_context
         callback = WebResponseActionCallback()
+        if ingress_token is not None:
+            callback.queue_ingress_token = ingress_token
         command.add_callback(callback)
         measure_queue_wait = False
         if action is Controller.Command.Action.QUEUE and wait_measurement is not None:
@@ -209,7 +219,19 @@ class ControllerHandler(IHandler):
             except BaseException:
                 # A clock failure leaves the diagnostic duration unknown.
                 pass
+        if ingress_token is not None:
+            try:
+                self.__controller.record_queue_ingress_phase(ingress_token, "before_wait")
+            except BaseException:
+                pass
         completed = callback.wait(timeout=timeout)
+        if ingress_token is not None:
+            try:
+                outcome = ("timeout" if not completed else "success" if callback.success is True else
+                           "failure" if callback.success is False else "unknown")
+                self.__controller.record_queue_ingress_phase(ingress_token, "wait_return", outcome=outcome)
+            except BaseException:
+                pass
         if measure_queue_wait and wait_started_ns is not None and wait_measurement is not None:
             try:
                 wait_finished_ns = time.monotonic_ns()
@@ -333,6 +355,13 @@ class ControllerHandler(IHandler):
         :param file_name:
         :return:
         """
+        ingress_token = None
+        try:
+            value = self.__controller.begin_queue_ingress_trace()
+            if type(value) is str:
+                ingress_token = value
+        except BaseException:
+            pass
         handler_entry_ns = self.__command_timing_started()
 
         # value is double encoded
@@ -356,6 +385,7 @@ class ControllerHandler(IHandler):
             timeout=self._queue_action_timeout(),
             timing_context=timing_context,
             wait_measurement=wait_measurement,
+            ingress_token=ingress_token,
         )
         self.__controller.record_queue_http_wait_trace(
             file_identifier, completed, callback.success,
@@ -409,10 +439,14 @@ class ControllerHandler(IHandler):
         if error_response:
             return error_response
         assert file_identifier is not None
+        guard = bottle.request.headers.get("X-SeedSync-Retry-Move-Guard")
+        if guard is not None and re.fullmatch(r"[a-f0-9]{32}:[a-f0-9]{64}:(?:initial|[a-f0-9]{64})", guard) is None:
+            return HTTPResponse(body="Invalid Retry Move guard", status=400)
         callback, completed = self.__execute_action(
             Controller.Command.Action.RETRY_MOVE,
             file_identifier,
             timeout=self._ACTION_TIMEOUT,
+            retry_move_guard=guard,
         )
         if not completed:
             return HTTPResponse(body="Operation timed out", status=504)

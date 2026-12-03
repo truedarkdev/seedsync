@@ -1,6 +1,7 @@
 # Copyright 2026, SeedSync Contributors, All rights reserved.
 
 import json
+import re
 
 import bottle
 from bottle import HTTPResponse
@@ -59,6 +60,17 @@ class PerformanceDiagnosticsHandler(IHandler):
                 payload["trace_health"] = self.__unknown_trace_health("snapshot_failed")
         else:
             payload["trace_health"] = self.__unknown_trace_health("collector_unavailable")
+        subject = bottle.request.query.get("retry_move_subject")
+        if subject is not None and payload.get("enabled") is True:
+            if re.fullmatch(r"[a-f0-9]{64}", subject) is None:
+                return HTTPResponse(body="Invalid Retry Move subject", status=400)
+            try:
+                payload["retry_move_claim"] = self.__controller.get_retry_move_claim_observation(subject)
+            except Exception:
+                payload["retry_move_claim"] = {"schema": "seedsync.retry-move-claim.v1",
+                                               "subject_sha256": subject, "state": "unknown",
+                                               "incarnation": None, "claim_token": None,
+                                               "sampled_at_utc": None}
         return self.__json_response(payload)
 
     @staticmethod

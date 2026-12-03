@@ -36,6 +36,7 @@ interface IModelFile {
     validation_error: string;
     corrupt_chunks: number[];
     is_stoppable: boolean;
+    current_child_active: boolean;
     final_move_succeeded: boolean;
     final_move_pending: boolean;
 }
@@ -73,6 +74,7 @@ const DefaultModelFile: IModelFile = {
     validation_error: null,
     corrupt_chunks: null,
     is_stoppable: null,
+    current_child_active: false,
     final_move_succeeded: false,
     final_move_pending: false
 };
@@ -116,6 +118,7 @@ export class ModelFile extends ModelFileRecord implements IModelFile {
     validation_error: string;
     corrupt_chunks: number[];
     is_stoppable: boolean;
+    current_child_active: boolean;
     final_move_succeeded: boolean;
     final_move_pending: boolean;
 
