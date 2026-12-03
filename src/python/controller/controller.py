@@ -1198,6 +1198,11 @@ class _LftpQueueResult:
     child_refusal: Optional[str] = None
 
 
+class _CompletedRootRetryProof(Enum):
+    FINAL_ONLY = "final_only"
+    STAGED = "staged"
+
+
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
 _PERFORMANCE_DIAGNOSTIC_STATUS_SCAN_LIMIT = 10000
 
@@ -1329,6 +1334,9 @@ class Controller:
     # The HTTP caller may stop waiting at 30 seconds. Bound renewal from the
     # time the command is created, including time spent waiting for dispatch.
     _RETRY_MOVE_CENSUS_TIMEOUT_SECONDS = 20.0
+    _FINALIZED_RETRY_MAX_ENTRIES = 4096
+    _FINALIZED_RETRY_MAX_DEPTH = 64
+    _FINALIZED_RETRY_INSPECTION_SECONDS = 1.0
     __AUXILIARY_WORKER_IDLE_GRACE_IN_SECS = 2.0
     _ACTIVE_PROCESS_INTERVAL_SECONDS = 0.1
     _IDLE_HEALTH_INTERVAL_SECONDS = 10.0
@@ -13157,6 +13165,180 @@ class Controller:
             return "Final move reset is blocked by active transfer work"
         return None
 
+    def __finalized_retry_has_live_owner(self, file: ModelFile) -> bool:
+        statuses = self.__last_lftp_statuses
+        expiry = self.__lftp_status_cache_expires_at
+        current = isinstance(expiry, datetime) and datetime.now() <= expiry
+        # An empty same-epoch census remains authoritative while the single
+        # backend owner is idle. Dispatch and lifecycle advance retire it.
+        idle = self.__lftp_idle_status_authoritative and statuses == []
+        if not (isinstance(statuses, list) and (current or idle) and
+                getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self.__lftp_status_poll_retry_active and
+                self.__lftp_status_future is None and
+                (not isinstance(self.__lftp, Lftp) or self._has_current_complete_lftp_membership(statuses))):
+            return True
+        if any(status.path_pair_id not in self.__path_pairs_by_id for status in statuses):
+            return True
+
+        def overlaps(file_id: str) -> bool:
+            if not self.__file_id_targets_path_pair(file_id, file.path_pair_id):
+                return False
+            path = json.loads(file_id)[1]
+            return not isinstance(path, str) or path == file.name or path.startswith(file.name + "/")
+
+        if any(overlaps(file_id) for file_id in self.__path_pair_busy_file_ids_locked(file.path_pair_id, file.file_id)) or \
+                any(overlaps(file_id) for file_id in self.__deferred_queue_intents_map()) or \
+                any(overlaps(file_id) for file_id in self.__accepted_child_resumes):
+            return True
+        return any(operation.action != "status" and (operation.file_id is None or overlaps(operation.file_id))
+                   for operation in self.__lftp_operations)
+
+    def __completed_root_retry_paths(
+            self, file: ModelFile, remote: SystemFile, deadline: float,
+    ) -> Optional[_CompletedRootRetryProof]:
+        if time.monotonic() >= deadline:
+            return None
+        resolved = self.__resolve_safe_final_move_paths(file.name, file.path_pair_id)
+        if resolved is None or os.name != "posix" or os.stat not in os.supports_dir_fd:
+            return None
+        staging_root, final_root, staging, final = resolved
+
+        present = self.__retirement_path_exists
+        sidecar_paths = tuple(staging + suffix for suffix in (
+            Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status", Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status",
+        ))
+        if staging == final or self._has_retirement_journal(file.name, file.path_pair_id) or any(map(present, sidecar_paths)):
+            return None
+        if self.__has_linux_mountpoint_at_or_below(staging) or self.__has_linux_mountpoint_at_or_below(final):
+            return None
+
+        def stamp(info: os.stat_result) -> tuple:
+            return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        entries_left = self._FINALIZED_RETRY_MAX_ENTRIES
+        files_seen = 0
+        staged_files = 0
+        final_directories_missing = False
+
+        def reserve_entry() -> bool:
+            nonlocal entries_left
+            entries_left -= 1
+            return entries_left >= 0 and time.monotonic() < deadline
+
+        def stat_entry(name: str, parent: Optional[int]) -> Optional[os.stat_result]:
+            if parent is None:
+                return None
+            try:
+                return os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+
+        def inspect(expected: SystemFile, final_fd: Optional[int], staging_fd: Optional[int], depth: int) -> bool:
+            nonlocal files_seen, staged_files, final_directories_missing
+            if depth >= self._FINALIZED_RETRY_MAX_DEPTH or time.monotonic() >= deadline:
+                return False
+            final_before = stamp(os.fstat(final_fd)) if final_fd is not None else None
+            staged_before = stamp(os.fstat(staging_fd)) if staging_fd is not None else None
+            final_directories_missing |= final_fd is None
+            children = {}
+            for child in expected.iter_children():
+                if not reserve_entry() or child.name in ("", ".", "..") or "/" in child.name or "\\" in child.name or \
+                        child.name in children:
+                    return False
+                children[child.name] = child
+            staged_names = set()
+            if staging_fd is not None:
+                with os.scandir(staging_fd) as entries:
+                    for entry in entries:
+                        child = children.get(entry.name)
+                        if not reserve_entry() or entry.name in staged_names or child is None or not (
+                            entry.is_dir(follow_symlinks=False) if child.is_dir else entry.is_file(follow_symlinks=False)
+                        ):
+                            return False
+                        staged_names.add(entry.name)
+            for name, child in children.items():
+                if time.monotonic() >= deadline:
+                    return False
+                final_entry = stat_entry(name, final_fd)
+                staged_entry = stat_entry(name, staging_fd) if name in staged_names else None
+                if (name in staged_names and staged_entry is None) or (final_entry is None and staged_entry is None):
+                    return False
+                if not child.is_dir:
+                    if final_entry is not None and staged_entry is not None:
+                        return False
+                    info = staged_entry if staged_entry is not None else final_entry
+                    if info is None or not stat.S_ISREG(info.st_mode) or info.st_size != child.size or type(child.mtime_ns) is not int or \
+                            info.st_mtime_ns // 1_000_000_000 != child.mtime_ns // 1_000_000_000:
+                        return False
+                    files_seen += 1
+                    staged_files += staged_entry is not None
+                    continue
+                final_child = None
+                staging_child = None
+                try:
+                    if final_entry is not None:
+                        final_child = os.open(name, flags, dir_fd=final_fd)
+                    if staged_entry is not None:
+                        staging_child = os.open(name, flags, dir_fd=staging_fd)
+                    if not inspect(child, final_child, staging_child, depth + 1):
+                        return False
+                finally:
+                    if staging_child is not None:
+                        os.close(staging_child)
+                    if final_child is not None:
+                        os.close(final_child)
+            return (final_fd is None or final_before == stamp(os.fstat(final_fd))) and (
+                staging_fd is None or staged_before == stamp(os.fstat(staging_fd)))
+
+        final_fd = None
+        staging_fd = None
+        try:
+            if present(final):
+                final_fd = self.__open_contained_finalization_parent(final_root, [file.name], False)
+                if final_fd is None:
+                    return None
+            if present(staging):
+                staging_fd = self.__open_contained_finalization_parent(staging_root, [file.name], False)
+                if staging_fd is None:
+                    return None
+            if not inspect(remote, final_fd, staging_fd, 0) or not files_seen or any(map(present, sidecar_paths)):
+                return None
+            for path, descriptor in ((final, final_fd), (staging, staging_fd)):
+                if (present(path) if descriptor is None else stamp(os.lstat(path)) != stamp(os.fstat(descriptor))):
+                    return None
+            if staged_files:
+                return _CompletedRootRetryProof.STAGED
+            return None if final_directories_missing else _CompletedRootRetryProof.FINAL_ONLY
+        finally:
+            if staging_fd is not None:
+                os.close(staging_fd)
+            if final_fd is not None:
+                os.close(final_fd)
+
+    def __completed_root_retry_proof(self, file: ModelFile, command_deadline: float) -> Optional[_CompletedRootRetryProof]:
+        deadline = min(command_deadline, time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS)
+        path_pair = self.__get_path_pair(file.path_pair_id)
+        if path_pair is None or not path_pair.enabled or file.path_pair_id not in self.__reconciled_remote_path_pair_ids:
+            return None
+        remote = self.__model_builder.get_remote_source_root(file.file_id)
+        remote_token = self.__scan_authority_tokens.get("remote", {}).get(file.path_pair_id)
+        refresh_generation = self.__path_pair_refresh_generation
+        if remote is None or not remote.is_dir or remote.name != file.name or remote_token is None or \
+                self.__path_pair_refresh_requested or self.__finalized_retry_has_live_owner(file):
+            return None
+        try:
+            proof = self.__completed_root_retry_paths(file, remote, deadline)
+            if proof is not None and self.__model_builder.get_remote_source_root(file.file_id) is remote and \
+                self.__scan_authority_tokens.get("remote", {}).get(file.path_pair_id) == remote_token and \
+                self.__path_pair_refresh_generation == refresh_generation and not self.__path_pair_refresh_requested and \
+                self.__is_explicitly_stopped(file.name, file.path_pair_id) and \
+                not self.__finalized_retry_has_live_owner(file) and time.monotonic() < deadline:
+                return proof
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
     def __complete_delete_local_lifecycle(
             self, file_id: str, path_pair_id: Optional[str], file_name: Optional[str] = None,
             file_path: Optional[str] = None,
@@ -17103,6 +17285,13 @@ class Controller:
                     continue
                 has_unresolved_collision = claimed_paths is not None or \
                     self.__model_builder.has_unresolved_staging_collision(file.file_id)
+                completed_root_retry = (
+                    command.retry_move_guard is None and not has_unresolved_collision and
+                    file.path_pair_id is not None and file.is_dir and file.full_path == file.name and
+                    self.__is_explicitly_stopped(file.name, file.path_pair_id) and
+                    self.__is_previously_downloaded(file.name, file.path_pair_id)
+                )
+                finalized_retry = False
                 renewal = command.retry_move_census
                 if guarded_initial and (not has_unresolved_collision or
                                         time.monotonic() >= command.retry_move_census_deadline):
@@ -17276,6 +17465,15 @@ class Controller:
                         )
                     if not collision_retry_authorized and refusal is None:
                         refusal = census_refusal or "competing_work"
+                elif completed_root_retry:
+                    proof = self.__completed_root_retry_proof(file, command.retry_move_census_deadline)
+                    finalized_retry = proof is _CompletedRootRetryProof.FINAL_ONLY
+                    collision_retry_authorized = finalized_retry or (
+                        proof is _CompletedRootRetryProof.STAGED and
+                        self.__model_builder.has_complete_local_coverage(file.file_id)
+                    )
+                    if not collision_retry_authorized:
+                        refusal = "finalized_root_unproven"
                 else:
                     collision_retry_authorized = self.__model_builder.has_complete_local_coverage(file.file_id)
                     if not collision_retry_authorized:
@@ -17290,7 +17488,9 @@ class Controller:
                                     retry_move_reason="move_already_owned")
                     continue
                 try:
-                    if has_unresolved_collision:
+                    if finalized_retry:
+                        result = Controller.MoveFromStagingResult.ALREADY_COMPLETED
+                    elif has_unresolved_collision:
                         result = self.__move_from_staging(
                             file.full_path,
                             file.path_pair_id,
@@ -17306,7 +17506,8 @@ class Controller:
                         self._reset_move_retry_rebuild_gate(file.file_id)
                         self.__deferred_move_file_ids.discard(file.file_id)
                         self.__move_retry_due.pop(file.file_id, None)
-                        self._record_download_completion(file)
+                        if not finalized_retry:
+                            self._record_download_completion(file)
                         self.__persist.downloaded_file_names.add(file.file_id)
                         if file.parent is None:
                             self._record_completion_scan_join_breadcrumb(
@@ -17319,7 +17520,8 @@ class Controller:
                             self._mark_successful_final_move_handoff(file.file_id)
                             self._mark_current_process_final_publication(file.file_id)
                         self._complete_download_start_lifecycle(file.file_id)
-                        self.clear_extracted_marker(file)
+                        if not finalized_retry:
+                            self.clear_extracted_marker(file)
                         self.__pending_completion_file_names = {
                             entry for entry in self.__pending_completion_file_names
                             if ModelFile.build_file_id(entry[0], entry[1]) != file.file_id
@@ -17349,10 +17551,11 @@ class Controller:
                             file_id for file_id, count in self.__persist.move_failure_counts.items()
                             if count >= Controller.__MAX_MOVE_FAILURES
                         })
-                        if file.path_pair_id is None:
-                            force_scan_with_caller(self.__local_scan_process, caller="manual_move_retry")
-                        else:
-                            force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
+                        if not finalized_retry:
+                            if file.path_pair_id is None:
+                                force_scan_with_caller(self.__local_scan_process, caller="manual_move_retry")
+                            else:
+                                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
                     elif result == Controller.MoveFromStagingResult.DEFERRED:
                         claim = getattr(self, "_Controller__collision_compare_claim", None)
                         if has_unresolved_collision and claim is not None and claim is not prior_claim and \

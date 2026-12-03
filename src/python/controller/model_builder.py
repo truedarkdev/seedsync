@@ -461,6 +461,10 @@ class ModelBuilder:
     def __remote_file(self, file_id: str) -> Optional[SystemFile]:
         return self.__remote_files_by_pair.get(self.__file_id_path_pair_id(file_id), {}).get(file_id)
 
+    def get_remote_source_root(self, file_id: str) -> Optional[SystemFile]:
+        """Return the scanner's exact root, without a model or progress overlay."""
+        return self.__remote_file(file_id)
+
     def get_remote_resume_source_identity(
             self, full_path: str, path_pair_id: Optional[str],
     ) -> tuple[int, int] | None:
