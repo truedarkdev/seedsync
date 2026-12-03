@@ -15984,6 +15984,63 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertTrue(result["details"]["attempt_failure"])
                 self.assertNotIn("terminal_failure", result["details"])
 
+    def test_pending_completion_requires_a_current_complete_native_empty_poll(self):
+        from tests.unittests.test_lftp.test_lftp import TestLftp
+        from lftp import LftpJobStatusParser
+
+        terminal_notice = "[1] Done (queue (sftp://user:@host))\n"
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        pending = {("pending.bin", None, None)}
+        for frame, superseded in ((terminal_notice, False), ("", True), ("", False)):
+            with self.subTest(frame=frame, superseded=superseded):
+                controller = self._make_v092_pending_completion_controller()
+                controller._Controller__pending_completion_file_names = set(pending)
+                controller._Controller__progress_publication_epoch = 3
+                backend = TestLftp._build_status_poll_test_lftp()
+                backend._Lftp__job_status_parser = LftpJobStatusParser()
+                backend._Lftp__run_command = MagicMock(return_value=frame)
+                controller._Controller__lftp = backend
+                controller._Controller__uses_async_lftp_owner = (
+                    Controller._Controller__uses_async_lftp_owner.__get__(controller, Controller)
+                )
+                controller._Controller__settle_stops_from_snapshot = MagicMock()
+                controller._Controller__observe_child_resume_census = MagicMock()
+                controller._get_lftp_status_snapshot = Controller._get_lftp_status_snapshot.__get__(
+                    controller, Controller,
+                )
+                controller._has_current_complete_lftp_membership = (
+                    Controller._has_current_complete_lftp_membership.__get__(controller, Controller)
+                )
+
+                def submit_status(operation_type, operation):
+                    self.assertEqual("status", operation_type)
+                    result = Future()
+                    result.set_result(operation())
+                    controller._Controller__lftp_status_future = result
+                    return True
+
+                controller._Controller__submit_lftp_operation = submit_status
+                updater = ModelUpdater(controller)
+                updater.update()
+                if superseded:
+                    controller._Controller__progress_publication_epoch += 1
+                updater.update()
+                self.assertTrue(backend.last_status_poll_healthy)
+                self.assertEqual(not frame, backend._Lftp__job_status_parser.last_census_complete)
+                if frame or superseded:
+                    self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
+                    self.assertEqual(pending, controller._Controller__pending_completion_file_names)
+                    self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
+                    controller._reserve_move_attempt.assert_not_called()
+                    controller._Controller__move_from_staging.assert_not_called()
+                    controller._record_download_completion.assert_not_called()
+                else:
+                    self.assertTrue(controller._Controller__lftp_idle_status_authoritative)
+                    controller._reserve_move_attempt.assert_called_once_with(file_id)
+                    controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+                    self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
+                    self.assertFalse(controller._Controller__pending_completion_file_names)
+
     def test_v092_pending_completion_waits_for_authoritative_local_coverage(self):
         controller = self._make_v092_pending_completion_controller(complete=False)
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)

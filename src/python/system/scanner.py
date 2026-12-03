@@ -230,7 +230,6 @@ class SystemScanner:
         self.__breadcrumb_trace: object = None
         self.__scan_role = "system"
         self.__active_stat_witness_remaining = 0
-        self.__detached_render_enabled = os.environ.get("SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER") == "1"
         self.__private_sidecar_name: Optional[str] = None
         self.__private_sidecar_observation: Optional[dict[str, object]] = None
 
@@ -403,7 +402,7 @@ class SystemScanner:
 
         previous_budget = self.__active_stat_witness_remaining
         self.__active_stat_witness_remaining = (
-            64 if self.__detached_render_enabled and self.__scan_role in {"active", "multipath_active"} else 0
+            64 if self.__scan_role in {"active", "multipath_active"} else 0
         )
         try:
             return self.__create_system_file(

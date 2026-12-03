@@ -8135,7 +8135,11 @@ class ModelBuilder:
 
     def active_staging_custody(self, file_id: str) -> Optional[tuple]:
         """Use the already-scanned inode membership of one exact staged root."""
-        root = self.__active_files.get(file_id)
+        return self.scanned_staging_custody(self.__active_files.get(file_id))
+
+    @staticmethod
+    def scanned_staging_custody(root: Optional[SystemFile]) -> Optional[tuple]:
+        """Return the bounded inode membership from the supplied scan root."""
         if root is None:
             return None
         work = [((), root)]

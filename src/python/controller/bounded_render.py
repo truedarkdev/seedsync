@@ -57,6 +57,13 @@ class _AcceptedStatuses:
 
 
 @dataclass(frozen=True)
+class _PositiveStatusRows:
+    statuses: list[LftpJobStatus]
+    identities: tuple
+    publication_epoch: int
+
+
+@dataclass(frozen=True)
 class _StopPeerProgress:
     file_id: str
     path_pair_id: str
@@ -68,6 +75,194 @@ class _StopPeerProgress:
     command_sequence: int
     path_generation: int
     collision_epoch: int
+
+
+def _peer_scan_tokens(controller, path_pair_id):
+    tokens = []
+    for side in ("local", "remote"):
+        scanner = getattr(controller, "_Controller__" + side + "_scan_process", None)
+        lock = getattr(scanner, "root_scan_admission_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            return None
+        try:
+            source = scanner.root_scan_authority_snapshot(path_pair_id)
+            accepted = controller._Controller__scan_authority_tokens[side].get(path_pair_id)
+            if source is None or accepted is None or accepted[0] != source[0] or not source[2] <= accepted[1] <= source[1]:
+                return None
+            tokens.append(accepted)
+        finally:
+            lock.release()
+    return tuple(tokens)
+
+def _prepare_stop_peer(controller, model, builder, stopped_id, accepted, jobs, *, allow_counterless_base=False):
+    by_id = {row.file_id: row for row in accepted.rows}
+    if by_id.keys() != jobs.keys():
+        return None
+    peer_id, = jobs.keys() - {stopped_id}
+    peer = by_id[peer_id]
+    stopped = by_id[stopped_id]
+    if not all(row.type is LftpJobStatus.Type.MIRROR and row.state is LftpJobStatus.State.RUNNING
+               and (row.id, row.type.value) == jobs[row.file_id] for row in (peer, stopped)):
+        return None
+    for paths in ((peer.remote_path, stopped.remote_path), (peer.local_path, stopped.local_path)):
+        if not all(isinstance(path, str) and posixpath.isabs(path) for path in paths):
+            return None
+        normalized = tuple(map(posixpath.normpath, paths))
+        if posixpath.commonpath(normalized) in normalized:
+            return None
+    pair = peer.path_pair_id
+    if (pair is None or pair == stopped.path_pair_id or pair in builder.unknown_local_path_pair_ids_snapshot()
+            or controller._Controller__has_pending_completion_transaction(peer_id)):
+        return None
+    peer_custody = builder.active_staging_custody(peer_id)
+    stopped_custody = builder.active_staging_custody(stopped_id)
+    if (peer_custody is None or stopped_custody is None
+            or not {witness[:2] for _, witness in peer_custody}.isdisjoint(
+                witness[:2] for _, witness in stopped_custody)):
+        return None
+    overlay = model.active_progress_overlays_snapshot().get(peer_id)
+    source_tokens = _peer_scan_tokens(controller, pair)
+    if overlay is None or source_tokens is None:
+        return None
+    current = model.matching_active_progress_overlays(
+        {peer_id: (overlay, jobs[peer_id])},
+        lambda key: controller._Controller__transfer_lifecycle_epochs.get(key, 0),
+        counterless_base_file_ids={peer_id} if allow_counterless_base else frozenset(),
+    )
+    if current:
+        return _StopPeerProgress(
+            peer_id, pair, jobs[peer_id], overlay, accepted, source_tokens, peer_custody,
+            controller._Controller__command_flow_sequence, controller._Controller__path_pair_refresh_generation,
+            controller._Controller__collision_compare_epoch,
+        )
+    return None
+
+def _current_stop_peer(controller, model, builder, witness, *, allow_counterless_base=False):
+    """Validate the existing carry until a new status poll or a changed authority."""
+    if (witness is None or witness.accepted.rows is not controller._Controller__last_lftp_statuses
+            or witness.command_sequence != controller._Controller__command_flow_sequence
+            or witness.path_generation != controller._Controller__path_pair_refresh_generation
+            or witness.collision_epoch != controller._Controller__collision_compare_epoch
+            or not 0 <= monotonic_ns() - witness.accepted.accepted_ns < 1_000_000_000):
+        return {}
+    key = witness.file_id
+    if (not model.has_root_file(key) or controller._Controller__has_pending_completion_transaction(key)
+            or _peer_scan_tokens(controller, witness.path_pair_id) != witness.source_tokens
+            or builder.active_staging_custody(key) != witness.custody
+            or witness.path_pair_id in builder.unknown_local_path_pair_ids_snapshot()):
+        return {}
+    root = model.get_file(key)
+    overlay = {key: (witness.overlay, witness.job)}
+    if (controller._Controller__is_explicitly_stopped(root.full_path, root.path_pair_id)
+            or not model.matching_active_progress_overlays(
+                overlay, lambda file_id: controller._Controller__transfer_lifecycle_epochs.get(file_id, 0),
+                counterless_base_file_ids={key} if allow_counterless_base else frozenset(),
+            )):
+        return {}
+    return overlay
+
+class OrdinaryStopPeerProgress:
+    """Keep one independently witnessed peer display on the ordinary Stop path."""
+
+    def __init__(self, controller):
+        self._controller = controller
+        self._owner_thread = get_ident()
+        self._accepted = None
+        self._scan = None
+        self._witness = None
+
+    def accept_status(self, statuses, evidence: _PositiveStatusRows | None):
+        self._accepted = self._witness = None
+        controller = self._controller
+        epoch = controller._Controller__progress_publication_epoch
+        if (get_ident() != self._owner_thread or evidence is None or evidence.publication_epoch != epoch
+                or statuses is not evidence.statuses or statuses is not controller._Controller__last_lftp_statuses
+                or not isinstance(statuses, list) or len(statuses) != 2
+                or len(evidence.identities) != 2):
+            return
+        for row, status in zip(evidence.identities, statuses, strict=True):
+            transfer = getattr(status, "total_transfer_state", None)
+            if (not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0
+                    or status.type is not LftpJobStatus.Type.MIRROR or status.state is not LftpJobStatus.State.RUNNING
+                    or type(getattr(transfer, "size_local", None)) is not int or transfer.size_local <= 0
+                    or type(getattr(transfer, "percent_local", None)) is not int or transfer.percent_local <= 0
+                    or row != (status.file_id, status.path_pair_id, status.remote_path, status.local_path,
+                               status.type, status.state, status.job_correlation)):
+                return
+        if statuses[0].file_id != statuses[1].file_id and statuses[0].id != statuses[1].id:
+            self._accepted = _AcceptedStatuses(statuses, epoch, monotonic_ns())
+
+    def accept_active_scan(self, scanner, result):
+        self._scan = None
+        if (get_ident() != self._owner_thread or result.failed or not isinstance(result.session_token, str)
+                or not result.session_token or type(result.generation) is not int or result.generation < 0
+                or len(result.files) > 2):
+            return
+        custody = {}
+        for root in result.files:
+            file_id = ModelFile.build_file_id(root.name, root.path_pair_id)
+            identities = ModelBuilder.scanned_staging_custody(root)
+            if identities is None or file_id in custody:
+                return
+            custody[file_id] = identities
+        self._scan = (scanner, result.session_token, result.generation, monotonic_ns(), custody)
+
+    def _active_scan_current(self):
+        scan = self._scan
+        if scan is None or not 0 <= monotonic_ns() - scan[3] < 1_000_000_000:
+            return False
+        scanner, session, generation, _observed, _custody = scan
+        if scanner is not self._controller._Controller__active_scan_process:
+            return False
+        lock = scanner.root_scan_admission_lock
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            current = scanner.root_scan_authority_snapshot(None)
+            return current is not None and current[0] == session and current[2] <= generation <= current[1]
+        finally:
+            lock.release()
+
+    def prepare(self, model, builder, stopped_id):
+        self._witness = None
+        accepted = self._accepted
+        self._accepted = None
+        controller = self._controller
+        if (get_ident() != self._owner_thread or accepted is None
+                or accepted.rows is not controller._Controller__last_lftp_statuses
+                or accepted.publication_epoch != controller._Controller__progress_publication_epoch
+                or not 0 <= monotonic_ns() - accepted.accepted_ns < 1_000_000_000
+                or not self._active_scan_current()):
+            return set()
+        jobs = {row.file_id: (row.id, row.type.value) for row in accepted.rows}
+        if stopped_id in jobs and all(model.published_file_job_identity(file_id) == job
+                                      for file_id, job in jobs.items()) and self._custody_matches(builder, jobs):
+            self._witness = _prepare_stop_peer(
+                controller, model, builder, stopped_id, accepted, jobs, allow_counterless_base=True,
+            )
+        return {self._witness.file_id} if self._witness is not None else set()
+
+    def overlays(self, model, builder):
+        witness = self._witness
+        controller = self._controller
+        result = {}
+        if (get_ident() == self._owner_thread and witness is not None
+                and controller._Controller__progress_publication_epoch == witness.accepted.publication_epoch + 1
+                and self._active_scan_current() and self._custody_matches(builder, (witness.file_id,))):
+            result = _current_stop_peer(controller, model, builder, witness, allow_counterless_base=True)
+        if not result:
+            self._witness = None
+        return result
+
+    def _custody_matches(self, builder, file_ids):
+        latest = self._scan[4]
+        # Builder tree equality excludes inode evidence. Require its retained
+        # membership to agree with the exact result that supplied this token.
+        return all(file_id in latest and latest[file_id] == builder.active_staging_custody(file_id)
+                   for file_id in file_ids)
+
+    def invalidate(self):
+        self._accepted = self._witness = None
 
 
 def _mutable_render_inputs(root):
@@ -282,24 +477,6 @@ class DetachedRender:
             return status
         return None
 
-    def _peer_scan_tokens(self, path_pair_id):
-        controller = self._controller
-        tokens = []
-        for side in ("local", "remote"):
-            scanner = getattr(controller, "_Controller__" + side + "_scan_process", None)
-            lock = getattr(scanner, "root_scan_admission_lock", None)
-            if lock is None or not lock.acquire(blocking=False):
-                return None
-            try:
-                source = scanner.root_scan_authority_snapshot(path_pair_id)
-                accepted = controller._Controller__scan_authority_tokens[side].get(path_pair_id)
-                if source is None or accepted is None or accepted[0] != source[0] or not source[2] <= accepted[1] <= source[1]:
-                    return None
-                tokens.append(accepted)
-            finally:
-                lock.release()
-        return tuple(tokens)
-
     def prepare_stop_peer(self, model, builder, stopped_id):
         """Carry a disjoint admitted peer across a Stop of the other job, for display only."""
         self._stop_peer = None
@@ -309,73 +486,15 @@ class DetachedRender:
                 or not self._jobs or stopped_id not in self._jobs
                 or len(self._jobs) != 2 or len(accepted.rows) != 2):
             return set()
-        by_id = {row.file_id: row for row in accepted.rows}
-        if by_id.keys() != self._jobs.keys():
-            return set()
-        peer_id, = self._jobs.keys() - {stopped_id}
-        peer = by_id[peer_id]
-        stopped = by_id[stopped_id]
-        if not all(row.type is LftpJobStatus.Type.MIRROR and row.state is LftpJobStatus.State.RUNNING
-                   and (row.id, row.type.value) == self._jobs[row.file_id] for row in (peer, stopped)):
-            return set()
-        for paths in ((peer.remote_path, stopped.remote_path), (peer.local_path, stopped.local_path)):
-            if not all(isinstance(path, str) and posixpath.isabs(path) for path in paths):
-                return set()
-            normalized = tuple(map(posixpath.normpath, paths))
-            if posixpath.commonpath(normalized) in normalized:
-                return set()
-        controller = self._controller
-        pair = peer.path_pair_id
-        if (pair is None or pair == stopped.path_pair_id or pair in builder.unknown_local_path_pair_ids_snapshot()
-                or controller._Controller__has_pending_completion_transaction(peer_id)):
-            return set()
-        peer_custody = builder.active_staging_custody(peer_id)
-        stopped_custody = builder.active_staging_custody(stopped_id)
-        if (peer_custody is None or stopped_custody is None
-                or not {witness[:2] for _, witness in peer_custody}.isdisjoint(
-                    witness[:2] for _, witness in stopped_custody)):
-            return set()
-        overlay = model.active_progress_overlays_snapshot().get(peer_id)
-        source_tokens = self._peer_scan_tokens(pair)
-        if overlay is None or source_tokens is None:
-            return set()
-        current = model.matching_active_progress_overlays(
-            {peer_id: (overlay, self._jobs[peer_id])},
-            lambda key: controller._Controller__transfer_lifecycle_epochs.get(key, 0),
+        self._stop_peer = _prepare_stop_peer(
+            self._controller, model, builder, stopped_id, accepted, self._jobs,
         )
-        if current:
-            self._stop_peer = _StopPeerProgress(
-                peer_id, pair, self._jobs[peer_id], overlay, accepted, source_tokens, peer_custody,
-                controller._Controller__command_flow_sequence, controller._Controller__path_pair_refresh_generation,
-                controller._Controller__collision_compare_epoch,
-            )
-        return current
+        return {self._stop_peer.file_id} if self._stop_peer is not None else set()
 
     def stop_peer_overlays(self, model, builder):
-        """Validate the existing carry until a new status poll or a changed authority."""
-        witness = self._stop_peer
-        controller = self._controller
-        if (witness is None or witness.accepted.rows is not controller._Controller__last_lftp_statuses
-                or witness.command_sequence != controller._Controller__command_flow_sequence
-                or witness.path_generation != controller._Controller__path_pair_refresh_generation
-                or witness.collision_epoch != controller._Controller__collision_compare_epoch
-                or not 0 <= monotonic_ns() - witness.accepted.accepted_ns < 1_000_000_000):
+        overlay = _current_stop_peer(self._controller, model, builder, self._stop_peer)
+        if not overlay:
             self._stop_peer = None
-            return {}
-        key = witness.file_id
-        if (not model.has_root_file(key) or controller._Controller__has_pending_completion_transaction(key)
-                or self._peer_scan_tokens(witness.path_pair_id) != witness.source_tokens
-                or builder.active_staging_custody(key) != witness.custody
-                or witness.path_pair_id in builder.unknown_local_path_pair_ids_snapshot()):
-            self._stop_peer = None
-            return {}
-        root = model.get_file(key)
-        overlay = {key: (witness.overlay, witness.job)}
-        if (controller._Controller__is_explicitly_stopped(root.full_path, root.path_pair_id)
-                or not model.matching_active_progress_overlays(
-                    overlay, lambda file_id: controller._Controller__transfer_lifecycle_epochs.get(file_id, 0))):
-            self._stop_peer = None
-            return {}
         return overlay
 
     @property

@@ -1,6 +1,6 @@
 """Private status census is stricter than ordinary parser compatibility."""
 import pytest
-from lftp.job_status_parser import LftpJobStatusParser, LftpJobStatusParserError
+from lftp.job_status_parser import LftpJobStatusParser, LftpJobStatusParserError, LftpRunningRowProvenance
 
 PREFIX = '[0] queue (sftp://user:@host)\nsftp://user:@host/remote\n'
 
@@ -78,3 +78,107 @@ def test_announced_queue_requires_exact_header_and_recognized_row(section):
     parser = LftpJobStatusParser()
     parser.parse(PREFIX + 'Queue is stopped.\n' + section)
     assert parser.last_census_complete is False
+
+
+FIRST = '[1] mirror -c /remote/first /local/first'
+SECOND = '[2] mirror -c /remote/second /local/second'
+RUNNING = f'{FIRST}  -- 5/20 (25%)\n{SECOND}  -- 9/20 (45%)\n'
+SUMMARY = f'Now executing: {FIRST} -- 5/20 (25%)\n-{SECOND} -- 9/20 (45%)\n'
+SINGLE = f'Now executing: {SECOND} -- 9/20 (45%)\n{SECOND}  -- 9/20 (45%)\n'
+
+
+def test_duplicate_summary_spacing_cannot_claim_one_standalone_job_twice():
+    parser = LftpJobStatusParser()
+    duplicate = f'Now executing: {SECOND} -- 9/20 (45%)\n-{SECOND}  -- 9/20 (45%)\n'
+    assert len(parser.parse(PREFIX + duplicate + f'{SECOND}  -- 9/20 (45%)\n')) == 1
+    assert parser.last_census_complete is False
+    assert parser.last_running_row_provenance is not LftpRunningRowProvenance.UNAMBIGUOUS
+
+
+@pytest.mark.parametrize('lead,rows,running,queued', [
+    (f'Now executing: {SECOND} -- 9/20 (45%)\n', f'{SECOND}  -- 9/20 (45%)\n', [2], []),
+    (SUMMARY, RUNNING, [1, 2], []),
+    (SUMMARY + 'Commands queued:\n1. mirror -c /remote/third /local/third\n', RUNNING, [1, 2], [1]),
+])
+def test_complete_summary_uses_unique_standalone_jobs_and_keeps_distinct_queued_rows(lead, rows, running, queued):
+    from lftp.job_status import LftpJobStatus
+
+    parser = LftpJobStatusParser()
+    statuses = parser.parse(PREFIX + lead + rows)
+    assert parser.last_census_complete is True
+    assert [row.id for row in statuses if row.state is LftpJobStatus.State.RUNNING] == running
+    assert [row.id for row in statuses if row.state is LftpJobStatus.State.QUEUED] == queued
+
+
+@pytest.mark.parametrize('lead,rows,count', [
+    (SUMMARY, RUNNING.replace('  --', '   --'), 2),
+    (SUMMARY.replace('Now executing: ', 'Now executing:'), RUNNING, 2),
+    (SUMMARY, RUNNING.splitlines(keepends=True)[0], 1),
+    (SUMMARY.replace('/remote/second', '/remote/missing'), RUNNING, 2),
+    (SUMMARY + f'-{SECOND} -- 9/20 (45%)\n', RUNNING, 2),
+    (SUMMARY + 'Commands queued:\n1. mirror -c /remote/./second /local/second/\n', RUNNING, 3),
+    (SUMMARY + 'Commands queued:\n2. mirror -c /remote/third /local/third\n', RUNNING, 3),
+    (SUMMARY + 'Commands queued:\n1. ...\n', RUNNING, 2),
+    (SUMMARY, RUNNING + '[9] unclassified /remote/second /local/second\n', 2),
+    (SUMMARY, RUNNING + "\\mirror `subdirectory'\n[3] mirror -c /remote/Getting file list /local/second\n", 2),
+])
+def test_complete_summary_refuses_every_unaccounted_or_ambiguous_line(lead, rows, count):
+    parser = LftpJobStatusParser()
+    assert len(parser.parse(PREFIX + lead + rows)) == count
+    assert parser.last_census_complete is False
+
+
+@pytest.mark.parametrize('lead,rows,expected', [
+    (SUMMARY, RUNNING, True),
+    ('Queue is running.\n', RUNNING, True),
+    (SUMMARY + 'Commands queued:\n3. mirror /remote/second /local/second\n', RUNNING, False),
+    (SUMMARY + 'Commands queued:\n3. unsupported\n' + SECOND.replace('[2]', '-[4]') + '\n', RUNNING, False),
+    (SUMMARY.replace('/remote/second', '/remote/other'), RUNNING, False),
+    (SUMMARY + f'-{SECOND} -- 9/20 (45%)\n', RUNNING, False),
+    (SUMMARY, RUNNING.splitlines(keepends=True)[0], False),
+    (SUMMARY, RUNNING + f'{SECOND} -- 9/20 (45%)\n', False),
+    (SUMMARY, RUNNING + '[3] unclassified /remote/second /local/second\n', False),
+    (SUMMARY, RUNNING + "\\mirror `subdirectory'\n[3] mirror -c /remote/Getting file list /local/second\n", False),
+    (SUMMARY, RUNNING.replace('\n', '\n\x1b[?2004h\n', 1), False),
+])
+def test_positive_running_rows_require_every_discard_to_be_explained(lead, rows, expected):
+    parser = LftpJobStatusParser()
+    parser.parse('\x1b[?2004h\n' + PREFIX + lead + rows)
+    assert parser.last_census_complete is False
+    assert parser.last_running_row_provenance is (
+        LftpRunningRowProvenance.UNAMBIGUOUS if expected else LftpRunningRowProvenance.UNAVAILABLE
+    )
+
+
+def test_positive_running_provenance_belongs_to_the_exact_healthy_poll():
+    from unittest.mock import MagicMock
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value=PREFIX + SUMMARY + RUNNING)
+    rows, healthy, census = backend._status_with_private_census()
+    assert healthy is True and census is True
+    assert backend._running_row_provenance(rows) is LftpRunningRowProvenance.UNAMBIGUOUS
+    assert backend._running_row_provenance(list(rows)) is LftpRunningRowProvenance.UNAVAILABLE
+
+    backend._Lftp__run_command.return_value = PREFIX + SUMMARY + RUNNING + '[3] unclassified\n'
+    later, healthy, census = backend._status_with_private_census()
+    assert healthy is True and census is False
+    assert backend._running_row_provenance(rows) is LftpRunningRowProvenance.UNAVAILABLE
+    assert backend._running_row_provenance(later) is LftpRunningRowProvenance.UNAVAILABLE
+
+
+def test_single_complete_summary_cannot_survive_following_eof():
+    import pexpect
+    from unittest.mock import MagicMock
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value=PREFIX + SINGLE)
+    rows, healthy, census = backend._status_with_private_census()
+    assert len(rows) == 1 and healthy is True and census is True
+    backend._Lftp__run_command.side_effect = pexpect.EOF('closed prompt')
+    later, healthy, census = backend._status_with_private_census()
+    assert not later and healthy is False and census is False
+    assert backend._running_row_provenance(rows) is LftpRunningRowProvenance.UNAVAILABLE

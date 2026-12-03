@@ -194,6 +194,20 @@ def test_unknown_status_can_retry_and_settle_exactly_once():
     ('jobs -v\n[0] queue (sftp://u:@host)\nsftp://u:@host/remote\nQueue is running.\n'
      '[1] mirror -c /remote/a/peer /stage/a/ -- 1/2 (50%)\n'
      '[2] unexpected-command /remote/a/root/target.bin\n', False, 'complete_success'),
+    ('[0] queue (sftp://u:@host)\nsftp://u:@host/remote\n'
+     'Now executing: [2] mirror -c /remote/a/peer /stage/a/ -- 1/2 (50%)\n'
+     '[2] mirror -c /remote/a/peer /stage/a/  -- 1/2 (50%)\n', True, 'complete_success'),
+    ('[0] queue (sftp://u:@host)\nsftp://u:@host/remote\n'
+     'Now executing: [2] mirror -c /remote/a/peer /stage/a/ -- 1/2 (50%)\n'
+     '-[2] mirror -c /remote/a/peer /stage/a/  -- 1/2 (50%)\n'
+     '[2] mirror -c /remote/a/peer /stage/a/  -- 1/2 (50%)\n', False, 'complete_success'),
+    ('[0] queue (sftp://u:@host)\nsftp://u:@host/remote\n'
+     'Now executing: [2] mirror -c /remote/a/peer /stage/a/ -- 1/2 (50%)\n'
+     'Commands queued:\n1. get -c /remote/a/root/target.bin -o /stage/a/root/\n'
+     '[2] mirror -c /remote/a/peer /stage/a/  -- 1/2 (50%)\n', False, 'complete_success'),
+    ('[0] queue (sftp://u:@host)\nsftp://u:@host/remote\n'
+     'Now executing: [2] mirror -c /remote/a/root/target.bin /stage/a/ -- 1/2 (50%)\n'
+     '[2] mirror -c /remote/a/peer /stage/a/  -- 1/2 (50%)\n', False, 'complete_success'),
 ])
 def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
     from tests.unittests.test_lftp.test_lftp_status_diagnostics import TestLftpStatusDiagnostics
@@ -223,8 +237,17 @@ def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
     try:
         assert controller._get_lftp_status_snapshot() is None
         controller._Controller__lftp_status_future.result(timeout=2)
-        snapshot = controller._get_lftp_status_snapshot()
+        with patch.object(
+            controller, '_Controller__observe_child_resume_census',
+            wraps=controller._Controller__observe_child_resume_census,
+        ) as child_observer:
+            snapshot = controller._get_lftp_status_snapshot()
         assert snapshot is not None
+        census = controller._Controller__private_status_census_snapshot
+        child_observer.assert_called_once_with(snapshot[0], snapshot[1], census[2])
+        assert child_observer.call_args.args[0] is snapshot[0]
+        if settles:
+            assert census[2] is True
         assert backend.last_status_parse_outcome == outcome
         if outcome == 'hard_error':
             assert snapshot == ([], True)  # Preserve the existing general status contract.

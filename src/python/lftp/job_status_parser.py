@@ -1,8 +1,11 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 import os
+import posixpath
 import re
-from collections import deque
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Deque, List
 import logging
 
@@ -17,6 +20,25 @@ class LftpJobStatusParserError(AppError):
 
 class _LftpKnownOptionsMirrorHeaderError(ValueError):
     """A malformed known-option row cannot become authoritative membership."""
+
+
+class LftpRunningRowProvenance(Enum):
+    UNAVAILABLE = auto()
+    UNAMBIGUOUS = auto()
+
+
+@dataclass
+class _MembershipParse:
+    complete: bool = True
+    unknown: bool = False
+    terminal_controls: bool = False
+    executing: str | None = None
+    repeats: list[str] = field(default_factory=list)
+    running_headers: list[str] = field(default_factory=list)
+
+    def reject(self) -> None:
+        self.complete = False
+        self.unknown = True
 
 
 redact_credentials = redact_sensitive_text
@@ -343,8 +365,14 @@ class LftpJobStatusParser:
     def last_census_complete(self) -> bool:
         return getattr(self, "_LftpJobStatusParser__last_census_complete", False) is True
 
+    @property
+    def last_running_row_provenance(self) -> LftpRunningRowProvenance:
+        return getattr(self, "_LftpJobStatusParser__last_running_row_provenance",
+                       LftpRunningRowProvenance.UNAVAILABLE)
+
     def parse(self, output: str) -> List[LftpJobStatus]:
         self.__last_census_complete = False
+        self.__last_running_row_provenance = LftpRunningRowProvenance.UNAVAILABLE
         self.__last_parse_outcome = "not_attempted"
         try:
             return self.__parse(output)
@@ -355,19 +383,19 @@ class LftpJobStatusParser:
     def __parse(self, output: str) -> List[LftpJobStatus]:
         self.__last_parse_outcome = "not_attempted"
         statuses: list[LftpJobStatus] = []
-        census = {"complete": True}
+        census = _MembershipParse()
         lines = [s.strip() for s in output.splitlines()]
         lines = list(filter(None, lines))  # remove blank lines
-        # Control leakage is accepted for normal parsing but cannot certify a census.
-        if any(line in {"\x1b[?2004h", "\x1b[?2004l"} for line in lines):
-            census["complete"] = False
-        lines = [
-            line for line in lines
-            if line not in {
-                "\x1b[?2004h",
-                "\x1b[?2004l",
-            }
-        ]
+        # A standalone terminal control at the frame edge does not describe a
+        # job. Keep the existing stricter census result and reject interior ones.
+        controls = {"\x1b[?2004h", "\x1b[?2004l"}
+        if any(line in controls for line in lines):
+            job_lines = [index for index, line in enumerate(lines) if line not in controls]
+            census.complete = False
+            census.terminal_controls = True
+            if job_lines and any(line in controls for line in lines[job_lines[0]:job_lines[-1]]):
+                census.unknown = True
+            lines = [lines[index] for index in job_lines]
         if any(LftpJobStatusParser.__STATUS_COMMAND_ECHO_BRACKETED_LINE_REGEX.match(line) for line in lines):
             self.__last_parse_outcome = "hard_error"
             raise LftpJobStatusParserError(
@@ -385,7 +413,7 @@ class LftpJobStatusParser:
             )
         start = 0 if jobs_marker_index is None else jobs_marker_index + 1
         if start and lines[:jobs_marker_index]:
-            census["complete"] = False
+            census.reject()
         lines = lines[start:]
         # A status poll can race with PTY echo from the preceding queue
         # command. That output is not a complete `jobs -v` snapshot, so it
@@ -402,11 +430,11 @@ class LftpJobStatusParser:
             )
         # Duplicate command markers make the frame boundary ambiguous.
         if any(line == "jobs -v" for line in lines):
-            census["complete"] = False
+            census.reject()
         lines = list(filter(lambda s: s != "jobs -v", lines))
         # A discarded log line cannot prove complete census membership.
         if any(re.match(r"^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}.*\s->\s.*$", line) for line in lines):
-            census["complete"] = False
+            census.reject()
         lines = filter(lambda s: not re.match(r"^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}.*\s->\s.*$", s), lines)
         lines = deque(lines)
         has_wrong_type_failure = any(self.__is_wrong_type_failure_line(line) for line in lines)
@@ -437,16 +465,71 @@ class LftpJobStatusParser:
             self.__last_parse_outcome = "hard_error"
             return []
         self.__last_parse_outcome = "complete_success" if statuses else "blank_empty"
-        executing = census.get("executing")
-        running_headers = census.get("running_headers", [])
+        executing = census.executing
+        running_headers = census.running_headers
         executing_id = re.match(r"^\[(\d+)\]\s", executing) if isinstance(executing, str) else None
         running_ids = [status.id for status in statuses if status.state == LftpJobStatus.State.RUNNING]
-        self.__last_census_complete = bool(census["complete"]) and (
+        legacy_match = census.complete and (
             executing is None or (executing_id is not None and
                                   running_headers.count(executing) == 1 and
                                   running_ids.count(int(executing_id.group(1))) == 1)
         )
+        known_membership = not census.unknown and self.__unique_membership_rows(statuses, running_ids)
+        repeated_mirrors = known_membership and self.__only_repeated_mirror_rows(census)
+        # A summary is redundant when every title has an exact standalone
+        # counterpart and all other queue/running members are accounted for.
+        complete_repeated_summary = (
+            repeated_mirrors and executing is not None and not census.terminal_controls
+            and all(posixpath.isabs(row.remote_path) and posixpath.isabs(row.local_path) for row in statuses)
+        )
+        self.__last_census_complete = known_membership and (legacy_match or complete_repeated_summary)
+        if running_ids and (self.__last_census_complete or repeated_mirrors):
+            self.__last_running_row_provenance = LftpRunningRowProvenance.UNAMBIGUOUS
         return statuses
+
+    @staticmethod
+    def __unique_membership_rows(statuses: list[LftpJobStatus], running_ids: list[int]) -> bool:
+        if len(running_ids) != len(set(running_ids)):
+            return False
+        # Queue positions are a different namespace from running job IDs.
+        queued = [row.id for row in statuses if row.state is LftpJobStatus.State.QUEUED]
+        if queued != list(range(1, len(queued) + 1)):
+            return False
+        targets = set()
+        for row in statuses:
+            if not row.remote_path or not row.local_path:
+                return False
+            target = (posixpath.normpath(row.remote_path), posixpath.normpath(row.local_path))
+            if target in targets:
+                return False
+            targets.add(target)
+        return True
+
+    @classmethod
+    def __only_repeated_mirror_rows(cls, census: _MembershipParse) -> bool:
+        """Verify discarded queue summaries against the standalone job rows."""
+        if census.executing is None:
+            return not census.repeats
+        summaries = [census.executing, *census.repeats]
+        if not all(cls.__MIRROR_HEADER_PREFIX_REGEX.match(line) for line in summaries):
+            return False
+
+        def exact_printings(line: str) -> tuple[str, ...]:
+            # LFTP adds one separator space for the standalone job title.
+            # Preserve the command, paths and complete progress suffix.
+            head, separator, suffix = line.rpartition(" --")
+            if separator and cls.__MIRROR_PROGRESS_SUFFIX_REGEX.fullmatch(suffix):
+                return line, head + " " + separator + suffix
+            return (line,)
+
+        actual = Counter(census.running_headers)
+        matched = set()
+        for summary in summaries:
+            printings = [printing for printing in exact_printings(summary) if actual[printing]]
+            if len(printings) != 1 or actual[printings[0]] != 1 or printings[0] in matched:
+                return False
+            matched.add(printings[0])
+        return True
 
     @staticmethod
     def __is_wrong_type_failure_line(line: str) -> bool:
@@ -454,9 +537,9 @@ class LftpJobStatusParser:
         return any(line.startswith(prefix) for prefix in LftpJobStatusParser.__WRONG_TYPE_FAILURE_PREFIXES)
 
     @staticmethod
-    def __parse_jobs(lines: Deque[str], census: dict[str, object] | None = None) -> List[LftpJobStatus]:
+    def __parse_jobs(lines: Deque[str], census: _MembershipParse | None = None) -> List[LftpJobStatus]:
         if census is None:
-            census = {"complete": False}
+            census = _MembershipParse(complete=False, unknown=True)
         jobs: list[LftpJobStatus] = []
         logger = logging.getLogger("LftpJobStatusParser")
 
@@ -604,7 +687,7 @@ class LftpJobStatusParser:
 
             if LftpJobStatusParser.__is_wrong_type_failure_line(line) or \
                     line.startswith("mirror: Access failed:"):
-                census["complete"] = False
+                census.reject()
                 continue
 
             # First line must be a valid job header
@@ -617,19 +700,19 @@ class LftpJobStatusParser:
             ):
                 if orphan_progress_m.match(line) or partial_progress_m.match(line) or chunk_wrap_m.match(line):
                     logger.warning("Skipping orphan lftp progress line: '%s'", line)
-                    census["complete"] = False
+                    census.reject()
                     continue
                 raise ValueError("First line is not a matching header '{}'".format(line))
 
             # Search for pget header
             result = pget_header_m.search(line)
             if result:
-                census.setdefault("running_headers", []).append(line)
+                census.running_headers.append(line)
                 # Next line must be the sftp line
                 if len(lines) < 1 or "sftp" not in lines[0]:
                     raise ValueError("Missing the 'sftp' line for pget header '{}'".format(line))
                 if re.fullmatch(r"sftp://\S+@\S+", lines[0]) is None:
-                    census["complete"] = False
+                    census.reject()
                 lines.popleft()  # pop the 'sftp' line
 
                 # Data line may not exist. Peek before consuming so a following
@@ -722,7 +805,7 @@ class LftpJobStatusParser:
                 continue
 
             if known_options_mirror is not None:
-                census.setdefault("running_headers", []).append(line)
+                census.running_headers.append(line)
                 id_, flags, remote_path, local_path, progress = known_options_mirror
                 status = LftpJobStatus(job_id=id_,
                                        job_type=LftpJobStatus.Type.MIRROR,
@@ -752,7 +835,7 @@ class LftpJobStatusParser:
             # Search for mirror header
             result = mirror_header_m.search(line)
             if result:
-                census.setdefault("running_headers", []).append(line)
+                census.running_headers.append(line)
                 id_ = int(result.group("id"))
                 name = os.path.basename(os.path.normpath(result.group("remote")))
                 flags = result.group("flags")
@@ -788,7 +871,7 @@ class LftpJobStatusParser:
             # Note: this must be after the more restrictive mirror header above
             result = mirror_fl_header_m.search(line)
             if result:
-                census.setdefault("running_headers", []).append(line)
+                census.running_headers.append(line)
                 # There may be a 'Connecting' or 'cd' line ahead, but not always
                 if lines and (
                         lines[0].startswith("Getting file list") or
@@ -895,10 +978,13 @@ class LftpJobStatusParser:
                 #    "<name>: "
                 #    "mkdir"
                 if lines:
-                    if "Getting file list" in lines[0] or \
-                            lines[0].startswith("cd ") or \
-                            lines[0] == "{}:".format(name) or \
-                            lines[0].startswith("mkdir "):
+                    following = lines[0]
+                    if following.startswith(("Getting file list", "cd ", "mkdir ")) or following == f"{name}:":
+                        lines.popleft()
+                    elif "Getting file list" in following:
+                        # The compatible parser consumes this loose match. A
+                        # job header can also contain these words in its path.
+                        census.unknown = True
                         lines.popleft()
                 # Continue the outer loop
                 continue
@@ -932,6 +1018,8 @@ class LftpJobStatusParser:
                         name_chmod = result_chmod.group("name")
                         if name != name_chmod:
                             raise ValueError("Mismatch in names chmod '{}'".format(name))
+                        if not chmod_pattern_m.fullmatch(lines[0]):
+                            census.unknown = True
                         lines.popleft()
                 # Continue the outer loop
                 continue
@@ -939,7 +1027,7 @@ class LftpJobStatusParser:
             # Search for the Done line, but it better be the last line
             result = queue_done_m.match(line)
             if result:
-                census["complete"] = False
+                census.reject()
                 if lines:
                     raise ValueError("There are more lines after the 'Done' line")
                 # Continue the outer loop
@@ -947,12 +1035,12 @@ class LftpJobStatusParser:
 
             if prev_job is not None:
                 logger.warning("Skipping unrecognized line inside job context: '%s'", line)
-                census["complete"] = False
+                census.reject()
                 continue
 
             if orphan_progress_m.match(line) or partial_progress_m.match(line) or chunk_wrap_m.match(line):
                 logger.warning("Skipping orphan lftp progress line: '%s'", line)
-                census["complete"] = False
+                census.reject()
                 continue
 
             # If we got here, then we don't know how to parse this line
@@ -960,9 +1048,9 @@ class LftpJobStatusParser:
         return jobs
 
     @staticmethod
-    def __parse_queue(lines: Deque[str], census: dict[str, object] | None = None) -> List[LftpJobStatus]:
+    def __parse_queue(lines: Deque[str], census: _MembershipParse | None = None) -> List[LftpJobStatus]:
         if census is None:
-            census = {"complete": False}
+            census = _MembershipParse(complete=False, unknown=True)
         queue: list[LftpJobStatus] = []
 
         queue_done_m = re.compile(LftpJobStatusParser.__QUEUE_DONE_REGEX)
@@ -970,7 +1058,7 @@ class LftpJobStatusParser:
             if not queue_done_m.match(lines[0]):
                 raise ValueError("Unrecognized line '{}'".format(lines[0]))
             lines.popleft()
-            census["complete"] = False  # terminal notice has no membership census
+            census.reject()  # terminal notice has no membership census
 
         if lines:
             # Look for the header lines
@@ -992,20 +1080,22 @@ class LftpJobStatusParser:
             line = lines.popleft()
             if re.match("Queue is stopped.", line):
                 if line != "Queue is stopped.":
-                    census["complete"] = False
+                    census.reject()
             elif re.match("Now executing:", line):
-                census["executing"] = line[len("Now executing:"):].strip()
+                if not line.startswith("Now executing: "):
+                    census.reject()
+                census.executing = line[len("Now executing:"):].strip()
                 # Remove any more lines associated with 'now executing'
                 while lines and re.match(r"^-\[\d+\]", lines[0]):
-                    census["complete"] = False
-                    lines.popleft()
+                    census.complete = False
+                    census.repeats.append(lines.popleft()[1:])
             elif line != "Queue is running.":
-                census["complete"] = False
+                census.reject()
 
             # Look for the actual queue
             if lines and re.match("Commands queued:", lines[0]):
                 if lines[0] != "Commands queued:":
-                    census["complete"] = False
+                    census.reject()
                 queue_count_before = len(queue)
                 lines.popleft()
                 if not lines:
@@ -1032,7 +1122,7 @@ class LftpJobStatusParser:
                         lines.popleft()
 
                         if "jobs -v" in line:
-                            census["complete"] = False
+                            census.reject()
                             logging.getLogger("LftpJobStatusParser").warning(
                                 "Failed to parse queue line, skipping: {}".format(line)
                             )
@@ -1068,7 +1158,7 @@ class LftpJobStatusParser:
                             type_ = LftpJobStatus.Type.MIRROR
                             result = result_mirror
                         else:
-                            census["complete"] = False
+                            census.reject()
                             logging.getLogger("LftpJobStatusParser").warning(
                                 "Failed to parse queue line, skipping: {}".format(line)
                             )
@@ -1099,11 +1189,11 @@ class LftpJobStatusParser:
                         break
 
                 if len(queue) == queue_count_before:
-                    census["complete"] = False
+                    census.reject()
 
             # Look for the done line
             if lines and queue_done_m.match(lines[0]):
-                census["complete"] = False
+                census.reject()
                 lines.popleft()
 
         return queue

@@ -7,7 +7,7 @@ import secrets
 from abc import ABC, abstractmethod
 from bisect import insort
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, Iterator, Optional, Set
+from typing import AbstractSet, Callable, Dict, Iterable, Iterator, Optional, Set
 from threading import Lock
 
 # my libs
@@ -782,6 +782,7 @@ class Model:
     def matching_active_progress_overlays(
             self, snapshots: Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]],
             lifecycle_epoch_for: Callable[[str], object],
+            *, counterless_base_file_ids: AbstractSet[str] = frozenset(),
     ) -> Set[str]:
         """Check already-authorized older-row protection at the next Model boundary."""
         matched: Set[str] = set()
@@ -796,7 +797,10 @@ class Model:
                     self.__active_progress_overlays.get(file_id) == overlay and \
                     self.__active_progress_overlay_job_identities.get(file_id) == identity and \
                     self.__published_file_job_identities.get(file_id) == identity and \
-                    self.__candidate_can_retain_active_projection(file, allow_empty_local=True, max_progress=100):
+                    self.__candidate_can_retain_active_projection(
+                        file, allow_empty_local=True, max_progress=100,
+                        bound_counters=overlay if file_id in counterless_base_file_ids else None,
+                    ):
                 matched.add(file_id)
         return matched
 
@@ -865,6 +869,7 @@ class Model:
             lifecycle_epoch_for: Callable[[str], object],
             *,
             protected_overlays: Optional[Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]] = None,
+            counterless_base_file_ids: AbstractSet[str] = frozenset(),
     ) -> object:
         """Apply reconciliation without letting a same-job root regress.
 
@@ -874,7 +879,9 @@ class Model:
         replacement, or epoch mismatch retires the projection before the
         candidate is visible.
         """
-        protected = self.matching_active_progress_overlays(protected_overlays or {}, lifecycle_epoch_for)
+        protected = self.matching_active_progress_overlays(
+            protected_overlays or {}, lifecycle_epoch_for, counterless_base_file_ids=counterless_base_file_ids,
+        )
         retire: Set[str] = set()
         for file_id, identity in self.__active_progress_overlay_job_identities.items():
             status = statuses_by_file_id.get(file_id)
@@ -984,6 +991,7 @@ class Model:
     @staticmethod
     def __candidate_can_retain_active_projection(
             file: ModelFile, *, allow_empty_local: bool = False, max_progress: int = 99,
+            bound_counters: Optional[ActiveProgressOverlay] = None,
     ) -> bool:
         """Require a replacement root to retain a live LFTP projection."""
         if file.state != ModelFile.State.DOWNLOADING or \
@@ -995,6 +1003,11 @@ class Model:
 
         progress = file.download_progress
         transferred = file.transferred_size
+        if progress is None and transferred is None and bound_counters is not None:
+            # Ordinary Stop can prove the already-published peer projection
+            # even before the base model has received a transfer counter.
+            progress = bound_counters.download_progress
+            transferred = bound_counters.transferred_size
         local_size = file.local_size
         remote_size = file.remote_size
         if type(local_size) is int and local_size <= 0 and not (allow_empty_local and local_size == 0):

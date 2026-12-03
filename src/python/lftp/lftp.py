@@ -25,7 +25,9 @@ from common.config import Checkers
 from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.redaction import redact_sensitive_text
-from .job_status_parser import LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError
+from .job_status_parser import (
+    LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError, LftpRunningRowProvenance,
+)
 
 
 # How many status errors are allowed before error propagates out
@@ -4247,6 +4249,7 @@ class Lftp:
 
     def _status_with_private_census(self, **kwargs: object) -> tuple[Optional[List[LftpJobStatus]], bool, bool]:
         """Return membership authority with the exact poll result, fail closed."""
+        self.__positive_running_rows = None
         statuses = self.status(**kwargs)
         healthy = self.last_status_poll_healthy is True
         try:
@@ -4254,9 +4257,18 @@ class Lftp:
             complete = self.__job_status_parser.last_census_complete is True
         except Exception:
             alive = complete = False
-        census = (statuses is not None and healthy and alive and complete and
+        usable = (statuses is not None and healthy and alive and
                   getattr(self, "_Lftp__last_command_timed_out", None) is False)
-        return statuses, healthy, census
+        if usable and getattr(self.__job_status_parser, "last_running_row_provenance", None) is \
+                LftpRunningRowProvenance.UNAMBIGUOUS:
+            self.__positive_running_rows = statuses
+        return statuses, healthy, usable and complete
+
+    def _running_row_provenance(self, statuses: Optional[List[LftpJobStatus]]) -> LftpRunningRowProvenance:
+        """Return display evidence only for the exact result of the same poll."""
+        if statuses is not None and statuses is getattr(self, "_Lftp__positive_running_rows", None):
+            return LftpRunningRowProvenance.UNAMBIGUOUS
+        return LftpRunningRowProvenance.UNAVAILABLE
 
     def force_close(self) -> None:
         """Interrupt a blocked PTY operation during controller teardown only."""

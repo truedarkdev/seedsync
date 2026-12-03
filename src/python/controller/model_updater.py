@@ -9922,6 +9922,13 @@ class ModelUpdater(_ControllerCoreAccess):
                 lftp_status_snapshot_completed = True
                 polled_lftp_statuses, lftp_status_poll_healthy = snapshot
                 lftp_statuses = polled_lftp_statuses if polled_lftp_statuses is not None else []
+                if lftp_status_poll_healthy and not lftp_statuses and isinstance(controller._Controller__lftp, Lftp):
+                    # PTY health does not prove that the parsed inventory was exhaustive.
+                    # Keep cached owners and retry when this exact native poll cannot prove absence.
+                    verifies_membership = getattr(controller, "_has_current_complete_lftp_membership", None)
+                    lftp_status_poll_healthy = (
+                        callable(verifies_membership) and verifies_membership(polled_lftp_statuses) is True
+                    )
                 poll_finished_at = datetime.now()
                 if lftp_status_poll_healthy:
                     recovering_from_unhealthy_poll = controller._Controller__lftp_status_poll_retry_active
@@ -9937,7 +9944,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
                         for status in lftp_statuses
                     )
-                    controller._Controller__lftp_idle_status_authoritative = not active_transfer
+                    controller._Controller__lftp_idle_status_authoritative = not lftp_statuses
                     controller._Controller__next_lftp_status_poll_at = (
                         poll_finished_at + _ACTIVE_LFTP_STATUS_POLL_INTERVAL if active_transfer else None
                     )
@@ -9991,6 +9998,10 @@ class ModelUpdater(_ControllerCoreAccess):
         if (render_lane is not None and lftp_status_snapshot_fresh and lftp_status_poll_healthy
                 and lftp_status_source == "fresh_healthy"):
             render_lane.accept_status_snapshot(lftp_statuses)
+        elif render_lane is None and (lftp_status_snapshot_completed or lftp_status_poll_error is not None):
+            accept_display_status = getattr(controller, "_accept_ordinary_stop_display_status", None)
+            if callable(accept_display_status):
+                accept_display_status(lftp_statuses if lftp_status_source == "fresh_healthy" else None)
         if lftp_status_snapshot_completed and _lftp_status_lineage_trace_enabled(controller):
             poll_correlation_reader = getattr(
                 controller, "_take_lftp_status_poll_correlation", None,
@@ -11285,6 +11296,10 @@ class ModelUpdater(_ControllerCoreAccess):
                     record_active_scan_setter_outcome(True)
             else:
                 model_builder.set_active_files(active_scan_files)
+            if render_lane is None:
+                accept_display_scan = getattr(controller, "_accept_ordinary_stop_display_scan", None)
+                if callable(accept_display_scan):
+                    accept_display_scan(latest_active_scan)
             if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
                 controller._Controller__record_breadcrumb(
                     stage="scan",
@@ -12830,12 +12845,19 @@ class ModelUpdater(_ControllerCoreAccess):
         def overlay_lifecycle_epoch(file_id: str) -> object:
             return getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
 
-        def protected_fallback_overlays() -> dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]:
+        def protected_fallback_overlays() -> tuple[dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]], frozenset[str]]:
             if getattr(controller, "_Controller__progress_publication_epoch", 0) != lftp_status_publication_epoch:
-                return {}
+                return {}, frozenset()
             protected = {}
-            if lane is not None and lftp_status_source in {"cached_inflight", "inflight_empty", "cached_retry"}:
-                protected.update(lane.stop_peer_overlays(model, model_builder))
+            ordinary_peer_ids = frozenset()
+            if lftp_status_source in {"cached_inflight", "inflight_empty", "cached_retry"}:
+                if lane is not None:
+                    protected.update(lane.stop_peer_overlays(model, model_builder))
+                else:
+                    ordinary_display = getattr(controller, "_ordinary_stop_display_overlays", None)
+                    if callable(ordinary_display):
+                        protected.update(ordinary_display())
+                        ordinary_peer_ids = frozenset(protected)
             for file_id in late_older_overlay_preserved_file_ids:
                 try:
                     file = model.get_file(file_id)
@@ -12843,16 +12865,25 @@ class ModelUpdater(_ControllerCoreAccess):
                     continue
                 if not controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id):
                     protected[file_id] = (direct_prior_overlays[file_id], direct_prior_job_identities[file_id])
-            return protected
+            return protected, ordinary_peer_ids
 
         def clear_rejected_overlays() -> None:
-            protected = protected_fallback_overlays()
+            protected, ordinary_peer_ids = protected_fallback_overlays()
             if protected:
                 model.clear_active_progress_overlays_except(
-                    model.matching_active_progress_overlays(protected, overlay_lifecycle_epoch),
+                    model.matching_active_progress_overlays(
+                        protected, overlay_lifecycle_epoch, counterless_base_file_ids=ordinary_peer_ids,
+                    ),
                 )
             else:
                 model.clear_active_progress_overlays()
+
+        def apply_progress_replacement(operation: Callable[[], object], statuses: dict[str, object]) -> object:
+            protected, ordinary_peer_ids = protected_fallback_overlays()
+            return model.apply_authoritative_root_replacement(
+                operation, statuses, overlay_lifecycle_epoch,
+                protected_overlays=protected, counterless_base_file_ids=ordinary_peer_ids,
+            )
 
         active_transfer_delta_applied = False
         active_transfer_delta_adopted = False
@@ -13038,12 +13069,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     _record_progress_lineage(
                         controller, lftp_status_poll_correlation, "active_delta_adoption",
                     )
-                    model.apply_authoritative_root_replacement(
-                        apply_replacement_roots,
-                        replacement_statuses_by_file_id(),
-                        overlay_lifecycle_epoch,
-                        protected_overlays=protected_fallback_overlays(),
-                    )
+                    apply_progress_replacement(apply_replacement_roots, replacement_statuses_by_file_id())
                     if active_transfer_delta_applied:
                         model.set_tree_file_count(max(0, next_tree_count))
                         refresh_identities = getattr(
@@ -13432,10 +13458,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 """Use the Model's one progress-provenance publication boundary."""
                 try:
                     statuses = replacement_statuses_by_file_id()
-                    return model.apply_authoritative_root_replacement(
-                        operation, statuses, overlay_lifecycle_epoch,
-                        protected_overlays=protected_fallback_overlays(),
-                    )
+                    return apply_progress_replacement(operation, statuses)
                 except Exception:
                     retry_was_pending = self.__publication_retry_pending
                     try:
