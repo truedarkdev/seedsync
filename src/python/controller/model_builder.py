@@ -340,6 +340,7 @@ class ModelBuilder:
         self.__final_move_succeeded_files: set[str] = set()
         self.__unknown_local_path_pair_ids: set[Optional[str]] = set()
         self.__local_root_scan_proofs: dict[str, tuple[str, int, SystemFile]] = {}
+        self.__verified_mirror_final_views: OrderedDict[str, SystemFile] = OrderedDict()
         # This is only the input key for the cached render; proof eligibility
         # is rechecked against the current proof map and exact source each use.
         self.__cached_model_local_scan_authority: Optional[
@@ -745,6 +746,9 @@ class ModelBuilder:
                 if key is not None:
                     counts[key] = counts.get(key, 0) + 1
         self.__local_root_name_counts = counts
+        for file_id, original in tuple(self.__verified_mirror_final_views.items()):
+            if self.__local_file(file_id) is not original:
+                self.__verified_mirror_final_views.pop(file_id, None)
 
     def __adjust_local_root_name_count(
             self, local_file: SystemFile, path_pair_id: Optional[str], delta: int,
@@ -2483,6 +2487,7 @@ class ModelBuilder:
         }
         if next_local_root_paths != self.__local_root_paths or next_local_staging_paths != self.__local_staging_paths:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS)
+            self.__verified_mirror_final_views.clear()
         self.__local_root_paths = next_local_root_paths
         self.__local_staging_paths = next_local_staging_paths
         self.__refresh_local_root_name_counts()
@@ -2890,6 +2895,12 @@ class ModelBuilder:
             type(remote_mtime_ns) is int and \
             local_mtime_ns // 1_000_000_000 == remote_mtime_ns // 1_000_000_000
 
+    def __remember_verified_mirror_final_view(self, file_id: str, scanned: SystemFile) -> None:
+        self.__verified_mirror_final_views[file_id] = scanned
+        self.__verified_mirror_final_views.move_to_end(file_id)
+        while len(self.__verified_mirror_final_views) > 16:
+            self.__verified_mirror_final_views.popitem(last=False)
+
     def __running_mirror_final_bytes(
             self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
     ) -> Optional[int]:
@@ -2903,9 +2914,16 @@ class ModelBuilder:
         subset_total = status.total_transfer_state.size_remote
         scanned = self.__local_file(file_id)
         if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir or \
-                status.path_pair_id in self.__unknown_local_path_pair_ids or \
                 subset_total is None or not 0 <= subset_total < remote.size:
             return 0
+
+        local_refreshing = status.path_pair_id in self.__unknown_local_path_pair_ids
+        if local_refreshing:
+            # A scan can revoke scope readiness while retaining this exact
+            # verified tree. Keep its display credit until a different tree
+            # replaces it. The live mirror exclusions still have to match.
+            if self.__verified_mirror_final_views.get(file_id) is not scanned:
+                return 0
 
         patterns = status.mirror_exclusion_patterns
 
@@ -2928,7 +2946,10 @@ class ModelBuilder:
                 for child in final.iter_children() if child.name in source_children
             )
 
-        return credit(remote, scanned, self.__active_files.get(file_id), "")
+        verified_bytes = credit(remote, scanned, self.__active_files.get(file_id), "")
+        if verified_bytes and not local_refreshing:
+            self.__remember_verified_mirror_final_view(file_id, scanned)
+        return verified_bytes
 
     @staticmethod
     def __combine_split_root_transfer_state(transfer_state: _TransferState,
@@ -3351,9 +3372,13 @@ class ModelBuilder:
                 self.has_current_local_root_scan_proof(
                     file_id, local_scan_session, local_scan_generation,
                 )
-            return self.__get_trusted_final_leaf_paths_without_trace(
+            paths = self.__get_trusted_final_leaf_paths_without_trace(
                 file_id, allow_unknown_pair=root_proof_current,
             )
+            local_root = self.__local_file(file_id)
+            if paths and local_root is not None:
+                self.__remember_verified_mirror_final_view(file_id, local_root)
+            return paths
         remote_root = self.__remote_file(file_id)
         local_root = self.__local_file(file_id)
         counts = self.__queue_exclusion_trace_empty_counts() if trace_enabled else None
@@ -3563,6 +3588,8 @@ class ModelBuilder:
 
         visit(remote_root, local_root, "")
         paths = sorted(set(paths))
+        if paths:
+            self.__remember_verified_mirror_final_view(file_id, local_root)
         if trace_enabled:
             self.__record_queue_exclusion_trace(file_id, {
                 "schema": self.__QUEUE_EXCLUSION_TRACE_SCHEMA,
@@ -6309,6 +6336,7 @@ class ModelBuilder:
         while its local/remote maps contain only roots touched by this wave.
         """
         partial = ModelBuilder()
+        partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
@@ -6495,6 +6523,7 @@ class ModelBuilder:
         ):
             return None
         partial = ModelBuilder()
+        partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
@@ -7579,6 +7608,7 @@ class ModelBuilder:
 
         started_ns = time.monotonic_ns() if timing is not None else 0
         partial = ModelBuilder()
+        partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger

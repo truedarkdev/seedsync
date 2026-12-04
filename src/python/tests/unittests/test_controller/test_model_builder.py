@@ -10237,6 +10237,7 @@ class TestModelBuilder(unittest.TestCase):
             ("unproven_exclusion", 10, 40, "^.*$", False, False, False, 10),
             ("glob", 10, 40, "^final$", False, False, False, 10),
             ("unknown_local", 10, 40, "^final$", False, False, False, 10),
+            ("refresh_after_queue", 10, 40, "^final$", False, False, False, 70),
             ("other_status_pair", 10, 40, "^final$", False, False, False, 0),
         )
         for case, raw, selected, pattern, changed, collision, overlap, expected in cases:
@@ -10258,7 +10259,9 @@ class TestModelBuilder(unittest.TestCase):
                     root.path_pair_id = pair_id
                 builder.set_remote_files([remote])
                 builder.set_local_files([scanned])
-                if case == "unknown_local":
+                if case == "refresh_after_queue":
+                    self.assertEqual(("final",), builder.get_trusted_final_leaf_paths(file_id))
+                if case in {"unknown_local", "refresh_after_queue"}:
                     builder.set_unknown_local_path_pair_ids({pair_id})
                 if case != "final_only":
                     active = SystemFile("release", 70 if overlap else 10, True, is_staging=True)
@@ -10294,6 +10297,19 @@ class TestModelBuilder(unittest.TestCase):
                 self.assertEqual(raw, snapshots[file_id].subset_size_local)
                 self.assertEqual(ModelFile.State.DOWNLOADING, row.state)
                 self.assertFalse(row.complete_local_coverage)
+                if case == "merged_split":
+                    builder.set_unknown_local_path_pair_ids({pair_id})
+                    row = builder.build_model().get_file(file_id)
+                    self.assertEqual((70, 210), (row.transferred_size, row.display_transferred_size))
+                    self.assertFalse(row.complete_local_coverage)
+
+                    replacement = SystemFile("release", 220, True, mtime_ns=epoch)
+                    replacement.path_pair_id = pair_id
+                    replacement.add_child(final)
+                    replacement.add_child(SystemFile("other", 160, False))
+                    builder.set_local_files([replacement])
+                    row = builder.build_model().get_file(file_id)
+                    self.assertEqual(10, row.transferred_size)
                 if case == "active_only":
                     next_status, = LftpJobStatusParser().parse(
                         "[0] queue (sftp://user:@localhost)\n"
