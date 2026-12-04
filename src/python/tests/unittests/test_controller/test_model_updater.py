@@ -17862,6 +17862,146 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIn(file_id, controller._Controller__persist.final_move_succeeded_file_names)
         self.assertFalse(model.get_file(file_id).final_move_pending)
 
+    def test_cold_scanned_final_regular_file_never_enters_moving(self):
+        self._check_cold_scanned_final_regular_file()
+
+    @unittest.skipUnless(os.name == "posix", "regular retirement requires native POSIX links")
+    def test_cold_settled_regular_retirement_survives_changed_mount_identities(self):
+        for state in ("settled", "deleting", "replaced_final", "retained_claim", "unknown"):
+            with self.subTest(state=state):
+                self._check_cold_scanned_final_regular_file(journal_state=state)
+
+    def _check_cold_scanned_final_regular_file(self, journal_state=None):
+        pair_id = "fixture-pair"
+        name = "already-placed.bin"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        controller = self._make_v092_pending_completion_controller(path_pair_id=pair_id)
+        builder = controller._Controller__model_builder
+        model = controller._Controller__model = Model()
+        controller._Controller__prev_downloading_file_names.clear()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            final = Path(temp_dir, "final")
+            staging = Path(temp_dir, "staging")
+            final.mkdir()
+            staging.mkdir()
+            payload = final / name
+            data = b"already placed"
+            journal_path = None
+            claim_path = None
+            if journal_state is None:
+                payload.write_bytes(data)
+            else:
+                source_path = staging / name
+                source_path.write_bytes(data)
+                durable = Controller.__new__(Controller)
+                durable.logger = controller.logger
+                durable._Controller__context = SimpleNamespace(
+                    config=SimpleNamespace(file_path=str(Path(temp_dir, "settings.cfg"))),
+                )
+                durable._Controller__path_pairs_by_id = {
+                    pair_id: SimpleNamespace(local_path=str(final), remote_path="/source"),
+                }
+                durable._Controller__path_pair_staging_paths = {pair_id: str(staging)}
+                durable._Controller__persist = controller._Controller__persist
+                roots = (str(staging), str(final))
+                journal_file, context = durable._Controller__retirement_binding(
+                    name, pair_id, str(source_path), str(payload), roots,
+                )
+                durable._Controller__publish_regular_link(
+                    str(source_path), str(payload), journal_file, context, roots, None,
+                )
+                journal_path = Path(journal_file)
+                journal = json.loads(journal_path.read_bytes())
+                self.assertEqual("settled", journal["phase"])
+                for authority in journal["root_authority"].values():
+                    for directory_identity in authority["parents"].values():
+                        directory_identity[1] += 1
+                if journal_state == "deleting":
+                    journal["phase"] = "deleting"
+                elif journal_state == "replaced_final":
+                    replacement = Path(temp_dir, "replacement")
+                    replacement.write_bytes(data)
+                    replacement.replace(payload)
+                elif journal_state == "retained_claim":
+                    claim_path = Path(journal["claim"])
+                    os.link(payload, claim_path)
+                durable._Controller__write_retirement_journal(journal_file, journal)
+                prior_journal = journal_path.read_bytes()
+                with self.assertRaises(OSError):
+                    durable._Controller__settle_retirement_journal(
+                        str(source_path), str(payload), journal_file, context, roots,
+                    )
+                controller._retirement_recovery_file_ids = (
+                    MagicMock(return_value=None) if journal_state == "unknown"
+                    else durable._retirement_recovery_file_ids
+                )
+                confirm_settled = getattr(durable, "_settled_regular_retirement_matches_final", None)
+                if callable(confirm_settled):
+                    self.assertEqual(
+                        journal_state in ("settled", "unknown"), confirm_settled(name, pair_id, len(data)),
+                    )
+                    controller._settled_regular_retirement_matches_final = MagicMock(wraps=confirm_settled)
+            local = MultiPathLocalScanner([
+                LocalScanner(str(final), True, str(staging), path_pair_id=pair_id),
+            ])
+            local_process = ScannerProcess(local, interval_in_ms=0, verbose=False)
+            self.addCleanup(local_process.close_queues)
+            controller._Controller__local_scan_process = local_process
+            controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
+            local_process.run_loop()
+            remote = SystemFile(name, payload.stat().st_size, False, mtime_ns=payload.stat().st_mtime_ns)
+            remote.path_pair_id = pair_id
+            builder.set_remote_files([remote])
+            builder.set_local_files([])
+            builder.set_lftp_statuses([])
+            controller._Controller__move_from_staging.return_value = Controller.MoveFromStagingResult.DEFERRED
+            listener = MagicMock()
+            visible_phases = []
+
+            def record_phase(file):
+                if file.file_id == file_id:
+                    visible_phases.append(Controller._model_record_visible_state(file))
+
+            listener.file_added.side_effect = record_phase
+            listener.file_updated.side_effect = lambda _, new: record_phase(new)
+            model.add_listener(listener)
+
+            ModelUpdater(controller).update()
+
+            source, = (
+                source for source in builder.local_source_roots_snapshot()
+                if source.name == name and source.path_pair_id == pair_id
+            )
+            self.assertTrue(builder.has_current_regular_local_root_source(file_id, source))
+            self.assertEqual(pair_id, source.path_pair_id)
+            self.assertFalse(source.is_staging)
+            row = model.get_file(file_id)
+            self.assertTrue(row.complete_local_coverage)
+            if journal_state in (None, "settled"):
+                self.assertEqual(["downloaded"], visible_phases)
+                self.assertEqual("downloaded", Controller._model_record_visible_state(row))
+                self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
+                controller._reserve_move_attempt.assert_not_called()
+                controller._Controller__move_from_staging.assert_not_called()
+            else:
+                self.assertEqual(["downloaded", "moving"], visible_phases)
+                self.assertEqual("moving", Controller._model_record_visible_state(row))
+                self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
+                controller._reserve_move_attempt.assert_called_once_with(file_id)
+                if journal_state == "unknown":
+                    controller._Controller__move_from_staging.assert_not_called()
+                    if callable(confirm_settled):
+                        controller._settled_regular_retirement_matches_final.assert_not_called()
+                else:
+                    controller._Controller__move_from_staging.assert_called_once_with(name, pair_id)
+            self.assertEqual(journal_state == "settled",
+                             file_id in controller._Controller__persist.final_move_succeeded_file_names)
+            self.assertEqual(data, payload.read_bytes())
+            self.assertEqual([] if claim_path is None else [claim_path], list(staging.iterdir()))
+            if journal_path is not None:
+                self.assertEqual(prior_journal, journal_path.read_bytes())
+
     def test_deferred_completion_does_not_repeat_the_same_local_scan_request(self):
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model

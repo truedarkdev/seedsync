@@ -14629,6 +14629,32 @@ class ModelUpdater(_ControllerCoreAccess):
                             selected_pending_event(file.file_id, "move", "skipped", "move_boundary_unavailable", "move_reservation")
                         return None
                     already_reserved = file.file_id in pre_reserved_move_file_ids
+                    if (
+                        not already_reserved
+                        and not retirement_discovery_unknown
+                        and file.parent is None
+                        and not file.is_dir
+                        and file.state == ModelFile.State.DOWNLOADED
+                        and file.complete_local_coverage is True
+                        and file.remote_size is not None
+                        and file.local_size == file.remote_size
+                        and candidate_local_source_origin(file.file_id, file) == "final"
+                    ):
+                        needs_recovery = file.file_id in retirement_recovery_ids
+                        confirm_settled = getattr(controller, "_settled_regular_retirement_matches_final", None)
+                        settled = (
+                            needs_recovery
+                            and callable(confirm_settled)
+                            and confirm_settled(file.name, file.path_pair_id, file.remote_size) is True
+                        )
+                        if not needs_recovery or settled:
+                            # Publish the already placed Final through the normal
+                            # completion bookkeeping without advertising a move.
+                            publish_completed_download(
+                                file, settled or file.file_id in persist.final_move_succeeded_file_names,
+                            )
+                            publish_final_move_pending(file, False)
+                            return None
                     if not already_reserved and not acquire_move(file.file_id):
                         if trace_completion_gate:
                             self._record_completion_gate_breadcrumb(

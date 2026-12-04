@@ -10122,6 +10122,58 @@ class Controller:
         path, _context = self.__retirement_binding(name, path_pair_id, resolved[2], resolved[3], resolved[:2])
         return self.__retirement_path_exists(path)
 
+    def _settled_regular_retirement_matches_final(
+            self, name: str, path_pair_id: Optional[str], size: int,
+    ) -> bool:
+        """Verify an already settled publication without replaying its cleanup."""
+        try:
+            resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
+            if resolved is None:
+                return False
+            staging, final, src, dst = resolved
+            roots = (staging, final)
+            path, context = self.__retirement_binding(name, path_pair_id, src, dst, roots)
+            record = self.__read_retirement_journal(src, path)
+            if record is None or record["version"] != 3 or record["phase"] != "settled":
+                return False
+            claim = record["claim"]
+            if (
+                record["context"] != context
+                or record["source"] != os.path.abspath(src)
+                or record["destination"] != os.path.abspath(dst)
+                or not isinstance(claim, str)
+                or os.path.dirname(claim) != os.path.dirname(record["source"])
+                or re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None
+                or record["directories"] != {}
+                or record["source_snapshot"] != record["final_snapshot"]
+            ):
+                return False
+            current_roots = self.__retirement_roots_proof(src, dst, roots)
+            stored_roots = record["root_authority"]
+            # Mounts may report new directory identities after replacement.
+            # Match their paths here, with regular Final identity proven below.
+            for side, current in current_roots.items():
+                stored = stored_roots[side]
+                if (
+                    current["configured_path"] != stored["configured_path"]
+                    or current["canonical_path"] != stored["canonical_path"]
+                    or current["parents"].keys() != stored["parents"].keys()
+                ):
+                    return False
+            identity = self.__retirement_identity(dst)
+            return (
+                stat.S_ISREG(identity[2])
+                and identity == record["source_identity"]
+                and os.lstat(dst).st_size == size
+                and self.__source_tree_snapshot(dst, ignore_root_ctime=True).hex() == record["final_snapshot"]
+                and not self.__retirement_path_exists(src)
+                and not self.__retirement_path_exists(claim)
+                and current_roots == self.__retirement_roots_proof(src, dst, roots)
+                and record == self.__read_retirement_journal(src, path)
+            )
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+
     def _retirement_journal_names(self, *, max_entries=None):
         """Read the real keyed journal inventory, preserving unknown."""
         config_path = getattr(self.__context.config, "file_path", None)
