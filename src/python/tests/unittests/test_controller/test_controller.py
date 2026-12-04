@@ -17631,6 +17631,232 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
+    def test_initial_manual_queue_joins_current_scoped_scans(self):
+        self._exercise_initial_queue_scan_join()
+
+    def test_initial_manual_queue_rejects_joined_scan_below_work_floor(self):
+        self._exercise_initial_queue_scan_join("newer_local_scan")
+
+    def test_initial_manual_queue_requires_joined_selected_root_and_remote_authority(self):
+        self._exercise_initial_queue_scan_join("unproven_selected_root")
+
+    def test_initial_manual_queue_rechecks_joined_scan_after_requeue(self):
+        self._exercise_initial_queue_scan_join("newer_local_scan_on_handoff")
+
+    def test_initial_manual_queue_rechecks_joined_scan_at_dispatch_reservation(self):
+        self._exercise_initial_queue_scan_join("newer_local_scan_during_preflight")
+
+    def test_initial_manual_queue_stop_preempts_a_joined_handoff(self):
+        self._exercise_initial_queue_scan_join("stop_on_handoff")
+
+    def test_initial_manual_queue_does_not_replace_a_failed_unjoined_scan(self):
+        self._exercise_initial_queue_scan_join("failed_unjoined_remote_scan")
+
+    def test_initial_manual_queue_requests_successor_after_joined_scan_failure(self):
+        self._exercise_initial_queue_scan_join("failed_local_scan")
+
+    def _exercise_initial_queue_scan_join(self, interrupt=None):
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        pair_id = file.path_pair_id
+        controller = self.controller
+        controller._Controller__model_builder = ModelBuilder()
+        controller._Controller__model = Model()
+        controller._Controller__model.add_file(file)
+        controller._Controller__model_lock = RLock()
+        release = threading.Event()
+        started = [threading.Event(), threading.Event()]
+        scanners = []
+        failure_side = {"failed_local_scan": 0, "failed_unjoined_remote_scan": 1}.get(interrupt)
+        start_remote_late = interrupt == "failed_unjoined_remote_scan"
+        with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(max_workers=2) as executor:
+            for index in range(2):
+                path = Path(work, str(index))
+                path.mkdir()
+                (path / file.name).mkdir()
+                (path / file.name / "leaf.bin").write_bytes(b"transferable")
+                if index == 1:
+                    (path / file.name / "remote-only.bin").write_bytes(b"additional bytes")
+                scanner = MultiPathLocalScanner([LocalScanner(str(path), use_temp_file=False, path_pair_id=pair_id)])
+                scan = scanner.scan
+
+                def hold_scan(scan=scan, is_started=started[index], side=index, root=path):
+                    nonlocal failure_side
+                    is_started.set()
+                    if not release.wait(5):
+                        raise TimeoutError("fixture scanner was never released")
+                    if side == failure_side:
+                        failure_side = None
+                        scandir = os.scandir
+
+                        def block_selected_directory(path):
+                            if os.fspath(path) == str(root / file.name):
+                                raise PermissionError(errno.EACCES, "fixture selected root permission", path)
+                            return scandir(path)
+
+                        with patch("system.scanner.os.scandir", side_effect=block_selected_directory):
+                            return scan()
+                    return scan()
+
+                scanner.scan = hold_scan
+                process = ScannerProcess(scanner, interval_in_ms=0, verbose=False)
+                self.addCleanup(process.close_queues)
+                process.prioritize_scan(pair_id)
+                scanners.append(process)
+            local, remote = scanners
+            controller._Controller__local_scan_process = local
+            controller._Controller__remote_scan_process = remote
+            updater = controller._Controller__updater = ModelUpdater(controller)
+            callback = MagicMock()
+            command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+            command.add_callback(callback)
+            scans = [executor.submit(process.run_loop) for process in (scanners[:1] if start_remote_late else scanners)]
+            try:
+                self.assertTrue(started[0].wait(2))
+                if not start_remote_late:
+                    self.assertTrue(started[1].wait(2))
+                self.assertEqual((1, 0 if start_remote_late else 1), (local.generation, remote.generation))
+                self.controller.queue_command(command)
+                self.controller._Controller__process_commands()
+                self.controller._Controller__lftp.queue.assert_not_called()
+                self.assertEqual("active", local.priority_state(pair_id))
+                self.assertEqual("queued" if start_remote_late else "active", remote.priority_state(pair_id))
+                self.assertIsNone(local.current_targeted_scan_token("another-pair"))
+                original_intent = controller._Controller__deferred_queue_intents[file.file_id]
+                original_deadline = original_intent.rescan_deadline_monotonic
+            finally:
+                release.set()
+            for scan in scans:
+                scan.result(timeout=3)
+            if start_remote_late:
+                remote.run_loop()
+            updater.update()
+            expected_local_generation = 1
+            expected_remote_generation = 1
+
+            def assert_original_pending():
+                controller._Controller__lftp.queue.assert_not_called()
+                self.assertIs(original_intent, controller._Controller__deferred_queue_intents[file.file_id])
+                self.assertEqual(original_deadline, original_intent.rescan_deadline_monotonic)
+                callback.on_success.assert_not_called()
+                callback.on_failure.assert_not_called()
+
+            if interrupt == "failed_unjoined_remote_scan":
+                self.assertEqual({"local"}, set(original_intent.joined_rescan_tokens))
+                controller._Controller__process_commands()
+                controller._Controller__lftp.queue.assert_not_called()
+                self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                self.assertNotEqual("queued", local.priority_state(pair_id))
+                self.assertNotEqual("queued", remote.priority_state(pair_id))
+                callback.on_failure.assert_called_once()
+                callback.on_success.assert_not_called()
+                return
+            if interrupt == "stop_on_handoff":
+                command_queue = controller._Controller__command_queue
+                put = command_queue.put
+                stop = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+                stop_callback = MagicMock()
+                stop.add_callback(stop_callback)
+
+                def stop_before_joined_put(item):
+                    if item is command:
+                        controller.queue_command(stop)
+                    put(item)
+
+                with patch.object(command_queue, "put", side_effect=stop_before_joined_put):
+                    controller._Controller__process_commands()
+                controller._Controller__process_commands()
+                controller._Controller__lftp.queue.assert_not_called()
+                self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                self.assertIn(file.file_id, controller._Controller__persist.stopped_file_names)
+                callback.on_failure.assert_called_once()
+                callback.on_success.assert_not_called()
+                stop_callback.on_success.assert_called_once_with()
+                return
+            if interrupt == "unproven_selected_root":
+                model_file = controller._Controller__model.get_file(file.file_id)
+                builder = controller._Controller__model_builder
+                source = controller._Controller__current_local_root_scan_proof(model_file, allow_reconciled=True)
+                self.assertIsNotNone(source)
+                builder.adopt_local_root_scan_sources({})
+                self.assertIsNone(controller._Controller__current_local_root_scan_proof(
+                    model_file, allow_reconciled=True,
+                ))
+                controller._Controller__process_commands()
+                assert_original_pending()
+                builder.adopt_local_root_scan_sources({file.file_id: source})
+                controller._Controller__reconciled_remote_path_pair_ids.remove(pair_id)
+                controller._Controller__process_commands()
+                assert_original_pending()
+                controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
+                self.assertNotEqual("queued", local.priority_state(pair_id))
+                self.assertNotEqual("queued", remote.priority_state(pair_id))
+            elif interrupt in ("newer_local_scan", "newer_local_scan_on_handoff", "newer_local_scan_during_preflight"):
+                def admit_newer_local_scan():
+                    with local.root_scan_admission_lock:
+                        self.assertEqual(2, local._ScannerProcess__admit_scan_generation_locked({pair_id}))
+
+                if interrupt == "newer_local_scan":
+                    admit_newer_local_scan()
+                    controller._Controller__process_commands()
+                elif interrupt == "newer_local_scan_on_handoff":
+                    record = controller._record_authority_handoff_breadcrumb
+
+                    def admit_between_enqueue_and_drain(*args, **kwargs):
+                        record(*args, **kwargs)
+                        if kwargs.get("event") == "intent_reenqueued":
+                            admit_newer_local_scan()
+
+                    with patch.object(controller, "_record_authority_handoff_breadcrumb",
+                                      side_effect=admit_between_enqueue_and_drain):
+                        controller._Controller__process_commands()
+                    self.assertEqual(local.generation, 2)
+                else:
+                    exclusions = controller._Controller__transfer_exclude_patterns
+
+                    def admit_during_preflight(*args, **kwargs):
+                        self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                        admit_newer_local_scan()
+                        return exclusions(*args, **kwargs)
+
+                    with patch.object(controller, "_Controller__transfer_exclude_patterns",
+                                      side_effect=admit_during_preflight), \
+                            patch.object(controller, "_Controller__uses_async_lftp_owner", return_value=True), \
+                            patch.object(controller, "_Controller__submit_lftp_operation") as submit:
+                        controller._Controller__process_commands()
+                    submit.assert_not_called()
+                    self.assertEqual(local.generation, 2)
+                    self.assertNotIn(file.file_id, controller._Controller__queue_dispatch_pending())
+                assert_original_pending()
+                local.prioritize_scan(pair_id)
+                local.run_loop()
+                updater.update()
+                expected_local_generation = 3
+            elif interrupt == "failed_local_scan":
+                controller._Controller__process_commands()
+                controller._Controller__lftp.queue.assert_not_called()
+                retained = controller._Controller__deferred_queue_intents[file.file_id]
+                self.assertIs(original_intent, retained)
+                self.assertFalse(retained.joined_rescan_tokens)
+                self.assertEqual(original_deadline, retained.rescan_deadline_monotonic)
+                self.assertEqual("queued", local.priority_state(pair_id))
+                self.assertEqual("queued", remote.priority_state(pair_id))
+                local.run_loop()
+                remote.run_loop()
+                updater.update()
+                expected_local_generation = expected_remote_generation = 2
+            accepted = controller._Controller__model.get_file(file.file_id)
+            self.assertTrue(accepted.local_present)
+            self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+            source = controller._Controller__current_local_root_scan_proof(accepted, allow_reconciled=True)
+            self.assertIsNotNone(source)
+            self.assertEqual((local.session_token, expected_local_generation), source[1:])
+            self.controller._Controller__process_commands()
+            self.controller._Controller__lftp.queue.assert_called_once()
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+            self.assertEqual((expected_local_generation, expected_remote_generation),
+                             (local.generation, remote.generation))
+
     def test_real_scanner_aggregate_tokens_release_deferred_queue_once(self):
         """Real scanner intake must carry both session fences into Queue readiness."""
         pair_id = "pair-a"

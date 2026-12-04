@@ -1074,6 +1074,23 @@ class ScannerProcess:
                 max(self.__full_scan_generation_floor, pair_generation),
             )
 
+    def current_targeted_scan_token(self, path_pair_id: str) -> Optional[tuple[str, int]]:
+        """Bind only admitted work covering exactly this selected pair."""
+        if not self.__scan_admission_lock.acquire(blocking=False):
+            return None
+        try:
+            if self.__recycle_scan_worker:
+                targets = self.__scan_worker_target_path_pair_ids if self.__scan_worker is not None else None
+            else:
+                targets = self.__inline_scan_target_path_pair_ids if self.__inline_scan_active.is_set() else None
+            generation = self.__scan_generation
+            if targets == {path_pair_id} and generation > 0 and \
+                    self.__latest_admitted_generation_by_pair.get(path_pair_id) == generation:
+                return self.__session_token, generation
+            return None
+        finally:
+            self.__scan_admission_lock.release()
+
     def __admit_scan_generation_locked(self, scope: Optional[set[str]]) -> int:
         """Advance generation and its authority floor while holding admission lock."""
         self.__scan_generation += 1

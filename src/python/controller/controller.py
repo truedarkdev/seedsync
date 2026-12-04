@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
@@ -1216,6 +1216,7 @@ class DeferredQueueIntent:
     rescan_generations: Optional[
         tuple[tuple[str, int], tuple[str, int]]
     ] = None
+    joined_rescan_tokens: dict[str, tuple[str, int]] = field(default_factory=dict)
     scoped_rescan_attempts: int = 0
     # Runtime-only, root-owned comparison batch. Each entry retains the
     # independent physical twins and source authority before any claim.
@@ -15479,17 +15480,27 @@ class Controller:
         return deadline
 
     def __queue_scoped_rescan(
-            self, intent: DeferredQueueIntent, phase: str = "rescan",
+            self, intent: DeferredQueueIntent, phase: str = "rescan", *, join_active: bool = True,
     ) -> bool:
-        """Invalidate both sides, then request one targeted scan generation."""
+        """Request new authority where an initial Queue cannot join current work."""
         if intent.rescan_requested:
             return intent.rescan_generations is not None
         pair_id = intent.path_pair_id
         scan_tokens = getattr(self, "_Controller__scan_authority_tokens", {})
         if not isinstance(scan_tokens, dict):
             scan_tokens = {}
+        joined: dict[str, tuple[str, int]] = {}
+        can_join = join_active and phase == "initial_rescan" and isinstance(pair_id, str) and \
+            getattr(intent.command, "origin", "manual") == "manual"
 
         def baseline(side: str, process: object) -> Optional[tuple[str, int]]:
+            if can_join and isinstance(process, ScannerProcess):
+                current = process.current_targeted_scan_token(pair_id)
+                if current is not None:
+                    joined[side] = current
+                    # The existing baseline excludes older results. This
+                    # exact admitted generation is the first acceptable one.
+                    return current[0], current[1] - 1
             if side == "local":
                 snapshotter = getattr(process, "root_scan_authority_snapshot", None)
                 snapshot = snapshotter(pair_id) if callable(snapshotter) else None
@@ -15524,10 +15535,13 @@ class Controller:
             local_baseline,
             remote_baseline,
         )
-        self.__reconciled_local_path_pair_ids.discard(pair_id)
-        self.__reconciled_remote_path_pair_ids.discard(pair_id)
-        self.__last_local_reconciliation_healthy = False
-        self.__last_remote_reconciliation_healthy = False
+        intent.joined_rescan_tokens = joined
+        if "local" not in joined:
+            self.__reconciled_local_path_pair_ids.discard(pair_id)
+            self.__last_local_reconciliation_healthy = False
+        if "remote" not in joined:
+            self.__reconciled_remote_path_pair_ids.discard(pair_id)
+            self.__last_remote_reconciliation_healthy = False
         try:
             if pair_id is None:
                 # The legacy root has no scoped identity to prioritize. Keep
@@ -15535,17 +15549,16 @@ class Controller:
                 force_scan_with_caller(self.__local_scan_process, pair_id, caller="queue_rescan")
                 self.__remote_scan_process.force_scan(pair_id)
             else:
-                # A manual Queue owns an HTTP callback deadline. An ordinary
-                # force request can remain behind a healthy full scan long
-                # enough for that deadline to expire. Prioritize only this
-                # pair through each scanner coordinator: an inline full scan
-                # schedules a targeted successor generation, while a recycled
-                # worker can replace the full worker before its normal follow-up.
-                self.__local_scan_process.prioritize_scan(pair_id, require_successor=True)
-                self.__remote_scan_process.prioritize_scan(pair_id, require_successor=True)
+                # Post-mutation Queue and uncovered initial scans both need
+                # a targeted successor ahead of ordinary full-scan work.
+                if "local" not in joined:
+                    self.__local_scan_process.prioritize_scan(pair_id, require_successor=True)
+                if "remote" not in joined:
+                    self.__remote_scan_process.prioritize_scan(pair_id, require_successor=True)
         except Exception:
             self.logger.debug("Queue collision scoped rescan request failed", exc_info=True)
             intent.rescan_generations = None
+            intent.joined_rescan_tokens.clear()
             intent.rescan_requested = False
             intent.rescan_deadline_monotonic = None
             intent.phase = "collision"
@@ -15572,6 +15585,8 @@ class Controller:
             "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
             "outcome": "pending",
             "reason": "scoped_rescan_requested",
+            "joined_local_scan": "local" in joined,
+            "joined_remote_scan": "remote" in joined,
             "ready": False,
         })
         return True
@@ -15683,6 +15698,7 @@ class Controller:
             self, intent: DeferredQueueIntent, file: Optional[ModelFile] = None,
             *, allow_recoverable_local_root_proof: bool = False,
             diagnostic: Optional[dict[str, object]] = None,
+            dispatch_reservation: Optional[tuple[dict[str, PendingQueueDispatch], PendingQueueDispatch]] = None,
     ) -> bool:
         proof_state = "not_checked"
 
@@ -15734,6 +15750,7 @@ class Controller:
         if not isinstance(scan_tokens, dict):
             return reject("token_store_unknown")
         local_root_proof_fresh = False
+        fresh_tokens: dict[str, tuple[str, int]] = {}
         if allow_recoverable_local_root_proof and \
                 getattr(intent.command, "origin", "manual") == "manual":
             if file is None:
@@ -15761,6 +15778,8 @@ class Controller:
             token_is_fresh = isinstance(acknowledged, tuple) and len(acknowledged) == 2 and \
                 type(acknowledged[0]) is str and type(acknowledged[1]) is int and \
                 acknowledged[0] == baseline[0] and acknowledged[1] > baseline[1]
+            if token_is_fresh:
+                fresh_tokens[side] = acknowledged
             if not token_is_fresh and not (side == "local" and local_root_proof_fresh):
                 if side == "remote" and acknowledged is None:
                     reason = "remote_ack_missing"
@@ -15777,9 +15796,10 @@ class Controller:
                     reason = side + "_ack_" + relation
                 return reject(reason, side=side, baseline=baseline, acknowledged=acknowledged)
         try:
-            ready = self.is_path_pair_reconciled(intent.path_pair_id)
+            pair_ready = self.is_path_pair_reconciled(intent.path_pair_id)
         except Exception:
-            ready = False
+            pair_ready = False
+        ready = pair_ready
         if not ready and local_root_proof_fresh:
             remote_reconciled = getattr(
                 self, "_Controller__reconciled_remote_path_pair_ids", set(),
@@ -15787,6 +15807,44 @@ class Controller:
             ready = isinstance(remote_reconciled, set) and intent.path_pair_id in remote_reconciled
         if not ready:
             return reject("pair_unreconciled", pair_ready=False)
+        if intent.joined_rescan_tokens:
+            if not isinstance(file, ModelFile) or file.file_id != intent.file_id \
+                    or file.path_pair_id != intent.path_pair_id:
+                return reject("joined_file_identity_unproven", pair_ready=True)
+            processes = (("local", self.__local_scan_process), ("remote", self.__remote_scan_process))
+            with ExitStack() as locks:
+                # Take both current floors at one boundary. Never wait here
+                # while a scanner starts, and release before any Queue work.
+                for side, process in processes:
+                    if not isinstance(process, ScannerProcess) or \
+                            not process.root_scan_admission_lock.acquire(blocking=False):
+                        return reject(side + "_joined_scan_not_current")
+                    locks.callback(process.root_scan_admission_lock.release)
+                for (side, process), baseline in zip(processes, generations):
+                    acknowledged = fresh_tokens.get(side)
+                    if side == "local" and local_root_proof_fresh:
+                        current_root = self.__current_local_root_scan_proof(file)
+                        if current_root is not None and current_root[1] == baseline[0] and \
+                                current_root[2] > baseline[1]:
+                            continue
+                        if not pair_ready:
+                            return reject("pair_unreconciled", pair_ready=False)
+                    snapshot = process.root_scan_authority_snapshot(intent.path_pair_id)
+                    if snapshot is None or acknowledged is None or acknowledged[0] != snapshot[0] or \
+                            not snapshot[2] <= acknowledged[1] <= snapshot[1]:
+                        return reject(side + "_joined_scan_not_current", side=side, baseline=baseline,
+                                      acknowledged=acknowledged)
+                if "local" in intent.joined_rescan_tokens and file.local_present:
+                    # The exact modeled root must still have its accepted
+                    # source even after a completed pair result arrived.
+                    proof = self.__current_local_root_scan_proof(file, allow_reconciled=True)
+                    if proof is None or proof[1:] != scan_tokens.get("local", {}).get(intent.path_pair_id):
+                        return reject("joined_local_root_unproven", pair_ready=True)
+                if dispatch_reservation is not None:
+                    pending, dispatch = dispatch_reservation
+                    pending[file.file_id] = dispatch
+        elif dispatch_reservation is not None:
+            return reject("joined_scan_reservation_unavailable")
         if ready:
             self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
                 "schema": "queue_readiness.v1",
@@ -15851,6 +15909,7 @@ class Controller:
                 "local_ack_missing", "local_ack_invalid", "local_run_mismatch", "local_ack_newer",
                 "local_ack_equal", "local_ack_older", "remote_ack_missing", "remote_ack_invalid",
                 "remote_run_mismatch", "remote_ack_newer", "remote_ack_equal", "remote_ack_older",
+                "local_joined_scan_not_current", "remote_joined_scan_not_current", "joined_local_root_unproven",
                 "pair_unreconciled", "comparison_pending",
             }
             reason = reason if isinstance(reason, str) and reason in allowed_reasons else "unknown"
@@ -15953,8 +16012,9 @@ class Controller:
             if type(session_token) is str and session_token and session_token != baseline[0]:
                 return "initial_{}_scan_session_changed".format(side)
             generation = getattr(process, "generation", None)
+            earlier_generation = intent.joined_rescan_tokens.get(side, baseline)[1]
             if type(session_token) is str and session_token == baseline[0] and \
-                    type(generation) is int and generation < baseline[1]:
+                    type(generation) is int and generation < earlier_generation:
                 return "initial_{}_scan_generation_reset".format(side)
         return failure_reason
 
@@ -15966,11 +16026,12 @@ class Controller:
             return "initial_local_scan_unknown"
         return reason
 
-    def __prepare_deferred_queue_retries(self) -> None:
+    def __prepare_deferred_queue_retries(self) -> dict[Command, tuple[DeferredQueueIntent, bool]]:
         """Put only ready intents back into the normal command flow."""
+        joined_commands = {}
         intents = self.__deferred_queue_intents_map()
         if not intents:
-            return
+            return joined_commands
         with self.__command_queue.mutex:
             queued_stops = {
                 command.filename
@@ -16045,6 +16106,16 @@ class Controller:
                     if allow_local_root_proof:
                         failure_reason = None
                 if failure_reason is not None:
+                    if any(failure_reason.startswith(f"initial_{side}_scan_")
+                           for side in intent.joined_rescan_tokens):
+                        deadline = self.__ensure_initial_rescan_deadline(intent)
+                        if deadline is not None and time.monotonic() < deadline:
+                            # A joined scan was already underway. Fall back
+                            # once to a new scan within this caller's deadline.
+                            intent.rescan_requested = False
+                            if self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
+                                intent.rescan_failure_reason = None
+                                continue
                     external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
                     if self.__retire_deferred_queue_intent(file_id, external_reason):
                         try:
@@ -16136,16 +16207,21 @@ class Controller:
                 # rest of the scan runs. Require the deferred action's fences.
                 if not allow_local_root_proof and intent.command.origin == "manual":
                     allow_local_root_proof = self.__queue_missing_root_token(deferred_file, probe=False) is not None
+                joined_wait_diagnostic = {} if intent.joined_rescan_tokens and readiness_diagnostics_enabled else None
                 if self.__queue_scoped_rescan_ready(
                         intent,
                         deferred_file,
                         allow_recoverable_local_root_proof=allow_local_root_proof,
+                        diagnostic=joined_wait_diagnostic,
                 ):
-                    intents.pop(file_id, None)
-                    intent.phase = "collision"
-                    intent.rescan_requested = False
-                    intent.rescan_generations = None
-                    intent.rescan_deadline_monotonic = None
+                    if intent.joined_rescan_tokens:
+                        joined_commands[intent.command] = (intent, allow_local_root_proof)
+                    else:
+                        intents.pop(file_id, None)
+                        intent.phase = "collision"
+                        intent.rescan_requested = False
+                        intent.rescan_generations = None
+                        intent.rescan_deadline_monotonic = None
                     if id(intent.command) not in queued_commands:
                         self.__command_queue.put(intent.command)
                     self._record_authority_handoff_breadcrumb(
@@ -16197,6 +16273,10 @@ class Controller:
                         self.__notify_queue_failure_callbacks(
                             waiter, "initial_scan_authority_deadline",
                         )
+                    continue
+                if intent.joined_rescan_tokens:
+                    if joined_wait_diagnostic is not None:
+                        self.__record_deferred_queue_wait(intent, joined_wait_diagnostic)
                     continue
             if intent.phase == "collision":
                 future = getattr(self, "_Controller__collision_compare_future", None)
@@ -16273,6 +16353,7 @@ class Controller:
                     side="both",
                     outcome="reenqueued",
                 )
+        return joined_commands
 
     def __queue_preflight_intent_with_stop_state(
             self, file: ModelFile, command: "Controller.Command",
@@ -16894,6 +16975,12 @@ class Controller:
                     # exact claim settlement is still pending.  Mark it so a
                     # later restoration turn cannot notify the same waiter.
                     deferred_intent.failure_notified = True
+            joined_handoff = joined_queue_commands.get(_command)
+            if joined_handoff is not None:
+                intent, _ = joined_handoff
+                intents = self.__deferred_queue_intents_map()
+                if intents.get(intent.file_id) is intent:
+                    intents.pop(intent.file_id)
             self.__record_command_breadcrumb(
                 command=_command,
                 message="command_failed",
@@ -16917,11 +17004,17 @@ class Controller:
         # accepted identities until their authoritative lifecycle is observed
         # (or bounded reconciliation expires an unobserved acknowledgement).
         self.__reconcile_queue_dispatch_pending()
-        self.__prepare_deferred_queue_retries()
+        joined_queue_commands = self.__prepare_deferred_queue_retries()
         pending_queue_dispatches = self.__queue_dispatch_pending()
         stopped_queue_lifecycle_ids: set[str] = set()
         while not self.__command_queue.empty():
             command = self.__command_queue.get()
+            joined_handoff = joined_queue_commands.get(command)
+            if joined_handoff is not None:
+                joined_intent, allow_local_root_proof = joined_handoff
+                if self.__deferred_queue_intents_map().get(joined_intent.file_id) is not joined_intent or \
+                        joined_intent.stop_requested:
+                    continue
             if getattr(self, "_Controller__retry_move_census_owner", None) is command:
                 # The command must prove its ownership again on this turn.
                 # Clear it even if model resolution or relocation rejects it.
@@ -17008,6 +17101,15 @@ class Controller:
                 except ModelError:
                     _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                     continue
+                if joined_handoff is not None:
+                    # A scanner can admit newer scoped work while this
+                    # command waits in the drain. Keep the original intent
+                    # and deadline until its selected root still proves ready.
+                    if not self.__queue_scoped_rescan_ready(
+                            joined_intent, file, allow_recoverable_local_root_proof=allow_local_root_proof,
+                    ):
+                        continue
+                    self.__deferred_queue_intents_map().pop(file.file_id, None)
                 recovery_intent = None
                 if command.origin == "startup_recovery":
                     recovery_intent = self.__persist.folder_resume_intents.get(file.file_id)
@@ -17645,7 +17747,26 @@ class Controller:
                         # must not wait for the LFTP prompt.
                         root_proof_needed = file.is_dir and command.origin != "auto_queue" and \
                             not self.is_path_pair_reconciled(file.path_pair_id)
-                        if root_proof_needed:
+                        if joined_handoff is not None:
+                            # Queue preflight can outlive a scanner generation.
+                            # Reserve only while the same selected authority is
+                            # current, then release before persistence or LFTP.
+                            if not self.__queue_scoped_rescan_ready(
+                                    joined_intent, file,
+                                    allow_recoverable_local_root_proof=allow_local_root_proof,
+                                    dispatch_reservation=(pending_queue_dispatches, dispatch),
+                            ):
+                                self.__deferred_queue_intents_map()[file.file_id] = joined_intent
+                                self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
+                                    "schema": "queue_readiness.v1",
+                                    "phase": "final_decision",
+                                    "origin": "manual",
+                                    "outcome": "deferred",
+                                    "reason": "joined_scan_authority_changed_before_dispatch",
+                                    "dispatch_attempted": False,
+                                })
+                                continue
+                        elif root_proof_needed:
                             process = getattr(self, "_Controller__local_scan_process", None)
                             admission_lock = getattr(process, "root_scan_admission_lock", None)
                             proof_current = False
