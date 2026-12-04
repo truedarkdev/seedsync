@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock, Thread
 from typing import Callable, Optional
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -61,11 +62,17 @@ class PrivateMoveCopy:
     """Prepare private bytes only. The caller retains publication authority."""
 
     def __init__(self, config_dir: str, wake: Callable[[], None],
-                 contains_mount: Callable[[str], bool]) -> None:
-        self._record = Path(config_dir) / ".seedsync-prepared-copy.json"
-        self._lease_path = Path(config_dir) / ".seedsync-prepared-copy.lock"
+                 contains_mount: Callable[[str], bool], *,
+                 scope_key: Optional[str] = None,
+                 may_prepare: Optional[Callable[[], bool]] = None) -> None:
+        basename = ".seedsync-prepared-copy"
+        if scope_key is not None:
+            basename += "." + hashlib.sha256(scope_key.encode("utf-8")).hexdigest()
+        self._record = Path(config_dir) / (basename + ".json")
+        self._lease_path = Path(config_dir) / (basename + ".lock")
         self._wake = wake
         self._contains_mount = contains_mount
+        self._may_prepare = may_prepare
         self._lock = Lock()
         self._copy: Optional[_Copy] = None
         self._failures: dict[str, _FailedCopy] = {}
@@ -256,6 +263,16 @@ class PrivateMoveCopy:
                 return
             self._recover_locked(allowed_parents)
 
+    def recovery_parent(self) -> Optional[str]:
+        """Read the exact ticket parent without recovering or using its payload."""
+        with self._lock:
+            ticket = self._read_ticket()
+            return ticket["parent"] if ticket is not None else None
+
+    def recovery_pending(self) -> bool:
+        with self._lock:
+            return self._copy is not None or self._record.exists()
+
     def _recover_locked(self, allowed_parents: set[str]) -> bool:
         lease = None
         try:
@@ -285,6 +302,8 @@ class PrivateMoveCopy:
 
     def request(self, target: str, key: tuple[object, ...], source: str, source_stat: os.stat_result, parent: str,
                 copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None = None) -> Optional[str]:
+        if self._may_prepare is not None and not self._may_prepare():
+            return None
         with self._lock:
             if self._closing:
                 return None

@@ -13615,7 +13615,7 @@ class TestController(unittest.TestCase):
                 (source / "payload").write_bytes(b"complete source")
                 entered, release, wake = threading.Event(), threading.Event(), threading.Event()
                 preparation = PrivateMoveCopy(temporary, wake.set, lambda _: False)
-                self.controller._Controller__private_move_copy = preparation
+                self.controller._Controller__private_move_copies = {"pair-test": preparation}
                 target = ModelFile.build_file_id("fixture-root", "pair-test")
 
                 def blocked_copy(src, dst):
@@ -14300,7 +14300,8 @@ class TestController(unittest.TestCase):
             controller._Controller__staging_path = str(stage)
             controller._Controller__legacy_local_path = final
             owner = PrivateMoveCopy(work, ready.set, lambda _: False)
-            controller._Controller__private_move_copy = owner
+            controller._Controller__private_move_copies = {None: owner}
+            controller._Controller__private_copy_configuration = (work, {None: (final, str(stage))})
 
             def placement_tick():
                 with controller._Controller__work_state_lock, controller._Controller__persist.state_transaction():
@@ -14330,6 +14331,190 @@ class TestController(unittest.TestCase):
             finally:
                 release.set()
                 owner.close()
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_cross_filesystem_copy_does_not_block_finalizing_another_pair(self):
+        first_started, release_first, second_started = threading.Event(), threading.Event(), threading.Event()
+        original_copy = Controller._Controller__copy_regular_file_to_temporary
+        payloads = {"first": b"first staged bytes", "second": b"second staged bytes"}
+
+        def copy_with_first_held(source, destination, **kwargs):
+            if Path(source).read_bytes() == payloads["first"]:
+                first_started.set()
+                if not release_first.wait(8):
+                    raise TimeoutError("first pair's fixture barrier expired")
+            else:
+                second_started.set()
+            return original_copy(source, destination, **kwargs)
+
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory(dir="/dev/shm") as output:
+            working, final = Path(work), Path(output)
+            if working.stat().st_dev == final.stat().st_dev:
+                self.skipTest("staging and final must be on different filesystems")
+            controller = self.controller
+            config = working / "config"
+            config.mkdir()
+            controller._Controller__context.config.file_path = str(config / "settings.cfg")
+            staging_roots, pairs = {}, {}
+            for pair_id, payload in payloads.items():
+                stage = working / pair_id
+                destination = final / pair_id
+                (stage / "release").mkdir(parents=True)
+                destination.mkdir()
+                (stage / "release" / "payload.bin").write_bytes(payload)
+                staging_roots[pair_id] = str(stage)
+                pairs[pair_id] = SimpleNamespace(local_path=str(destination))
+            controller._Controller__path_pairs_by_id = pairs
+            controller._Controller__path_pair_staging_paths = staging_roots
+            first_stage = Path(staging_roots["first"], "release", "payload.bin")
+            first_final = final / "first" / "release" / "payload.bin"
+            second_final = final / "second" / "release" / "payload.bin"
+
+            def placement_tick(pair_id):
+                with controller._Controller__work_state_lock, controller._Controller__persist.state_transaction():
+                    return controller._finalize_staging_child("release", "payload.bin", pair_id)
+
+            try:
+                with patch.object(Controller, "_Controller__copy_regular_file_to_temporary",
+                                  side_effect=copy_with_first_held):
+                    self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("first"))
+                    self.assertTrue(first_started.wait(2))
+                    self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("second"))
+                    self.assertTrue(second_started.wait(2), "the held first copy blocked the second pair")
+                    deadline = time.monotonic() + 2
+                    while not second_final.exists() and time.monotonic() < deadline:
+                        placement_tick("second")
+                        time.sleep(0.01)
+                    self.assertEqual(payloads["second"], second_final.read_bytes())
+                    self.assertFalse(Path(staging_roots["second"], "release", "payload.bin").exists())
+                    self.assertEqual(payloads["first"], first_stage.read_bytes())
+                    self.assertFalse(first_final.exists())
+                    self.assertFalse(release_first.is_set())
+                    first_id = ModelFile.build_file_id("release/payload.bin", "first")
+                    second_id = ModelFile.build_file_id("release/payload.bin", "second")
+                    first_owner = controller._automatic_move_copy("first")
+                    assert first_owner is not None
+                    controller._Controller__advance_transfer_lifecycle(second_id, explicit_stop=True)
+                    self.assertTrue(first_owner.owns_target(first_id))
+                    controller._Controller__advance_transfer_lifecycle(first_id, explicit_stop=True)
+                    release_first.set()
+                    deadline = time.monotonic() + 2
+                    while first_owner.owns_target(first_id) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertFalse(first_owner.owns_target(first_id))
+                    self.assertEqual(payloads["first"], first_stage.read_bytes())
+                    self.assertFalse(first_final.exists())
+            finally:
+                release_first.set()
+                for owner in controller._Controller__private_move_copies.values():
+                    owner.close()
+
+    @unittest.skipUnless(PrivateMoveCopy.supported(), "requires Linux descriptor and lease support")
+    def test_scoped_copy_owners_recover_only_the_exact_legacy_ticket(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config, first, second = (root / name for name in ("config", "first", "second"))
+            for directory in (config, first, second):
+                directory.mkdir()
+            scratch = first / ".seedsync-publish-abcdefgh.lftp-pget-status"
+            unrelated = second / scratch.name
+            for directory in (scratch, unrelated):
+                directory.mkdir()
+            token = "a" * 32
+            (scratch / "lease").write_text(token, encoding="ascii")
+            (scratch / "payload").write_bytes(b"old private bytes")
+            (unrelated / "payload").write_bytes(b"independent bytes")
+            ticket = config / ".seedsync-prepared-copy.json"
+            ticket.write_text(json.dumps({
+                "parent": str(first), "parent_id": [first.stat().st_dev, first.stat().st_ino],
+                "name": scratch.name, "directory_id": [scratch.stat().st_dev, scratch.stat().st_ino],
+                "token": token,
+            }), encoding="utf-8")
+            controller = self.controller
+            controller._Controller__context.config.file_path = str(config / "settings.cfg")
+            controller._Controller__path_pairs_by_id = {
+                "first": SimpleNamespace(local_path=str(first)),
+                "second": SimpleNamespace(local_path=str(second)),
+            }
+            owner = controller._automatic_move_copy("second")
+            other_owner = controller._automatic_move_copy("first")
+            assert owner is not None and other_owner is not None
+            self.assertIsNot(owner, other_owner)
+            self.assertEqual(owner._record.parent, config)
+            self.assertEqual(other_owner._record.parent, config)
+            self.assertNotEqual(owner._record, other_owner._record)
+            self.assertNotEqual(owner._lease_path, other_owner._lease_path)
+            self.assertIs(owner, controller._automatic_move_copy("second"))
+            legacy = controller._Controller__legacy_private_move_copy
+            try:
+                deadline = time.monotonic() + 2
+                while legacy.recovery_pending() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(legacy.recovery_pending())
+                self.assertFalse(ticket.exists())
+                self.assertFalse(scratch.exists())
+                self.assertEqual(b"independent bytes", (unrelated / "payload").read_bytes())
+                self.assertFalse(owner._record.exists())
+                self.assertFalse(other_owner._record.exists())
+            finally:
+                owner.close()
+                other_owner.close()
+                legacy.close()
+
+    @unittest.skipUnless(PrivateMoveCopy.supported(), "requires Linux descriptor and lease support")
+    def test_retained_legacy_copy_lease_defers_only_its_matching_scope(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config, first, second = (root / name for name in ("config", "first", "second"))
+            for directory in (config, first, second):
+                directory.mkdir()
+            source = root / "stage.bin"
+            source.write_bytes(b"complete fixture bytes")
+            legacy = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+            legacy_started, release_legacy = threading.Event(), threading.Event()
+            second_started = threading.Event()
+
+            def hold_legacy(src, dst):
+                legacy_started.set()
+                if not release_legacy.wait(8):
+                    raise TimeoutError("legacy fixture barrier expired")
+                return shutil.copy2(src, dst)
+
+            def second_copy(src, dst):
+                second_started.set()
+                return shutil.copy2(src, dst)
+
+            first_id = ModelFile.build_file_id("folder/complete.bin", "first")
+            second_id = ModelFile.build_file_id("folder/complete.bin", "second")
+            controller = self.controller
+            controller._Controller__context.config.file_path = str(config / "settings.cfg")
+            controller._Controller__path_pairs_by_id = {
+                "first": SimpleNamespace(local_path=str(first)),
+                "second": SimpleNamespace(local_path=str(second)),
+            }
+            self.assertIsNone(legacy.request(first_id, ("historic",), str(source), source.stat(), str(first), hold_legacy))
+            try:
+                self.assertTrue(legacy_started.wait(2))
+                owner_a = controller._automatic_move_copy("first")
+                owner_b = controller._automatic_move_copy("second")
+                assert owner_a is not None and owner_b is not None
+                self.assertIsNone(owner_a.request(first_id, ("new",), str(source), source.stat(), str(first), shutil.copy2))
+                self.assertFalse(owner_a.owns_target(first_id))
+                self.assertIsNone(owner_b.request(second_id, ("new",), str(source), source.stat(), str(second), second_copy))
+                self.assertTrue(second_started.wait(2))
+                self.assertTrue(legacy.owns_target(first_id))
+                self.assertTrue((config / ".seedsync-prepared-copy.json").exists())
+                self.assertTrue(owner_b._record.exists())
+            finally:
+                legacy.close()
+                release_legacy.set()
+                owners = [legacy, *getattr(controller, "_Controller__private_move_copies", {}).values()]
+                for owner in owners:
+                    owner.close()
+                deadline = time.monotonic() + 2
+                while any(owner.recovery_pending() for owner in owners) and time.monotonic() < deadline:
+                    time.sleep(0.01)
 
     def test_controller_reports_overdue_lock_before_release_and_rejects_queue(self):
         acquired = threading.Event()

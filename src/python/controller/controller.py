@@ -4966,8 +4966,7 @@ class Controller:
         return {}
 
     def __advance_transfer_lifecycle(self, file_id: str, *, explicit_stop: bool = False) -> None:
-        copy_preparation = getattr(self, "_Controller__private_move_copy", None)
-        if copy_preparation is not None:
+        for copy_preparation in getattr(self, "_Controller__private_move_copies", {}).values():
             copy_preparation.discard(file_id)
         getattr(self, "_Controller__pending_regular_retirements", {}).pop(file_id, None)
         getattr(self, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
@@ -5992,19 +5991,89 @@ class Controller:
             self.__process_wake_generation = getattr(self, "_Controller__process_wake_generation", 0) + 1
             condition.notify_all()
 
-    def _automatic_move_copy(self) -> Optional[PrivateMoveCopy]:
-        if getattr(self, "_Controller__private_move_copy", None) is None:
-            config = getattr(getattr(self, "_Controller__context", None), "config", None)
-            config_path = getattr(config, "file_path", None)
-            if isinstance(config_path, str) and config_path and PrivateMoveCopy.supported():
-                config_dir = os.path.dirname(os.path.abspath(config_path))
-                owner = PrivateMoveCopy(config_dir, self.wake_process, self.__has_linux_mountpoint_at_or_below)
-                self.__private_move_copy = owner
-                try:
-                    owner.recover({os.path.realpath(pair.local_path) for pair in self.__path_pairs_by_id.values()})
-                except OSError:
-                    self.logger.warning("Previous private move copy could not be recovered")
-        return getattr(self, "_Controller__private_move_copy", None)
+    def __sync_private_move_copies(self) -> None:
+        config = getattr(getattr(self, "_Controller__context", None), "config", None)
+        config_path = getattr(config, "file_path", None)
+        if not isinstance(config_path, str) or not config_path or not PrivateMoveCopy.supported():
+            return
+        configured = {
+            pair_id: (pair.local_path, self.__get_staging_path(pair_id))
+            for pair_id, pair in self.__path_pairs_by_id.items()
+        }
+        if not configured and self.__legacy_local_path:
+            configured[None] = (self.__legacy_local_path, self.__staging_path)
+        config_dir = os.path.dirname(os.path.abspath(config_path))
+        configuration = (config_dir, configured)
+        previous = getattr(self, "_Controller__private_copy_configuration", None)
+        if configuration == previous:
+            return
+        self.__private_copy_configuration = configuration
+        roots = {
+            pair_id: os.path.realpath(final_path)
+            for pair_id, (final_path, _) in configured.items() if os.path.isabs(final_path)
+        }
+        owners = getattr(self, "_Controller__private_move_copies", None)
+        if owners is None:
+            owners = self.__private_move_copies = {}
+        for pair_id, owner in owners.items():
+            if previous is not None and previous[1].get(pair_id) != configured.get(pair_id):
+                # The worker retains its old exact identities for cleanup.
+                # New publication must wait for that scope's preparation.
+                owner.drop_unowned(set())
+        self.__legacy_copy_allowed_parents = set(roots.values())
+        self.__bind_legacy_private_copy(config_dir, roots)
+        for pair_id, root in roots.items():
+            if pair_id not in owners:
+                scope_key = json.dumps([pair_id], separators=(",", ":"))
+                owners[pair_id] = PrivateMoveCopy(
+                    config_dir, self.wake_process, self.__has_linux_mountpoint_at_or_below,
+                    scope_key=scope_key,
+                    may_prepare=lambda pair_id=pair_id: self.__legacy_private_copy_allows(pair_id),
+                )
+            self.__recover_private_copy(owners[pair_id], {root})
+
+    def __bind_legacy_private_copy(self, config_dir: str, roots: dict[Optional[str], str]) -> None:
+        legacy = getattr(self, "_Controller__legacy_private_move_copy", None)
+        if legacy is None:
+            legacy = self.__legacy_private_move_copy = PrivateMoveCopy(
+                config_dir, self.wake_process, self.__has_linux_mountpoint_at_or_below,
+            )
+        try:
+            parent = legacy.recovery_parent()
+        except OSError:
+            # An unreadable legacy ticket cannot be attributed safely.
+            self.__legacy_copy_blocked_scopes = set(roots)
+            self.logger.warning("Previous private move copy ticket could not be read")
+            return
+        self.__legacy_copy_blocked_scopes = {
+            pair_id for pair_id, root in roots.items()
+            if parent is not None and os.path.commonpath((root, parent)) == root
+        }
+        self.__recover_private_copy(legacy, self.__legacy_copy_allowed_parents)
+
+    def __recover_private_copy(self, owner: PrivateMoveCopy, allowed_parents: set[str]) -> None:
+        try:
+            if owner.available():
+                owner.recover(allowed_parents)
+        except OSError:
+            self.logger.warning("Previous private move copy could not be recovered")
+
+    def __legacy_private_copy_allows(self, pair_id: Optional[str]) -> bool:
+        if pair_id not in self.__legacy_copy_blocked_scopes:
+            return True
+        legacy = self.__legacy_private_move_copy
+        self.__recover_private_copy(legacy, self.__legacy_copy_allowed_parents)
+        if legacy.recovery_pending():
+            return False
+        self.__legacy_copy_blocked_scopes.clear()
+        return True
+
+    def _automatic_move_copy(self, path_pair_id: Optional[str]) -> Optional[PrivateMoveCopy]:
+        self.__sync_private_move_copies()
+        configured = getattr(self, "_Controller__private_copy_configuration", None)
+        if configured is None or path_pair_id not in configured[1]:
+            return None
+        return getattr(self, "_Controller__private_move_copies", {}).get(path_pair_id)
 
     def process_wake_generation(self) -> int:
         condition = getattr(self, "_Controller__process_wake_condition", None)
@@ -6483,7 +6552,7 @@ class Controller:
                         self.__restore_lftp_reconfigure_request()
                         self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
-            self._automatic_move_copy()
+            self.__sync_private_move_copies()
             diagnostic_roots = self.__incoming_recovery_downloading_roots()
             status_snapshot_before = self.__last_lftp_statuses
             self.__updater.update()
@@ -6586,9 +6655,11 @@ class Controller:
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
         if lock_monitor is not None:
             lock_monitor.stop()
-        copy_preparation = getattr(self, "_Controller__private_move_copy", None)
-        if copy_preparation is not None:
+        for copy_preparation in getattr(self, "_Controller__private_move_copies", {}).values():
             copy_preparation.close()
+        legacy_copy = getattr(self, "_Controller__legacy_private_move_copy", None)
+        if legacy_copy is not None:
+            legacy_copy.close()
         detached_render = getattr(self, "_Controller__detached_render", None)
         if isinstance(detached_render, DetachedRender):
             detached_render.close()
@@ -13134,11 +13205,13 @@ class Controller:
                 del self.__move_attempt_reservations[file_id]
 
     def _prune_child_finalization_retry_state(self, candidate_file_ids: set[str]) -> None:
-        copy_preparation = getattr(self, "_Controller__private_move_copy", None)
-        if copy_preparation is not None:
+        copies = getattr(self, "_Controller__private_move_copies", {})
+        if copies:
             pending_ids = {ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in
                            self.__pending_completion_file_names}
-            copy_preparation.drop_unowned(pending_ids | candidate_file_ids)
+            retained = pending_ids | candidate_file_ids
+            for copy_preparation in copies.values():
+                copy_preparation.drop_unowned(retained)
         """Forget retry state once scanner proof no longer names the child."""
         for attribute in ("_Controller__child_final_move_failure_counts", "_Controller__child_final_move_retry_due"):
             state = getattr(self, attribute, None)
@@ -13194,7 +13267,7 @@ class Controller:
                 pass
         if (parent_stopped and not resume_authorized) or \
                 self.__is_explicitly_stopped(child_name, path_pair_id):
-            copy_preparation = getattr(self, "_Controller__private_move_copy", None)
+            copy_preparation = getattr(self, "_Controller__private_move_copies", {}).get(path_pair_id)
             if copy_preparation is not None:
                 copy_preparation.discard(child_file_id)
             return Controller.MoveFromStagingResult.DEFERRED
@@ -13264,7 +13337,7 @@ class Controller:
                                     automatic_move_boundary=_ChildPublicationBoundary(
                                         self, root_name, child_name, path_pair_id,
                                         stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
-                                        copy_preparation=self._automatic_move_copy(),
+                                        copy_preparation=self._automatic_move_copy(path_pair_id),
                                         copy_paths=(source_path, destination_path),
                                     ),
                                 )

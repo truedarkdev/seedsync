@@ -3263,7 +3263,7 @@ class _AutomaticMoveBoundary:
                 getattr(controller, "_Controller__staging_path", None),
         )
         provider = getattr(controller, "_automatic_move_copy", None)
-        copy_preparation = provider() if callable(provider) and pair_id is not None and not native_only else None
+        copy_preparation = provider(pair_id) if callable(provider) and pair_id is not None and not native_only else None
         self.__private_copy = copy_preparation if isinstance(copy_preparation, PrivateMoveCopy) else None
         self.__prepared_source_current: Optional[Callable[[], bool]] = None
         self.__snapshot = self.__capture_authority()
@@ -11777,10 +11777,11 @@ class ModelUpdater(_ControllerCoreAccess):
         # change while the candidate is being built, and acknowledging the
         # wake early would suppress the one later build that sees its stable
         # authority snapshot.
-        current_pending_completion_ids = {
-            ModelFile.build_file_id(file_name, path_pair_id)
+        current_pending_completion_pairs = {
+            ModelFile.build_file_id(file_name, path_pair_id): path_pair_id
             for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
         }
+        current_pending_completion_ids = set(current_pending_completion_pairs)
         pending_authority_rebuild_ids = getattr(
             controller, "_Controller__pending_completion_authority_rebuild_ids", set()
         )
@@ -12197,10 +12198,10 @@ class ModelUpdater(_ControllerCoreAccess):
             return True
 
         prepare_provider = getattr(controller, "_automatic_move_copy", None)
-        preparation = prepare_provider() if callable(prepare_provider) else None
         authority_wake_ids: set[str] = set()
-        for file_id in current_pending_completion_ids:
+        for file_id, path_pair_id in current_pending_completion_pairs.items():
             if pending_completion_authority_available(file_id):
+                preparation = prepare_provider(path_pair_id) if callable(prepare_provider) else None
                 preparation_ready = isinstance(preparation, PrivateMoveCopy) and preparation.take_ready_signal(file_id)
                 if file_id not in pending_authority_rebuild_ids or preparation_ready:
                     record_pending_completion_authority_wake(
