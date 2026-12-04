@@ -48,7 +48,9 @@ from .private_move_copy import PrivateMoveCopy
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
-from .model_updater import ModelUpdater, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
+from .model_updater import (
+    ModelUpdater, _ChildPlacementSource, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete,
+)
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .model_builder import ModelBuilder, QueueStagingLeaf
 from .memory_monitor import ControllerMemoryMonitor
@@ -963,7 +965,10 @@ class _ChildPublicationBoundary:
                  stopped_parent_authorized: Optional[Callable[[], bool]] = None,
                  expected_child_stop: bool = False, *,
                  copy_preparation: Optional[PrivateMoveCopy] = None,
-                 copy_paths: Optional[tuple[str, str]] = None) -> None:
+                 copy_paths: Optional[tuple[str, str]] = None,
+                 defer_completed_scan: Optional[Callable[[], bool]] = None,
+                 expected_stage_source: Optional[_ChildPlacementSource] = None,
+                 batch_authority_current: Optional[Callable[[], bool]] = None) -> None:
         self._controller = controller
         self._root = root
         self._child = child
@@ -974,11 +979,19 @@ class _ChildPublicationBoundary:
         self._refresh_generation = getattr(controller, "_Controller__path_pair_refresh_generation", None)
         epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
         self._epochs = tuple(epochs.get(ModelFile.build_file_id(path, pair_id), 0) for path in (root, child))
+        if expected_stage_source is not None:
+            self._refresh_generation = expected_stage_source.refresh_generation
+            self._epochs = expected_stage_source.lifecycle_epochs
         self._file_id = ModelFile.build_file_id(child, pair_id)
         self._copy = copy_preparation
         self._copy_paths = copy_paths
         self._copy_key = (self._file_id, self._refresh_generation, self._epochs, self._copy_paths)
         self._prepared_source_current: Optional[Callable[[], bool]] = None
+        self._defer_completed_scan = defer_completed_scan
+        self._batch_authority_current = batch_authority_current
+
+    def defer_completed_scan(self) -> bool:
+        return self._defer_completed_scan is not None and self._defer_completed_scan()
 
     def copy_private(self, operation: Callable[[], object]) -> object:
         return operation()
@@ -1069,6 +1082,7 @@ class _ChildPublicationBoundary:
                     active = getattr(controller, "_Controller__active_command_processes", ())
                     deferred = getattr(controller, "_Controller__deferred_delete_command_refs", ())
                     if (not self._scope_epoch_current()
+                            or (self._batch_authority_current is not None and not self._batch_authority_current())
                             or (stopped(self._root, self._pair_id) and
                                 (self._stopped_parent_authorized is None or not self._stopped_parent_authorized()))
                             or stopped(self._child, self._pair_id) != self._expected_child_stop
@@ -6338,6 +6352,9 @@ class Controller:
         for deadline in (
             getattr(self, "_Controller__extract_idle_deadline_monotonic", None),
             getattr(self, "_Controller__validate_idle_deadline_monotonic", None),
+            self.__updater.next_child_reconcile_deadline() if isinstance(
+                getattr(self, "_Controller__updater", None), ModelUpdater,
+            ) else None,
         ):
             if isinstance(deadline, (int, float)):
                 delays.append(max(0.0, float(deadline) - now_monotonic))
@@ -10300,6 +10317,8 @@ class Controller:
                         record_publication(mutation_tracker.published_regular_stat, move_completed_at)
                 except Exception:
                     pass
+            scan_deferred = isinstance(automatic_move_boundary, _ChildPublicationBoundary) and \
+                automatic_move_boundary.defer_completed_scan()
             self.logger.info("Moved '%s' from staging '%s' to '%s'", name, staging_path, final_path)
             breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
             trace_enabled = _breadcrumb_effectively_enabled(breadcrumb_trace, "controller", "info")
@@ -10311,6 +10330,7 @@ class Controller:
                         details={
                             "scanner_side": "local",
                             "targeted": path_pair_id is not None,
+                            "scan_deferred": scan_deferred,
                             "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
                         },
                         event_type="diagnostic",
@@ -10325,10 +10345,11 @@ class Controller:
                     "file_name": name,
                     "result": "moved",
                 })
-            if path_pair_id is None:
-                force_scan_with_caller(self.__local_scan_process, caller="final_move")
-            else:
-                force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
+            if not scan_deferred:
+                if path_pair_id is None:
+                    force_scan_with_caller(self.__local_scan_process, caller="final_move")
+                else:
+                    force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
             return Controller.MoveFromStagingResult.COMPLETED
         except _MovePublicationDeferred:
             if should_trace:
@@ -13383,8 +13404,33 @@ class Controller:
                     if file_id not in candidate_file_ids:
                         state.pop(file_id, None)
 
+    @staticmethod
+    def __child_copy_source_identity(source: os.stat_result) -> tuple[int, ...]:
+        return (source.st_dev, source.st_ino, source.st_mode, source.st_size,
+                source.st_mtime_ns, source.st_ctime_ns)
+
+    def _child_placement_source_proof(
+            self, root_name: str, relative_path: str, path_pair_id: str,
+    ) -> Optional[_ChildPlacementSource]:
+        child_name = root_name + "/" + relative_path
+        if self.__is_explicitly_stopped(root_name, path_pair_id) or self.__is_explicitly_stopped(child_name, path_pair_id):
+            return None
+        remote_identity = self.__model_builder.get_remote_resume_source_identity(child_name, path_pair_id)
+        if remote_identity is None:
+            return None
+        epochs = self.__transfer_lifecycle_epochs
+        return _ChildPlacementSource(
+            remote_identity,
+            (epochs.get(ModelFile.build_file_id(root_name, path_pair_id), 0),
+             epochs.get(ModelFile.build_file_id(child_name, path_pair_id), 0)),
+            self.__path_pair_refresh_generation,
+        )
+
     def _finalize_staging_child(
             self, root_name: str, relative_path: str, path_pair_id: Optional[str] = None,
+            *, expected_stage_source: Optional[_ChildPlacementSource] = None,
+            defer_completed_scan: Optional[Callable[[], bool]] = None,
+            batch_authority_current: Optional[Callable[[], bool]] = None,
     ) -> "Controller.MoveFromStagingResult":
         """Publish one proven directory leaf without completing its root."""
         child_name = root_name.rstrip("/\\") + "/" + relative_path
@@ -13463,16 +13509,25 @@ class Controller:
                         try:
                             source_stat = os.lstat(anchored_source)
                         except FileNotFoundError:
-                            if not resume_authorized:
+                            if expected_stage_source is None and not resume_authorized:
                                 destination_stat = os.lstat(anchored_destination)
                                 if stat.S_ISREG(destination_stat.st_mode):
                                     result = Controller.MoveFromStagingResult.ALREADY_COMPLETED
                             else:
                                 result = Controller.MoveFromStagingResult.DEFERRED
                         else:
-                            if stat.S_ISREG(source_stat.st_mode):
-                                source_identity = (source_stat.st_dev, source_stat.st_ino, source_stat.st_mode,
-                                                   source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ctime_ns)
+                            source_identity = self.__child_copy_source_identity(source_stat)
+                            if expected_stage_source is not None and expected_stage_source.filesystem_identity is None and \
+                                    stat.S_ISREG(source_stat.st_mode) and \
+                                    (source_stat.st_size, source_stat.st_mtime_ns // 1_000_000_000) == \
+                                    expected_stage_source.remote_identity:
+                                # Reuse the native probe this normal move
+                                # already needs, even while the copy slot is busy.
+                                expected_stage_source.filesystem_identity = source_identity
+                            if expected_stage_source is not None and \
+                                    source_identity != expected_stage_source.filesystem_identity:
+                                result = Controller.MoveFromStagingResult.DEFERRED
+                            elif stat.S_ISREG(source_stat.st_mode):
                                 def resume_still_authorized() -> bool:
                                     if not resume_authorized or child_resume is None or resume_receipt is None:
                                         return False
@@ -13502,6 +13557,9 @@ class Controller:
                                         stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
                                         copy_preparation=self._automatic_move_copy(path_pair_id),
                                         copy_paths=(source_path, destination_path),
+                                        defer_completed_scan=defer_completed_scan,
+                                        expected_stage_source=expected_stage_source,
+                                        batch_authority_current=batch_authority_current,
                                     ),
                                 )
                                 if (resume_authorized and result == Controller.MoveFromStagingResult.COMPLETED and

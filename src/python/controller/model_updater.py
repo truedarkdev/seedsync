@@ -1435,6 +1435,29 @@ class _MalformedStatusRecheck:
     proof_generation: Optional[int] = None
 
 
+@dataclass
+class _ChildPlacementSource:
+    remote_identity: tuple[int, int]
+    lifecycle_epochs: tuple[int, int]
+    refresh_generation: int
+    filesystem_identity: Optional[tuple[int, ...]] = None
+
+
+@dataclass
+class _ChildReconcileBatch:
+    scan_tokens: tuple[tuple[str, int], tuple[str, int]]
+    sources: dict[tuple[str, str], _ChildPlacementSource]
+    deadline: float
+    placed: set[tuple[str, str]] = field(default_factory=set)
+    closed: bool = False
+
+    def defer_after_placement(self, child: tuple[str, str]) -> bool:
+        self.placed.add(child)
+        self.closed = (self.placed == self.sources.keys() or time.monotonic() >= self.deadline or
+                       any(source.filesystem_identity is None for source in self.sources.values()))
+        return not self.closed
+
+
 @dataclass(frozen=True)
 class _FreshLftpOwnershipWitness:
     job_identity: tuple[int, str]
@@ -6330,6 +6353,9 @@ class ModelUpdater(_ControllerCoreAccess):
     _COMPLETION_GATE_TRACE_SIGNATURE_LIMIT = 64
     # Allow a few ordinary controller health ticks without scheduling scans.
     _REMOTE_OVERLAY_RECHECK_SECONDS = 30.0
+    # Leave room for an ordinary completion-model build between the two
+    # placements while keeping reconciliation bounded well below a full scan.
+    _CHILD_RECONCILE_BATCH_SECONDS = 8.0
 
     def __init__(self, controller: object) -> None:
         from .controller import Controller as ControllerType
@@ -6347,6 +6373,8 @@ class ModelUpdater(_ControllerCoreAccess):
             tuple[str, int, int, int, bool]
         ] = None
         self.__publication_retry_pending = False
+        self.__child_reconcile_batches: dict[str, _ChildReconcileBatch] = {}
+        self.__child_reconcile_requested_this_cycle: set[str] = set()
         self.__remote_refresh_overlay_local_tokens: dict[str, tuple[str, int]] = {}
         self.__remote_refresh_overlay_rechecks: dict[
             str, tuple[tuple[str, int], tuple[str, int], float]
@@ -6377,6 +6405,84 @@ class ModelUpdater(_ControllerCoreAccess):
             return False
         session, generation, floor = snapshot
         return token[0] == session and floor <= token[1] <= generation
+
+    def next_child_reconcile_deadline(self) -> Optional[float]:
+        return min((batch.deadline for batch in self.__child_reconcile_batches.values() if not batch.closed),
+                   default=None)
+
+    def __child_reconcile_scan_tokens(self, pair_id: str) -> Optional[tuple[tuple[str, int], tuple[str, int]]]:
+        controller = self._controller
+        if pair_id not in controller._Controller__reconciled_local_path_pair_ids or \
+                pair_id not in controller._Controller__reconciled_remote_path_pair_ids:
+            return None
+        tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
+        local = tokens.get("local", {}).get(pair_id)
+        remote = tokens.get("remote", {}).get(pair_id)
+        local_scan = controller._Controller__local_scan_process
+        remote_scan = controller._Controller__remote_scan_process
+        with ExitStack() as scanner_admission:
+            for scanner, token in ((local_scan, local), (remote_scan, remote)):
+                if not isinstance(scanner, ScannerProcess) or \
+                        not scanner.root_scan_admission_lock.acquire(blocking=False):
+                    return None
+                scanner_admission.callback(scanner.root_scan_admission_lock.release)
+                if not self._current_pair_scan_token(scanner, pair_id, token):
+                    return None
+        return local, remote
+
+    def __settle_child_reconcile_batches(self) -> None:
+        controller = self._controller
+        now = time.monotonic()
+        batches = self.__child_reconcile_batches
+        for pair_id, batch in tuple(batches.items()):
+            if pair_id not in controller._Controller__path_pairs_by_id:
+                del batches[pair_id]
+                continue
+            tokens = self.__child_reconcile_scan_tokens(pair_id)
+            if not batch.closed and (tokens != batch.scan_tokens or now >= batch.deadline):
+                batch.closed = True
+                if batch.placed:
+                    self.__child_reconcile_requested_this_cycle.add(pair_id)
+                    force_scan_with_caller(controller._Controller__local_scan_process, pair_id, caller="final_move")
+            if batch.closed and tokens is not None and tokens[0] != batch.scan_tokens[0]:
+                del batches[pair_id]
+
+    def __prepare_child_reconcile_batches(self, candidates: tuple, active_file_ids: set[str]) -> None:
+        controller = self._controller
+        self.__settle_child_reconcile_batches()
+        proof = getattr(controller, "_child_placement_source_proof", None)
+        if not callable(proof) or not isinstance(controller._Controller__local_scan_process, ScannerProcess):
+            return
+        batches = self.__child_reconcile_batches
+        next_children: dict[str, list[tuple[str, str]]] = {}
+        for root_file_id, relative_path in candidates:
+            try:
+                pair_id, root_name = json.loads(root_file_id)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(pair_id, str) or not isinstance(root_name, str) or \
+                    not isinstance(relative_path, str) or pair_id in batches or \
+                    ModelFile.build_file_id(root_name + "/" + relative_path, pair_id) in active_file_ids:
+                continue
+            children = next_children.setdefault(pair_id, [])
+            if len(children) < 2:
+                children.append((root_name, relative_path))
+        for pair_id, children in next_children.items():
+            if len(children) != 2 or (tokens := self.__child_reconcile_scan_tokens(pair_id)) is None:
+                continue
+            first, second = children
+            first_source, second_source = (proof(root, leaf, pair_id) for root, leaf in children)
+            if first_source is not None and second_source is not None:
+                batches[pair_id] = _ChildReconcileBatch(
+                    tokens, {first: first_source, second: second_source},
+                    time.monotonic() + self._CHILD_RECONCILE_BATCH_SECONDS,
+                )
+
+    def __defer_child_reconcile(self, pair_id: str, batch: _ChildReconcileBatch, child: tuple[str, str]) -> bool:
+        if batch.defer_after_placement(child):
+            return True
+        self.__child_reconcile_requested_this_cycle.add(pair_id)
+        return False
 
     def __record_publication_retry(self, outcome: str) -> None:
         """Record fixed, privacy-safe outcomes for failed model publication recovery."""
@@ -9192,6 +9298,8 @@ class ModelUpdater(_ControllerCoreAccess):
         stage_timer.switch(DURATION_MODEL_UPDATE_STATE_PREPARATION)
         succeeded = False
         try:
+            self.__child_reconcile_requested_this_cycle.clear()
+            self.__settle_child_reconcile_batches()
             result = self._update_once_impl(
                 stage_timer,
                 child_candidate_trace_enabled=child_candidate_trace_enabled,
@@ -17405,6 +17513,8 @@ class ModelUpdater(_ControllerCoreAccess):
             prune_child_retry = getattr(controller, "_prune_child_finalization_retry_state", None)
             if callable(prune_child_retry):
                 prune_child_retry(candidate_file_ids)
+            self.__prepare_child_reconcile_batches(candidates if isinstance(candidates, tuple) else (),
+                                                   active_leaf_file_ids)
             for root_file_id, relative_path in candidates if isinstance(candidates, tuple) else ():
                 if not isinstance(root_file_id, str) or not isinstance(relative_path, str):
                     continue
@@ -17480,6 +17590,27 @@ class ModelUpdater(_ControllerCoreAccess):
                     )
                 if not authority_accepted:
                     continue
+                options = {}
+                batch = self.__child_reconcile_batches.get(path_pair_id)
+                child = (root_name, relative_path)
+                # The retired explicit resume can be authoritative without a
+                # complete local pair. It does not participate in this batch.
+                if batch is not None and local_authoritative and remote_authoritative:
+                    if path_pair_id in self.__child_reconcile_requested_this_cycle:
+                        continue
+                    if not batch.closed:
+                        if child in batch.placed:
+                            continue
+                        expected_source = batch.sources.get(child)
+                        if expected_source is None:
+                            continue
+                        options = {
+                            "expected_stage_source": expected_source,
+                            "defer_completed_scan": lambda pair_id=path_pair_id, batch=batch, child=child:
+                                self.__defer_child_reconcile(pair_id, batch, child),
+                            "batch_authority_current": lambda pair_id=path_pair_id, batch=batch:
+                                self.__child_reconcile_scan_tokens(pair_id) == batch.scan_tokens,
+                        }
                 finalize_timing_enabled = (
                     child_trace_info_enabled or child_trace_warning_enabled
                 )
@@ -17488,7 +17619,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     if finalize_timing_enabled else None
                 )
                 try:
-                    result = finalize_child(root_name, relative_path, path_pair_id)
+                    result = finalize_child(root_name, relative_path, path_pair_id, **options)
                     finalize_returned_monotonic_ns = (
                         _child_finalization_monotonic_ns()
                         if finalize_timing_enabled else None

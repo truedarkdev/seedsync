@@ -14334,6 +14334,156 @@ class TestController(unittest.TestCase):
 
     @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
                          "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_placements_share_one_bounded_local_reconcile(self):
+        self._exercise_child_reconcile_batch()
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_reconcile_batch_preserves_replaced_stage_identity(self):
+        self._exercise_child_reconcile_batch("replaced")
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_reconcile_batch_yields_to_exact_queue(self):
+        self._exercise_child_reconcile_batch(Controller.Command.Action.QUEUE)
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_reconcile_batch_yields_to_exact_stop(self):
+        self._exercise_child_reconcile_batch(Controller.Command.Action.STOP)
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_reconcile_batch_yields_to_new_scan_authority(self):
+        self._exercise_child_reconcile_batch("newer_scan")
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_reconcile_batch_does_not_intercept_retired_child_after_failed_scan(self):
+        self._exercise_child_reconcile_batch("retired_child")
+
+    def _exercise_child_reconcile_batch(self, interrupt=None):
+        pair_id, root = "pair-a", "release"
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory(dir="/dev/shm") as output:
+            base, final = Path(work), Path(output)
+            self.assertNotEqual(base.stat().st_dev, final.stat().st_dev)
+            stage, remote, config = (base / name for name in ("stage", "remote", "config"))
+            for path in (stage / root, remote / root, config):
+                path.mkdir(parents=True)
+            payloads = {"a.bin": b"alpha", "b.bin": b"beta", "c.bin": b"gamma"}
+            for name, payload in payloads.items():
+                remote_leaf = remote / root / name
+                remote_leaf.write_bytes(payload)
+                if name != "c.bin":
+                    stage_leaf = stage / root / name
+                    stage_leaf.write_bytes(payload)
+                    stamp = remote_leaf.stat().st_mtime_ns
+                    os.utime(stage_leaf, ns=(stamp, stamp))
+
+            controller = self.controller
+            controller._Controller__context.config.file_path = str(config / "settings.cfg")
+            controller._Controller__path_pairs_by_id = {
+                pair_id: SimpleNamespace(remote_path=str(remote), local_path=str(final)),
+            }
+            controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
+            controller._Controller__model_builder = ModelBuilder()
+            controller._Controller__model = Model()
+            controller._Controller__model_lock = RLock()
+            local = ScannerProcess(MultiPathLocalScanner([LocalScanner(
+                str(final), use_temp_file=False, staging_path=str(stage), path_pair_id=pair_id,
+            )]), interval_in_ms=0, verbose=False)
+            remote_scan = ScannerProcess(MultiPathLocalScanner([LocalScanner(
+                str(remote), use_temp_file=False, path_pair_id=pair_id,
+            )]), interval_in_ms=0, verbose=False)
+            self.addCleanup(local.close_queues)
+            self.addCleanup(remote_scan.close_queues)
+            controller._Controller__local_scan_process = local
+            controller._Controller__remote_scan_process = remote_scan
+            updater = controller._Controller__updater = ModelUpdater(controller)
+            local.run_loop()
+            remote_scan.run_loop()
+
+            def placement_ticks_until(name):
+                destination = final / root / name
+                deadline = time.monotonic() + 2.0
+                while not destination.exists() and time.monotonic() < deadline:
+                    updater.update()
+                    time.sleep(0.01)
+                self.assertEqual(payloads[name], destination.read_bytes())
+                self.assertFalse((stage / root / name).exists())
+
+            try:
+                with patch.object(local, "force_scan", wraps=local.force_scan) as requested:
+                    placement_ticks_until("a.bin")
+                    self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                    self.assertFalse((final / root / "b.bin").exists())
+                    requested.assert_not_called()
+                    if interrupt is None:
+                        placement_ticks_until("b.bin")
+                    else:
+                        leaf = stage / root / "b.bin"
+                        expected_bytes = payloads["b.bin"]
+                        if interrupt == "replaced":
+                            replacement_path = stage / "replacement"
+                            expected_bytes = b"edit"
+                            replacement_path.write_bytes(expected_bytes)
+                            stamp = leaf.stat().st_mtime_ns
+                            os.utime(replacement_path, ns=(stamp, stamp))
+                            replacement_path.replace(leaf)
+                        elif interrupt == "newer_scan":
+                            with remote_scan.root_scan_admission_lock:
+                                remote_scan._ScannerProcess__admit_scan_generation_locked({pair_id})
+                        elif interrupt == "retired_child":
+                            child_name = root + "/b.bin"
+                            controller._Controller__persist.stopped_file_names.add(ModelFile.build_file_id(root, pair_id))
+                            controller._Controller__accepted_child_resumes = {
+                                ModelFile.build_file_id(child_name, pair_id): PendingQueueDispatch(
+                                    time.monotonic(), child_name, pair_id,
+                                    child_resume_parent=root, child_resume_phase="retired",
+                                ),
+                            }
+                            self.assertTrue(controller._has_retired_child_resume_route(root, child_name, pair_id))
+                            with local.root_scan_admission_lock:
+                                generation = local._ScannerProcess__admit_scan_generation_locked({pair_id})
+                            local._ScannerProcess__publish_result(ScannerResult(
+                                datetime.now(), [], scanned_path_pair_ids={pair_id},
+                                failed=True, is_progress=True, generation=generation,
+                                session_token=local.session_token, recoverable_failure_path_pair_ids={pair_id},
+                            ))
+                        else:
+                            controller.queue_command(Controller.Command(
+                                interrupt, ModelFile.build_file_id(root + "/b.bin", pair_id),
+                            ))
+                        with patch.object(controller, "_finalize_staging_child",
+                                          wraps=controller._finalize_staging_child) as finalize:
+                            updater.update()
+                        if interrupt == "retired_child":
+                            self.assertNotIn(pair_id, controller._Controller__reconciled_local_path_pair_ids)
+                            finalize.assert_called_once_with(root, "b.bin", pair_id)
+                        self.assertFalse((final / root / "b.bin").exists())
+                        self.assertEqual(expected_bytes, leaf.read_bytes())
+                        if interrupt not in ("newer_scan", "retired_child"):
+                            deadline = updater.next_child_reconcile_deadline()
+                            self.assertIsNotNone(deadline)
+                            with patch("controller.model_updater.time.monotonic", return_value=deadline + 0.001):
+                                updater.update()
+                            self.assertFalse((final / root / "b.bin").exists())
+                            self.assertEqual(expected_bytes, leaf.read_bytes())
+                    requested.assert_called_once_with(pair_id, caller="final_move")
+                self.assertFalse((final / root / "c.bin").exists())
+                self.assertNotIn((root, pair_id, None), controller._Controller__pending_completion_file_names)
+                if interrupt is None:
+                    local.run_loop()
+                    updater.update()
+                    parent = controller._Controller__model.get_file(ModelFile.build_file_id(root, pair_id))
+                    self.assertEqual(sum(len(payloads[name]) for name in ("a.bin", "b.bin")), parent.local_size)
+                    self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+            finally:
+                for owner in getattr(controller, "_Controller__private_move_copies", {}).values():
+                    owner.close()
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
     def test_child_cross_filesystem_copy_does_not_block_finalizing_another_pair(self):
         first_started, release_first, second_started = threading.Event(), threading.Event(), threading.Event()
         original_copy = Controller._Controller__copy_regular_file_to_temporary
