@@ -17879,7 +17879,8 @@ class TestModelUpdater(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "regular retirement requires native POSIX links")
     def test_cold_settled_regular_retirement_survives_changed_mount_identities(self):
-        for state in ("settled", "deleting", "replaced_final", "retained_claim", "unknown"):
+        for state in ("settled", "rebased_inode", "settled_legacy", "deleting", "replaced_final",
+                      "retained_claim", "contradictory", "unknown"):
             with self.subTest(state=state):
                 self._check_cold_scanned_final_regular_file(journal_state=state)
 
@@ -17899,6 +17900,7 @@ class TestModelUpdater(unittest.TestCase):
             staging.mkdir()
             payload = final / name
             data = b"already placed"
+            original_mtime_ns = 1_700_000_000_000_000_000
             journal_path = None
             claim_path = None
             if journal_state is None:
@@ -17906,6 +17908,7 @@ class TestModelUpdater(unittest.TestCase):
             else:
                 source_path = staging / name
                 source_path.write_bytes(data)
+                os.utime(source_path, ns=(original_mtime_ns, original_mtime_ns))
                 durable = Controller.__new__(Controller)
                 durable.logger = controller.logger
                 durable._Controller__context = SimpleNamespace(
@@ -17920,9 +17923,25 @@ class TestModelUpdater(unittest.TestCase):
                 journal_file, context = durable._Controller__retirement_binding(
                     name, pair_id, str(source_path), str(payload), roots,
                 )
-                durable._Controller__publish_regular_link(
-                    str(source_path), str(payload), journal_file, context, roots, None,
-                )
+                if journal_state == "settled_legacy":
+                    payload.write_bytes(data)
+                    os.utime(payload, ns=(original_mtime_ns, original_mtime_ns))
+                    authority = durable._Controller__retirement_roots_proof(
+                        str(source_path), str(payload), roots,
+                    )
+                    durable._Controller__remove_published_source(
+                        str(source_path), source_path.stat(),
+                        durable._Controller__source_tree_snapshot(str(source_path), ignore_root_ctime=True),
+                        verified_destination=str(payload), retirement_journal_path=journal_file,
+                        retirement_context=context, retirement_roots=roots, expected_root_authority=authority,
+                    )
+                    self.assertTrue(durable._Controller__settle_retirement_journal(
+                        str(source_path), str(payload), journal_file, context, roots,
+                    ))
+                else:
+                    durable._Controller__publish_regular_link(
+                        str(source_path), str(payload), journal_file, context, roots, None,
+                    )
                 journal_path = Path(journal_file)
                 journal = json.loads(journal_path.read_bytes())
                 self.assertEqual("settled", journal["phase"])
@@ -17931,13 +17950,19 @@ class TestModelUpdater(unittest.TestCase):
                         directory_identity[1] += 1
                 if journal_state == "deleting":
                     journal["phase"] = "deleting"
-                elif journal_state == "replaced_final":
+                elif journal_state in ("replaced_final", "rebased_inode", "settled_legacy"):
                     replacement = Path(temp_dir, "replacement")
+                    if journal_state == "replaced_final":
+                        data = b"replaced file!"
                     replacement.write_bytes(data)
+                    changed_mtime_ns = original_mtime_ns + (2_000_000_000 if journal_state == "replaced_final" else 0)
+                    os.utime(replacement, ns=(changed_mtime_ns, changed_mtime_ns))
                     replacement.replace(payload)
                 elif journal_state == "retained_claim":
                     claim_path = Path(journal["claim"])
                     os.link(payload, claim_path)
+                elif journal_state == "contradictory":
+                    journal["context"][1] = "/other-source"
                 durable._Controller__write_retirement_journal(journal_file, journal)
                 prior_journal = journal_path.read_bytes()
                 with self.assertRaises(OSError):
@@ -17948,12 +17973,12 @@ class TestModelUpdater(unittest.TestCase):
                     MagicMock(return_value=None) if journal_state == "unknown"
                     else durable._retirement_recovery_file_ids
                 )
-                confirm_settled = getattr(durable, "_settled_regular_retirement_matches_final", None)
-                if callable(confirm_settled):
-                    self.assertEqual(
-                        journal_state in ("settled", "unknown"), confirm_settled(name, pair_id, len(data)),
-                    )
-                    controller._settled_regular_retirement_matches_final = MagicMock(wraps=confirm_settled)
+                confirm_settled = durable._settled_regular_retirement_final_outcome
+                expected_proof = {
+                    "settled": True, "unknown": True, "rebased_inode": False, "settled_legacy": False,
+                }.get(journal_state)
+                self.assertIs(expected_proof, confirm_settled(name, pair_id, len(data), original_mtime_ns))
+                controller._settled_regular_retirement_final_outcome = MagicMock(wraps=confirm_settled)
             local = MultiPathLocalScanner([
                 LocalScanner(str(final), True, str(staging), path_pair_id=pair_id),
             ])
@@ -17962,7 +17987,8 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__local_scan_process = local_process
             controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
             local_process.run_loop()
-            remote = SystemFile(name, payload.stat().st_size, False, mtime_ns=payload.stat().st_mtime_ns)
+            remote_mtime_ns = payload.stat().st_mtime_ns if journal_state is None else original_mtime_ns + 123_456_789
+            remote = SystemFile(name, payload.stat().st_size, False, mtime_ns=remote_mtime_ns)
             remote.path_pair_id = pair_id
             builder.set_remote_files([remote])
             builder.set_local_files([])
@@ -17990,7 +18016,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertFalse(source.is_staging)
             row = model.get_file(file_id)
             self.assertTrue(row.complete_local_coverage)
-            if journal_state in (None, "settled"):
+            if journal_state in (None, "settled", "rebased_inode", "settled_legacy"):
                 self.assertEqual(["downloaded"], visible_phases)
                 self.assertEqual("downloaded", Controller._model_record_visible_state(row))
                 self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
@@ -18003,8 +18029,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller._reserve_move_attempt.assert_called_once_with(file_id)
                 if journal_state == "unknown":
                     controller._Controller__move_from_staging.assert_not_called()
-                    if callable(confirm_settled):
-                        controller._settled_regular_retirement_matches_final.assert_not_called()
+                    controller._settled_regular_retirement_final_outcome.assert_not_called()
                 else:
                     controller._Controller__move_from_staging.assert_called_once_with(name, pair_id)
             self.assertEqual(journal_state == "settled",

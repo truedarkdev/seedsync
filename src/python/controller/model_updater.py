@@ -13830,24 +13830,33 @@ class ModelUpdater(_ControllerCoreAccess):
                 return value[0] if isinstance(value, list) and len(value) == 2 and \
                     isinstance(value[0], str) and isinstance(value[1], str) else None
 
-            def candidate_local_source_origin(file_id: str, candidate_file: ModelFile) -> str:
-                """Read source origin from this exact rendered candidate only."""
+            def candidate_local_source(
+                    file_id: str, candidate_file: ModelFile,
+            ) -> tuple[str, Optional[int]]:
+                """Read placement origin and verified mtime from the exact candidate."""
                 source_model = new_model
                 if authoritative_pair_build is not None and \
                         candidate_pair_id(file_id) == authoritative_pair_build.path_pair_id:
                     source_model = authoritative_pair_build.model
                 if source_model is None:
-                    return "unknown"
+                    return "unknown", None
                 try:
                     if source_model.get_file(file_id) is not candidate_file:
-                        return "unknown"
+                        return "unknown", None
                 except ModelError:
-                    return "unknown"
+                    return "unknown", None
                 origins = getattr(source_model, "_model_builder_candidate_local_source_origins", None)
-                if not isinstance(origins, dict):
-                    return "unknown"
-                origin = origins.get(file_id)
-                return origin if origin in {"final", "staging", "unknown"} else "unknown"
+                origin = origins.get(file_id) if isinstance(origins, dict) else None
+                if origin not in ("final", "staging"):
+                    return "unknown", None
+                if (
+                    candidate_file.path_pair_id not in reconciled_local_path_pair_ids
+                    or candidate_file.path_pair_id not in reconciled_remote_path_pair_ids
+                ):
+                    return origin, None
+                mtimes = getattr(source_model, "_model_builder_candidate_regular_final_mtimes", None)
+                mtime = mtimes.get(file_id) if isinstance(mtimes, dict) else None
+                return origin, mtime if type(mtime) is int else None
 
             def candidate_complete_local_coverage(file_id: str) -> bool:
                 if authoritative_pair_build is not None and \
@@ -14631,6 +14640,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             selected_pending_event(file.file_id, "move", "skipped", "move_boundary_unavailable", "move_reservation")
                         return None
                     already_reserved = file.file_id in pre_reserved_move_file_ids
+                    origin, final_mtime = candidate_local_source(file.file_id, file)
                     if (
                         not already_reserved
                         and not retirement_discovery_unknown
@@ -14640,20 +14650,19 @@ class ModelUpdater(_ControllerCoreAccess):
                         and file.complete_local_coverage is True
                         and file.remote_size is not None
                         and file.local_size == file.remote_size
-                        and candidate_local_source_origin(file.file_id, file) == "final"
+                        and origin == "final"
                     ):
                         needs_recovery = file.file_id in retirement_recovery_ids
-                        confirm_settled = getattr(controller, "_settled_regular_retirement_matches_final", None)
+                        confirm_settled = getattr(controller, "_settled_regular_retirement_final_outcome", None)
                         settled = (
-                            needs_recovery
-                            and callable(confirm_settled)
-                            and confirm_settled(file.name, file.path_pair_id, file.remote_size) is True
+                            confirm_settled(file.name, file.path_pair_id, file.remote_size, final_mtime)
+                            if needs_recovery and callable(confirm_settled) else None
                         )
-                        if not needs_recovery or settled:
+                        if not needs_recovery or type(settled) is bool:
                             # Publish the already placed Final through the normal
                             # completion bookkeeping without advertising a move.
                             publish_completed_download(
-                                file, settled or file.file_id in persist.final_move_succeeded_file_names,
+                                file, settled is True or file.file_id in persist.final_move_succeeded_file_names,
                             )
                             publish_final_move_pending(file, False)
                             return None
@@ -15303,7 +15312,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             not new_file.explicitly_stopped and \
                             not new_file.final_move_succeeded and \
                             new_file.file_id not in persist.final_move_succeeded_file_names and \
-                            candidate_local_source_origin(new_file.file_id, new_file) != "final":
+                            candidate_local_source(new_file.file_id, new_file)[0] != "final":
                         candidate_is_terminal = new_file.state in (
                             ModelFile.State.DOWNLOADED,
                             ModelFile.State.EXTRACTED,

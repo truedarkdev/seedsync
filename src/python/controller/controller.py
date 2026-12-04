@@ -10127,21 +10127,29 @@ class Controller:
         path, _context = self.__retirement_binding(name, path_pair_id, resolved[2], resolved[3], resolved[:2])
         return self.__retirement_path_exists(path)
 
-    def _settled_regular_retirement_matches_final(
-            self, name: str, path_pair_id: Optional[str], size: int,
-    ) -> bool:
-        """Verify an already settled publication without replaying its cleanup."""
+    def _settled_regular_retirement_final_outcome(
+            self, name: str, path_pair_id: Optional[str], size: int, scanned_final_mtime_ns: Optional[int],
+    ) -> Optional[bool]:
+        """Return historical proof, current Final only, or unknown for a settled record.
+
+        True confirms the original publication. False confirms the independently
+        scanned Final and leaves the historical outcome unverified.
+        """
         try:
             resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
             if resolved is None:
-                return False
+                return None
             staging, final, src, dst = resolved
             roots = (staging, final)
             path, context = self.__retirement_binding(name, path_pair_id, src, dst, roots)
             record = self.__read_retirement_journal(src, path)
-            if record is None or record["version"] != 3 or record["phase"] != "settled":
-                return False
+            if record is None or record["phase"] != "settled":
+                return None
+            regular_link = record["version"] == 3
             claim = record["claim"]
+            original = record["source_identity"]
+            final_snapshot = record["final_snapshot"]
+            source_snapshot = record["source_snapshot"]
             if (
                 record["context"] != context
                 or record["source"] != os.path.abspath(src)
@@ -10150,9 +10158,18 @@ class Controller:
                 or os.path.dirname(claim) != os.path.dirname(record["source"])
                 or re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None
                 or record["directories"] != {}
-                or record["source_snapshot"] != record["final_snapshot"]
+                or not isinstance(original, list)
+                or len(original) != 3
+                or not all(type(value) is int for value in original)
+                or not stat.S_ISREG(original[2])
+                or not isinstance(final_snapshot, str)
+                or re.fullmatch(r"[0-9a-f]{64}", final_snapshot) is None
+                or (source_snapshot is not None and (
+                    not isinstance(source_snapshot, str) or re.fullmatch(r"[0-9a-f]{64}", source_snapshot) is None
+                ))
+                or (regular_link and source_snapshot != final_snapshot)
             ):
-                return False
+                return None
             current_roots = self.__retirement_roots_proof(src, dst, roots)
             stored_roots = record["root_authority"]
             # Mounts may report new directory identities after replacement.
@@ -10164,20 +10181,36 @@ class Controller:
                     or current["canonical_path"] != stored["canonical_path"]
                     or current["parents"].keys() != stored["parents"].keys()
                 ):
-                    return False
+                    return None
             identity = self.__retirement_identity(dst)
-            return (
-                stat.S_ISREG(identity[2])
-                and identity == record["source_identity"]
-                and os.lstat(dst).st_size == size
-                and self.__source_tree_snapshot(dst, ignore_root_ctime=True).hex() == record["final_snapshot"]
-                and not self.__retirement_path_exists(src)
-                and not self.__retirement_path_exists(claim)
-                and current_roots == self.__retirement_roots_proof(src, dst, roots)
-                and record == self.__read_retirement_journal(src, path)
+            final_stat = os.lstat(dst)
+            if (
+                not stat.S_ISREG(final_stat.st_mode)
+                or identity != [final_stat.st_dev, final_stat.st_ino, final_stat.st_mode]
+                or final_stat.st_size != size
+            ):
+                return None
+            historically_verified = (
+                (identity == original if regular_link else current_roots == stored_roots)
+                and self.__source_tree_snapshot(dst, ignore_root_ctime=regular_link).hex() == final_snapshot
             )
+            if not historically_verified and (
+                type(scanned_final_mtime_ns) is not int or scanned_final_mtime_ns != final_stat.st_mtime_ns
+            ):
+                return None
+            temp = src + Constants.LFTP_TEMP_FILE_SUFFIX
+            if (
+                any(self.__retirement_path_exists(candidate) for candidate in (
+                    src, claim, temp, src + ".lftp-pget-status", temp + ".lftp-pget-status",
+                ))
+                or current_roots != self.__retirement_roots_proof(src, dst, roots)
+                or record != self.__read_retirement_journal(src, path)
+                or not self.__collision_claim_sidecar_identity_matches(final_stat, os.lstat(dst))
+            ):
+                return None
+            return historically_verified
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            return False
+            return None
 
     def _retirement_journal_names(self, *, max_entries=None):
         """Read the real keyed journal inventory, preserving unknown."""

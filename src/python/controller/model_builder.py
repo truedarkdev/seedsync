@@ -8928,6 +8928,7 @@ class ModelBuilder:
 
         built_root_files: List[_BuiltRootFile] = []
         candidate_local_source_origins: dict[str, str] = {}
+        candidate_regular_final_mtimes: dict[str, int] = {}
         for file_id in all_file_ids:
             remote = remote_files.get(file_id, None)
             local = effective_local_files.get(file_id, None)
@@ -9072,6 +9073,16 @@ class ModelBuilder:
                 model_file, remote, self.__local_file(file_id),
             )
             self.__determine_state(model_file, local, incomplete_children)
+            if (
+                model_file.state == ModelFile.State.DOWNLOADED
+                and model_file.complete_local_coverage
+                and candidate_local_source_origins[file_id] == "final"
+                and remote is not None
+                and local is not None
+                and type(local.mtime_ns) is int
+                and self.__leaf_matches_remote_queue_exclusion_identity(remote, local)
+            ):
+                candidate_regular_final_mtimes[file_id] = local.mtime_ns
             if (arbitration_source == "staging_completion_without_live_status" and
                     candidate_local_source_origins[file_id] == "staging" and
                     model_file.state == ModelFile.State.DOWNLOADED and
@@ -9237,6 +9248,7 @@ class ModelBuilder:
         # Keep this source fact only on the temporary candidate consumed by
         # ModelUpdater. ModelFile/API and persisted records remain unchanged.
         model._model_builder_candidate_local_source_origins = candidate_local_source_origins
+        model._model_builder_candidate_regular_final_mtimes = candidate_regular_final_mtimes
         self.__cached_model = model
         self.__cached_model_local_scan_authority = local_scan_authority
         self.__invalidation_reasons.clear()
