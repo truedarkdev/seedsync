@@ -14357,8 +14357,12 @@ class TestController(unittest.TestCase):
                 self.assertTrue(acquired.wait(2))
                 self.assertFalse(lock.acquire(blocking=False))
                 logger.info.assert_called_once()
+                _, _, waiter_site, _, owner_site, _ = logger.info.call_args.args
+                self.assertRegex(waiter_site, r"test_controller_reports_overdue_lock_before_release_and_rejects_queue:\d+$")
+                self.assertRegex(owner_site, r"held_work:\d+$")
                 self.assertTrue(overdue.wait(2))
                 logger.error.assert_called_once()
+                self.assertEqual(logger.error.call_args.args[2], owner_site)
                 self.assertTrue(thread.is_alive())
                 self.controller.queue_command(command)
                 callback.on_failure.assert_called_once_with("Controller is busy", 503)

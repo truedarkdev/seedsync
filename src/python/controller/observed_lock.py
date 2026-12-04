@@ -16,6 +16,11 @@ class _Hold:
     started_ns: int
 
 
+def _caller_site():
+    caller = sys._getframe(2)
+    return f"{caller.f_code.co_qualname}:{caller.f_lineno}"
+
+
 class ObservedLock:
     """Record actual contention and retain the outermost acquisition site."""
 
@@ -28,7 +33,7 @@ class ObservedLock:
         self._reported = None
 
     def __enter__(self):
-        return self._acquire(True, -1, sys._getframe(1).f_code.co_name)
+        return self._acquire(True, -1, _caller_site())
 
     def __exit__(self, *_):
         self.release()
@@ -36,7 +41,7 @@ class ObservedLock:
     def acquire(self, blocking=True, timeout=-1):
         if not blocking and timeout != -1:
             raise ValueError("can't specify a timeout for a non-blocking call")
-        return self._acquire(blocking, timeout, sys._getframe(1).f_code.co_name)
+        return self._acquire(blocking, timeout, _caller_site())
 
     def _acquire(self, blocking, timeout, site):
         if not self._lock.acquire(False):
