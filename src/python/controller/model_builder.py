@@ -467,6 +467,13 @@ class ModelBuilder:
         """Return the scanner's exact root, without a model or progress overlay."""
         return self.__remote_file(file_id)
 
+    def has_verified_final_folder_identity(self, file_id: str) -> bool:
+        """Prove all remote leaves are in Final using the authoritative local scan."""
+        remote, local = self.__remote_file(file_id), self.__local_file(file_id)
+        return remote is not None and remote.is_dir and local is not None and \
+            not self.__has_staging_ambiguity_descendant(local, candidate_final_provenance=True) and \
+            self.__trees_have_verified_complete_remote_identity(remote, local, require_staging=False)
+
     def get_remote_resume_source_identity(
             self, full_path: str, path_pair_id: Optional[str],
     ) -> tuple[int, int] | None:
@@ -3777,7 +3784,7 @@ class ModelBuilder:
         local_scan_authority = self.__normalize_current_local_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
         )
-        return self.__trees_have_verified_complete_staging_remote_identity(
+        return self.__trees_have_verified_complete_remote_identity(
             self.__remote_file(file_id),
             self.__build_effective_local_files(
                 local_scan_authority=local_scan_authority,
@@ -3789,7 +3796,7 @@ class ModelBuilder:
         remote = self.__remote_file(file_id)
         return isinstance(source, SystemFile) and not source.is_dir and \
             ModelFile.build_file_id(source.name, source.path_pair_id) == file_id and \
-            self.__trees_have_verified_complete_staging_remote_identity(remote, source) and \
+            self.__trees_have_verified_complete_remote_identity(remote, source) and \
             self.__effective_local_tree_proves_completion(remote, source)
 
     def has_verified_complete_staging_remote_identity_for_authoritative_pair(
@@ -3805,13 +3812,13 @@ class ModelBuilder:
         """
         if pair_build.path_pair_id in pair_build.unknown_local_path_pair_ids:
             return False
-        return self.__trees_have_verified_complete_staging_remote_identity(
+        return self.__trees_have_verified_complete_remote_identity(
             pair_build.remote_files.get(file_id), pair_build.local_files.get(file_id),
         )
 
     @staticmethod
-    def __trees_have_verified_complete_staging_remote_identity(
-            remote_root: Optional[SystemFile], effective_root: Optional[SystemFile],
+    def __trees_have_verified_complete_remote_identity(
+            remote_root: Optional[SystemFile], effective_root: Optional[SystemFile], *, require_staging: bool = True,
     ) -> bool:
         if remote_root is None or effective_root is None or \
                 remote_root.is_dir != effective_root.is_dir:
@@ -3859,8 +3866,8 @@ class ModelBuilder:
                 saw_leaf = saw_leaf or child_saw_leaf
             return True, saw_leaf
 
-        verified, saw_leaf = visit(remote_root, effective_root)
-        return verified and saw_leaf
+        verified, saw_staging_leaf = visit(remote_root, effective_root)
+        return verified and saw_staging_leaf == require_staging
 
     @staticmethod
     def __has_staging_ambiguity_descendant(
@@ -10144,7 +10151,7 @@ class ModelBuilder:
                     # completion proof.  The same complete-tree proof is
                     # sufficient even before the child display states are
                     # individually promoted.
-                    trusted_split_completion = self.__trees_have_verified_complete_staging_remote_identity(
+                    trusted_split_completion = self.__trees_have_verified_complete_remote_identity(
                         remote, local
                     )
                     if has_downloadable_children and (all_downloaded or trusted_split_completion) and \

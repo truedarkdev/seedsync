@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import uuid
 from contextlib import contextmanager
 from threading import RLock
@@ -23,6 +24,7 @@ class ControllerPersist(Persist):
     __KEY_MOVE_FAILURE_COUNTS = "move_failure_counts"
     __KEY_FINAL_MOVE_SUCCEEDED = "final_move_succeeded"
     __KEY_RESUME_SOURCES = "resume_sources"
+    __KEY_FOLDER_RESUME_INTENTS = "folder_resume_intents"
     __KEY_DISPLAY_PROGRESS_FLOORS = "display_progress_floors"
     __KEY_MARKER_IDENTITY_MIGRATION = "marker_identity_migration"
     __MARKER_IDENTITY_PHASE_ONE = 1
@@ -40,6 +42,9 @@ class ControllerPersist(Persist):
         # same canonical ModelFile IDs used by every other controller marker;
         # values are (remote size, portable whole-second raw mtime).
         self.resume_source_identities: dict[str, tuple[int, int]] = {}
+        # A normal directory Queue is distinct from an individual PGET start.
+        # The digests bind the admitted remote tree and the configured pair.
+        self.folder_resume_intents: dict[str, tuple[str, str]] = {}
         # Presentation-only active-transfer floors.  Unlike resume sources,
         # these never authorize Queue, completion, or a final move.
         # Values are (root bytes, percent, source size, source mtime,
@@ -60,6 +65,13 @@ class ControllerPersist(Persist):
         finally:
             if acquired:
                 self.__lock.release()
+
+    @overrides(Persist)
+    def to_file(self, file_path: str) -> None:
+        # The main-thread periodic writer must not replace a more recent
+        # ControllerJob admission or cancellation with an earlier snapshot.
+        with self.state_transaction():
+            super().to_file(file_path)
 
     @staticmethod
     def _read_string_set(value: object, field_name: str) -> set[str]:
@@ -250,6 +262,16 @@ class ControllerPersist(Persist):
                     raise TypeError("resume source identity must contain non-negative integer size and mtime")
                 resume_source_identities[key] = (size, mtime)
             persist.resume_source_identities = resume_source_identities
+            raw_folders = dct.get(cls.__KEY_FOLDER_RESUME_INTENTS, {})
+            if isinstance(raw_folders, dict):
+                for key, value in raw_folders.items():
+                    if not isinstance(key, str) or not key or cls._canonical_resume_source_id(key) != key or \
+                            not isinstance(value, dict):
+                        continue
+                    source, scope = value.get("source"), value.get("scope")
+                    if isinstance(source, str) and isinstance(scope, str) and \
+                            re.fullmatch(r"[a-f0-9]{64}", source) and re.fullmatch(r"[a-f0-9]{64}", scope):
+                        persist.folder_resume_intents[key] = (source, scope)
             raw_floors = dct.get(cls.__KEY_DISPLAY_PROGRESS_FLOORS, {})
             if not isinstance(raw_floors, dict):
                 raise TypeError("display_progress_floors must be an object")
@@ -290,6 +312,11 @@ class ControllerPersist(Persist):
                 dct[self.__KEY_RESUME_SOURCES] = {
                     key: {"size": identity[0], "mtime": identity[1]}
                     for key, identity in self.resume_source_identities.items()
+                }
+            if self.folder_resume_intents:
+                dct[self.__KEY_FOLDER_RESUME_INTENTS] = {
+                    key: {"source": identity[0], "scope": identity[1]}
+                    for key, identity in self.folder_resume_intents.items()
                 }
             if self.display_progress_floors:
                 dct[self.__KEY_DISPLAY_PROGRESS_FLOORS] = {

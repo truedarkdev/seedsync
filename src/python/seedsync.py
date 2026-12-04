@@ -387,7 +387,10 @@ class Seedsync:
             raise ServiceExit()
 
         # Create controller
-        controller = Controller(self.context, self.controller_persist)
+        controller = Controller(
+            self.context, self.controller_persist,
+            persist_controller_state=lambda: self.controller_persist.to_file(self.controller_persist_path),
+        )
 
         # Create auto queue
         auto_queue = AutoQueue(self.context, self.auto_queue_persist, controller)

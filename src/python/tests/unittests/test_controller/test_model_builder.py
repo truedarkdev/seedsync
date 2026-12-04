@@ -4807,6 +4807,21 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(self.model_builder.has_verified_complete_staging_remote_identity("release"))
         self.assertEqual(ModelFile.State.DOWNLOADED, completed.state)
 
+    def test_folder_restart_retirement_requires_verified_final_leaves(self):
+        remote = SystemFile("folder", 0, True)
+        remote.add_child(SystemFile("media.bin", 100, False, mtime_ns=1_700_000_100_125_000_000))
+        self.model_builder.set_remote_files([remote])
+        for staged, mtime_ns, expected in (
+                (True, 1_700_000_100_000_000_000, False),
+                (False, 1_700_000_101_000_000_000, False),
+                (False, 1_700_000_100_000_000_000, True),
+        ):
+            with self.subTest(staged=staged, mtime_ns=mtime_ns):
+                local = SystemFile("folder", 0, True, has_staging_origin=staged)
+                local.add_child(SystemFile("media.bin", 100, False, is_staging=staged, mtime_ns=mtime_ns))
+                self.model_builder.set_local_files([local])
+                self.assertIs(expected, self.model_builder.has_verified_final_folder_identity("folder"))
+
     def test_queue_exclusion_trace_covers_fractional_overlap_delta_and_staging_sibling(self):
         base_mtime_ns = 1_700_000_000_000_000_000
         remote_root = SystemFile("sample-directory", 30, True)

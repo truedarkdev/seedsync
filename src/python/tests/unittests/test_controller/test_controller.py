@@ -5536,6 +5536,48 @@ class TestController(unittest.TestCase):
         callback.on_success.assert_not_called()
         self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
 
+    def test_stop_folder_intent_is_scoped_and_failed_persistence_unwinds_dispatch(self):
+        file = ModelFile("folder", True)
+        file.path_pair_id = "pair-a"
+        peer_id = ModelFile.build_file_id("folder", "pair-b")
+        identity = ("a" * 64, "b" * 64)
+        persist = ControllerPersist()
+        persist.folder_resume_intents = {file.file_id: identity, peer_id: identity}
+        self.controller._Controller__persist = persist
+        self.controller._Controller__model.get_file.return_value = file
+        writer = MagicMock(side_effect=OSError("fixture write failed"))
+        self.controller._Controller__persist_controller_state = writer
+
+        def stop():
+            command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+            callback = MagicMock()
+            command.add_callback(callback)
+            self.controller.queue_command(command)
+            self.controller._Controller__process_commands()
+            return callback
+
+        stop().on_failure.assert_called_once_with(f"File '{file.file_id}' is not Queued or Downloading", 409)
+        writer.assert_not_called()
+        file.state = ModelFile.State.DOWNLOADING
+        file.is_stoppable = True
+        stop().on_failure.assert_called_once_with("Folder restart intent could not be revoked", 503)
+        self.controller._Controller__lftp.kill.assert_not_called()
+        self.assertEqual({file.file_id: identity, peer_id: identity}, persist.folder_resume_intents)
+        self.assertEqual(set(), persist.stopped_file_names)
+        self.assertEqual(set(), self.controller._Controller__pending_command_dispatch_file_ids)
+
+        writer.side_effect = None
+        self.controller._Controller__lftp.kill.return_value = False
+        stop().on_failure.assert_called_once_with(f"File '{file.file_id}' could not be stopped", 409)
+        self.assertEqual({file.file_id: identity, peer_id: identity}, persist.folder_resume_intents)
+        self.assertEqual(set(), persist.stopped_file_names)
+
+        self.controller._Controller__lftp.kill.return_value = True
+        stop().on_success.assert_called_once_with()
+        self.assertEqual({peer_id: identity}, persist.folder_resume_intents)
+        self.assertEqual({file.file_id}, persist.stopped_file_names)
+        self.assertEqual(set(), self.controller._Controller__pending_command_dispatch_file_ids)
+
     def test_process_commands_stop_rejects_downloads_without_status_sidecar(self):
         model_builder = ModelBuilder()
         model_builder.set_remote_files([SystemFile("example", 100, False)])
@@ -23101,6 +23143,70 @@ class TestController(unittest.TestCase):
 
         self.assertIn(new_file.file_id, self.controller._Controller__persist.downloaded_file_names)
         self.assertNotIn(new_file.file_id, self.controller._Controller__persist.final_move_succeeded_file_names)
+
+    def test_startup_recovery_retries_transient_staging_enumeration_once_the_scope_recovers(self):
+        remote_file = SystemFile("folder", 0, True)
+        file_id = ModelFile.build_file_id(remote_file.name, None)
+        persist = ControllerPersist()
+        persist.folder_resume_intents[file_id] = ("a" * 64, "b" * 64)
+        self.controller._Controller__persist = persist
+        recover = self.controller._Controller__recover_interrupted_downloads
+        with patch("controller.controller.os.listdir", side_effect=[OSError("fixture unreadable"), []]), \
+                patch("controller.controller.os.walk", return_value=iter(())), \
+                patch.object(self.controller, "queue_command") as queue:
+            recover([remote_file])
+            self.assertFalse(self.controller._Controller__startup_recovery_done)
+            queue.assert_not_called()
+            recover([remote_file])
+            self.assertTrue(self.controller._Controller__startup_recovery_done)
+            recover([remote_file])
+
+        queue.assert_called_once()
+        command = queue.call_args.args[0]
+        self.assertEqual((Controller.Command.Action.QUEUE, file_id, "startup_recovery"),
+                         (command.action, command.filename, command.origin))
+
+    def test_startup_folder_restart_preserves_late_child_resume_owner(self):
+        file = ModelFile("folder", True)
+        file.path_pair_id = "pair-a"
+        child_id = ModelFile.build_file_id("folder/media.bin", file.path_pair_id)
+        persist = ControllerPersist()
+        persist.folder_resume_intents[file.file_id] = ("a" * 64, "b" * 64)
+        self.controller._Controller__persist = persist
+        self.controller._Controller__model.get_file.return_value = file
+        self.controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
+        self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = set()
+        self.controller._Controller__accepted_child_resumes = {child_id: object()}
+        self.controller.queue_command(Controller.Command(
+            Controller.Command.Action.QUEUE, file.file_id, origin="startup_recovery",
+        ))
+
+        with patch.object(self.controller, "_Controller__invalidate_child_resumes_for") as invalidate:
+            self.controller._Controller__process_commands()
+
+        invalidate.assert_not_called()
+        self.controller._Controller__lftp.queue.assert_not_called()
+        self.assertIn(child_id, self.controller._Controller__accepted_child_resumes)
+        self.assertIn(file.file_id, persist.folder_resume_intents)
+
+    def test_startup_folder_restart_requires_full_payload_length_for_base_segment_overrun(self):
+        remote = SystemFile("folder", 0, True)
+        remote.add_child(SystemFile("media.bin", 100, False))
+        file = ModelFile("folder", True)
+        with tempfile.TemporaryDirectory() as root:
+            stage = Path(root) / "Stage" / "folder"
+            stage.mkdir(parents=True)
+            payload = stage / "media.bin.lftp"
+            (stage / "media.bin.lftp.lftp-pget-status").write_bytes(
+                b"size=100\n0.pos=46\n0.limit=40\n1.pos=50\n1.limit=100\n",
+            )
+            paths = (str(stage.parent), root, str(stage), str(Path(root) / "folder"))
+            with patch.object(self.controller, "_Controller__resolve_safe_final_move_paths", return_value=paths):
+                for length, expected in ((90, False), (100, True), (101, False)):
+                    with self.subTest(length=length):
+                        payload.write_bytes(b"x" * length)
+                        self.assertIs(expected, self.controller._Controller__folder_resume_staging_matches(file, remote))
 
     def test_recover_interrupted_downloads_requeues_single_path_temp_file(self):
         self.controller._Controller__persist.downloaded_file_names = set()

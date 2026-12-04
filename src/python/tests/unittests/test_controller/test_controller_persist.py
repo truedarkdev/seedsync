@@ -115,6 +115,25 @@ class TestControllerPersist(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(PersistError):
                 ControllerPersist.from_str(source)
 
+    def test_folder_restart_intents_round_trip_independently_of_file_resume_sources(self):
+        canonical = '["pair-a","folder"]'
+        identity = ("a" * 64, "b" * 64)
+        restored = ControllerPersist.from_str(json.dumps({
+            "downloaded": [], "extracted": [],
+            "resume_sources": {'["pair-a","file.bin"]': {"size": 1, "mtime": 2}},
+            "folder_resume_intents": {
+                canonical: {"source": identity[0], "scope": identity[1]},
+                '["pair-a", "noncanonical"]': {"source": identity[0], "scope": identity[1]},
+                '["pair-b","invalid"]': {"source": identity[0], "scope": "invalid"},
+            },
+        }))
+
+        self.assertEqual({canonical: identity}, restored.folder_resume_intents)
+        reloaded = ControllerPersist.from_str(restored.to_str())
+        self.assertEqual(restored.folder_resume_intents, reloaded.folder_resume_intents)
+        self.assertEqual({'["pair-a","file.bin"]': (1, 2)}, reloaded.resume_source_identities)
+        self.assertEqual({}, ControllerPersist.from_str('{"downloaded": [], "extracted": []}').folder_resume_intents)
+
     def test_move_failure_counts_drops_invalid_entries(self):
         restored = ControllerPersist.from_str(
             '{"downloaded": [], "extracted": [], "move_failure_counts": '
