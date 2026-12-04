@@ -10320,9 +10320,23 @@ class TestModelBuilder(unittest.TestCase):
 
                     replacement = SystemFile("release", 220, True, mtime_ns=epoch)
                     replacement.path_pair_id = pair_id
-                    replacement.add_child(final)
+                    replacement.add_child(SystemFile("final", 60, False, mtime_ns=epoch))
                     replacement.add_child(SystemFile("other", 160, False))
+                    progressive = builder.build_progressive_roots(
+                        [replacement], [remote], {pair_id},
+                    ).get_file(file_id)
+                    self.assertEqual(70, progressive.transferred_size)
+                    self.assertFalse(progressive.complete_local_coverage)
                     builder.set_local_files([replacement])
+                    row = builder.build_model().get_file(file_id)
+                    self.assertEqual((70, 230), (row.transferred_size, row.display_transferred_size))
+                    self.assertFalse(row.complete_local_coverage)
+
+                    changed = SystemFile("release", 220, True, mtime_ns=epoch)
+                    changed.path_pair_id = pair_id
+                    changed.add_child(SystemFile("final", 60, False, mtime_ns=epoch - 1_000_000_000))
+                    changed.add_child(SystemFile("other", 160, False))
+                    builder.set_local_files([changed])
                     row = builder.build_model().get_file(file_id)
                     self.assertEqual(10, row.transferred_size)
                 if case == "active_only":

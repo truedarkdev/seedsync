@@ -763,8 +763,9 @@ class ModelBuilder:
                 if key is not None:
                     counts[key] = counts.get(key, 0) + 1
         self.__local_root_name_counts = counts
-        for file_id, original in tuple(self.__verified_mirror_final_views.items()):
-            if self.__local_file(file_id) is not original:
+        for file_id in tuple(self.__verified_mirror_final_views):
+            current = self.__local_file(file_id)
+            if current is None or not current.is_dir:
                 self.__verified_mirror_final_views.pop(file_id, None)
 
     def __adjust_local_root_name_count(
@@ -2935,35 +2936,46 @@ class ModelBuilder:
             return 0
 
         local_refreshing = status.path_pair_id in self.__unknown_local_path_pair_ids
-        if local_refreshing:
-            # A scan can revoke scope readiness while retaining this exact
-            # verified tree. Keep its display credit until a different tree
-            # replaces it. The live mirror exclusions still have to match.
-            if self.__verified_mirror_final_views.get(file_id) is not scanned:
-                return 0
+        verified = self.__verified_mirror_final_views.get(file_id)
+        if local_refreshing and verified is None:
+            return 0
+        # A progressive scan can replace the root while the pair is still
+        # reconciling. Retain only excluded leaves that both trees prove.
+        compare_previous = local_refreshing and verified is not scanned
 
         patterns = status.mirror_exclusion_patterns
 
         def credit(source: SystemFile, final: SystemFile,
-                   active: Optional[SystemFile], relative: str) -> int:
+                   active: Optional[SystemFile], relative: str,
+                   previous: Optional[SystemFile]) -> int:
             if source.is_dir != final.is_dir or final.has_staging_collision or \
                     (active is not None and (active.has_staging_collision or not source.is_dir or
                                              not active.is_dir)):
                 return 0
+            if compare_previous and (previous is None or previous.is_dir != final.is_dir or
+                                     previous.has_staging_collision):
+                return 0
             if not source.is_dir:
                 if f"^{re.escape(relative)}$" in patterns and not final.status_sidecar_ready and \
-                        self.__leaf_matches_remote_queue_exclusion_identity(source, final):
+                        self.__leaf_matches_remote_queue_exclusion_identity(source, final) and \
+                        (not compare_previous or (
+                            previous is not None and not previous.status_sidecar_ready and
+                            self.__leaf_matches_remote_queue_exclusion_identity(source, previous)
+                        )):
                     return source.size
                 return 0
             source_children = {child.name: child for child in source.iter_children()}
             active_children = {child.name: child for child in active.iter_children()} if active else {}
+            previous_children = {child.name: child for child in previous.iter_children()} \
+                if compare_previous and previous is not None else {}
             prefix = relative + "/" if relative else ""
             return sum(
-                credit(source_children[child.name], child, active_children.get(child.name), prefix + child.name)
+                credit(source_children[child.name], child, active_children.get(child.name),
+                       prefix + child.name, previous_children.get(child.name))
                 for child in final.iter_children() if child.name in source_children
             )
 
-        verified_bytes = credit(remote, scanned, self.__active_files.get(file_id), "")
+        verified_bytes = credit(remote, scanned, self.__active_files.get(file_id), "", verified)
         if verified_bytes and not local_refreshing:
             self.__remember_verified_mirror_final_view(file_id, scanned)
         return verified_bytes
