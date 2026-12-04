@@ -23,7 +23,8 @@ from tests.integration.test_web.test_handler import test_controller as controlle
 @pytest.mark.skipif(os.name != "posix" or shutil.which("lftp") is None, reason="needs native Linux LFTP")
 @pytest.mark.parametrize("case", [
     "placement", "removed-stage-parent", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
-    "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "busy-work-lock",
+    "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-work-lock",
+    "retry-work-lock-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
 ])
 def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
     fixture = controller_tests.TestControllerHandler()
@@ -145,23 +146,46 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         release_verifier = Event()
         persisted = Mock()
         controller._Controller__persist_controller_state = persisted
-        results = []
+        callback = Mock()
+        results, custody_checks = [], []
+        retry = case.startswith("retry-")
 
         def drain(command):
+            command.add_callback(callback)
             enqueue(command)
             controller._Controller__process_commands()
             operation, = (op for op in controller._Controller__lftp_operations if op.action == "queue")
             assert operation.pending_dispatch.guarded_staging is not None
             assert file_id not in controller._Controller__persist.folder_resume_intents
-            if case == "busy-work-lock":
+            if retry:
                 with controller._Controller__work_state_lock:
                     release_verifier.set()
                     results.append(operation.future.result(timeout=3))
+                assert results[-1].result is False
+                assert not native_results
+                assert file_id not in controller._Controller__persist.folder_resume_intents
+                future = operation.future
+                if case == "retry-expired":
+                    command.queue_deadline_monotonic = time.monotonic() - 1
+                status_future = controller._Controller__lftp_executor.submit(lambda: "peer work completed")
+                controller._Controller__lftp_status_future = status_future
+                with controller._Controller__work_state_lock:
+                    controller._Controller__drain_lftp_operations()
+                    if case == "retry-expired":
+                        controller._Controller__drain_lftp_operations()
+                        return
+                    assert operation.future is not future
+                    assert controller._Controller__pending_queue_dispatches[file_id] is operation.pending_dispatch
+                    assert operation.pending_dispatch.guarded_staging is not None
+                    assert controller._Controller__lftp_status_future is None
+                results.append(operation.future.result(timeout=15))
+                assert status_future.result(timeout=1) == "peer work completed"
             else:
                 release_verifier.set()
                 results.append(operation.future.result(timeout=15))
             assert file_id not in controller._Controller__persist.folder_resume_intents
             with controller._Controller__work_state_lock:
+                controller._Controller__drain_lftp_operations()
                 controller._Controller__drain_lftp_operations()
 
         controller.queue_command = drain
@@ -170,14 +194,17 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         def publish_before_mirror(*args):
             assert file_id in controller._Controller__pending_queue_dispatches
             assert release_verifier.wait(timeout=5)
-            if case == "busy-work-lock":
+            custody_checks.append(None)
+            if retry and len(custody_checks) == 1:
                 return verify(*args)
-            if case in ("late-collision", "replaced-stage", "late-stop"):
+            if case == "retry-source-change":
+                return verify(*args)
+            if case in ("late-collision", "replaced-stage", "late-stop", "retry-replaced-stage", "retry-late-stop"):
                 final_leaf.parent.mkdir(parents=True, exist_ok=True)
                 if case == "late-collision":
                     final_leaf.write_bytes(complete_contents)
                     os.utime(final_leaf, ns=(stamp, stamp))
-                elif case == "replaced-stage":
+                elif case in ("replaced-stage", "retry-replaced-stage"):
                     replacement = stage_leaf.with_suffix(".replace")
                     time.sleep(0.01)
                     replacement.write_bytes(complete_contents)
@@ -197,20 +224,42 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     stage_leaf.parent.symlink_to(final_leaf.parent, target_is_directory=True)
             return verify(*args)
 
-        with patch.object(controller, "_Controller__queue_staging_plan_has_custody", side_effect=publish_before_mirror):
-            response = app.post("/server/command/queue/Queue%20root?" + urlencode({"file_id": file_id}), expect_errors=True)
-        result, = results
-        if case in ("late-collision", "replaced-stage", "symlink-parent", "late-stop", "busy-work-lock"):
-            assert response.status_code == 409 and "staging custody or controller authority changed" in response.text
+        get_remote_root = builder.get_remote_source_root
+
+        def remote_root(identifier):
+            if case == "retry-source-change" and len(custody_checks) == 2:
+                return None
+            return get_remote_root(identifier)
+
+        with patch.object(controller, "_Controller__queue_staging_plan_has_custody", side_effect=publish_before_mirror), \
+                patch.object(builder, "get_remote_source_root", side_effect=remote_root):
+            if case == "retry-work-lock-bulk":
+                response = app.post_json("/server/command/bulk/queue", {
+                    "files": [{"name": name, "file_id": file_id, "path_pair_id": pair}],
+                })
+            else:
+                response = app.post("/server/command/queue/Queue%20root?" + urlencode({"file_id": file_id}),
+                                    expect_errors=True)
+        assert len(results) == len(custody_checks) == (2 if retry and case != "retry-expired" else 1)
+        result = results[-1]
+        if case in ("late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-late-stop",
+                    "retry-replaced-stage", "retry-source-change", "retry-expired"):
+            reason = ("Controller is busy" if case == "retry-expired"
+                      else "staging custody or controller authority changed")
+            assert response.status_code == 409 and reason in response.text
             assert result.result is False and native_results == []
             assert not (stage / name / missing).exists()
             assert file_id not in controller._Controller__persist.folder_resume_intents
             persisted.assert_not_called()
+            callback.on_failure.assert_called_once()
+            callback.on_success.assert_not_called()
             return
         assert response.status_code == 200
+        callback.on_success.assert_called_once()
+        callback.on_failure.assert_not_called()
         assert file_id in controller._Controller__persist.folder_resume_intents
         persisted.assert_called_once()
-        command, exitcode = native_results[0]
+        (command, exitcode), = native_results
         assert exitcode == 0 and r"complete\\.bin" in command and r"history\\.bin" in command
         assert r"partial\\.bin" not in command
         assert not stage_leaf.exists() and final_leaf.stat().st_ino == stage_inode and final_leaf.read_bytes() == complete_contents

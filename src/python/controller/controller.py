@@ -1266,6 +1266,14 @@ class _LftpOperation:
     stop_epoch: Optional[int] = None
     stop_waiting: bool = False
     stop_folder_resume: Optional[tuple[str, tuple[str, str]]] = None
+    retry_staged_queue: Optional[Callable[[], Future[object]]] = None
+
+
+class _QueueStagingAuthority(Enum):
+    CURRENT = "current"
+    CHANGED = "changed"
+    WORK_LOCK_BUSY = "work_lock_busy"
+    EXPIRED = "expired"
 
 
 @dataclass(frozen=True)
@@ -1276,6 +1284,7 @@ class _LftpQueueResult:
     command_prompt_timed_out: bool
     child_pre_census_clear: bool = False
     refusal: Optional[str] = None
+    staging_authority: Optional[_QueueStagingAuthority] = None
 
 
 class _CompletedRootRetryProof(Enum):
@@ -1838,23 +1847,28 @@ class Controller:
     def __queue_staging_dispatch_current(
             self, file_id: str, pending: PendingQueueDispatch, remote_root: Optional[SystemFile],
             refresh_generation: Optional[int], leaves: tuple[QueueStagingLeaf, ...], deadline: Optional[float],
-    ) -> bool:
+    ) -> _QueueStagingAuthority:
         # Only the small authority snapshot needs the work lock. The storage
         # checks and backend prompt run outside it.
         lock = self.__work_state_lock
         wait = HOLD_LIMIT_NS / 1_000_000_000
         if deadline is not None:
             wait = min(wait, deadline - time.monotonic())
-        if wait <= 0 or not lock.acquire(timeout=wait):
-            return False
+        if wait <= 0:
+            return _QueueStagingAuthority.EXPIRED
+        if not lock.acquire(timeout=wait):
+            return _QueueStagingAuthority.WORK_LOCK_BUSY
         try:
-            return self.__queue_dispatch_pending().get(file_id) is pending and \
+            if deadline is not None and time.monotonic() >= deadline:
+                return _QueueStagingAuthority.EXPIRED
+            current = self.__queue_dispatch_pending().get(file_id) is pending and \
                 self.__lftp_operation_sequences.get(file_id) == pending.operation_sequence and \
                 self.__path_pair_refresh_generation == refresh_generation and not self.__path_pair_refresh_requested and \
-                (deadline is None or time.monotonic() < deadline) and not self.__lftp_executor_closing and \
+                not self.__lftp_executor_closing and \
                 pending.path_pair_id in self.__reconciled_remote_path_pair_ids and \
                 self.__model_builder.get_remote_source_root(file_id) is remote_root and \
                 self.__queue_staging_scope_clear(pending.name, pending.path_pair_id, file_id, leaves, own_dispatch=True)
+            return _QueueStagingAuthority.CURRENT if current else _QueueStagingAuthority.CHANGED
         finally:
             lock.release()
 
@@ -2866,6 +2880,12 @@ class Controller:
             self.wake_process()
 
         future.add_done_callback(on_lftp_future_done)
+
+        def retry_staged_queue() -> Future[object]:
+            retry = executor.submit(submit_callable)
+            retry.add_done_callback(on_lftp_future_done)
+            return retry
+
         if action == "status":
             self.__lftp_status_future = future
         else:
@@ -2884,18 +2904,23 @@ class Controller:
                 stop_callbacks, stop_remote_path, stop_pair_id, stop_is_dir, stop_pending_completion,
                 stop_marker_before,
                 stop_folder_resume=stop_folder_resume,
+                retry_staged_queue=(
+                    retry_staged_queue if pending_dispatch is not None and
+                    pending_dispatch.guarded_staging is not None else None
+                ),
             ))
             if action == "queue":
-                # A pre-Queue status can only describe the preceding
-                # lifecycle. Keep its work running for the single-worker PTY
-                # ordering, but abandon the reference so the next updater poll
-                # submits an authoritative post-Queue status behind this job.
-                self.__lftp_status_future = None
-                self.__lftp_status_future_correlation = None
-                self.__lftp_status_poll_correlation = None
-                self.__next_lftp_status_poll_at = None
-                self.__lftp_idle_status_authoritative = False
+                self.__invalidate_lftp_status_for_queue()
         return True
+
+    def __invalidate_lftp_status_for_queue(self) -> None:
+        # Let any old poll finish in PTY order, but use a poll submitted behind
+        # this Queue to observe its lifecycle.
+        self.__lftp_status_future = None
+        self.__lftp_status_future_correlation = None
+        self.__lftp_status_poll_correlation = None
+        self.__next_lftp_status_poll_at = None
+        self.__lftp_idle_status_authoritative = False
 
     def __incoming_recovery_flow_recorder(
             self, file_id: object, operation_sequence: object, create: bool = True,
@@ -3752,6 +3777,28 @@ class Controller:
                 future_outcome = "error"
                 harvest_error = exc
                 self.logger.warning("Asynchronous lftp %s failed: %s", operation.action, exc)
+            dispatch = getattr(operation, "pending_dispatch", None)
+            staged = dispatch.guarded_staging if isinstance(dispatch, PendingQueueDispatch) else None
+            retry = getattr(operation, "retry_staged_queue", None)
+            authority = completed_result.staging_authority if isinstance(completed_result, _LftpQueueResult) else None
+            if staged is not None and retry is not None and authority is _QueueStagingAuthority.WORK_LOCK_BUSY and \
+                    self.__lftp_operation_is_current(operation) and \
+                    self.__pending_queue_dispatches.get(operation.file_id) is dispatch and \
+                    not self.__lftp_executor_closing:
+                deadline = staged.command.queue_deadline_monotonic
+                if deadline is not None and time.monotonic() < deadline:
+                    # The prior worker returned before touching the PTY. Keep this reservation
+                    # and check fresh custody again behind any already-scheduled peer operations.
+                    try:
+                        operation.future = retry()
+                    except RuntimeError:
+                        pass
+                    else:
+                        self.__invalidate_lftp_status_for_queue()
+                        remaining.append(operation)
+                        continue
+            if staged is not None and authority is not None:
+                self.logger.info("Folder Queue declined before download: %s", authority.value)
             executor_harvest_outcome = (
                 "rejected" if future_outcome == "rejected" else
                 "error" if future_outcome == "error" else "accepted"
@@ -3845,7 +3892,6 @@ class Controller:
                 failed_operation_sequences.add(
                     (operation.file_id, operation.operation_sequence)
                 )
-            dispatch = getattr(operation, "pending_dispatch", None)
             guarded = ((dispatch.guarded_child or dispatch.guarded_staging) if isinstance(dispatch, PendingQueueDispatch) and
                        operation.action == "queue" else None)
             if guarded is not None:
@@ -17676,18 +17722,24 @@ class Controller:
                                 diagnostic_recorder: Optional[Callable[[str, dict[str, object]], None]] =
                                     queue_diagnostic_recorder,
                         ) -> object:
-                            if staged_leaves and (
-                                    local_base_dir_path is None or staged_final_path is None or
-                                    not self.__queue_staging_plan_has_custody(local_base_dir_path, staged_final_path,
-                                                                             file_name, staged_leaves) or
-                                    not self.__queue_staging_dispatch_current(file_id, pending, staged_remote_root,
-                                                                              staged_refresh_generation, staged_leaves,
-                                                                              queue_deadline)
-                            ):
-                                self.logger.info("Folder Queue declined before download because staging authority changed")
-                                return _LftpQueueResult(False, False, refusal=(
-                                    "staging custody or controller authority changed; retry Queue"
-                                ))
+                            if staged_leaves:
+                                if queue_deadline is not None and time.monotonic() >= queue_deadline:
+                                    authority = _QueueStagingAuthority.EXPIRED
+                                elif local_base_dir_path is not None and staged_final_path is not None and \
+                                        self.__queue_staging_plan_has_custody(
+                                            local_base_dir_path, staged_final_path, file_name, staged_leaves,
+                                        ):
+                                    authority = self.__queue_staging_dispatch_current(
+                                        file_id, pending, staged_remote_root,
+                                        staged_refresh_generation, staged_leaves, queue_deadline,
+                                    )
+                                else:
+                                    authority = _QueueStagingAuthority.CHANGED
+                                if authority is not _QueueStagingAuthority.CURRENT:
+                                    return _LftpQueueResult(False, False, refusal=(
+                                        "staging custody or controller authority changed; retry Queue"
+                                        if authority is _QueueStagingAuthority.CHANGED else "Controller is busy"
+                                    ), staging_authority=authority)
                             diagnostic_kwargs = {
                                 "diagnostic_recorder": diagnostic_recorder,
                             } if diagnostic_recorder is not None else {}
