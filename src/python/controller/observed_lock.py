@@ -1,0 +1,116 @@
+"""Controller lock timing independent of the protected state."""
+
+from dataclasses import dataclass
+import sys
+from threading import Event, Lock, RLock, Thread, get_ident
+from time import monotonic_ns
+
+
+HOLD_LIMIT_NS = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class _Hold:
+    thread_id: int
+    site: str
+    started_ns: int
+
+
+class ObservedLock:
+    """Record actual contention and retain the outermost acquisition site."""
+
+    def __init__(self, name, logger, *, reentrant=False):
+        self.name = name
+        self._logger = logger
+        self._lock = RLock() if reentrant else Lock()
+        self._hold = None
+        self._depth = 0
+        self._reported = None
+
+    def __enter__(self):
+        return self._acquire(True, -1, sys._getframe(1).f_code.co_name)
+
+    def __exit__(self, *_):
+        self.release()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if not blocking and timeout != -1:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._acquire(blocking, timeout, sys._getframe(1).f_code.co_name)
+
+    def _acquire(self, blocking, timeout, site):
+        if not self._lock.acquire(False):
+            owner = self._hold
+            self._log("info",
+                "Controller lock contention lock=%s wait_site=%s waiter=%d owner_site=%s owner=%s",
+                self.name, site, get_ident(), owner.site if owner else "unknown", owner.thread_id if owner else "unknown",
+            )
+            if not blocking or not self._lock.acquire(timeout=timeout):
+                return False
+        if self._depth == 0:
+            self._hold = _Hold(get_ident(), site, monotonic_ns())
+        self._depth += 1
+        return True
+
+    def release(self):
+        owner = self._hold
+        if owner is None or owner.thread_id != get_ident():
+            raise RuntimeError("cannot release an unowned controller lock")
+        self._depth -= 1
+        ended_ns = None
+        if self._depth == 0:
+            self._hold = None
+            ended_ns = monotonic_ns()
+        self._lock.release()
+        if ended_ns is not None:
+            self._report_slow_hold(owner, ended_ns)
+
+    def overdue_for_caller(self):
+        owner = self._hold
+        return (owner is not None and owner.thread_id != get_ident()
+                and monotonic_ns() - owner.started_ns >= HOLD_LIMIT_NS)
+
+    def check_hold(self):
+        owner = self._hold
+        if owner is not None:
+            self._report_slow_hold(owner, monotonic_ns())
+
+    def _report_slow_hold(self, owner, observed_ns):
+        elapsed = observed_ns - owner.started_ns
+        if elapsed >= HOLD_LIMIT_NS and self._reported is not owner:
+            self._reported = owner
+            self._log("error",
+                "Controller lock exceeded hold limit lock=%s owner_site=%s owner=%d hold_ms=%d limit_ms=%d",
+                self.name, owner.site, owner.thread_id, elapsed // 1_000_000, HOLD_LIMIT_NS // 1_000_000,
+            )
+
+    def _log(self, level, format_string, *values):
+        try:
+            getattr(self._logger, level)(format_string, *values)
+        except Exception:
+            # Diagnostic delivery is independent from lock ownership.
+            pass
+
+
+class ControllerLockMonitor:
+    """Report an overdue owner even when the controller cannot run its next tick."""
+
+    def __init__(self, locks):
+        self._locks = locks
+        self._stop = Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
+            return
+        self._stop = Event()
+        self._thread = Thread(target=self._run, args=(self._stop,), name="SeedSyncControllerLockMonitor", daemon=True)
+        self._thread.start()
+
+    def _run(self, stop):
+        while not stop.wait(0.1):
+            for lock in self._locks:
+                lock.check_hold()
+
+    def stop(self):
+        self._stop.set()

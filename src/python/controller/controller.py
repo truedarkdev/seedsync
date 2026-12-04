@@ -45,6 +45,7 @@ from .scan import (
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .private_move_copy import PrivateMoveCopy
+from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import ModelUpdater, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
@@ -960,7 +961,9 @@ class _ChildPublicationBoundary:
 
     def __init__(self, controller: object, root: str, child: str, pair_id: Optional[str],
                  stopped_parent_authorized: Optional[Callable[[], bool]] = None,
-                 expected_child_stop: bool = False) -> None:
+                 expected_child_stop: bool = False, *,
+                 copy_preparation: Optional[PrivateMoveCopy] = None,
+                 copy_paths: Optional[tuple[str, str]] = None) -> None:
         self._controller = controller
         self._root = root
         self._child = child
@@ -971,12 +974,64 @@ class _ChildPublicationBoundary:
         self._refresh_generation = getattr(controller, "_Controller__path_pair_refresh_generation", None)
         epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
         self._epochs = tuple(epochs.get(ModelFile.build_file_id(path, pair_id), 0) for path in (root, child))
+        self._file_id = ModelFile.build_file_id(child, pair_id)
+        self._copy = copy_preparation
+        self._copy_paths = copy_paths
+        self._copy_key = (self._file_id, self._refresh_generation, self._epochs, self._copy_paths)
+        self._prepared_source_current: Optional[Callable[[], bool]] = None
 
     def copy_private(self, operation: Callable[[], object]) -> object:
         return operation()
 
     def cleanup_private(self, operation: Callable[[], object]) -> object:
         return operation()
+
+    def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
+        if self._copy is None or self._copy_paths is None or not stat.S_ISREG(source_kind):
+            return None
+        # The synchronous call still owns the no-follow parent descriptors.
+        # The worker must receive a stable scratch pathname, never a parent
+        # descriptor path that expires when this attempt returns.
+        expected_source, expected_dest = self._copy_paths
+        if (os.path.realpath(source) != expected_source or os.path.realpath(dest) != expected_dest):
+            return None
+        return os.path.dirname(expected_dest)
+
+    def owns_prepared_copy(self, source: str, dest: str) -> bool:
+        return self._copy is not None and self._copy.owns_target(self._file_id, self._copy_key)
+
+    def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes,
+                     source_stat: os.stat_result, destination_parent: os.stat_result,
+                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
+        assert self._copy is not None
+        # request opens the anchored source now and lends its own descriptor
+        # to the worker. Validate the source again with fresh anchors before
+        # publishing. A changed snapshot invalidates this exact preparation.
+        key = self._copy_key + (snapshot, source_stat.st_dev, source_stat.st_ino,
+                               destination_parent.st_dev, destination_parent.st_ino)
+        return self._copy.request(self._file_id, key, source, source_stat, parent, copy_file, self._scope_epoch_current)
+
+    def _scope_epoch_current(self) -> bool:
+        controller = self._controller
+        epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+        current = tuple(epochs.get(ModelFile.build_file_id(path, self._pair_id), 0)
+                        for path in (self._root, self._child))
+        return (getattr(controller, "_Controller__path_pair_refresh_generation", None) == self._refresh_generation
+                and not getattr(controller, "_Controller__path_pair_refresh_requested", False)
+                and current == self._epochs)
+
+    def active_scratch_directory(self) -> Optional[str]:
+        return self._copy.active_scratch_directory(self._file_id) if self._copy is not None else None
+
+    def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
+        self._prepared_source_current = is_current
+
+    def verify_prepared_copy(self) -> bool:
+        return self._copy is not None and self._copy.verify_ready_directory(self._file_id)
+
+    def finish_prepared_copy(self) -> None:
+        if self._copy is not None:
+            self._copy.discard(self._file_id)
 
     def _overlaps(self, command: object) -> bool:
         action = getattr(getattr(command, "action", None), "name", None)
@@ -1011,20 +1066,16 @@ class _ChildPublicationBoundary:
         with refresh:
             with flow:
                 with queue.mutex:
-                    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-                    current = tuple(epochs.get(ModelFile.build_file_id(path, self._pair_id), 0)
-                                    for path in (self._root, self._child))
                     active = getattr(controller, "_Controller__active_command_processes", ())
                     deferred = getattr(controller, "_Controller__deferred_delete_command_refs", ())
-                    if (getattr(controller, "_Controller__path_pair_refresh_generation", None) != self._refresh_generation
-                            or getattr(controller, "_Controller__path_pair_refresh_requested", False)
-                            or current != self._epochs
+                    if (not self._scope_epoch_current()
                             or (stopped(self._root, self._pair_id) and
                                 (self._stopped_parent_authorized is None or not self._stopped_parent_authorized()))
                             or stopped(self._child, self._pair_id) != self._expected_child_stop
                             or any(self._overlaps(command) for command in queue.queue)
                             or any(self._overlaps(getattr(wrapper, "command", None)) for wrapper in active)
-                            or any(self._overlaps(command) for command in deferred)):
+                            or any(self._overlaps(command) for command in deferred)
+                            or (self._prepared_source_current is not None and not self._prepared_source_current())):
                         return False
                     if operation is not None:
                         operation()
@@ -1920,7 +1971,7 @@ class Controller:
         # The command queue
         self.__command_queue = Queue()
         self.__command_flow_sequence = 0
-        self.__command_flow_lock = Lock()
+        self.__command_flow_lock = ObservedLock("command_flow", self.logger)
         self.__pending_queue_dispatches: Dict[str, PendingQueueDispatch] = {}
         # Runtime-only Queue intents waiting for collision comparison or a
         # generation-fenced scoped rescan.  The map is bounded by file id and
@@ -1932,10 +1983,10 @@ class Controller:
         self.__pending_command_dispatch_file_ids: set[str] = set()
         self.__pending_extract_file_ids: set[str] = set()
         self.__pending_validation_file_ids: set[str] = set()
-        self.__work_state_lock = RLock()
+        self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
         self.__retry_move_incarnation = secrets.token_hex(16)
         self.__manual_retry_status_refresh: Optional[tuple[tuple, Future, str, datetime, float]] = None
-        self.__path_pair_relocation_reservations: set[str] = set()
+        self.__path_pair_relocation_reservations: frozenset[str] = frozenset()
         self.__path_pair_relocation_identities: Dict[str, tuple[str, str, tuple[int, int]]] = {}
 
         # The model
@@ -1947,7 +1998,8 @@ class Controller:
         )
         # Lock for the model. Listeners may re-enter controller model access
         # while the model updater is mutating the model, so this must be reentrant.
-        self.__model_lock = RLock()
+        self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
+        self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock, self.__command_flow_lock))
         self.__progress_publication_epoch = 0
         # Immutable root identity snapshot for command resolution.  Readers
         # return this tuple without taking the model lock; the model updater
@@ -5716,14 +5768,14 @@ class Controller:
                 raise PathPairError("Path pair '{}' became busy during relocation preflight".format(existing.name))
             if existing.id in self.__path_pair_relocation_reservations:
                 raise PathPairError("Path pair '{}' is already being relocated".format(existing.name))
-            self.__path_pair_relocation_reservations.add(existing.id)
+            self.__path_pair_relocation_reservations |= {existing.id}
             self.__path_pair_relocation_identities[existing.id] = (
                 existing.local_path, updated.local_path, identity,
             )
 
     def release_path_pair_relocation(self, pair_id: str) -> None:
         with self.__work_state_lock:
-            self.__path_pair_relocation_reservations.discard(pair_id)
+            self.__path_pair_relocation_reservations -= {pair_id}
             getattr(self, "_Controller__path_pair_relocation_identities", {}).pop(pair_id, None)
 
     def __validate_reserved_relocation_identities(self, path_pairs_by_id: Dict[str, PathPair]) -> None:
@@ -5753,8 +5805,9 @@ class Controller:
                     raise PathPairError("Path pair relocation directory identity changed before activation")
 
     def __path_pair_relocation_reserved(self, path_pair_id: Optional[str]) -> bool:
-        with self.__work_state_lock:
-            return path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations
+        # Admission reads a published snapshot. Dispatch still checks the
+        # reservation atomically against work registration.
+        return path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations
 
     def __path_pair_busy_file_ids(self, pair_id: str) -> set[str]:
         """Snapshot controller-owned work before changing a pair root.
@@ -6310,6 +6363,9 @@ class Controller:
             self.__startup_failed = True
             raise
         self.__started = True
+        lock_monitor = getattr(self, "_Controller__lock_monitor", None)
+        if lock_monitor is not None:
+            lock_monitor.start()
         if os.environ.get("SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER") == "1" and self.__uses_async_lftp_owner():
             self.__detached_render = DetachedRender(self)
         # Startup configuration is intentionally synchronous. From here on,
@@ -6424,11 +6480,7 @@ class Controller:
                         self.__restore_lftp_reconfigure_request()
                         self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
-            copy_preparation = self._automatic_move_copy()
-            if copy_preparation is not None:
-                with self.__work_state_lock:
-                    copy_preparation.drop_unowned({ModelFile.build_file_id(name, pair_id)
-                                                   for name, pair_id, _ in self.__pending_completion_file_names})
+            self._automatic_move_copy()
             diagnostic_roots = self.__incoming_recovery_downloading_roots()
             status_snapshot_before = self.__last_lftp_statuses
             self.__updater.update()
@@ -6528,6 +6580,9 @@ class Controller:
 
     def exit(self):
         self.logger.debug("Exiting controller")
+        lock_monitor = getattr(self, "_Controller__lock_monitor", None)
+        if lock_monitor is not None:
+            lock_monitor.stop()
         copy_preparation = getattr(self, "_Controller__private_move_copy", None)
         if copy_preparation is not None:
             copy_preparation.close()
@@ -7973,8 +8028,16 @@ class Controller:
                 self.__record_queue_callback_trace(command, callback_index, "failure", 503)
                 callback.on_failure(self.__path_pair_runtime_error, 503)
             return
+        work_lock = getattr(self, "_Controller__work_state_lock", None)
+        command_lock = getattr(self, "_Controller__command_flow_lock", None)
+        if command.callbacks and any(isinstance(lock, ObservedLock) and lock.overdue_for_caller()
+                                     for lock in (work_lock, command_lock)):
+            self.__reject_busy_command(command)
+            return
         if getattr(command, "flow_id", None) is None:
             command.flow_id = self.__next_command_flow_id(command)
+            if command.flow_id is None:
+                return
         path_pair_id: Optional[str] = None
         if isinstance(command.filename, str):
             try:
@@ -7999,7 +8062,9 @@ class Controller:
         if is_delete_command:
             delete_identity = self.__canonical_delete_command_identity(command)
             self.__command_timing_stamp(timing, "flow_lock_attempt_ns")
-            with self.__command_state_lock():
+            with self.__command_admission_lock(command) as admitted:
+                if not admitted:
+                    return
                 self.__command_timing_stamp(timing, "flow_lock_acquired_ns")
                 duplicate_delete_command = self.__find_pending_delete_command_unlocked(
                     delete_identity,
@@ -9032,11 +9097,33 @@ class Controller:
             self.__command_flow_lock = lock
         return lock
 
-    def __next_command_flow_id(self, command: "Controller.Command") -> str:
-        timing = self.__command_timing_context(command)
+    def __reject_busy_command(self, command: "Controller.Command") -> None:
+        for callback_index, callback in enumerate(command.callbacks):
+            self.__record_queue_callback_trace(command, callback_index, "failure", 503)
+            callback.on_failure("Controller is busy", 503)
+
+    @contextmanager
+    def __command_admission_lock(self, command: "Controller.Command"):
         lock = self.__command_state_lock()
+        if not isinstance(lock, ObservedLock) or not command.callbacks:
+            with lock:
+                yield True
+            return
+        if not lock.acquire(timeout=HOLD_LIMIT_NS / 1_000_000_000):
+            self.__reject_busy_command(command)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            lock.release()
+
+    def __next_command_flow_id(self, command: "Controller.Command") -> Optional[str]:
+        timing = self.__command_timing_context(command)
         self.__command_timing_stamp(timing, "flow_id_lock_attempt_ns")
-        with lock:
+        with self.__command_admission_lock(command) as admitted:
+            if not admitted:
+                return None
             self.__command_timing_stamp(timing, "flow_id_lock_acquired_ns")
             sequence = getattr(self, "_Controller__command_flow_sequence", 0) + 1
             self.__command_flow_sequence = sequence
@@ -12727,7 +12814,7 @@ class Controller:
         try:
             try:
                 if prepare_copy:
-                    destination_parent_stat = os.lstat(destination_parent)
+                    destination_parent_stat = os.lstat(prepared_root)
 
                     def source_is_current() -> bool:
                         return cls.__source_tree_snapshot(src) == source_snapshot
@@ -12761,7 +12848,7 @@ class Controller:
                         try:
                             return (automatic_move_boundary.verify_prepared_copy() is True and
                                     cls.__same_path_identity(prepared_path, prepared_stat) and
-                                    cls.__same_path_identity(destination_parent, destination_parent_stat) and
+                                    cls.__same_path_identity(prepared_root, destination_parent_stat) and
                                     private_copy_root(src, dst, source_kind) == prepared_root and
                                     source_is_current() and
                                     (not journal_eligible or cls.__retirement_roots_proof(src, dst, retirement_roots) == root_authority))
@@ -13044,6 +13131,11 @@ class Controller:
                 del self.__move_attempt_reservations[file_id]
 
     def _prune_child_finalization_retry_state(self, candidate_file_ids: set[str]) -> None:
+        copy_preparation = getattr(self, "_Controller__private_move_copy", None)
+        if copy_preparation is not None:
+            pending_ids = {ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in
+                           self.__pending_completion_file_names}
+            copy_preparation.drop_unowned(pending_ids | candidate_file_ids)
         """Forget retry state once scanner proof no longer names the child."""
         for attribute in ("_Controller__child_final_move_failure_counts", "_Controller__child_final_move_retry_due"):
             state = getattr(self, attribute, None)
@@ -13099,6 +13191,9 @@ class Controller:
                 pass
         if (parent_stopped and not resume_authorized) or \
                 self.__is_explicitly_stopped(child_name, path_pair_id):
+            copy_preparation = getattr(self, "_Controller__private_move_copy", None)
+            if copy_preparation is not None:
+                copy_preparation.discard(child_file_id)
             return Controller.MoveFromStagingResult.DEFERRED
         if self.__child_final_move_failure_counts.get(child_file_id, 0) >= max_failures:
             return Controller.MoveFromStagingResult.DEFERRED
@@ -13117,7 +13212,7 @@ class Controller:
             else:
                 resolved = self.__resolve_safe_final_move_paths(child_name, path_pair_id)
             if resolved is not None:
-                staging_root, final_root, _src, _dst = resolved
+                staging_root, final_root, source_path, destination_path = resolved
                 components = child_name.split("/")[:-1]
                 source_parent_fd = self.__open_contained_finalization_parent(staging_root, components, False)
                 destination_parent_fd = self.__open_contained_finalization_parent(final_root, components, True)
@@ -13166,6 +13261,8 @@ class Controller:
                                     automatic_move_boundary=_ChildPublicationBoundary(
                                         self, root_name, child_name, path_pair_id,
                                         stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
+                                        copy_preparation=self._automatic_move_copy(),
+                                        copy_paths=(source_path, destination_path),
                                     ),
                                 )
                                 if (resume_authorized and result == Controller.MoveFromStagingResult.COMPLETED and

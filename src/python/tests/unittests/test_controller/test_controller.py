@@ -29,6 +29,7 @@ from controller.model_updater import (
 )
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
+from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -14271,6 +14272,128 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"existing", Path(os.path.join(final_root, "release", "complete.bin")).read_bytes())
             self.assertTrue(os.path.exists(os.path.join(staging_root, "release", "complete.bin")))
             self.assertNotIn("release", self.controller._Controller__persist.final_move_succeeded_file_names)
+
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_cross_filesystem_copy_releases_controller_and_keeps_staging_until_publish(self):
+        started = threading.Event()
+        release = threading.Event()
+        ready = threading.Event()
+        original_copy = Controller._Controller__copy_regular_file_to_temporary
+
+        def held_copy(source, destination, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test copy barrier expired")
+            return original_copy(source, destination, **kwargs)
+
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory(dir="/dev/shm") as final:
+            stage = Path(work, "incomplete")
+            stage.mkdir()
+            if stage.stat().st_dev == os.stat(final).st_dev:
+                self.skipTest("staging and final must be on different filesystems")
+            leaf = stage / "release" / "payload.bin"
+            leaf.parent.mkdir()
+            leaf.write_bytes(b"complete staging payload")
+            destination = Path(final, "release", "payload.bin")
+            controller = self.controller
+            controller._Controller__staging_path = str(stage)
+            controller._Controller__legacy_local_path = final
+            owner = PrivateMoveCopy(work, ready.set, lambda _: False)
+            controller._Controller__private_move_copy = owner
+
+            def placement_tick():
+                with controller._Controller__work_state_lock, controller._Controller__persist.state_transaction():
+                    return controller._finalize_staging_child("release", "payload.bin")
+
+            try:
+                with patch.object(Controller, "_Controller__copy_regular_file_to_temporary", side_effect=held_copy):
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        operation = executor.submit(placement_tick)
+                        try:
+                            self.assertTrue(started.wait(2))
+                            self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, operation.result(timeout=1))
+                            self.assertFalse(destination.exists())
+                            self.assertEqual(b"complete staging payload", leaf.read_bytes())
+                            unrelated = Controller.Command(Controller.Command.Action.QUEUE, "other.bin")
+                            controller.queue_command(unrelated)
+                            self.assertIs(unrelated, controller._Controller__command_queue.get_nowait())
+                        finally:
+                            release.set()
+                    self.assertTrue(ready.wait(3))
+                    key = ModelFile.build_file_id("release/payload.bin", None)
+                    controller._prune_child_finalization_retry_state({key})
+                    self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
+                                     controller._finalize_staging_child("release", "payload.bin"))
+                    self.assertEqual(b"complete staging payload", destination.read_bytes())
+                    self.assertFalse(leaf.exists())
+            finally:
+                release.set()
+                owner.close()
+
+    def test_controller_reports_overdue_lock_before_release_and_rejects_queue(self):
+        acquired = threading.Event()
+        overdue = threading.Event()
+        release = threading.Event()
+        logger = MagicMock()
+        logger.error.side_effect = lambda *args: overdue.set()
+        lock = ObservedLock("work_state", logger, reentrant=True)
+        monitor = ControllerLockMonitor((lock,))
+        self.controller._Controller__work_state_lock = lock
+        command = Controller.Command(Controller.Command.Action.QUEUE, "file.bin")
+        callback = MagicMock()
+        command.add_callback(callback)
+
+        def held_work():
+            with lock, lock:
+                acquired.set()
+                release.wait(5)
+
+        with patch("controller.observed_lock.HOLD_LIMIT_NS", 50_000_000):
+            monitor.start()
+            thread = threading.Thread(target=held_work)
+            thread.start()
+            try:
+                self.assertTrue(acquired.wait(2))
+                self.assertFalse(lock.acquire(blocking=False))
+                logger.info.assert_called_once()
+                self.assertTrue(overdue.wait(2))
+                logger.error.assert_called_once()
+                self.assertTrue(thread.is_alive())
+                self.controller.queue_command(command)
+                callback.on_failure.assert_called_once_with("Controller is busy", 503)
+                self.assertTrue(self.controller._Controller__command_queue.empty())
+            finally:
+                release.set()
+                thread.join(2)
+                monitor.stop()
+
+    def test_queue_flow_lock_wait_is_bounded_before_enqueue(self):
+        acquired = threading.Event()
+        release = threading.Event()
+        lock = ObservedLock("command_flow", MagicMock())
+        self.controller._Controller__command_flow_lock = lock
+        command = Controller.Command(Controller.Command.Action.QUEUE, "file.bin")
+        callback = MagicMock()
+        command.add_callback(callback)
+
+        def held_flow():
+            with lock:
+                acquired.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=held_flow)
+        thread.start()
+        try:
+            self.assertTrue(acquired.wait(2))
+            with patch("controller.controller.HOLD_LIMIT_NS", 50_000_000):
+                self.controller.queue_command(command)
+            callback.on_failure.assert_called_once_with("Controller is busy", 503)
+            self.assertTrue(self.controller._Controller__command_queue.empty())
+            self.assertTrue(thread.is_alive())
+        finally:
+            release.set()
+            thread.join(2)
 
     @unittest.skipUnless(os.name == "posix" and os.path.isdir("/proc/self/fd"),
                          "descriptor race coverage requires POSIX procfs")
