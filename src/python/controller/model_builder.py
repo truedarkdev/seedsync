@@ -98,6 +98,14 @@ _LocalScanScope = tuple[str, int, int]
 _LocalScanAuthority = tuple[str, int, frozenset[Optional[str]], dict[str, _LocalScanScope]]
 
 
+class QueueStagingLeaf(NamedTuple):
+    relative_path: str
+    size: int
+    remote_mtime_ns: int
+    staging_mtime_ns: int
+    staging_created_at: datetime
+
+
 def _breadcrumb_effectively_enabled(
         breadcrumb: object, category: str, level: str = "info",
 ) -> bool:
@@ -3682,12 +3690,12 @@ class ModelBuilder:
         ).get(file_id)
         return self.__effective_local_tree_proves_completion(remote_file, local_file)
 
-    def get_finalizable_staging_leaf_candidates(self) -> tuple[tuple[str, str], ...]:
-        """Return exact-identity staging leaves safe to publish independently."""
-        candidates: list[tuple[str, str]] = []
-
+    @staticmethod
+    def __matching_staging_leaves(
+            remote_root: SystemFile, local_root: SystemFile,
+    ) -> Iterable[tuple[str, SystemFile, SystemFile]]:
         def visit(remote_file: SystemFile, local_file: Optional[SystemFile], relative: str,
-                  collision_ancestor: bool = False) -> None:
+                  collision_ancestor: bool = False) -> Iterable[tuple[str, SystemFile, SystemFile]]:
             if local_file is None or remote_file.is_dir != local_file.is_dir:
                 return
             collision = collision_ancestor or bool(getattr(local_file, "has_staging_collision", False))
@@ -3695,12 +3703,18 @@ class ModelBuilder:
                 if relative and "\\" not in relative and not collision and bool(getattr(local_file, "is_staging", False)) and \
                         not bool(getattr(local_file, "status_sidecar_ready", False)) and \
                         ModelBuilder.__leaf_matches_remote_collision_identity(remote_file, local_file):
-                    candidates.append((root_file_id, relative))
+                    yield relative, remote_file, local_file
                 return
             local_children = {child.name: child for child in local_file.iter_children()}
             for remote_child in remote_file.iter_children():
                 child_relative = remote_child.name if not relative else relative + "/" + remote_child.name
-                visit(remote_child, local_children.get(remote_child.name), child_relative, collision)
+                yield from visit(remote_child, local_children.get(remote_child.name), child_relative, collision)
+
+        return visit(remote_root, local_root, "")
+
+    def get_finalizable_staging_leaf_candidates(self) -> tuple[tuple[str, str], ...]:
+        """Return exact-identity staging leaves safe to publish independently."""
+        candidates: list[tuple[str, str]] = []
 
         for root_file_id, remote_root in self.__remote_files().items():
             if not remote_root.is_dir:
@@ -3709,8 +3723,28 @@ class ModelBuilder:
             # presentation overlays must not authorize a physical move.
             local_root = self.__local_file(root_file_id)
             if local_root is not None:
-                visit(remote_root, local_root, "")
+                candidates.extend((root_file_id, relative) for relative, _, _ in
+                                  self.__matching_staging_leaves(remote_root, local_root))
         return tuple(sorted(candidates))
+
+    def get_queue_staging_leaves(
+            self, file_id: str, expected_source: Optional[SystemFile] = None,
+    ) -> Optional[tuple[QueueStagingLeaf, ...]]:
+        """List complete staging candidates from the selected scanner tree only."""
+        remote_root = self.__remote_file(file_id)
+        local_root = self.__local_file(file_id)
+        if expected_source is not None and local_root is not expected_source:
+            return None
+        if remote_root is None or local_root is None or not remote_root.is_dir:
+            return ()
+        return tuple(
+            QueueStagingLeaf(relative, remote.size, remote.mtime_ns, local.mtime_ns, local.timestamp_created)
+            for relative, remote, local in self.__matching_staging_leaves(remote_root, local_root)
+            if type(remote.mtime_ns) is int and type(local.mtime_ns) is int and
+            isinstance(local.timestamp_created, datetime) and (
+                remote.mtime_ns == local.mtime_ns or local.mtime_ns % 1_000_000_000 == 0
+            )
+        )
 
     def get_finalizable_staging_leaf_candidate_reason(
             self, root_file_id: str, relative_path: str,

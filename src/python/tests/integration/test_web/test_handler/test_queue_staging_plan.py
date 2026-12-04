@@ -1,0 +1,226 @@
+"""Exercise native folder Queue when a completed staging leaf moves to Final."""
+
+from datetime import datetime
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from threading import Event, RLock
+import time
+from urllib.parse import urlencode
+from unittest.mock import Mock, patch
+
+import pytest
+
+from controller import Controller
+from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
+from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
+from lftp import Lftp
+from model import Model, ModelFile
+from tests.integration.test_web.test_handler import test_controller as controller_tests
+
+
+@pytest.mark.skipif(os.name != "posix" or shutil.which("lftp") is None, reason="needs native Linux LFTP")
+@pytest.mark.parametrize("case", [
+    "placement", "removed-stage-parent", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
+    "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "busy-work-lock",
+])
+def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
+    fixture = controller_tests.TestControllerHandler()
+    fixture.setUp()
+    try:
+        controller, _, app = fixture._build_real_authority_controller_composition()
+        del controller.get_model_file_command_identities
+        del controller.get_model_summary
+        controller._Controller__model = Model()
+        controller._Controller__model_lock = RLock()
+        builder = controller._Controller__model_builder
+        updater = controller._Controller__updater
+        pair, peer = "pair-a", "peer"
+        name, completed, partial, missing, history = "Queue root", "nested/complete.bin", "partial.bin", "new.bin", "history.bin"
+        file_id = ModelFile.build_file_id(name, pair)
+        child_name = f"{name}/{completed}"
+        child_id = ModelFile.build_file_id(child_name, pair)
+        final, remote, stage, peer_root = (Path(fixture.temp_dir) / part for part in ("final", "remote", "stage", "peer"))
+        for root in (final, remote, stage):
+            (root / name).mkdir(parents=True)
+        peer_root.mkdir()
+        stamp = 1_700_000_000_000_000_000
+        complete_contents = b"complete source" * 1024
+        history_contents = b"verified historical final" * 400
+        partial_contents = b"partially fetched" * 400
+        local_entries = [(stage, completed, complete_contents), (final, history, history_contents)]
+        if case == "collision":
+            local_entries.append((final, completed, complete_contents))
+        for root, leaf, content in [*local_entries, (remote, completed, complete_contents),
+                                    (remote, partial, partial_contents), (remote, missing, b"new data"),
+                                    (remote, history, history_contents)]:
+            path = root / name / leaf
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            os.utime(path, ns=(stamp, stamp))
+        partial_path = stage / name / partial
+        partial_path.write_bytes(partial_contents[:1024])
+        os.utime(partial_path, ns=(stamp, stamp))
+        stage_leaf, final_leaf = stage / child_name, final / child_name
+        stage_inode = stage_leaf.stat().st_ino
+        if case == "checkpoint":
+            stage_leaf.rename(str(stage_leaf) + ".lftp")
+            Path(str(stage_leaf) + ".lftp.lftp-pget-status").write_text(
+                f"size={len(complete_contents)}\n0.pos=1024\n0.limit={len(complete_contents)}\n", encoding="ascii",
+            )
+        historical_identity = (final / name / history).stat()
+        paths = controller._Controller__path_pairs_by_id[pair]
+        paths.enabled, paths.local_path, paths.remote_path = True, str(final), str(remote)
+        controller._Controller__path_pair_staging_paths[pair] = str(stage)
+
+        def scanner(*sources):
+            process = ScannerProcess(MultiPathLocalScanner(list(sources)), interval_in_ms=0, verbose=False)
+            fixture.addCleanup(process.close_queues)
+            return process
+
+        local = scanner(LocalScanner(str(final), staging_path=str(stage), path_pair_id=pair, use_temp_file=True),
+                        LocalScanner(str(peer_root), path_pair_id=peer, use_temp_file=True))
+        source = scanner(LocalScanner(str(remote), path_pair_id=pair, use_temp_file=False))
+        controller._Controller__local_scan_process = local
+        controller._Controller__remote_scan_process = source
+        fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
+        backend = Lftp.__new__(Lftp)
+        backend.logger = controller.logger
+        backend._Lftp__last_status_poll_healthy = True
+        backend._Lftp__net_socket_buffer = ""
+        backend._status_with_private_census = Mock(return_value=([], True, True))
+        controller._Controller__lftp = backend
+        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        # A placement owner can still be preparing while Queue is requested.
+        placement_token = controller._reserve_move_attempt(child_id)
+        assert placement_token is not None
+        source.run_loop()
+        local.run_loop()
+        updater.update()
+        controller._Controller__lftp_status_future.result(timeout=3)
+        for _ in range(5):
+            updater.update()
+        controller._release_move_attempt(child_id, placement_token)
+        selected = controller._Controller__model.get_file(file_id)
+        if case == "collision":
+            assert builder.has_unresolved_staging_collision(file_id)
+            assert builder.get_queue_staging_leaves(file_id) == ()
+            return
+        if case == "checkpoint":
+            assert builder.get_queue_staging_leaves(file_id) == ()
+            assert Path(str(stage_leaf) + ".lftp").stat().st_ino == stage_inode
+            return
+        assert stage_leaf.is_file() and not final_leaf.exists()
+        proof = controller._Controller__current_local_root_scan_proof(selected, allow_reconciled=True)
+        assert proof is not None
+        if case == "peer-scan":
+            local.prioritize_scan(peer)
+            local.run_loop()
+            assert local.generation > proof[2]
+            assert local.root_scan_authority_snapshot(pair)[2] <= proof[2]
+            peer_id = ModelFile.build_file_id(name, peer)
+            controller._Controller__pending_queue_dispatches[peer_id] = PendingQueueDispatch(0, name, peer)
+        if case == "no-proof":
+            builder.adopt_local_root_scan_sources({})
+        elif case == "stopped-leaf":
+            controller._Controller__persist.stopped_file_names.add(child_id)
+        elif case == "active-leaf":
+            controller._Controller__pending_queue_dispatches[child_id] = PendingQueueDispatch(0, child_name, pair)
+
+        if case in ("no-proof", "stopped-leaf", "active-leaf"):
+            assert controller._Controller__queue_staging_plan(selected) is None
+            return
+        assert [leaf.relative_path for leaf in controller._Controller__queue_staging_plan(selected)] == [completed]
+
+        native_results = []
+
+        def native_queue(command, **_kwargs):
+            result = subprocess.run(("lftp", "-c", "open file:///; set cmd:fail-exit yes; " + command + "; sleep 1; jobs; exit"),
+                                    check=True, capture_output=True, timeout=12, text=True)
+            native_results.append((command, result.returncode))
+
+        backend._Lftp__run_command = native_queue
+        enqueue = controller.queue_command
+        release_verifier = Event()
+        persisted = Mock()
+        controller._Controller__persist_controller_state = persisted
+        results = []
+
+        def drain(command):
+            enqueue(command)
+            controller._Controller__process_commands()
+            operation, = (op for op in controller._Controller__lftp_operations if op.action == "queue")
+            assert operation.pending_dispatch.guarded_staging is not None
+            assert file_id not in controller._Controller__persist.folder_resume_intents
+            if case == "busy-work-lock":
+                with controller._Controller__work_state_lock:
+                    release_verifier.set()
+                    results.append(operation.future.result(timeout=3))
+            else:
+                release_verifier.set()
+                results.append(operation.future.result(timeout=15))
+            assert file_id not in controller._Controller__persist.folder_resume_intents
+            with controller._Controller__work_state_lock:
+                controller._Controller__drain_lftp_operations()
+
+        controller.queue_command = drain
+        verify = controller._Controller__queue_staging_plan_has_custody
+
+        def publish_before_mirror(*args):
+            assert file_id in controller._Controller__pending_queue_dispatches
+            assert release_verifier.wait(timeout=5)
+            if case == "busy-work-lock":
+                return verify(*args)
+            if case in ("late-collision", "replaced-stage", "late-stop"):
+                final_leaf.parent.mkdir(parents=True, exist_ok=True)
+                if case == "late-collision":
+                    final_leaf.write_bytes(complete_contents)
+                    os.utime(final_leaf, ns=(stamp, stamp))
+                elif case == "replaced-stage":
+                    replacement = stage_leaf.with_suffix(".replace")
+                    time.sleep(0.01)
+                    replacement.write_bytes(complete_contents)
+                    os.utime(replacement, ns=(stamp, stamp))
+                    replacement.replace(stage_leaf)
+                else:
+                    with controller._Controller__work_state_lock:
+                        controller._Controller__persist.stopped_file_names.add(child_id)
+                return verify(*args)
+            boundary = _ChildPublicationBoundary(controller, name, child_name, pair)
+            final_leaf.parent.mkdir(parents=True, exist_ok=True)
+            assert boundary.publish_no_replace(lambda: stage_leaf.rename(final_leaf))
+            assert not stage_leaf.exists()
+            if case in ("removed-stage-parent", "symlink-parent"):
+                stage_leaf.parent.rmdir()
+                if case == "symlink-parent":
+                    stage_leaf.parent.symlink_to(final_leaf.parent, target_is_directory=True)
+            return verify(*args)
+
+        with patch.object(controller, "_Controller__queue_staging_plan_has_custody", side_effect=publish_before_mirror):
+            response = app.post("/server/command/queue/Queue%20root?" + urlencode({"file_id": file_id}), expect_errors=True)
+        result, = results
+        if case in ("late-collision", "replaced-stage", "symlink-parent", "late-stop", "busy-work-lock"):
+            assert response.status_code == 409 and "staging custody or controller authority changed" in response.text
+            assert result.result is False and native_results == []
+            assert not (stage / name / missing).exists()
+            assert file_id not in controller._Controller__persist.folder_resume_intents
+            persisted.assert_not_called()
+            return
+        assert response.status_code == 200
+        assert file_id in controller._Controller__persist.folder_resume_intents
+        persisted.assert_called_once()
+        command, exitcode = native_results[0]
+        assert exitcode == 0 and r"complete\\.bin" in command and r"history\\.bin" in command
+        assert r"partial\\.bin" not in command
+        assert not stage_leaf.exists() and final_leaf.stat().st_ino == stage_inode and final_leaf.read_bytes() == complete_contents
+        assert partial_path.read_bytes() == partial_contents and (stage / name / missing).read_bytes() == b"new data"
+        after = (final / name / history).stat()
+        assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
+            historical_identity.st_ino, historical_identity.st_mtime_ns, historical_identity.st_ctime_ns,
+        )
+    finally:
+        if "controller" in locals() and controller._Controller__lftp_executor is not None:
+            controller._Controller__lftp_executor.shutdown(wait=True)
+        fixture.tearDown()
+        fixture.doCleanups()
