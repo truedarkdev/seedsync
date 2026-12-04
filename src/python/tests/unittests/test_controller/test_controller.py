@@ -14402,6 +14402,10 @@ class TestController(unittest.TestCase):
             updater = controller._Controller__updater = ModelUpdater(controller)
             local.run_loop()
             remote_scan.run_loop()
+            if interrupt is None:
+                # The first eligible staged child may predate any command
+                # that lazily creates the controller's transfer epochs.
+                del controller._Controller__transfer_lifecycle_epochs
 
             def placement_ticks_until(name):
                 destination = final / root / name

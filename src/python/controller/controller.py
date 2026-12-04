@@ -13418,7 +13418,7 @@ class Controller:
         remote_identity = self.__model_builder.get_remote_resume_source_identity(child_name, path_pair_id)
         if remote_identity is None:
             return None
-        epochs = self.__transfer_lifecycle_epochs
+        epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
         return _ChildPlacementSource(
             remote_identity,
             (epochs.get(ModelFile.build_file_id(root_name, path_pair_id), 0),
