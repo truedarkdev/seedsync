@@ -7413,7 +7413,8 @@ class TestModelBuilder(unittest.TestCase):
         stamp = 1_700_000_000_000_000_000
         cases = ("ready", "selected-proof", "unknown", "expired-proof", "parent-stop", "child-stop",
                  "failed-move", "incomplete", "wrong-mtime", "unmatched-payload", "collision",
-                 "settled")
+                 "settled", "retained-warm", "retained-new-session", "retained-local-change",
+                 "retained-remote-change", "retained-stop", "retained-local-absence")
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
                 work = Path(work)
@@ -7464,10 +7465,29 @@ class TestModelBuilder(unittest.TestCase):
                     builder.set_stopped_files({ModelFile.build_file_id(root + "/" + staged_leaf, pair)})
                 if case == "failed-move":
                     builder.set_move_failed_files({file_id})
+                if case.startswith("retained-"):
+                    kwargs = dict(local_scan_session="scan", local_scan_generation=8,
+                                  reconciled_remote_path_pair_ids={pair})
+                    ready = builder.build_model(**kwargs).get_file(file_id)
+                    self.assertTrue(ready.final_move_pending)
+                    builder.set_unknown_local_path_pair_ids({pair})
+                    kwargs["local_scan_generation"] = 9
+                    if case == "retained-new-session":
+                        kwargs["local_scan_session"] = "next-scan"
+                    elif case == "retained-local-change":
+                        os.utime(staged, ns=(stamp + 300_000_000,) * 2)
+                        builder.set_local_files([scan(final, staging_path=str(stage))])
+                    elif case == "retained-remote-change":
+                        os.utime(remote / root / staged_leaf, ns=(stamp + 987_654_321,) * 2)
+                        builder.set_remote_files([scan(remote)])
+                    elif case == "retained-stop":
+                        builder.set_stopped_files({file_id})
+                    elif case == "retained-local-absence":
+                        builder.set_local_files([])
 
                 row = builder.build_model(**kwargs).get_file(file_id)
                 serialized = SerializeModel._SerializeModel__model_file_to_json_dict(row)
-                if case in ("ready", "selected-proof"):
+                if case in ("ready", "selected-proof", "retained-warm"):
                     self.assertFalse(builder.has_verified_complete_staging_remote_identity(file_id))
                     self.assertEqual(((file_id, staged_leaf),), builder.get_finalizable_staging_leaf_candidates())
                     self.assertEqual(ModelFile.State.DEFAULT, row.state)
@@ -7480,6 +7500,9 @@ class TestModelBuilder(unittest.TestCase):
                     if case == "settled":
                         self.assertTrue(serialized["complete_local_coverage"])
                         self.assertEqual(23, serialized["display_transferred_size"])
+                    if case == "retained-stop":
+                        builder.set_stopped_files(set())
+                        self.assertFalse(builder.build_model(**kwargs).get_file(file_id).final_move_pending)
 
     def test_verified_staging_identity_is_root_scoped_and_rejects_local_only_siblings(self):
         remote_root = SystemFile("Software", 10, True)

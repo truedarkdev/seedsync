@@ -353,6 +353,7 @@ class ModelBuilder:
         self.__unknown_local_path_pair_ids: set[Optional[str]] = set()
         self.__local_root_scan_proofs: dict[str, tuple[str, int, SystemFile]] = {}
         self.__verified_mirror_final_views: OrderedDict[str, SystemFile] = OrderedDict()
+        self.__verified_staged_placement_views: OrderedDict[str, tuple[SystemFile, SystemFile, str]] = OrderedDict()
         # This is only the input key for the cached render; proof eligibility
         # is rechecked against the current proof map and exact source each use.
         self.__cached_model_local_scan_authority: Optional[_LocalScanAuthority] = None
@@ -2506,6 +2507,7 @@ class ModelBuilder:
         if next_local_root_paths != self.__local_root_paths or next_local_staging_paths != self.__local_staging_paths:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS)
             self.__verified_mirror_final_views.clear()
+            self.__verified_staged_placement_views.clear()
         self.__local_root_paths = next_local_root_paths
         self.__local_staging_paths = next_local_staging_paths
         self.__refresh_local_root_name_counts()
@@ -5934,10 +5936,20 @@ class ModelBuilder:
     ) -> bool:
         scanned = self.__local_file(file_id)
         pair_id = remote.path_pair_id
-        if scanned is None or pair_id is None or (authority is not None and pair_id not in authority[2]) or \
-                (pair_id in self.__unknown_local_path_pair_ids and
-                 not self.__selected_local_root_is_current(file_id, scanned, authority)):
+        if scanned is None or pair_id is None or (authority is not None and pair_id not in authority[2]):
             return False
+        authoritative = pair_id not in self.__unknown_local_path_pair_ids or \
+            self.__selected_local_root_is_current(file_id, scanned, authority)
+        if not authoritative:
+            previous = self.__verified_staged_placement_views.get(file_id)
+            if previous is None or authority is None:
+                return False
+            previous_remote, previous_scanned, previous_session = previous
+            # A temporary scope rescan can render the same verified Stage
+            # source again. Its visible pending state can follow that source
+            # during the scan; publication authorization remains independent.
+            if previous_remote is not remote or previous_scanned is not scanned or previous_session != authority[0]:
+                return False
         # Unmatched Final payload and empty Stage scaffolding can block a
         # whole-root move even as the ordinary child placer can work safely.
         if not self.__trees_have_verified_complete_remote_identity(remote, scanned, allow_final_scaffolding=True):
@@ -5950,6 +5962,11 @@ class ModelBuilder:
             if (child_id in self.__stopped_files or child_name in self.__stopped_files or
                     child_id in self.__lftp_statuses or child_id in self.__ambiguous_lftp_status_file_ids):
                 return False
+        if has_candidate and authoritative and authority is not None:
+            self.__verified_staged_placement_views[file_id] = (remote, scanned, authority[0])
+            self.__verified_staged_placement_views.move_to_end(file_id)
+            while len(self.__verified_staged_placement_views) > 16:
+                self.__verified_staged_placement_views.popitem(last=False)
         return has_candidate
 
     def __build_effective_local_files(
@@ -8378,6 +8395,7 @@ class ModelBuilder:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES)
 
     def clear(self) -> None:
+        self.__verified_staged_placement_views.clear()
         self.__active_transfer_delta_selector_failure = None
         self.__active_transfer_delta_status_missing_match = None
         self.__local_files_by_pair.clear()
@@ -9250,7 +9268,9 @@ class ModelBuilder:
                 candidate_regular_final_mtimes[file_id] = local.mtime_ns
             if awaiting_child_placement and model_file.state == ModelFile.State.DEFAULT:
                 model_file.final_move_pending = True
-            elif (arbitration_source == "staging_completion_without_live_status" and
+            else:
+                self.__verified_staged_placement_views.pop(file_id, None)
+            if (arbitration_source == "staging_completion_without_live_status" and
                     candidate_local_source_origins[file_id] == "staging" and
                     model_file.state == ModelFile.State.DOWNLOADED and
                     model_file.complete_local_coverage and not model_file.final_move_succeeded):
