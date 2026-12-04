@@ -1483,6 +1483,7 @@ class Controller:
     _Controller__lftp_status_cache_max_age_seconds: int
     _Controller__lftp_status_poll_retry_active: bool
     _Controller__startup_recovery_done: bool
+    _Controller__startup_recovered_path_pair_ids: set[Optional[str]]
     _Controller__exclude_patterns: str
     _Controller__model_lock: RLock
     _Controller__MAX_MOVE_FAILURES: int
@@ -1868,6 +1869,8 @@ class Controller:
         self.__lftp_status_poll_correlation = None
         self.__active_command_processes = []
         self.__startup_recovery_done = False
+        self.__startup_recovered_path_pair_ids = set()
+        self.__startup_recovery_owners: dict[str, tuple[str, Optional[str]]] = {}
         self.__reported_dead_workers = set()
         self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
         self.__started = False
@@ -2154,6 +2157,8 @@ class Controller:
         # Keep track of active command processes
         self.__active_command_processes = []
         self.__startup_recovery_done = False
+        self.__startup_recovered_path_pair_ids = set()
+        self.__startup_recovery_owners = {}
         self.__reported_dead_workers = set()
         self.__extract_idle_deadline_monotonic = None
         self.__validate_idle_deadline_monotonic = None
@@ -14040,8 +14045,29 @@ class Controller:
             staging_path, self.__canonical_relative_transfer_path(file),
         ), staging_path
 
-    def __recover_interrupted_downloads(self, remote_files: list[SystemFile]) -> None:
-        self.__startup_recovery_done = True
+    @staticmethod
+    def __startup_recovery_relative_paths(file_ids: Iterable[str], pair_id: Optional[str]) -> set[str]:
+        if pair_id is None:
+            return set(file_ids)
+        paths = set()
+        for file_id in file_ids:
+            if Controller.__file_id_targets_path_pair(file_id, pair_id):
+                path = json.loads(file_id)[1]
+                if isinstance(path, str) and ModelFile.build_file_id(path, pair_id) == file_id:
+                    paths.add(path)
+        return paths
+
+    def __recover_interrupted_downloads(
+            self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
+    ) -> None:
+        enabled_scopes: set[Optional[str]] = set(self.__path_pairs_by_id) or {None}
+        requested_scopes = enabled_scopes if path_pair_ids is None else path_pair_ids & enabled_scopes
+        scopes = requested_scopes - self.__startup_recovered_path_pair_ids
+        self.__startup_recovered_path_pair_ids.update(scopes)
+        self.__startup_recovery_done = enabled_scopes.issubset(self.__startup_recovered_path_pair_ids)
+        if not scopes:
+            return
+        dispatched = stopped = owned = 0
         suffix = Constants.LFTP_TEMP_FILE_SUFFIX
         remote_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
         def add_remote_file(remote_file: SystemFile, relative_path: str, path_pair_id: Optional[str]) -> None:
@@ -14052,25 +14078,39 @@ class Controller:
                     add_remote_file(child, relative_path + "/" + child.name, path_pair_id)
 
         for remote_file in remote_files:
-            add_remote_file(
-                remote_file,
-                remote_file.name,
-                getattr(remote_file, "path_pair_id", None),
-            )
+            pair_id = getattr(remote_file, "path_pair_id", None)
+            if pair_id in scopes:
+                add_remote_file(remote_file, remote_file.name, pair_id)
 
         staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
-        for path_pair_id, staging_path in staging_roots.items():
+        for path_pair_id in scopes:
+            remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
+            if not remote_files_for_pair:
+                continue
+            staging_path = staging_roots.get(path_pair_id)
+            if staging_path is None:
+                continue
             try:
                 staging_entries = os.listdir(staging_path)
             except OSError as error:
                 self.logger.warning("Failed to inspect staging path '%s': %s", staging_path, error)
                 continue
-            remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
+            busy_ids = self.__path_pair_busy_file_ids_locked(path_pair_id)
+            busy_ids.update(self.__queue_dispatch_pending())
+            busy_ids.update(self.__deferred_queue_intents_map())
+            busy_ids.update(getattr(self, "_Controller__accepted_child_resumes", {}))
+            busy_ids.update(
+                operation.file_id for operation in getattr(self, "_Controller__lftp_operations", ())
+                if operation.action != "status" and operation.file_id is not None
+            )
+            owned_paths = self.__startup_recovery_relative_paths(busy_ids, path_pair_id)
+            stopped_paths = self.__startup_recovery_relative_paths(self.__persist.stopped_file_names, path_pair_id)
 
             # Root entries retain the historical directory-MIRROR recovery
             # behavior.  Add only nested pget temporary files: an exact
             # recursive remote-file match is still required below, and the
             # safe-entry check validates every path component before use.
+            nested_checkpoint_roots: set[str] = set()
             try:
                 for current_root, _directories, files in os.walk(staging_path, followlinks=False):
                     relative_root = os.path.relpath(current_root, staging_path)
@@ -14078,18 +14118,12 @@ class Controller:
                         continue
                     for filename in files:
                         relative_file = os.path.join(relative_root, filename).replace(os.sep, "/")
-                        if filename.endswith(suffix):
-                            sidecar_path = self.__safe_recovery_staging_entry(
-                                staging_path, relative_file + ".lftp-pget-status", False,
-                            )
-                            if sidecar_path is not None and Lftp.is_valid_pget_status_file(sidecar_path):
-                                staging_entries.append(relative_file)
-                        else:
-                            sidecar_path = self.__safe_recovery_staging_entry(
-                                staging_path, relative_file + ".lftp-pget-status", False,
-                            )
-                            if sidecar_path is not None and Lftp.is_valid_pget_status_file(sidecar_path):
-                                staging_entries.append(relative_file)
+                        sidecar_path = self.__safe_recovery_staging_entry(
+                            staging_path, relative_file + ".lftp-pget-status", False,
+                        )
+                        if sidecar_path is not None and Lftp.is_valid_pget_status_file(sidecar_path):
+                            staging_entries.append(relative_file)
+                            nested_checkpoint_roots.add(relative_file.split("/", 1)[0])
             except OSError:
                 pass
 
@@ -14112,6 +14146,8 @@ class Controller:
                     is_dir = False
                 elif (directory_path := self.__safe_recovery_staging_entry(
                         staging_path, entry, True)) is not None:
+                    if entry in nested_checkpoint_roots:
+                        continue
                     entry_path = directory_path
                     try:
                         directory_children = os.listdir(entry_path)
@@ -14196,8 +14232,14 @@ class Controller:
                 if remote_file is None or \
                         not isinstance(getattr(remote_file, "is_dir", None), bool) or \
                         remote_file.is_dir != is_dir or \
-                        self.__is_previously_downloaded(file_name, path_pair_id) or \
-                        self.__is_explicitly_stopped(file_name, path_pair_id):
+                        self.__is_previously_downloaded(file_name, path_pair_id):
+                    continue
+                if any(file_name == path or file_name.startswith(path + "/") or
+                       (is_dir and path.startswith(file_name + "/")) for path in stopped_paths):
+                    stopped += 1
+                    continue
+                if any(self.__pending_completion_overlaps_scope(path, file_name) for path in owned_paths):
+                    owned += 1
                     continue
 
                 path_pair = self.__get_path_pair(path_pair_id)
@@ -14231,7 +14273,7 @@ class Controller:
                     )
                     queue_kwargs: dict[str, object] = {}
                     exclude_patterns = self.__transfer_exclude_patterns(
-                        file_id, is_dir, None,
+                        file_id, is_dir, None, path_pair_id=path_pair_id,
                     )
                     if exclude_patterns:
                         queue_kwargs["exclude_patterns"] = exclude_patterns
@@ -14324,6 +14366,11 @@ class Controller:
                             "status_acknowledgement": "pending",
                             "result": "submitted",
                         })
+                    owned_paths.add(file_name)
+                    self.__startup_recovery_owners[file_id] = (file_name, path_pair_id)
+                    self.__next_lftp_status_poll_at = None
+                    self.__lftp_idle_status_authoritative = False
+                    dispatched += 1
                     self.logger.info("Recovered interrupted download '%s' from '%s'", file_name, staging_path)
                 except (LftpError, RcloneTransferError) as error:
                     _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch", lambda: {
@@ -14340,6 +14387,12 @@ class Controller:
                         staging_path,
                         error
                     )
+        self.logger.info(
+            "Startup recovery attempted %d scope(s), submitted %d checkpoint(s), "
+            "skipped %d stopped and %d owned candidate(s); %d scope(s) await reconciliation",
+            len(scopes), dispatched, stopped, owned,
+            len(enabled_scopes - self.__startup_recovered_path_pair_ids),
+        )
 
     def __queue_dispatch_pending(self) -> Dict[str, PendingQueueDispatch]:
         with self.__work_state_lock:
@@ -14667,6 +14720,27 @@ class Controller:
                     self.__get_path_pair(dispatch.path_pair_id).name
                     if self.__get_path_pair(dispatch.path_pair_id) is not None else None,
                 ))
+        recovery_owners = self.__startup_recovery_owners
+        if recovery_owners and isinstance(diagnostic_statuses, list) and (
+                not isinstance(self.__lftp, Lftp)
+                or self._has_current_complete_lftp_membership(diagnostic_statuses)
+        ) and all(
+                row.path_pair_id in (self.__path_pairs_by_id or {None: None}) for row in diagnostic_statuses
+        ):
+            # A fresh complete poll can transfer a startup claim from the
+            # dispatch to a running job, then to the completion owner. Keep
+            # last tick's active names through that retirement handoff.
+            owned_ids = set(pending) | set(status_counts) | (filtered_status_file_ids or set())
+            owned_ids.update(operation.file_id for operation in getattr(self, "_Controller__lftp_operations", ())
+                             if operation.action != "status" and operation.file_id is not None)
+            owned_ids.update(
+                ModelFile.build_file_id(name, pair_id)
+                for names in (self.__active_downloading_file_names, self.__pending_completion_file_names,
+                              retired_without_running)
+                for name, pair_id, _ in names
+            )
+            for file_id in recovery_owners.keys() - owned_ids:
+                del recovery_owners[file_id]
         return retired_without_running
 
     def __deferred_queue_intents_map(self) -> dict[str, DeferredQueueIntent]:
@@ -16226,6 +16300,15 @@ class Controller:
                     _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                     continue
 
+                startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
+                if any(
+                        pair_id == file.path_pair_id and recovered_id != file.file_id
+                        and self.__pending_completion_overlaps_scope(name, file.full_path)
+                        for recovered_id, (name, pair_id) in self.__startup_recovery_owners.items()
+                ):
+                    _notify_failure(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+                    continue
+
                 # A Delete Local process owns the physical target until it
                 # settles.  Do not turn a retained completion publication
                 # into a new LFTP lifecycle while that delete can still
@@ -16309,10 +16392,12 @@ class Controller:
                 pending_timeout = max(
                     1, getattr(self, "_Controller__lftp_status_cache_max_age_seconds", 3)
                 )
-                retry_after_ambiguity = pending_dispatch is not None and (
+                retry_after_ambiguity = not startup_recovery_owns_request and pending_dispatch is not None and (
                     time.monotonic() - pending_dispatch.accepted_at_monotonic >= pending_timeout
                 )
-                already_dispatched = pending_dispatch is not None and not retry_after_ambiguity
+                already_dispatched = (startup_recovery_owns_request and not stop_boundary) or (
+                    pending_dispatch is not None and not retry_after_ambiguity
+                )
                 collision_observed = False
                 collision_terminalizable = False
                 collision_observation = "not_applicable"

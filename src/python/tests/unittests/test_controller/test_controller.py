@@ -179,6 +179,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_status_future_correlation = None
         self.controller._Controller__lftp_status_future_publication_epoch = None
         self.controller._Controller__startup_recovery_done = False
+        self.controller._Controller__startup_recovered_path_pair_ids = set()
+        self.controller._Controller__startup_recovery_owners = {}
         self.controller._Controller__memory_monitor = MagicMock()
         self.controller._Controller__started = False
         self.controller._Controller__startup_failed = False
@@ -23383,6 +23385,242 @@ class TestController(unittest.TestCase):
             remote_base_dir_path="/remote/tv",
             local_base_dir_path="/local/tv/incomplete"
         )
+
+    def test_scoped_startup_recovery_uses_current_native_scan_with_unreadable_peer(self):
+        controller = self.controller
+        builder = ModelBuilder()
+        controller._Controller__model_builder = builder
+        controller._Controller__model = Model()
+        controller._Controller__context.config.general.exclude_patterns = ""
+        transfer = controller._Controller__lftp
+        transfer.backend_name = "lftp"
+        transfer.status.return_value = []
+        transfer.last_status_poll_healthy = True
+        lftp = Lftp.__new__(Lftp)
+        lftp.logger = logging.getLogger("startup-recovery-test")
+        lftp._Lftp__run_command = MagicMock()
+        transfer.queue.side_effect = lftp.queue
+        controller._Controller__persist.resume_source_identities = {}
+
+        def finish_executor():
+            executor = getattr(controller, "_Controller__lftp_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=True)
+
+        self.addCleanup(finish_executor)
+        local_scanners = []
+        remote_scanners = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for pair_id in ("pair-a", "pair-b"):
+                base = Path(temp_dir, pair_id)
+                final, stage, remote = (base / name for name in ("final", "stage", "remote"))
+                for directory in (final, stage, remote):
+                    directory.mkdir(parents=True)
+                controller._Controller__path_pairs_by_id[pair_id] = PathPair(
+                    id=pair_id, name=pair_id, local_path=str(final), remote_path=str(remote), auto_queue=False,
+                )
+                controller._Controller__path_pair_staging_paths[pair_id] = str(stage)
+                local_scanners.append(LocalScanner(
+                    str(final), use_temp_file=True, staging_path=str(stage), path_pair_id=pair_id,
+                ))
+                remote_scanners.append(LocalScanner(str(remote), use_temp_file=False, path_pair_id=pair_id))
+                for name in ("resume.bin", "stopped/leaf.bin"):
+                    source = remote / name
+                    payload = stage / (name + Constants.LFTP_TEMP_FILE_SUFFIX)
+                    for target in (source, payload):
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_bytes(b"abcdefghij")
+                    payload.write_bytes(b"abcd")
+                    Path(str(payload) + ".lftp-pget-status").write_text(
+                        "size=10\n0.pos=4\n0.limit=10\n", encoding="utf-8",
+                    )
+                    source_identity = (10, source.stat().st_mtime_ns // 1_000_000_000)
+                    controller._Controller__persist.resume_source_identities[
+                        ModelFile.build_file_id(name, pair_id)
+                    ] = source_identity
+            controller._Controller__persist.stopped_file_names = {
+                ModelFile.build_file_id("stopped", "pair-a"),
+                ModelFile.build_file_id("stopped", "pair-b"),
+            }
+            controller._Controller__explicit_staging_path_configured = True
+            local = ScannerProcess(MultiPathLocalScanner(local_scanners), interval_in_ms=0, verbose=False)
+            remote = ScannerProcess(MultiPathLocalScanner(remote_scanners), interval_in_ms=0, verbose=False)
+            self.addCleanup(local.close_queues)
+            self.addCleanup(remote.close_queues)
+            controller._Controller__local_scan_process = local
+            controller._Controller__remote_scan_process = remote
+            updater = ModelUpdater(controller)
+
+            remote.run_loop()
+            updater.update()
+            transfer.queue.assert_not_called()
+            self.assertEqual(set(), controller._Controller__startup_recovered_path_pair_ids)
+
+            blocked_root = Path(temp_dir, "pair-b", "final")
+            real_scandir = os.scandir
+
+            def deny_peer(path):
+                if Path(path) == blocked_root:
+                    raise PermissionError(13, "permission denied", os.fspath(path))
+                return real_scandir(path)
+
+            with patch("system.scanner.os.scandir", side_effect=deny_peer):
+                local.run_loop()
+            self.assertTrue(any(event.failed and "pair-b" in event.unknown_path_pair_ids
+                                for event in local._ScannerProcess__queue.queue))
+            # A newer admitted scan invalidates the queued snapshot until
+            # its successor is collected through the same production path.
+            with local.root_scan_admission_lock:
+                local._ScannerProcess__admit_scan_generation_locked({"pair-a"})
+            updater.update()
+            transfer.queue.assert_not_called()
+            self.assertEqual(set(), controller._Controller__startup_recovered_path_pair_ids)
+
+            with patch("system.scanner.os.scandir", side_effect=deny_peer):
+                local.run_loop()
+            updater.update()
+            self.assertTrue(controller.is_path_pair_reconciled("pair-a"))
+            self.assertFalse(controller.is_path_pair_reconciled("pair-b"))
+            self.assertEqual({"pair-a"}, controller._Controller__startup_recovered_path_pair_ids)
+            for operation in controller._Controller__lftp_operations:
+                operation.future.result(timeout=3)
+            transfer.queue.assert_called_once_with(
+                "resume.bin", False, allow_resume=True, expected_size=10,
+                remote_base_dir_path=str(Path(temp_dir, "pair-a", "remote")),
+                local_base_dir_path=str(Path(temp_dir, "pair-a", "stage")),
+            )
+            lftp._Lftp__run_command.assert_called_once()
+            self.assertTrue(lftp._Lftp__run_command.call_args.args[0].startswith("queue pget -c "))
+            self.assertIn(ModelFile.build_file_id("resume.bin", "pair-a"),
+                          controller._Controller__pending_queue_dispatches)
+
+            with patch("system.scanner.os.scandir", side_effect=deny_peer):
+                local.run_loop()
+            remote.run_loop()
+            updater.update()
+            transfer.queue.assert_called_once()
+
+            local.run_loop()
+            updater.update()
+            self.assertTrue(controller.is_path_pair_reconciled("pair-b"))
+            self.assertEqual({"pair-a", "pair-b"}, controller._Controller__startup_recovered_path_pair_ids)
+            for operation in controller._Controller__lftp_operations:
+                operation.future.result(timeout=3)
+            self.assertEqual(2, transfer.queue.call_count)
+            self.assertEqual(2, lftp._Lftp__run_command.call_count)
+            self.assertEqual(str(Path(temp_dir, "pair-b", "stage")),
+                             transfer.queue.call_args.kwargs["local_base_dir_path"])
+            self.assertTrue(controller._Controller__startup_recovery_done)
+            for pair_id in ("pair-a", "pair-b"):
+                self.assertEqual(b"abcd", Path(temp_dir, pair_id, "stage", "resume.bin.lftp").read_bytes())
+
+    def test_scoped_startup_recovery_preserves_active_parent_and_pending_child_ownership(self):
+        controller = self.controller
+        pair_id = "pair-a"
+        controller._Controller__active_downloading_file_names = [("active", pair_id, None)]
+        file_id = ModelFile.build_file_id("pending/owned.bin", pair_id)
+        dispatch = PendingQueueDispatch(time.monotonic(), "pending/owned.bin", pair_id, False, 7, None)
+        controller._Controller__pending_queue_dispatches = {file_id: dispatch}
+        controller._Controller__persist.stopped_file_names = {ModelFile.build_file_id("stopped/payload.lftp", pair_id)}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller._Controller__path_pairs_by_id[pair_id] = SimpleNamespace(
+                local_path=temp_dir, remote_path="/remote/pair-a",
+            )
+            staging = Path(temp_dir, "stage")
+            controller._Controller__path_pair_staging_paths[pair_id] = str(staging)
+            remote_files = []
+            for root_name, leaf_name in (
+                    ("active", "resume.bin"), ("pending", "payload.lftp"), ("stopped", "payload.lftp"),
+            ):
+                root = SystemFile(root_name, 10, True)
+                root.path_pair_id = pair_id
+                root.add_child(SystemFile(leaf_name, 10, False))
+                remote_files.append(root)
+                path = staging / root_name
+                path.mkdir(parents=True)
+                (path / "payload.lftp").write_bytes(b"abcd")
+            (staging / "active" / "resume.bin.lftp").write_bytes(b"abcd")
+            (staging / "active" / "resume.bin.lftp.lftp-pget-status").write_text(
+                "size=10\n0.pos=4\n0.limit=10\n", encoding="utf-8",
+            )
+            controller._Controller__recover_interrupted_downloads(remote_files, path_pair_ids={pair_id})
+
+        controller._Controller__lftp.queue.assert_not_called()
+        self.assertIs(dispatch, controller._Controller__pending_queue_dispatches[file_id])
+        controller.logger.info.assert_any_call(
+            "Startup recovery attempted %d scope(s), submitted %d checkpoint(s), "
+            "skipped %d stopped and %d owned candidate(s); %d scope(s) await reconciliation",
+            1, 0, 1, 2, 0,
+        )
+
+    def test_scoped_startup_recovery_fences_a_late_ancestor_queue_through_status_handoff(self):
+        controller = self.controller
+        pair_id, leaf_path = "pair-a", "release/episode.bin"
+        root_id = ModelFile.build_file_id("release", pair_id)
+        leaf_id = ModelFile.build_file_id(leaf_path, pair_id)
+        remote_root = SystemFile("release", 10, True)
+        remote_root.path_pair_id = pair_id
+        remote_root.add_child(SystemFile("episode.bin", 10, False, mtime_ns=1))
+        builder = ModelBuilder()
+        builder.set_remote_files([remote_root])
+        controller._Controller__model_builder = builder
+        controller._Controller__model = builder.build_model()
+        controller._Controller__reconciled_local_path_pair_ids.add(pair_id)
+        controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
+        controller._Controller__persist.resume_source_identities = {leaf_id: (10, 0)}
+        controller._Controller__lftp.backend_name = "lftp"
+        submit = MagicMock(return_value=True)
+        controller._Controller__submit_lftp_operation = submit
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging = Path(temp_dir, "stage")
+            partial = staging / (leaf_path + Constants.LFTP_TEMP_FILE_SUFFIX)
+            partial.parent.mkdir(parents=True)
+            partial.write_bytes(b"abcd")
+            Path(str(partial) + ".lftp-pget-status").write_text(
+                "size=10\n0.pos=4\n0.limit=10\n", encoding="utf-8",
+            )
+            controller._Controller__path_pairs_by_id[pair_id] = PathPair(
+                id=pair_id, local_path=temp_dir, remote_path="/remote/pair-a",
+            )
+            controller._Controller__path_pair_staging_paths[pair_id] = str(staging)
+            controller._Controller__recover_interrupted_downloads([remote_root], path_pair_ids={pair_id})
+            submit.assert_called_once()
+            self.assertIn(leaf_id, controller._Controller__pending_queue_dispatches)
+
+            def demand_ancestor():
+                command = Controller.Command(Controller.Command.Action.QUEUE, root_id)
+                callback = MagicMock()
+                command.add_callback(callback)
+                controller.queue_command(command)
+                controller._Controller__process_commands()
+                callback.on_failure.assert_called_once_with(
+                    "Transfer is still pending or active; Queue was rejected", 409,
+                )
+                submit.assert_called_once()
+
+            demand_ancestor()
+            controller._Controller__pending_queue_dispatches[leaf_id].accepted_at_monotonic = time.monotonic() - 60
+            duplicate = Controller.Command(Controller.Command.Action.QUEUE, leaf_id)
+            duplicate_callback = MagicMock()
+            duplicate.add_callback(duplicate_callback)
+            controller.queue_command(duplicate)
+            controller._Controller__process_commands()
+            duplicate_callback.on_success.assert_called_once_with()
+            submit.assert_called_once()
+
+            running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, leaf_path, "")
+            running.path_pair_id = pair_id
+            controller._reconcile_pending_queue_dispatches_from_fresh_status(
+                [running], diagnostic_statuses=[running],
+            )
+            self.assertNotIn(leaf_id, controller._Controller__pending_queue_dispatches)
+            demand_ancestor()
+            controller._reconcile_pending_queue_dispatches_from_fresh_status([])
+            demand_ancestor()
+            controller._reconcile_pending_queue_dispatches_from_fresh_status([], diagnostic_statuses=[])
+            self.assertEqual({}, controller._Controller__startup_recovery_owners)
+            self.assertEqual(b"abcd", partial.read_bytes())
 
     def test_recover_interrupted_downloads_requeues_nested_pget_partial(self):
         with tempfile.TemporaryDirectory() as staging_root:

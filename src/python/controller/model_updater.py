@@ -6224,7 +6224,9 @@ class _ControllerCoreAccess:
         trace_scope: str = "flow", category: Optional[str] = None,
         level: Optional[str] = None,
     ) -> None: ...
-    def _Controller__recover_interrupted_downloads(self, remote_files: list[SystemFile]) -> None: ...
+    def _Controller__recover_interrupted_downloads(
+            self, remote_files: list[SystemFile], *, path_pair_ids: set[Optional[str]],
+    ) -> None: ...
     def _Controller__set_active_scanner_files(
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
     ) -> None: ...
@@ -12650,8 +12652,8 @@ class ModelUpdater(_ControllerCoreAccess):
         authoritative_pair_delta_staged_count = len(authoritative_pair_delta_builds)
         if authoritative_pair_delta_builds:
             # The staged transaction is intentionally one non-legacy pair.
-            # Startup recovery consumes global remote authority, so it retains
-            # the ordinary full build until that lifecycle is complete.
+            # Retain the ordinary full build while startup recovery still
+            # needs to inspect any enabled pair.
             pair_build = authoritative_pair_delta_builds[0] \
                 if len(authoritative_pair_delta_builds) == 1 else None
             pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_PREREQUISITES
@@ -16633,18 +16635,33 @@ class ModelUpdater(_ControllerCoreAccess):
                     selected_root_targets=current_local_scan_root_targets(),
                 )
 
-        if remote_reconciliation_established and reconciliation_healthy \
-                and not remote_scan_failed and not controller._Controller__startup_recovery_done:
-            enabled_recovery_scopes = set(
-                getattr(controller, "_Controller__path_pairs_by_id", {}).keys()
-            ) or {None}
+        if (latest_local_scan is not None or latest_remote_scan is not None) \
+                and not source_settlement_waiting and not controller._Controller__startup_recovery_done:
+            enabled_recovery_scopes: set[Optional[str]] = set(enabled_path_pair_ids) or {None}
+            unrecovered_scopes = enabled_recovery_scopes.difference(
+                getattr(controller, "_Controller__startup_recovered_path_pair_ids", set()),
+            )
             is_path_pair_reconciled = getattr(controller, "is_path_pair_reconciled", None)
-            if callable(is_path_pair_reconciled) and all(
-                    is_path_pair_reconciled(path_pair_id)
-                    for path_pair_id in enabled_recovery_scopes
-            ):
+
+            def recovery_scope_ready(pair_id: Optional[str]) -> bool:
+                if not callable(is_path_pair_reconciled) or not is_path_pair_reconciled(pair_id):
+                    return False
+                if pair_id is None:
+                    return remote_reconciliation_established and reconciliation_healthy and not remote_scan_failed
+                for side in ("local", "remote"):
+                    process = getattr(controller, f"_Controller__{side}_scan_process")
+                    if isinstance(process, ScannerProcess):
+                        accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
+                        if not isinstance(accumulator, _ProgressiveScanAccumulator) or not \
+                                self._current_pair_scan_token(process, pair_id, accumulator.completed_pair_token(pair_id)):
+                            return False
+                return True
+
+            recovery_scopes = {pair_id for pair_id in unrecovered_scopes if recovery_scope_ready(pair_id)}
+            if recovery_scopes:
                 controller._Controller__recover_interrupted_downloads(
-                    list(model_builder.remote_source_roots_snapshot())
+                    [root for root in model_builder.remote_source_roots_snapshot() if root.path_pair_id in recovery_scopes],
+                    path_pair_ids=recovery_scopes,
                 )
 
         # Emit one bounded authority decision after source adoption and the

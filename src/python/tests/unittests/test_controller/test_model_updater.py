@@ -6415,6 +6415,8 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__record_breadcrumb=MagicMock(),
             _Controller__trace_corr_id_from_files=MagicMock(return_value="progressive-test"),
             _Controller__startup_recovery_done=True,
+            _Controller__startup_recovered_path_pair_ids=set(),
+            _Controller__startup_recovery_owners={},
             _Controller__pending_completion_file_names=set(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
@@ -9784,7 +9786,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
         controller._Controller__startup_recovery_done = False
-        recovery = MagicMock(side_effect=lambda _roots: setattr(
+        recovery = MagicMock(side_effect=lambda _roots, **_kwargs: setattr(
             controller, "_Controller__startup_recovery_done", True,
         ))
         controller._Controller__recover_interrupted_downloads = recovery
@@ -9808,7 +9810,7 @@ class TestModelUpdater(unittest.TestCase):
         recovered_roots = recovery.call_args.args[0]
         self.assertEqual(["remote-root"], [root.name for root in recovered_roots])
 
-    def test_startup_recovery_waits_for_all_targeted_pairs_then_uses_global_roots(self):
+    def test_startup_recovery_recovers_each_targeted_pair_once(self):
         roots = {}
         for pair_id in ("pair-a", "pair-b"):
             root = SystemFile("root-" + pair_id[-1], 10, True)
@@ -9832,26 +9834,35 @@ class TestModelUpdater(unittest.TestCase):
             "pair-a": MagicMock(), "pair-b": MagicMock(),
         }
         controller._Controller__startup_recovery_done = False
-        recovery = MagicMock(side_effect=lambda _roots: setattr(
-            controller, "_Controller__startup_recovery_done", True,
-        ))
+        recovered_scopes = set()
+        controller._Controller__startup_recovered_path_pair_ids = recovered_scopes
+
+        def finish_scope(_roots, *, path_pair_ids):
+            recovered_scopes.update(path_pair_ids)
+            controller._Controller__startup_recovery_done = recovered_scopes == set(roots)
+
+        recovery = MagicMock(side_effect=finish_scope)
         controller._Controller__recover_interrupted_downloads = recovery
         controller._Controller__remote_scan_process.pop_latest_result.side_effect = [
-            scan("pair-a"), scan("pair-b"),
+            scan("pair-a"), scan("pair-a"), scan("pair-b"),
         ]
         controller._Controller__local_scan_process.pop_latest_result.side_effect = [
-            scan("pair-a"), scan("pair-b"),
+            scan("pair-a"), scan("pair-a"), scan("pair-b"),
         ]
 
         updater = ModelUpdater(controller)
         updater.update()
-        recovery.assert_not_called()
+        recovery.assert_called_once_with([roots["pair-a"]], path_pair_ids={"pair-a"})
+        self.assertFalse(controller._Controller__startup_recovery_done)
 
         updater.update()
-
         recovery.assert_called_once()
-        recovered_roots = recovery.call_args.args[0]
-        self.assertEqual({"root-a", "root-b"}, {root.name for root in recovered_roots})
+
+        updater.update()
+        self.assertEqual(2, recovery.call_count)
+        self.assertEqual(([roots["pair-b"]],), recovery.call_args.args)
+        self.assertEqual({"path_pair_ids": {"pair-b"}}, recovery.call_args.kwargs)
+        self.assertTrue(controller._Controller__startup_recovery_done)
 
     def test_startup_recovery_distinguishes_empty_reconciled_from_unknown_pair(self):
         pair_id = "pair-a"
@@ -9882,7 +9893,7 @@ class TestModelUpdater(unittest.TestCase):
 
         with self.subTest("empty reconciled pair"):
             recovery = run_update(False)
-            recovery.assert_called_once_with([])
+            recovery.assert_called_once_with([], path_pair_ids={pair_id})
         with self.subTest("unknown pair"):
             run_update(True).assert_not_called()
 
@@ -9968,10 +9979,11 @@ class TestModelUpdater(unittest.TestCase):
 
         observed = {}
 
-        def recover(roots):
+        def recover(roots, *, path_pair_ids):
             events.append("recovery")
             observed["roots"] = list(roots)
             observed["exclusions"] = builder.get_trusted_final_leaf_paths(root_id)
+            self.assertEqual({pair_id}, path_pair_ids)
             controller._Controller__startup_recovery_done = True
 
         recovery = MagicMock(side_effect=recover)
