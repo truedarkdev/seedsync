@@ -538,8 +538,10 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 controller._Controller__work_state_lock = RLock()
                 controller._Controller__stop_resume_trace_cycle_id = 7
+                controller._Controller__lftp_status_poll_retry_seconds = 60
+                controller._Controller__lftp_status_cache_max_age_seconds = 180
                 controller._take_lftp_status_poll_correlation = MagicMock(side_effect=[
-                    "lftp-poll:0123456789abcdef", "lftp-poll:fedcba9876543210",
+                    "lftp-poll:0123456789abcdef", "lftp-poll:0000000000000001", "lftp-poll:fedcba9876543210",
                 ])
                 status = LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING,
                                        "sample-root", "")
@@ -556,6 +558,11 @@ class TestModelUpdater(unittest.TestCase):
                     updater.update()
                     controller._Controller__lftp.status.return_value = []
                     controller._Controller__next_lftp_status_poll_at = None
+                    controller._Controller__lftp.last_status_poll_healthy = False
+                    controller._Controller__lftp.last_status_poll_failure_reason = "timeout"
+                    updater.update()
+                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._Controller__lftp.last_status_poll_healthy = True
                     updater.update()
                 outcomes.append((set(controller._Controller__pending_completion_file_names),
                                  set(controller._Controller__model.get_file_ids())))
@@ -572,6 +579,11 @@ class TestModelUpdater(unittest.TestCase):
                 intake = [r for r in records if r["phase"] == "status_intake"]
                 self.assertEqual(status.job_correlation, intake[0]["raw"][0]["job"])
                 self.assertEqual("running", intake[0]["filtered"][0]["state"])
+                self.assertEqual("timeout", intake[1]["failure_reason"])
+                self.assertEqual(5000, intake[1]["scheduled_retry_ms"])
+                self.assertTrue(intake[1]["retry_active"])
+                self.assertIsNone(intake[-1]["scheduled_retry_ms"])
+                self.assertFalse(intake[-1]["retry_active"])
                 self.assertEqual([], intake[-1]["raw"])
                 pending = next(r for r in records if r["phase"] == "completion_decision" and r["decision"] == "pending")
                 self.assertEqual("lftp-poll:fedcba9876543210", pending["poll"])
@@ -19237,19 +19249,25 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(2, controller._Controller__lftp.status.call_count)
         self.assertTrue(controller._Controller__lftp_status_poll_retry_active)
 
-    def test_isolated_unhealthy_active_status_gets_one_early_retry(self):
+    def test_consecutive_unhealthy_active_statuses_keep_bounded_retry(self):
         builder = ModelBuilder()
-        builder.set_remote_files([SystemFile("active.bin", 100, False)])
+        root = SystemFile("active-folder", 100, True)
+        root.add_child(SystemFile("active.bin", 100, False))
+        builder.set_remote_files([root])
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder, model=builder.build_model(),
         )
-        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "active.bin", "")
-        controller._Controller__last_lftp_statuses = [running]
+        running = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "active-folder", "")
         controller._Controller__lftp_status_poll_retry_seconds = 60
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(minutes=3)
-        controller._get_lftp_status_snapshot = MagicMock(return_value=([], False))
+        controller._Controller__lftp_status_cache_max_age_seconds = 180
+        controller._get_lftp_status_snapshot = MagicMock(side_effect=[
+            ([running], True), ([], False), ([], False), ([], True),
+        ])
         updater = ModelUpdater(controller)
+        updater.update()
+        cache_expiry = controller._Controller__lftp_status_cache_expires_at
 
+        controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
         before = datetime.now()
         updater.update()
         first_due = controller._Controller__next_lftp_status_poll_at
@@ -19259,16 +19277,55 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
         self.assertEqual([running], controller._Controller__last_lftp_statuses)
         updater.update()
-        controller._get_lftp_status_snapshot.assert_called_once_with()
+        self.assertEqual(2, controller._get_lftp_status_snapshot.call_count)
 
         controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
         before = datetime.now()
         updater.update()
         second_due = controller._Controller__next_lftp_status_poll_at
-        self.assertGreaterEqual(second_due, before + timedelta(seconds=60))
-        self.assertLessEqual(second_due, datetime.now() + timedelta(seconds=60))
+        self.assertGreaterEqual(second_due, before + timedelta(seconds=10))
+        self.assertLessEqual(second_due, datetime.now() + timedelta(seconds=10))
+        self.assertEqual(cache_expiry, controller._Controller__lftp_status_cache_expires_at)
         self.assertTrue(controller._Controller__lftp_status_poll_retry_active)
-        self.assertEqual(2, controller._get_lftp_status_snapshot.call_count)
+        updater.update()
+        self.assertEqual(3, controller._get_lftp_status_snapshot.call_count)
+
+        controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        updater.update()
+        self.assertFalse(controller._Controller__lftp_status_poll_retry_active)
+        self.assertTrue(controller._Controller__lftp_idle_status_authoritative)
+        self.assertIsNone(controller._Controller__next_lftp_status_poll_at)
+
+    def test_status_retry_uses_configured_delay_without_current_healthy_owner(self):
+        for state in ("idle", "stale", "superseded", "unhealthy_only"):
+            with self.subTest(state=state):
+                builder = ModelBuilder()
+                builder.set_remote_files([SystemFile("active.bin", 100, False)])
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, model_builder=builder, model=builder.build_model(),
+                )
+                running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "active.bin", "")
+                initial = [] if state == "idle" else [running]
+                controller._Controller__lftp_status_poll_retry_seconds = 60
+                controller._Controller__lftp_status_cache_max_age_seconds = 180
+                controller._get_lftp_status_snapshot = MagicMock(side_effect=[
+                    (initial, state != "unhealthy_only"), ([], False), ([], False),
+                ])
+                updater = ModelUpdater(controller)
+                updater.update()
+                controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+                updater.update()
+                if state == "stale":
+                    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                if state == "superseded":
+                    controller._Controller__progress_publication_epoch = 1
+                controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+                before = datetime.now()
+                updater.update()
+                due = controller._Controller__next_lftp_status_poll_at
+                self.assertGreaterEqual(due, before + timedelta(seconds=60))
+                self.assertLessEqual(due, datetime.now() + timedelta(seconds=60))
+                self.assertTrue(controller._Controller__lftp_status_poll_retry_active)
 
     def test_active_scan_wakeup_keeps_inflight_status_poll_nonblocking(self):
         builder = ModelBuilder()
