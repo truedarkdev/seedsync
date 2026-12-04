@@ -23,7 +23,7 @@ from common import AppError
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.config import Checkers
 from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
-from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
+from common.lftp_status import LftpPgetStatus, MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.redaction import redact_sensitive_text
 from common.status import TransferIssue
 from .job_status_parser import (
@@ -3773,7 +3773,7 @@ class Lftp:
                 flow_id=flow_id,
             )
 
-        targets: list[tuple[str, Optional[str]]] = []
+        targets: list[tuple[int, Optional[str]]] = []
         status_paths: list[str] = []
         for target_path, status_path in target_paths:
             if not cls.__is_lexically_and_really_contained(target_path, local_root):
@@ -3806,7 +3806,7 @@ class Lftp:
             except OSError as error:
                 record("unsafe", target_presence="known")
                 raise LftpError("LFTP queue status sidecar is unsafe; use Delete Local before Queue") from error
-            targets.append((target_path, status_path))
+            targets.append((target_info.st_size, status_path))
 
         for status_path in status_paths:
             if any(target_status_path == status_path for _, target_status_path in targets):
@@ -3828,7 +3828,7 @@ class Lftp:
             record("ambiguous", target_presence="known", sidecar_presence="known")
             raise LftpError("LFTP queue has ambiguous local partial artifacts; use Delete Local before Queue")
 
-        _, status_path = targets[0]
+        payload_size, status_path = targets[0]
         if status_path is None:
             record("valid", target_presence="known", sidecar_presence="known")
             return True, False
@@ -3840,13 +3840,17 @@ class Lftp:
         if cls.__is_link_or_reparse(status_path, status_info) or not stat.S_ISREG(status_info.st_mode):
             record("unsafe", target_presence="known", sidecar_presence="known")
             raise LftpError("LFTP queue status sidecar is unsafe; use Delete Local before Queue")
-        if not cls.__is_valid_pget_status_file(status_path):
+        checkpoint = cls.__read_pget_status_file(status_path)
+        if checkpoint is None:
             record("malformed", target_presence="known", sidecar_presence="known")
             raise LftpError("LFTP queue status sidecar is invalid; use Delete Local before Queue")
         if type(expected_size) is int and expected_size >= 0 and \
-                cls.__pget_status_file_size(status_path) != expected_size:
+                checkpoint.total_size != expected_size:
             record("stale", target_presence="known", sidecar_presence="known", sidecar_size="unknown")
             raise LftpError("LFTP queue status sidecar is stale; use Delete Local before Queue")
+        if checkpoint.base_segment_overrun and payload_size != checkpoint.total_size:
+            record("malformed", target_presence="known", sidecar_presence="known")
+            raise LftpError("LFTP queue status sidecar is invalid for this payload; use Delete Local before Queue")
         record("valid", target_presence="known", sidecar_presence="known", sidecar_size="known")
         return True, True
 
@@ -3900,15 +3904,14 @@ class Lftp:
         return local_root, tuple((target, target + cls.__PGET_STATUS_FILE_SUFFIX) for target in targets)
 
     @staticmethod
-    def __pget_status_file_size(status_path: str) -> Optional[int]:
+    def __read_pget_status_file(status_path: str) -> Optional[LftpPgetStatus]:
         try:
             with open(status_path, "rb") as handle:
-                parsed_status = parse_lftp_pget_status_bytes(
+                return parse_lftp_pget_status_bytes(
                     handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
                 )
         except (OSError, UnicodeError):
             return None
-        return parsed_status.total_size if parsed_status is not None else None
 
     @classmethod
     def __allow_legacy_get_resume(cls, local_dir: str, name: str, expected_size: int) -> bool:
@@ -3997,23 +4000,6 @@ class Lftp:
         ):
             raise LftpError("LFTP queue name must be a safe relative path")
 
-    @staticmethod
-    def __is_valid_pget_status_file(status_path: str) -> bool:
-        """Recognize the segment-map shape emitted by LFTP's pget status.
-
-        The status suffix alone is not enough to preserve a multi-connection
-        resume: stale or malformed files must take the contiguous ``get -c``
-        path instead.  This mirrors the repository scanner's bounded status
-        parser without making queue construction depend on the scanner owner.
-        """
-        try:
-            with open(status_path, "rb") as handle:
-                return parse_lftp_pget_status_bytes(
-                    handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
-                ) is not None
-        except (OSError, UnicodeError):
-            return False
-
     @classmethod
     def is_valid_pget_status_file(cls, status_path: str) -> bool:
         """Whether a PGET sidecar is a safe, resumable checkpoint.
@@ -4022,7 +4008,7 @@ class Lftp:
         Neither form is completion proof; the sidecar remains resume metadata
         until a later physical scan observes completion without it.
         """
-        return cls.__is_valid_pget_status_file(status_path)
+        return cls.__read_pget_status_file(status_path) is not None
 
     def queue(self,
               name: str,

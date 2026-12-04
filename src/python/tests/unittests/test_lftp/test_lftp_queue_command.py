@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from lftp import Lftp, LftpError, LftpJobStatus
 from common.exclude_patterns import ExactPathExclusion
+from common.lftp_status import LftpPgetStatus, parse_lftp_pget_status
 
 
 class TestLftpQueueCommand(unittest.TestCase):
@@ -141,6 +142,34 @@ class TestLftpQueueCommand(unittest.TestCase):
                     ),
                     command,
                 )
+
+    def test_queue_file_resumes_native_sidecar_with_base_segment_overrun(self):
+        # Native pget can overshoot the first segment's limit. If it
+        # resumes sequentially, only the leading prefix is guaranteed to
+        # be retained by the new transfer.
+        sidecar = "size=8388608\n0.pos=2111405\n0.limit=2097152\n1.pos=6050000\n1.limit=6600000\n"
+        self.assertEqual(
+            LftpPgetStatus(8388608, 2111405, base_only=True, base_segment_overrun=True),
+            parse_lftp_pget_status(sidecar),
+        )
+        with tempfile.TemporaryDirectory() as local_dir:
+            target = os.path.join(local_dir, "payload.bin.lftp")
+            with open(target, "wb") as handle:
+                handle.truncate(8388608)
+            with open(target + ".lftp-pget-status", "w", encoding="utf-8") as handle:
+                handle.write(sidecar)
+            lftp = self._make_lftp()
+            lftp.queue("payload.bin", False, local_base_dir_path=local_dir, expected_size=8388608)
+            command = lftp._Lftp__run_command.call_args[0][0]
+            self.assertEqual('queue pget -c "/remote/path/payload.bin" -o {}'.format(
+                self._local_destination_argument(local_dir),
+            ), command)
+            with open(target, "r+b") as handle:
+                handle.truncate(2111404)
+            lftp._Lftp__run_command.reset_mock()
+            with self.assertRaisesRegex(LftpError, "status sidecar is invalid for this payload"):
+                lftp.queue("payload.bin", False, local_base_dir_path=local_dir, expected_size=8388608)
+            lftp._Lftp__run_command.assert_not_called()
 
     def test_queue_file_rejects_changed_source_with_valid_old_map_before_queueing(self):
         with tempfile.TemporaryDirectory() as local_dir:
@@ -421,6 +450,10 @@ class TestLftpQueueCommand(unittest.TestCase):
             "out-of-order-index": "size=100\n1.pos=0\n1.limit=100\n",
             "overlapping-ranges": "size=100\n0.pos=0\n0.limit=60\n1.pos=50\n1.limit=90\n",
             "base-only-overrun": "size=100\n0.pos=101\n",
+            "single-paired-overrun": "size=100\n0.pos=51\n0.limit=50\n",
+            "secondary-overrun": "size=100\n0.pos=25\n0.limit=50\n1.pos=91\n1.limit=90\n",
+            "overrun-crosses-later-hole": "size=100\n0.pos=51\n0.limit=49\n1.pos=50\n1.limit=90\n",
+            "overrun-with-empty-later-hole": "size=100\n0.pos=51\n0.limit=49\n1.pos=90\n1.limit=90\n",
             "too-many-segments": "\n".join(too_many_segments),
         }
         for label, status_map in status_maps.items():

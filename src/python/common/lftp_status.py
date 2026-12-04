@@ -25,6 +25,7 @@ class LftpPgetStatus:
     total_size: int
     covered_size: int
     base_only: bool
+    base_segment_overrun: bool = False
 
 
 _SIZE_PATTERN = re.compile(r"size=(\d+)")
@@ -44,8 +45,8 @@ def parse_lftp_pget_status(status: str) -> Optional[LftpPgetStatus]:
 
     A base-only snapshot is accepted only in the unambiguous single-segment
     form ``size=N`` followed by ``0.pos=P``.  Its covered size is ``P`` rather
-    than ``N``.  Paired segment maps retain the existing hole-based coverage
-    calculation and require contiguous, indexed, non-overlapping records.
+    than ``N``. Regular paired maps use hole-based coverage. If a valid paired
+    map records an overrun of the first segment, only its prefix is credited.
     """
     if not isinstance(status, str):
         return None
@@ -83,6 +84,7 @@ def parse_lftp_pget_status(status: str) -> Optional[LftpPgetStatus]:
         return None
 
     empty_size = 0
+    base_overrun_position = None
     ranges: list[tuple[int, int]] = []
     for index in range(0, len(lines), 2):
         position_match = re.fullmatch(_POSITION_PATTERN, lines[index])
@@ -97,7 +99,17 @@ def parse_lftp_pget_status(status: str) -> Optional[LftpPgetStatus]:
         if position_segment != expected_segment or limit_segment != expected_segment or \
                 position is None or limit is None:
             return None
-        if position > total_size or limit > total_size or limit < position:
+        if position > total_size or limit > total_size:
+            return None
+        if position > limit:
+            if expected_segment != 0 or limit == 0 or len(lines) < 4:
+                return None
+            # LFTP can write past the first segment's limit before it
+            # checkpoints. On resume it may read sequentially from 0.pos,
+            # so only that prefix is useful as retained progress.
+            base_overrun_position = position
+            continue
+        if base_overrun_position is not None and not base_overrun_position <= position < limit:
             return None
         if any(position < previous_limit and previous_position < limit
                for previous_position, previous_limit in ranges):
@@ -107,6 +119,8 @@ def parse_lftp_pget_status(status: str) -> Optional[LftpPgetStatus]:
 
     if empty_size > total_size:
         return None
+    if base_overrun_position is not None:
+        return LftpPgetStatus(total_size, base_overrun_position, base_only=True, base_segment_overrun=True)
     return LftpPgetStatus(total_size, total_size - empty_size, base_only=False)
 
 
