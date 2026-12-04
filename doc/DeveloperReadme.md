@@ -141,6 +141,27 @@ and Python 3:
 python3 src/docker/test/test_publication_tag_policy.py
 ```
 
+## Transfer and final placement concurrency
+
+Transfers and final placement own state by file or overlapping path. Work on
+disjoint paths must proceed independently, even within the same path pair.
+Shared coordination is limited to brief changes to scheduling, ownership, or
+published state. Use immutable snapshots for aggregate progress. Run copying,
+remote I/O, filesystem traversal, and expensive snapshot construction outside
+shared locks. Recheck ownership and the input revision before publishing a
+result computed in the background. Stop, Delete, and final placement must still
+coordinate for the same or overlapping paths.
+
+Log contended controller lock acquisitions. A shared lock that stays held for
+one second must log an error while the hold is active. Reject blocked command
+admission promptly with a retryable error before accepting work. Keep any
+already accepted transfer or filesystem operation under its existing owner.
+
+When changing these paths, hold a copy or scan in a regression test and verify
+that the normal folder Queue and progress updates still work for a disjoint
+path. Also verify that operations on overlapping paths preserve staged data
+and do not publish competing results.
+
 ## Python Dev Build and Run
 
 ### Build scanfs
