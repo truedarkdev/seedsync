@@ -93,6 +93,7 @@ _ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES = {
 
 _LIFECYCLE_COMPLETION_OUTCOMES = frozenset({"completed", "already_completed"})
 _LEGACY_PUBLICATION_TEMPORARY_NAME = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}")
+_RETIREMENT_CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 
 
 def _breadcrumb_effectively_enabled(
@@ -9152,6 +9153,17 @@ class ModelBuilder:
                     )
                 continue
 
+            if (
+                remote is None and status is None and not is_stopped
+                and model_file.state == ModelFile.State.DEFAULT and not model_file.is_stoppable
+                and file_id not in self.__active_file_ids
+                and file_id not in self.__current_child_directories
+                and local is not None and local.path_pair_id not in self.__unknown_local_path_pair_ids
+                and local is self.__local_file(file_id)
+                and self.__is_empty_staging_retirement_claim(local)
+            ):
+                continue
+
             if self.__is_stop_resume_trace_enabled():
                 self.__trace_target_arbitration(
                     model_file,
@@ -9989,6 +10001,19 @@ class ModelBuilder:
             )
             for child in scanned_local.iter_children()
         )
+
+    @staticmethod
+    def __is_empty_staging_retirement_claim(local: SystemFile) -> bool:
+        """Recognize the reserved, directory-only residue for model publication."""
+        if not local.is_staging or local.size != 0 or _RETIREMENT_CLAIM_NAME.fullmatch(local.name) is None:
+            return False
+        pending = [local]
+        while pending:
+            entry = pending.pop()
+            if not entry.is_dir or not entry.is_staging or entry.has_staging_collision:
+                return False
+            pending.extend(entry.iter_children())
+        return True
 
     @staticmethod
     def __update_extractable_flag(model_file: ModelFile) -> None:

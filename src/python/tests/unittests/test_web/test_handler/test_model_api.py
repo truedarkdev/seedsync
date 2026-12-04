@@ -6,6 +6,7 @@ import unittest
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from wsgiref.util import setup_testing_defaults
 from threading import RLock, Timer
 from types import SimpleNamespace
@@ -20,8 +21,10 @@ from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller
 from controller.controller import MODEL_LEGACY_SCOPE_ID
 from controller.model_builder import ModelBuilder
+from controller.scan import LocalScanner, MultiPathLocalScanner
+from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
-from system import SystemFile
+from system import SystemFile, SystemScanner
 from web.handler.model_api import ModelApiHandler, ScopedModelListener, SummaryModelListener
 from web.auth_store import ApiKeyStore
 from web.web_app import WebApp
@@ -48,6 +51,56 @@ class TestModelApi(unittest.TestCase):
         self.app = WebApp(context, self.controller)
         ModelApiHandler(self.controller).add_routes(self.app)
         self.client = TestApp(self.app)
+
+    def test_scoped_roots_omit_only_empty_unowned_staging_retirement_claim(self):
+        pair_id = "pair-a"
+
+        def claim(token):
+            return ".seedsync-retire-" + token * 48
+
+        orphan, remote_match, final_match, nonempty, active, stopped = (
+            claim(token) for token in "abcdef"
+        )
+        ordinary = "ordinary-empty"
+        with tempfile.TemporaryDirectory() as directory:
+            final = Path(directory, "final")
+            stage = final / "incomplete"
+            remote = Path(directory, "remote")
+            (remote / remote_match).mkdir(parents=True)
+            (remote / remote_match / "payload.bin").write_bytes(b"r")
+            for name in (orphan, remote_match, final_match, nonempty, active, stopped, ordinary):
+                (stage / name / "empty-child").mkdir(parents=True)
+            (final / final_match).mkdir()
+            (stage / nonempty / "zero-byte.bin").touch()
+
+            local = LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair_id)
+            scanned = MultiPathLocalScanner([local]).scan()
+            self.assertEqual({pair_id}, {file.path_pair_id for file in scanned})
+            staging_roots = {file.name: file for file in scanned}
+            self.assertTrue(staging_roots[orphan].is_staging)
+            self.assertEqual(["empty-child"], [child.name for child in staging_roots[orphan].iter_children()])
+            self.assertFalse(staging_roots[final_match].is_staging)
+            remote_root = SystemScanner(str(remote)).scan_single(remote_match)
+            remote_root.path_pair_id = pair_id
+            builder = ModelBuilder()
+            builder.set_local_files(scanned)
+            builder.set_remote_files([remote_root])
+            running = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, active, "")
+            running.path_pair_id = pair_id
+            builder.set_lftp_statuses([running])
+            builder.set_stopped_files({ModelFile.build_file_id(stopped, pair_id)})
+
+            self.controller._Controller__reconciled_local_path_pair_ids = {pair_id}
+            self.controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+            self.controller._Controller__model = builder.build_model()
+            page = self.client.get(f"/server/model/v1/pairs/{pair_id}/roots").json
+            self.assertEqual(pair_id, page["path_pair_id"])
+            listing = {record["name"]: record for record in page["records"]}
+            self.assertTrue(listing[remote_match]["remote_present"])
+            self.assertTrue(listing[stopped]["explicitly_stopped"])
+            self.assertTrue({final_match, nonempty, active, ordinary} <= listing.keys())
+            self.assertNotIn(orphan, listing)
+            self.assertEqual([], list((stage / orphan / "empty-child").iterdir()))
 
     def test_model_sse_keepalive_matches_global_stream_closure_cadence(self):
         self.assertEqual(5.0, ModelApiHandler._KEEPALIVE_INTERVAL_SECONDS)
