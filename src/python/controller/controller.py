@@ -13923,7 +13923,9 @@ class Controller:
             if final_fd is not None:
                 os.close(final_fd)
 
-    def __completed_root_retry_proof(self, file: ModelFile, command_deadline: float) -> Optional[_CompletedRootRetryProof]:
+    def __completed_root_retry_proof(
+            self, file: ModelFile, command_deadline: float, *, explicitly_stopped: bool = True,
+    ) -> Optional[_CompletedRootRetryProof]:
         deadline = min(command_deadline, time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS)
         path_pair = self.__get_path_pair(file.path_pair_id)
         if path_pair is None or not path_pair.enabled or file.path_pair_id not in self.__reconciled_remote_path_pair_ids:
@@ -13939,7 +13941,7 @@ class Controller:
             if proof is not None and self.__model_builder.get_remote_source_root(file.file_id) is remote and \
                 self.__scan_authority_tokens.get("remote", {}).get(file.path_pair_id) == remote_token and \
                 self.__path_pair_refresh_generation == refresh_generation and not self.__path_pair_refresh_requested and \
-                self.__is_explicitly_stopped(file.name, file.path_pair_id) and \
+                self.__is_explicitly_stopped(file.name, file.path_pair_id) == explicitly_stopped and \
                 not self.__finalized_retry_has_live_owner(file) and time.monotonic() < deadline:
                 return proof
         except (OSError, ValueError, TypeError):
@@ -18481,6 +18483,25 @@ class Controller:
                         refusal = "finalized_root_unproven"
                 else:
                     collision_retry_authorized = self.__model_builder.has_complete_local_coverage(file.file_id)
+                    if not collision_retry_authorized and file.path_pair_id is not None and file.is_dir and \
+                            file.full_path == file.name and not self.__finalized_retry_has_live_owner(file):
+                        selected_proof = self.__current_local_root_scan_proof(file)
+                        if selected_proof is not None:
+                            _, session, generation = selected_proof
+                            collision_retry_authorized = self.__model_builder.has_complete_local_coverage(
+                                file.file_id,
+                                local_scan_session=session,
+                                local_scan_generation=generation,
+                                reconciled_remote_path_pair_ids={file.path_pair_id},
+                                local_scan_scope_tokens={file.path_pair_id: (session, generation, generation)},
+                            )
+                            if collision_retry_authorized:
+                                # The scanner omits some entries, such as directory symlinks.
+                                # Recheck the real tree before permitting ordinary placement.
+                                collision_retry_authorized = self.__completed_root_retry_proof(
+                                    file, command.retry_move_census_deadline, explicitly_stopped=False,
+                                ) is _CompletedRootRetryProof.FINAL_ONLY
+                                held_root_scan_authority = collision_retry_authorized
                     if not collision_retry_authorized:
                         refusal = "local_coverage_incomplete"
                 if not collision_retry_authorized:

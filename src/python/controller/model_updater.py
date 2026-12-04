@@ -11827,13 +11827,28 @@ class ModelUpdater(_ControllerCoreAccess):
         local_scan_session = getattr(local_scan_process, "session_token", None)
         local_scan_generation = getattr(local_scan_process, "generation", None)
         current_local_scan_authority_kwargs: dict[str, object] = {}
+        scope_tokens = {}
         if type(local_scan_session) is str and local_scan_session and \
                 type(local_scan_generation) is int and local_scan_generation >= 0:
+            scope_snapshot = getattr(local_scan_process, "root_scan_authority_snapshot", None)
+            if isinstance(model_builder, ModelBuilder) and callable(scope_snapshot):
+                for pair_id in model_builder.unknown_local_path_pair_ids_snapshot().intersection(
+                        reconciled_remote_path_pair_ids):
+                    if not isinstance(pair_id, str):
+                        continue
+                    scope = scope_snapshot(pair_id)
+                    if isinstance(scope, tuple) and len(scope) == 3 and scope[0] == local_scan_session and \
+                            type(scope[1]) is int and type(scope[2]) is int and 0 <= scope[2] <= scope[1]:
+                        scope_tokens[pair_id] = scope
             current_local_scan_authority_kwargs = {
                 "local_scan_session": local_scan_session,
                 "local_scan_generation": local_scan_generation,
                 "reconciled_remote_path_pair_ids": frozenset(reconciled_remote_path_pair_ids),
             }
+        current_local_render_authority_kwargs = (
+            {**current_local_scan_authority_kwargs, "local_scan_scope_tokens": scope_tokens}
+            if scope_tokens else current_local_scan_authority_kwargs
+        )
         active_lftp_status_file_ids = {
             status.file_id for status in lftp_statuses
             if status.state in (
@@ -13717,7 +13732,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             new_model = returned_plan.model_state.shape
                         else:
                             new_model = model_builder.build_model(
-                                **current_local_scan_authority_kwargs,
+                                **current_local_render_authority_kwargs,
                                 **full_diagnostic_kwargs,
                             )
                         if private_effective_join is not None:
@@ -14091,7 +14106,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 if (return_journal_names != set() or
                         not controller._retirement_journal_witness_current(lane.journal_witness)):
                     returned_plan = None
-                    new_model = model_builder.build_model(**current_local_scan_authority_kwargs)
+                    new_model = model_builder.build_model(**current_local_render_authority_kwargs)
                 retirement_recovery_ids = controller._retirement_recovery_from_names(new_model, return_journal_names)
             else:
                 retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
@@ -14344,7 +14359,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             or not model.owner_additions_current(returned_plan.model_state)):
                         return_admission.close()
                         returned_plan = None
-                        new_model = model_builder.build_model(**current_local_scan_authority_kwargs)
+                        new_model = model_builder.build_model(**current_local_render_authority_kwargs)
                 move_tokens: dict[str, object] = {}
 
                 def acquire_move(file_id: str) -> bool:
@@ -15042,7 +15057,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         # envelope. Do not repeat it or its custody reads.
                         return_admission.close()
                         returned_plan = None
-                        new_model = model_builder.build_model(**current_local_scan_authority_kwargs)
+                        new_model = model_builder.build_model(**current_local_render_authority_kwargs)
                         model_diff = ModelDiffUtil.diff_models(model, new_model)
                 attempted_move_file_ids: set[str] = set()
                 pending_candidate_file_ids = pending_completion_file_ids()

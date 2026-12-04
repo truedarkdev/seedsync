@@ -94,6 +94,8 @@ _ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES = {
 _LIFECYCLE_COMPLETION_OUTCOMES = frozenset({"completed", "already_completed"})
 _LEGACY_PUBLICATION_TEMPORARY_NAME = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}")
 _RETIREMENT_CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
+_LocalScanScope = tuple[str, int, int]
+_LocalScanAuthority = tuple[str, int, frozenset[Optional[str]], dict[str, _LocalScanScope]]
 
 
 def _breadcrumb_effectively_enabled(
@@ -345,9 +347,7 @@ class ModelBuilder:
         self.__verified_mirror_final_views: OrderedDict[str, SystemFile] = OrderedDict()
         # This is only the input key for the cached render; proof eligibility
         # is rechecked against the current proof map and exact source each use.
-        self.__cached_model_local_scan_authority: Optional[
-            tuple[str, int, frozenset[Optional[str]]]
-        ] = None
+        self.__cached_model_local_scan_authority: Optional[_LocalScanAuthority] = None
         self.__local_root_paths: dict[Optional[str], str] = {}
         self.__local_staging_paths: dict[Optional[str], str] = {}
         self.__suppressed_ambiguous_extracted_file_names: set[str] = set()
@@ -3353,14 +3353,15 @@ class ModelBuilder:
     @staticmethod
     def __normalize_current_local_scan_authority(
             session_token: object, generation: object, reconciled_remote_path_pair_ids: object,
-    ) -> Optional[tuple[str, int, frozenset[Optional[str]]]]:
+            local_scan_scope_tokens: Optional[Mapping[str, _LocalScanScope]] = None,
+    ) -> Optional[_LocalScanAuthority]:
         if not isinstance(session_token, str) or not session_token or \
                 type(generation) is not int or generation < 0 or \
                 not isinstance(reconciled_remote_path_pair_ids, (set, frozenset)) or \
                 any(pair_id is not None and not isinstance(pair_id, str)
                     for pair_id in reconciled_remote_path_pair_ids):
             return None
-        return session_token, generation, frozenset(reconciled_remote_path_pair_ids)
+        return session_token, generation, frozenset(reconciled_remote_path_pair_ids), dict(local_scan_scope_tokens or {})
 
     def get_trusted_final_leaf_paths(
             self, file_id: str, *, local_scan_session: object = None,
@@ -3662,6 +3663,7 @@ class ModelBuilder:
             self, file_id: str, *, local_scan_session: object = None,
             local_scan_generation: object = None,
             reconciled_remote_path_pair_ids: object = None,
+            local_scan_scope_tokens: Optional[Mapping[str, _LocalScanScope]] = None,
     ) -> bool:
         """Whether the current remote/effective-local tree proves completion.
 
@@ -3673,6 +3675,7 @@ class ModelBuilder:
         remote_file = self.__remote_file(file_id)
         local_scan_authority = self.__normalize_current_local_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
+            local_scan_scope_tokens,
         )
         local_file = self.__build_effective_local_files(
             local_scan_authority=local_scan_authority,
@@ -5819,9 +5822,56 @@ class ModelBuilder:
             for remote_child in remote_children.values()
         )
 
+    @staticmethod
+    def __final_tree_matches_remote(
+            remote: SystemFile, local: Optional[SystemFile],
+    ) -> bool:
+        if remote.is_dir:
+            return ModelBuilder.__directory_leaves_cover_remote_for_presentation(
+                remote, local, child_predicate=ModelBuilder.__final_tree_matches_remote,
+            )
+        return local is not None and not local.is_dir and not local.is_staging and \
+            not local.has_staging_collision and not local.status_sidecar_ready and \
+            ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(remote, local)
+
+    def __selected_final_over_empty_stage(
+            self, file_id: str, local: SystemFile, remote: SystemFile, active: SystemFile,
+            authority: Optional[_LocalScanAuthority],
+    ) -> bool:
+        """Use a selected scan when unrelated local failures leave the pair unknown."""
+        pair_id = local.path_pair_id
+        if (
+            authority is None or pair_id is None or pair_id not in authority[2]
+            or pair_id not in self.__unknown_local_path_pair_ids
+            or not local.is_dir or not remote.is_dir or remote.size <= 0
+            or file_id in self.__lftp_statuses or file_id in self.__current_child_directories
+            or self.__is_stopped_file(file_id, remote, local)
+            or not self.__is_empty_staging_directory_tree(active)
+        ):
+            return False
+        scope = authority[3].get(pair_id)
+        proof = self.__local_root_scan_proofs.get(file_id)
+        if scope is None or proof is None:
+            return False
+        session, upper, floor = scope
+        proof_session, generation, _ = proof
+        # A newer scan in another pair cannot revoke this root's accepted proof.
+        if (
+            session != authority[0] or proof_session != session or not floor <= generation <= upper
+            or not self.has_current_local_root_scan_proof(file_id, session, generation, expected_source=local)
+        ):
+            return False
+        if any(
+            status.path_pair_id in (None, pair_id)
+            and (status.name == local.name or status.name.startswith(local.name + "/"))
+            for status in self.__lftp_statuses.values()
+        ):
+            return False
+        return self.__final_tree_matches_remote(remote, local)
+
     def __build_effective_local_files(
             self, input_witness: Optional[dict] = None, *,
-            local_scan_authority: Optional[tuple[str, int, frozenset[Optional[str]]]] = None,
+            local_scan_authority: Optional[_LocalScanAuthority] = None,
             private_selection: Optional[dict] = None,
             retain_final_for_model: bool = False,
     ) -> Dict[str, SystemFile]:
@@ -5871,7 +5921,7 @@ class ModelBuilder:
                     path_pair_id = self.__file_id_path_pair_id(file_id)
                     known_path_pair = path_pair_id not in self.__unknown_local_path_pair_ids
                     if not known_path_pair and local_scan_authority is not None:
-                        session_token, generation, reconciled_remote_ids = local_scan_authority
+                        session_token, generation, reconciled_remote_ids, _ = local_scan_authority
                         known_path_pair = path_pair_id in reconciled_remote_ids and \
                             self.has_current_local_root_scan_proof(
                                 file_id, session_token, generation, expected_source=existing_file,
@@ -6044,6 +6094,15 @@ class ModelBuilder:
                             and file_id not in self.__lftp_statuses
                             and not self.__is_stopped_file(file_id, remote_file, existing_file)
                         )
+                        if (
+                            remote_indicates_newer and remote_file is not None
+                            and staging_descendant is False and collision_descendant is False
+                            and self.__selected_final_over_empty_stage(
+                                file_id, existing_file, remote_file, active_file, local_scan_authority,
+                            )
+                        ):
+                            record_selection(file_id, "selected_final_retained_over_empty_staging")
+                            continue
                         if not remote_indicates_newer or keep_final_after_retirement:
                             record_selection(
                                 file_id, "local_retained_over_empty_active_staging" if keep_final_after_retirement
@@ -8801,6 +8860,7 @@ class ModelBuilder:
     def build_model(
             self, *, local_scan_session: object = None, local_scan_generation: object = None,
             reconciled_remote_path_pair_ids: object = None,
+            local_scan_scope_tokens: Optional[Mapping[str, _LocalScanScope]] = None,
             diagnostic_target_root_ids: object = None,
             private_selected_root_id: Optional[str] = None,
             private_selected_callback: Optional[Callable[[
@@ -8809,6 +8869,7 @@ class ModelBuilder:
     ) -> Model:
         local_scan_authority = self.__normalize_current_local_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
+            local_scan_scope_tokens,
         )
         if self.__cached_model is not None:
             if self.__cached_model_local_scan_authority == local_scan_authority:
@@ -10005,7 +10066,12 @@ class ModelBuilder:
     @staticmethod
     def __is_empty_staging_retirement_claim(local: SystemFile) -> bool:
         """Recognize the reserved, directory-only residue for model publication."""
-        if not local.is_staging or local.size != 0 or _RETIREMENT_CLAIM_NAME.fullmatch(local.name) is None:
+        return _RETIREMENT_CLAIM_NAME.fullmatch(local.name) is not None and \
+            ModelBuilder.__is_empty_staging_directory_tree(local)
+
+    @staticmethod
+    def __is_empty_staging_directory_tree(local: SystemFile) -> bool:
+        if not local.is_staging or local.size != 0:
             return False
         pending = [local]
         while pending:

@@ -20343,6 +20343,7 @@ class TestController(unittest.TestCase):
 
             def record_build_model(*, local_scan_session=None, local_scan_generation=None,
                                     reconciled_remote_path_pair_ids=None,
+                                    local_scan_scope_tokens=None,
                                     diagnostic_target_root_ids=None):
                 build_observations.append(active_cycle[0])
                 build_input_observations.append({
@@ -20358,6 +20359,7 @@ class TestController(unittest.TestCase):
                     local_scan_session=local_scan_session,
                     local_scan_generation=local_scan_generation,
                     reconciled_remote_path_pair_ids=reconciled_remote_path_pair_ids,
+                    local_scan_scope_tokens=local_scan_scope_tokens,
                     diagnostic_target_root_ids=diagnostic_target_root_ids,
                 )
 

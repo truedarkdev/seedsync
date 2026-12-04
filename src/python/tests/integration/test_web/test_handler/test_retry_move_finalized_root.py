@@ -1,6 +1,7 @@
 """Exercise the normal Retry Move of an already-finalized, stopped folder."""
 
 from datetime import datetime, timedelta
+import errno
 import os
 from pathlib import Path
 from threading import RLock
@@ -11,8 +12,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from controller import Controller
-from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
-from lftp import Lftp
+from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
+from lftp import Lftp, LftpJobStatus
 from model import Model, ModelFile
 from tests.integration.test_web.test_handler import test_controller as controller_tests
 
@@ -195,6 +196,203 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             updater.update()
             current = controller._Controller__model.get_file(file_id)
             assert current.state is ModelFile.State.DOWNLOADED and current.explicitly_stopped
+    finally:
+        if "controller" in locals() and controller._Controller__lftp_executor is not None:
+            controller._Controller__lftp_executor.shutdown(wait=True)
+        fixture.tearDown()
+        fixture.doCleanups()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs Linux scanner authority")
+@pytest.mark.parametrize("case", [
+    "current", "peer-scan", "missing-proof", "expired-proof", "empty-leaf", "changed-final",
+    "stopped", "active-child", "late-staged-leaf", "hidden-stage-link",
+])
+def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monkeypatch):
+    fixture = controller_tests.TestControllerHandler()
+    fixture.setUp()
+    try:
+        controller, _, app = fixture._build_real_authority_controller_composition()
+        del controller.get_model_file_command_identities
+        del controller.get_model_summary
+        controller._Controller__model = Model()
+        controller._Controller__model_lock = RLock()
+        builder = controller._Controller__model_builder
+        builder.set_base_logger(controller.logger)
+        updater = controller._Controller__updater
+        pair, peer = "pair-a", "peer"
+        name = "Already finalized"
+        file_id = ModelFile.build_file_id(name, pair)
+        sibling_id = ModelFile.build_file_id("Held sibling", pair)
+        final_root, remote_root, stage_root, peer_root = (
+            Path(fixture.temp_dir) / name for name in ("final", "remote", "stage", "peer")
+        )
+        paths = controller._Controller__path_pairs_by_id[pair]
+        paths.enabled = True
+        paths.local_path, paths.remote_path = str(final_root), str(remote_root)
+        controller._Controller__path_pair_staging_paths[pair] = str(stage_root)
+        final, remote, stage = (root / name for root in (final_root, remote_root, stage_root))
+        stamp = 1_700_000_000_000_000_000
+        for root in (final, remote, stage):
+            (root / "volume/nested").mkdir(parents=True)
+        for root in (final, remote):
+            leaf = root / "volume/nested/payload.bin"
+            leaf.write_bytes(b"complete contents")
+            mtime = stamp + 5_000_000_000 if root == final and case == "changed-final" else stamp
+            os.utime(leaf, ns=(mtime, mtime))
+        (final / "historic.bin").write_bytes(b"historic local-only content")
+        (final_root / "Held sibling").mkdir()
+        if case == "empty-leaf":
+            (stage / "volume/nested/zero.bin").touch()
+        elif case == "hidden-stage-link":
+            (stage / "volume/nested/linked").symlink_to(final / "volume", target_is_directory=True)
+        os.utime(final, ns=(stamp, stamp))
+        os.utime(remote, ns=(stamp + 10_000_000_000,) * 2)
+        unreadable = final_root / ".Trash"
+        unreadable.mkdir()
+        peer_root.mkdir()
+        scan_directory = os.scandir
+
+        def scandir(path):
+            if not isinstance(path, int) and os.fsdecode(path) == str(unreadable):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(unreadable))
+            return scan_directory(path)
+
+        monkeypatch.setattr(os, "scandir", scandir)
+
+        def process(scanner):
+            runner = ScannerProcess(scanner, interval_in_ms=0, verbose=False)
+            fixture.addCleanup(runner.close_queues)
+            return runner
+
+        local = process(MultiPathLocalScanner([
+            LocalScanner(str(final_root), use_temp_file=True, staging_path=str(stage_root), path_pair_id=pair),
+            LocalScanner(str(peer_root), use_temp_file=True, path_pair_id=peer),
+        ]))
+        remote_scan = process(MultiPathLocalScanner([
+            LocalScanner(str(remote_root), use_temp_file=False, path_pair_id=pair),
+        ]))
+        active_tree = MultiPathActiveScanner({pair: str(stage_root)}, use_temp_file=True)
+        fixture.addCleanup(active_tree.close)
+        active = process(active_tree)
+        controller._Controller__local_scan_process = local
+        controller._Controller__remote_scan_process = remote_scan
+        controller._Controller__active_scan_process = active
+        fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
+        persist = controller._Controller__persist
+        count = Controller._Controller__MAX_MOVE_FAILURES
+        persist.stopped_file_names.add(sibling_id)
+        persist.downloaded_file_names.add(file_id)
+        persist.move_failure_counts[file_id] = count
+        builder.set_stopped_files(persist.stopped_file_names)
+        builder.set_downloaded_files(persist.downloaded_file_names)
+        builder.set_move_failed_files({file_id})
+        backend = Lftp.__new__(Lftp)
+        backend._Lftp__last_status_poll_healthy = True
+        backend._Lftp__net_socket_buffer = ""
+        backend._status_with_private_census = Mock(return_value=([], True, True))
+        backend.queue = Mock()
+        controller._Controller__lftp = backend
+        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        remote_scan.run_loop()
+        local.run_loop()
+        updater.update()
+        controller._Controller__lftp_status_future.result(timeout=3)
+        for _ in range(5):
+            updater.update()
+        assert pair not in controller._Controller__reconciled_local_path_pair_ids
+        assert pair in controller._Controller__reconciled_remote_path_pair_ids
+        assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
+        selected = controller._Controller__model.get_file(file_id)
+        assert selected.state is ModelFile.State.MOVE_FAILED and not selected.explicitly_stopped
+        proof = controller._Controller__current_local_root_scan_proof(selected)
+        assert proof is not None
+        _, _, selected_generation = proof
+        if case == "peer-scan":
+            local.prioritize_scan(peer)
+            local.run_loop()
+            assert local.generation > selected_generation
+            assert local.root_scan_authority_snapshot(pair)[2] <= selected_generation
+        elif case == "expired-proof":
+            local.prioritize_scan(pair)
+            local.run_loop()
+            assert local.root_scan_authority_snapshot(pair)[2] > selected_generation
+            local.pop_results()
+
+        active_tree.set_active_files([(name, pair, "Selected scope")])
+        active.run_loop()
+        with patch.object(builder, "build_model", wraps=builder.build_model) as render:
+            updater.update()
+        overlay = builder._ModelBuilder__active_files[file_id]
+        assert overlay.is_staging and overlay.is_dir and overlay.size == 0
+        assert len(tuple(overlay.iter_children())) == 1
+        raw_local = next(root for root in builder.local_source_roots_snapshot() if root.name == name)
+        raw_remote = builder.get_remote_source_root(file_id)
+        assert builder._ModelBuilder__remote_indicates_newer_content(raw_local, raw_remote)
+        if case == "missing-proof":
+            builder.adopt_local_root_scan_sources({})
+        elif case == "empty-leaf":
+            child, = overlay.iter_children()
+            nested, = child.iter_children()
+            leaf, = nested.iter_children()
+            assert leaf.name == "zero.bin" and not leaf.is_dir and leaf.size == 0
+        elif case == "stopped":
+            builder.set_stopped_files({file_id, sibling_id})
+        elif case == "active-child":
+            status = LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING,
+                                   name + "/volume/nested/payload.bin", "")
+            status.path_pair_id = pair
+            builder.set_lftp_statuses([status])
+        scope_token = local.root_scan_authority_snapshot(pair)
+        authority = {
+            "local_scan_session": scope_token[0],
+            "local_scan_generation": scope_token[1],
+            "reconciled_remote_path_pair_ids": {pair},
+            "local_scan_scope_tokens": {pair: scope_token},
+        }
+        retained = case in ("current", "peer-scan", "late-staged-leaf", "hidden-stage-link")
+        if case in ("current", "peer-scan"):
+            page = app.get(f"/server/model/v1/pairs/{pair}/roots").json
+            row = next(item for item in page["records"] if item["file_id"] == file_id)
+            assert row["complete_local_coverage"]
+            assert row["local_size"] == len(b"complete contentshistoric local-only content")
+            if case == "peer-scan":
+                # The peer scan selects a full candidate, which must use the
+                # earlier selected-root proof despite a higher global generation.
+                assert any(call.kwargs.get("local_scan_scope_tokens", {}).get(pair) == scope_token
+                           for call in render.call_args_list)
+        assert builder.has_complete_local_coverage(file_id, **authority) is retained
+        assert not builder.has_complete_local_coverage(file_id)
+        if case in ("missing-proof", "expired-proof"):
+            assert controller._Controller__current_local_root_scan_proof(selected) is None
+        assert stage.is_dir()
+        if case == "late-staged-leaf":
+            (stage / "late.bin").touch()
+        original = {path: path.stat() for path in final.rglob("*")}
+        enqueue = controller.queue_command
+
+        def drain(command):
+            enqueue(command)
+            controller._Controller__process_commands()
+
+        controller.queue_command = drain
+        response = app.post("/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id}),
+                            expect_errors=True)
+        moved = case in ("current", "peer-scan")
+        assert response.status_code == (200 if moved else 409)
+        for path, before in original.items():
+            after = path.stat()
+            assert (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+                before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            )
+        assert persist.stopped_file_names == {sibling_id}
+        assert (file_id in persist.move_failure_counts) is not moved
+        assert stage.exists() is not moved
+        backend.queue.assert_not_called()
+        if moved:
+            updater.update()
+            current = controller._Controller__model.get_file(file_id)
+            assert current.state is ModelFile.State.DOWNLOADED and not current.explicitly_stopped
     finally:
         if "controller" in locals() and controller._Controller__lftp_executor is not None:
             controller._Controller__lftp_executor.shutdown(wait=True)
