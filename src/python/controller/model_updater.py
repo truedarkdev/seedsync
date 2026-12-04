@@ -3246,8 +3246,8 @@ def _move_publication_binding(controller: object, file: ModelFile) -> tuple[obje
     )
 
 
-def _copy_publication_source(file: ModelFile) -> tuple[object, ...]:
-    return file.remote_size, file.remote_modified_timestamp
+def _copy_publication_source(file: object) -> tuple[object, ...]:
+    return getattr(file, "remote_size", None), getattr(file, "remote_modified_timestamp", None)
 
 
 class _AutomaticMoveBoundary:
@@ -3271,10 +3271,10 @@ class _AutomaticMoveBoundary:
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
         pair_id = file.path_pair_id
         self.__publication_binding = _move_publication_binding(controller, file)
-        self.__copy_publication_source = _copy_publication_source(file)
         provider = getattr(controller, "_automatic_move_copy", None)
         copy_preparation = provider(pair_id) if callable(provider) and pair_id is not None and not native_only else None
         self.__private_copy = copy_preparation if isinstance(copy_preparation, PrivateMoveCopy) else None
+        self.__copy_publication_source = _copy_publication_source(file) if self.__private_copy is not None else None
         self.__prepared_source_current: Optional[Callable[[], bool]] = None
         self.__snapshot = self.__capture_authority()
 
