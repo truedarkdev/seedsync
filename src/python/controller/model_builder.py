@@ -92,6 +92,7 @@ _ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES = {
 }
 
 _LIFECYCLE_COMPLETION_OUTCOMES = frozenset({"completed", "already_completed"})
+_LEGACY_PUBLICATION_TEMPORARY_NAME = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}")
 
 
 def _breadcrumb_effectively_enabled(
@@ -9970,6 +9971,10 @@ class ModelBuilder:
             return 0
         if remote is None:
             if not scanned_local.is_dir:
+                # Legacy destination-side copies reserve this unsuffixed
+                # tempfile name. Keep the scan entry for membership and custody.
+                if _LEGACY_PUBLICATION_TEMPORARY_NAME.fullmatch(scanned_local.name) is not None:
+                    return 0
                 return scanned_local.size
             return sum(ModelBuilder.__authoritative_final_local_only_size(None, child)
                        for child in scanned_local.iter_children())

@@ -10416,6 +10416,65 @@ class TestModelBuilder(unittest.TestCase):
         self.assertIsNone(model_file.display_size_total)
         self.assertIsNone(model_file.display_transferred_size)
 
+    def test_display_union_excludes_only_local_publication_temporary_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory, "local", "bundle")
+            remote = Path(directory, "remote", "bundle")
+            local.mkdir(parents=True)
+            remote.mkdir(parents=True)
+            (remote / "download.bin").write_bytes(b"d" * 40)
+            (local / "history.bin").write_bytes(b"h" * 60)
+            (local / ".seedsync-publish-not-private").write_bytes(b"u" * 7)
+            staged = Path(directory, "staged.bin")
+            staged.write_bytes(b"s" * 33)
+            scratch_path, cleanup_dir = Controller._Controller__copy_to_publish_temporary(
+                str(staged), str(local),
+            )
+            scratch = Path(scratch_path)
+            self.assertIsNone(cleanup_dir)
+            self.assertRegex(scratch.name, r"^\.seedsync-publish-[a-z0-9_]{8}$")
+            self.assertEqual(staged.read_bytes(), scratch.read_bytes())
+
+            private_dir = Path(tempfile.mkdtemp(
+                prefix=".seedsync-publish-", suffix=".lftp-pget-status", dir=local,
+            ))
+            (private_dir / "payload").write_bytes(b"p" * 23)
+            scanned_local = LocalScanner(str(local.parent), False).scan()[0]
+            local_leaves = {child.name: child.size for child in scanned_local.iter_children()}
+            self.assertNotIn(private_dir.name, local_leaves)
+            self.assertEqual(33, local_leaves[scratch.name])
+
+            def build():
+                scanned_remote = SystemScanner(str(remote.parent)).scan_single("bundle")
+                self.model_builder.set_remote_files([scanned_remote])
+                self.model_builder.set_local_files([scanned_local])
+                return self.model_builder.build_model().get_file("bundle")
+
+            status = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "bundle", "")
+            status.total_transfer_state = LftpJobStatus.TransferState(10, 40, 25, 1, 30)
+            self.model_builder.set_lftp_statuses([status])
+            active = build()
+            self.assertEqual((40, 10), (active.remote_size, active.transferred_size))
+            self.assertEqual(ModelFile.State.DOWNLOADING, active.state)
+            self.assertEqual((107, 77), (active.display_size_total, active.display_transferred_size))
+
+            self.model_builder.set_lftp_statuses([])
+            idle = build()
+            scratch_leaf = next(child for child in idle.iter_children() if child.name == scratch.name)
+            self.assertTrue(scratch_leaf.local_present)
+            self.assertFalse(scratch_leaf.remote_present)
+            self.assertEqual(33, scratch_leaf.local_size)
+
+            (remote / scratch.name).write_bytes(staged.read_bytes())
+            matched = build()
+            scratch_leaf = next(child for child in matched.iter_children() if child.name == scratch.name)
+            self.assertTrue(scratch_leaf.remote_present)
+            self.assertTrue(scratch_leaf.local_present)
+            self.assertEqual((33, 33), (scratch_leaf.remote_size, scratch_leaf.local_size))
+            self.assertEqual((73, 33), (matched.remote_size, matched.transferred_size))
+            self.assertEqual((140, 100), (matched.display_size_total, matched.display_transferred_size))
+            self.assertEqual(staged.read_bytes(), scratch.read_bytes())
+
     def test_display_union_counts_local_only_bytes_beside_zero_byte_remote_leaf(self):
         remote_root = SystemFile("sample-directory", 0, True)
         remote_leaf = SystemFile("remote.bin", 0, False)
