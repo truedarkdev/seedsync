@@ -2305,6 +2305,26 @@ describe("Testing view file service", () => {
         const subscription = viewService.files.subscribe(files => latest = files.get(0));
         const vectors = [
             {
+                state: ModelFile.State.DEFAULT,
+                complete_local_coverage: true,
+                final_move_pending: true,
+                transferred_size: 13,
+                remote_size: 13,
+                display_transferred_size: 23,
+                display_size_total: 23,
+                expected: ViewFile.Status.MOVING,
+            },
+            {
+                state: ModelFile.State.DEFAULT,
+                complete_local_coverage: true,
+                final_move_pending: false,
+                transferred_size: 13,
+                remote_size: 13,
+                display_transferred_size: 23,
+                display_size_total: 23,
+                expected: ViewFile.Status.DOWNLOADED,
+            },
+            {
                 state: ModelFile.State.DOWNLOADED,
                 complete_local_coverage: true,
                 final_move_pending: true,

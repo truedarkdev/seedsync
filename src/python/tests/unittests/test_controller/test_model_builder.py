@@ -7406,6 +7406,81 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(ModelFile.State.DOWNLOADED, settled.state)
         self.assertFalse(settled.final_move_pending)
 
+    def test_scanned_staging_placement_displays_moving_until_expected_leaf_is_in_final(self):
+        pair, root = "pair", "Library"
+        file_id = ModelFile.build_file_id(root, pair)
+        staged_leaf = "release/payload.bin"
+        stamp = 1_700_000_000_000_000_000
+        cases = ("ready", "selected-proof", "unknown", "expired-proof", "parent-stop", "child-stop",
+                 "failed-move", "incomplete", "wrong-mtime", "unmatched-payload", "collision",
+                 "settled")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                work = Path(work)
+                remote, final, stage = (work / name for name in ("remote", "final", "stage"))
+
+                def write(directory, relative, content, mtime=stamp):
+                    path = directory / root / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content)
+                    os.utime(path, ns=(mtime, mtime))
+                    return path
+
+                write(remote, "saved.bin", b"saved", stamp + 123_456_789)
+                write(remote, staged_leaf, b"complete", stamp + 123_456_789)
+                write(final, "saved.bin", b"saved")
+                write(final, "history/archive.bin", b"historical")
+                (stage / root / "history/empty").mkdir(parents=True)
+                staged = write(stage, staged_leaf, b"part" if case == "incomplete" else b"complete",
+                               stamp + 1_000_000_000 if case == "wrong-mtime" else stamp)
+                if case == "unmatched-payload":
+                    write(stage, "history/unmatched.bin", b"unknown")
+                if case == "collision":
+                    write(final, staged_leaf, b"something else")
+                if case == "settled":
+                    placed = final / root / staged_leaf
+                    placed.parent.mkdir()
+                    staged.rename(placed)
+
+                def scan(path, **kwargs):
+                    return MultiPathLocalScanner([LocalScanner(str(path), path_pair_id=pair,
+                                                               use_temp_file=True, **kwargs)]).scan()[0]
+
+                builder = ModelBuilder()
+                builder.set_remote_files([scan(remote)])
+                local = scan(final, staging_path=str(stage))
+                builder.set_local_files([local])
+                kwargs = {}
+                if case in ("selected-proof", "unknown", "expired-proof"):
+                    builder.set_unknown_local_path_pair_ids({pair})
+                    if case != "unknown":
+                        builder.adopt_local_root_scan_sources({file_id: (local, "scan", 4)})
+                    kwargs = dict(local_scan_session="scan", local_scan_generation=8,
+                                  reconciled_remote_path_pair_ids={pair},
+                                  local_scan_scope_tokens={pair: ("scan", 4, 5 if case == "expired-proof" else 3)})
+                if case == "parent-stop":
+                    builder.set_stopped_files({file_id})
+                if case == "child-stop":
+                    builder.set_stopped_files({ModelFile.build_file_id(root + "/" + staged_leaf, pair)})
+                if case == "failed-move":
+                    builder.set_move_failed_files({file_id})
+
+                row = builder.build_model(**kwargs).get_file(file_id)
+                serialized = SerializeModel._SerializeModel__model_file_to_json_dict(row)
+                if case in ("ready", "selected-proof"):
+                    self.assertFalse(builder.has_verified_complete_staging_remote_identity(file_id))
+                    self.assertEqual(((file_id, staged_leaf),), builder.get_finalizable_staging_leaf_candidates())
+                    self.assertEqual(ModelFile.State.DEFAULT, row.state)
+                    self.assertTrue(serialized["complete_local_coverage"])
+                    self.assertTrue(serialized["final_move_pending"])
+                    self.assertEqual(13, serialized["transferred_size"])
+                    self.assertEqual(23, serialized["display_transferred_size"])
+                else:
+                    self.assertFalse(serialized["final_move_pending"])
+                    if case == "settled":
+                        self.assertTrue(serialized["complete_local_coverage"])
+                        self.assertEqual(23, serialized["display_transferred_size"])
+
     def test_verified_staging_identity_is_root_scoped_and_rejects_local_only_siblings(self):
         remote_root = SystemFile("Software", 10, True)
         remote_root.path_pair_id = "software-pair"

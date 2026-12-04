@@ -3870,6 +3870,7 @@ class ModelBuilder:
     @staticmethod
     def __trees_have_verified_complete_remote_identity(
             remote_root: Optional[SystemFile], effective_root: Optional[SystemFile], *, require_staging: bool = True,
+            allow_final_scaffolding: bool = False,
     ) -> bool:
         if remote_root is None or effective_root is None or \
                 remote_root.is_dir != effective_root.is_dir:
@@ -3877,7 +3878,7 @@ class ModelBuilder:
 
         def visit(remote_file: SystemFile, effective_file: Optional[SystemFile]) -> tuple[bool, bool]:
             if effective_file is None or remote_file.is_dir != effective_file.is_dir or \
-                    effective_file.has_staging_collision:
+                    effective_file.has_staging_collision or (allow_final_scaffolding and "\\" in remote_file.name):
                 return False, False
             if not remote_file.is_dir:
                 # A parsed pget map can describe a logical full size while
@@ -3906,6 +3907,8 @@ class ModelBuilder:
             for name, local_child in effective_children.items():
                 if name in remote_children:
                     continue
+                if allow_final_scaffolding and not ModelBuilder.__has_staging_payload(local_child):
+                    continue
                 if local_child.has_staging_origin is not False or \
                         ModelBuilder.__has_staging_ambiguity_descendant(local_child):
                     return False, False
@@ -3919,6 +3922,14 @@ class ModelBuilder:
 
         verified, saw_staging_leaf = visit(remote_root, effective_root)
         return verified and saw_staging_leaf == require_staging
+
+    @staticmethod
+    def __has_staging_payload(node: SystemFile) -> bool:
+        if node.has_staging_collision or node.status_sidecar_ready:
+            return True
+        if not node.is_dir:
+            return node.is_staging
+        return any(ModelBuilder.__has_staging_payload(child) for child in node.iter_children())
 
     @staticmethod
     def __has_staging_ambiguity_descendant(
@@ -5887,24 +5898,12 @@ class ModelBuilder:
         """Use a selected scan when unrelated local failures leave the pair unknown."""
         pair_id = local.path_pair_id
         if (
-            authority is None or pair_id is None or pair_id not in authority[2]
-            or pair_id not in self.__unknown_local_path_pair_ids
+            pair_id not in self.__unknown_local_path_pair_ids
             or not local.is_dir or not remote.is_dir or remote.size <= 0
             or file_id in self.__lftp_statuses or file_id in self.__current_child_directories
             or self.__is_stopped_file(file_id, remote, local)
             or not self.__is_empty_staging_directory_tree(active)
-        ):
-            return False
-        scope = authority[3].get(pair_id)
-        proof = self.__local_root_scan_proofs.get(file_id)
-        if scope is None or proof is None:
-            return False
-        session, upper, floor = scope
-        proof_session, generation, _ = proof
-        # A newer scan in another pair cannot revoke this root's accepted proof.
-        if (
-            session != authority[0] or proof_session != session or not floor <= generation <= upper
-            or not self.has_current_local_root_scan_proof(file_id, session, generation, expected_source=local)
+            or not self.__selected_local_root_is_current(file_id, local, authority)
         ):
             return False
         if any(
@@ -5914,6 +5913,44 @@ class ModelBuilder:
         ):
             return False
         return self.__final_tree_matches_remote(remote, local)
+
+    def __selected_local_root_is_current(
+            self, file_id: str, root: SystemFile, authority: Optional[_LocalScanAuthority],
+    ) -> bool:
+        pair_id = root.path_pair_id
+        if authority is None or pair_id is None or pair_id not in authority[2]:
+            return False
+        scope, proof = authority[3].get(pair_id), self.__local_root_scan_proofs.get(file_id)
+        if scope is None or proof is None:
+            return False
+        session, upper, floor = scope
+        proof_session, generation, _ = proof
+        # A newer scan in another pair cannot revoke this root's accepted proof.
+        return session == authority[0] and proof_session == session and floor <= generation <= upper and \
+            self.has_current_local_root_scan_proof(file_id, session, generation, expected_source=root)
+
+    def __has_independently_placeable_staging(
+            self, file_id: str, remote: SystemFile, authority: Optional[_LocalScanAuthority],
+    ) -> bool:
+        scanned = self.__local_file(file_id)
+        pair_id = remote.path_pair_id
+        if scanned is None or pair_id is None or (authority is not None and pair_id not in authority[2]) or \
+                (pair_id in self.__unknown_local_path_pair_ids and
+                 not self.__selected_local_root_is_current(file_id, scanned, authority)):
+            return False
+        # Unmatched Final payload and empty Stage scaffolding can block a
+        # whole-root move even as the ordinary child placer can work safely.
+        if not self.__trees_have_verified_complete_remote_identity(remote, scanned, allow_final_scaffolding=True):
+            return False
+        has_candidate = False
+        for relative, _remote_leaf, _local_leaf in self.__matching_staging_leaves(remote, scanned):
+            has_candidate = True
+            child_name = remote.name + "/" + relative
+            child_id = ModelFile.build_file_id(child_name, pair_id)
+            if (child_id in self.__stopped_files or child_name in self.__stopped_files or
+                    child_id in self.__lftp_statuses or child_id in self.__ambiguous_lftp_status_file_ids):
+                return False
+        return has_candidate
 
     def __build_effective_local_files(
             self, input_witness: Optional[dict] = None, *,
@@ -9185,6 +9222,18 @@ class ModelBuilder:
                 retained_transfer_state,
                 arbitration_source,
             )
+            awaiting_child_placement = (
+                model_file.state == ModelFile.State.DEFAULT and model_file.complete_local_coverage
+                and candidate_local_source_origins[file_id] == "staging" and remote is not None and remote.is_dir
+                and model_file.remote_has_transferable_content
+                and status is None and not is_stopped and file_id not in self.__current_child_directories
+                and file_id not in self.__move_failed_files and file_id not in self.__final_move_succeeded_files
+                and self.__has_independently_placeable_staging(file_id, remote, local_scan_authority)
+            )
+            if awaiting_child_placement:
+                # All remote bytes are present; staged leaves still await placement.
+                model_file.transferred_size = remote.size
+                model_file.download_progress = 100
             self.__apply_local_only_union_progress(
                 model_file, remote, self.__local_file(file_id),
             )
@@ -9199,7 +9248,9 @@ class ModelBuilder:
                 and self.__leaf_matches_remote_queue_exclusion_identity(remote, local)
             ):
                 candidate_regular_final_mtimes[file_id] = local.mtime_ns
-            if (arbitration_source == "staging_completion_without_live_status" and
+            if awaiting_child_placement and model_file.state == ModelFile.State.DEFAULT:
+                model_file.final_move_pending = True
+            elif (arbitration_source == "staging_completion_without_live_status" and
                     candidate_local_source_origins[file_id] == "staging" and
                     model_file.state == ModelFile.State.DOWNLOADED and
                     model_file.complete_local_coverage and not model_file.final_move_succeeded):
