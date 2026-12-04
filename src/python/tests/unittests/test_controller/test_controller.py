@@ -14367,6 +14367,9 @@ class TestController(unittest.TestCase):
                 release.set()
                 thread.join(2)
                 monitor.stop()
+            completion, _, _, _, hold_ms = logger.info.call_args.args
+            self.assertIn("released after hold limit", completion)
+            self.assertGreaterEqual(hold_ms, 50)
 
     def test_queue_flow_lock_wait_is_bounded_before_enqueue(self):
         acquired = threading.Event()

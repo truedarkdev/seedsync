@@ -64,6 +64,11 @@ class ObservedLock:
         self._lock.release()
         if ended_ns is not None:
             self._report_slow_hold(owner, ended_ns)
+            elapsed = ended_ns - owner.started_ns
+            if elapsed >= HOLD_LIMIT_NS:
+                self._log("info",
+                          "Controller lock released after hold limit lock=%s owner_site=%s owner=%d hold_ms=%d",
+                          self.name, owner.site, owner.thread_id, elapsed // 1_000_000)
 
     def overdue_for_caller(self):
         owner = self._hold
