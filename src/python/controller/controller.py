@@ -1701,6 +1701,7 @@ class Controller:
     def __transfer_exclude_patterns(
             self, file_id: str, is_dir: bool, flow_id: Optional[str] = None,
             path_pair_id: Optional[str] = None,
+            local_root_proof: Optional[tuple[SystemFile, str, int]] = None,
     ) -> str | list[str | ExactPathExclusion]:
         configured_patterns = Controller.__get_exclude_patterns(self)
         patterns = parse_exclude_patterns(configured_patterns)
@@ -1718,12 +1719,14 @@ class Controller:
             }, flow_id=flow_id)
             return configured_patterns
         trusted_patterns: list[ExactPathExclusion] = []
-        local_process = getattr(self, "_Controller__local_scan_process", None)
         remote_reconciled = getattr(self, "_Controller__reconciled_remote_path_pair_ids", set())
+        # A newer scan in another pair does not invalidate this admitted root.
+        # Use the same scoped proof for exclusion that authorizes Queue.
+        _, local_session, local_generation = local_root_proof or (None, None, None)
         trusted_paths = self.__model_builder.get_trusted_final_leaf_paths(
             file_id,
-            local_scan_session=getattr(local_process, "session_token", None),
-            local_scan_generation=getattr(local_process, "generation", None),
+            local_scan_session=local_session,
+            local_scan_generation=local_generation,
             remote_path_pair_ready=isinstance(remote_reconciled, set) and path_pair_id in remote_reconciled,
         )
         serialization_skipped = 0
@@ -17195,11 +17198,13 @@ class Controller:
                                 # Diagnostic transport must not reject Queue
                                 # admission for callbacks with fixed slots.
                                 pass
+                        local_root_proof = self.__current_local_root_scan_proof(file) if local_root_scan_proof_current else None
                         exclude_patterns = self.__transfer_exclude_patterns(
                             file.file_id,
                             file.is_dir,
                             queue_trace_flow_id,
                             path_pair_id=file.path_pair_id,
+                            local_root_proof=local_root_proof,
                         )
                         if exclude_patterns:
                             queue_kwargs["exclude_patterns"] = exclude_patterns

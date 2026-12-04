@@ -20438,6 +20438,7 @@ class TestController(unittest.TestCase):
 
         failure_cases = (
             ("unreadable-sibling", True, None, None, False),
+            ("unreadable-sibling-new-peer-generation", True, "peer-generation", None, False),
             ("unreadable-sibling-deferred", True, None, None, False),
             ("unreadable-sibling-deferred-ordinary-rescan", True, None, None, False),
             ("unreadable-sibling-deferred-local-session", False, "session", None, False),
@@ -20748,6 +20749,20 @@ class TestController(unittest.TestCase):
                     # The scanner has entered a newer generation, but its
                     # result has not yet been adopted by the updater.
                     local_process.run_loop()
+                elif invalidate_proof == "peer-generation":
+                    # Admit work for a different configured pair without moving this
+                    # pair's authority floor or adopting a new source for its root.
+                    local_process._ScannerProcess__configured_path_pair_ids = frozenset({pair_id, "pair-b"})
+                    with local_process.root_scan_admission_lock:
+                        local_process._ScannerProcess__admit_scan_generation_locked({"pair-b"})
+                    _, process_generation, pair_floor = local_process.root_scan_authority_snapshot(pair_id)
+                    self.assertLess(pair_floor, process_generation)
+                    self.assertFalse(builder.has_current_local_root_scan_proof(
+                        target_file_id, local_process.session_token, process_generation,
+                    ))
+                    self.assertTrue(controller._Controller__has_current_local_root_scan_proof(
+                        retained_model.get_file(target_file_id),
+                    ))
                 elif invalidate_proof == "session":
                     restarted_process = ScannerProcess(
                         LocalScanner(final_path, use_temp_file=False, staging_path=staging_path,
@@ -20770,9 +20785,9 @@ class TestController(unittest.TestCase):
                 elif invalidate_proof == "remote":
                     controller._Controller__reconciled_remote_path_pair_ids.discard(pair_id)
 
-                local_authority = builder.has_current_local_root_scan_proof(
-                    target_file_id, local_process.session_token, local_process.generation,
-                ) and pair_id in controller._Controller__reconciled_remote_path_pair_ids
+                local_authority = controller._Controller__has_current_local_root_scan_proof(
+                    retained_model.get_file(target_file_id),
+                )
                 if deferred_command is not None:
                     current_remote_token = controller._Controller__scan_authority_tokens["remote"].get(pair_id)
                     remote_baseline = controller._Controller__deferred_queue_intents[
@@ -20820,7 +20835,7 @@ class TestController(unittest.TestCase):
                 self.assertTrue(model_boundary)
                 proof_record = model_boundary[-1]
                 self.assertEqual(
-                    expected_root_proof and invalidate_proof is None,
+                    expected_root_proof and invalidate_proof in (None, "peer-generation"),
                     proof_record["details"]["local_root_scan_proof_current"],
                     msg=repr({
                         "queue_calls": controller._Controller__lftp.queue.call_count,
