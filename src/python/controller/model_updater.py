@@ -3230,6 +3230,26 @@ class _ModelUpdateTimedModelLock:
         return suppressed
 
 
+def _move_publication_binding(controller: object, file: ModelFile) -> tuple[object, ...]:
+    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+    pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
+    paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
+    pair_id = file.path_pair_id
+    pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
+    return (
+        epochs.get(file.file_id, 0) if isinstance(epochs, dict) else None,
+        getattr(controller, "_Controller__path_pair_refresh_generation", None),
+        getattr(pair, "local_path", None) if pair_id is not None else
+            getattr(controller, "_Controller__legacy_local_path", None),
+        paths.get(pair_id) if pair_id is not None and isinstance(paths, dict) else
+            getattr(controller, "_Controller__staging_path", None),
+    )
+
+
+def _copy_publication_source(file: ModelFile) -> tuple[object, ...]:
+    return file.remote_size, file.remote_modified_timestamp
+
+
 class _AutomaticMoveBoundary:
     """Yield only private copy work, then gate the existing publisher."""
 
@@ -3249,19 +3269,9 @@ class _AutomaticMoveBoundary:
         self.__own_fence: Optional[tuple[object, str, int, int]] = None
         self.__final_publication: Optional[tuple] = None
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
-        epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-        pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
-        paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
         pair_id = file.path_pair_id
-        pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
-        self.__publication_binding = (
-            epochs.get(file.file_id, 0) if isinstance(epochs, dict) else None,
-            getattr(controller, "_Controller__path_pair_refresh_generation", None),
-            getattr(pair, "local_path", None) if pair_id is not None else
-                getattr(controller, "_Controller__legacy_local_path", None),
-            paths.get(pair_id) if pair_id is not None and isinstance(paths, dict) else
-                getattr(controller, "_Controller__staging_path", None),
-        )
+        self.__publication_binding = _move_publication_binding(controller, file)
+        self.__copy_publication_source = _copy_publication_source(file)
         provider = getattr(controller, "_automatic_move_copy", None)
         copy_preparation = provider(pair_id) if callable(provider) and pair_id is not None and not native_only else None
         self.__private_copy = copy_preparation if isinstance(copy_preparation, PrivateMoveCopy) else None
@@ -3560,8 +3570,10 @@ class _AutomaticMoveBoundary:
             source, dest, snapshot, source_stat.st_dev, source_stat.st_ino,
             destination_parent.st_dev, destination_parent.st_ino,
         )
-        return self.__private_copy.request(self.__file.file_id, key, source, source_stat, parent, copy_file,
-                                           source_is_current)
+        return self.__private_copy.request(
+            self.__file.file_id, key, source, source_stat, parent, copy_file, source_is_current,
+            publication_source=self.__copy_publication_source,
+        )
 
     def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
         self.__prepared_source_current = is_current
@@ -9216,6 +9228,20 @@ class ModelUpdater(_ControllerCoreAccess):
         else:
             previous_scan_authority_snapshot = dict(previous_scan_authority_snapshot)
 
+        def annotate_folder_move(file: ModelFile) -> None:
+            file.final_move_active = False
+            if (not file.is_dir or file.parent is not None or file.path_pair_id is None
+                    or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
+                    or getattr(controller, "_Controller__path_pair_refresh_requested", False)):
+                return
+            owners = getattr(controller, "_Controller__private_move_copies", None)
+            owner = owners.get(file.path_pair_id) if isinstance(owners, dict) else None
+            if isinstance(owner, PrivateMoveCopy):
+                binding = _move_publication_binding(controller, file)
+                file.final_move_active = owner.has_current_target(
+                    file.file_id, binding, _copy_publication_source(file),
+                ) and not controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)
+
         def aggregate_id_set(value: object) -> set[object]:
             if not isinstance(value, (set, frozenset, list, tuple)):
                 return set()
@@ -12507,6 +12533,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             progressive_delta_eligible = False
                             model_builder.request_rebuild()
                             continue
+                        annotate_folder_move(new_file)
                         if file_id not in model_file_ids:
                             model.add_file(new_file, structural_job_identity=structural_identity_for(new_file))
                             model_file_ids.add(file_id)
@@ -13341,6 +13368,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     def apply_replacement_roots() -> None:
                         nonlocal active_transfer_delta_applied, next_tree_count
                         for old_file, new_file in replacement_roots:
+                            annotate_folder_move(new_file)
                             if old_file != new_file:
                                 structural_identity = structural_identity_for(new_file)
                                 model.update_file(
@@ -13779,11 +13807,12 @@ class ModelUpdater(_ControllerCoreAccess):
                         # phase on the root that is current now, preserving any
                         # Stop/reset or newer lifecycle publication made while
                         # the physical copy was in flight.
-                        if not current.final_move_pending:
+                        if not current.final_move_pending and not current.final_move_active:
                             return
                         phase_source = current
                     replacement = copy.deepcopy(phase_source)
                     replacement.final_move_pending = pending
+                    annotate_folder_move(replacement)
                     apply_model_replacement(lambda: model.update_file(replacement))
                 except Exception:
                     # Presentation must not change move authorization or its
@@ -15366,6 +15395,8 @@ class ModelUpdater(_ControllerCoreAccess):
                                     selected_pending_join["pre_admitted"] = True
                                 new_file.final_move_pending = True
 
+                    if isinstance(new_file, ModelFile):
+                        annotate_folder_move(new_file)
                     if diff.change == ModelDiff.Change.ADDED:
                         assert new_file is not None
                         apply_model_replacement(lambda: model.add_file(

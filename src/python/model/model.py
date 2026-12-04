@@ -239,6 +239,7 @@ class Model:
         published.validation_error = file.validation_error
         published.corrupt_chunks = file.corrupt_chunks
         published.final_move_succeeded = file.final_move_succeeded
+        published.final_move_active = file.final_move_active
         published.path_pair_id = file.path_pair_id
         published.path_pair_name = file.path_pair_name
         overlay = self.__active_progress_overlays.get(file.file_id)

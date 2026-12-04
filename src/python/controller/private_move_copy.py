@@ -44,6 +44,7 @@ class _Copy:
     key: tuple[object, ...]
     ticket: dict
     lease: int
+    publication_source: Optional[tuple[object, ...]] = None
     thread: Optional[Thread] = None
     ready: bool = False
     discard: bool = False
@@ -301,7 +302,8 @@ class PrivateMoveCopy:
                 os.close(lease)
 
     def request(self, target: str, key: tuple[object, ...], source: str, source_stat: os.stat_result, parent: str,
-                copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None = None) -> Optional[str]:
+                copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None = None,
+                *, publication_source: Optional[tuple[object, ...]] = None) -> Optional[str]:
         if self._may_prepare is not None and not self._may_prepare():
             return None
         with self._lock:
@@ -362,7 +364,7 @@ class PrivateMoveCopy:
                           "directory_id": _identity(child), "token": token}
                 self._write_ticket(ticket)
                 registered = True
-                job = _Copy(target, key, ticket, lease)
+                job = _Copy(target, key, ticket, lease, publication_source=publication_source)
                 job.thread = Thread(target=self._prepare,
                                     args=(job, source_fd, child, is_directory, copy_file, source_is_current),
                                     daemon=True, name="SeedSyncPrivateMoveCopy")
@@ -442,6 +444,15 @@ class PrivateMoveCopy:
         with self._lock:
             job = self._copy
             return job is not None and job.target == target and job.key[:len(prefix)] == prefix
+
+    def has_current_target(self, target: str, binding: tuple[object, ...],
+                           publication_source: tuple[object, ...]) -> bool:
+        """Return the live preparation identity without opening or creating any files."""
+        with self._lock:
+            job = self._copy
+            return (not self._closing and job is not None and not job.discard and job.error is None
+                    and job.target == target and job.key[:len(binding)] == binding
+                    and job.publication_source == publication_source)
 
     def active_scratch_directory(self, target: str) -> Optional[str]:
         with self._lock:

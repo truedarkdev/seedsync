@@ -7,6 +7,7 @@ import logging
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -24,6 +25,7 @@ from controller import Controller, ControllerPersist, ModelBuilder
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
 from controller.persist_keys import KEY_SEP
+from controller.private_move_copy import PrivateMoveCopy
 from controller.model_updater import (
     ModelUpdater,
     _PendingCompletionPublication,
@@ -18191,6 +18193,114 @@ class TestModelUpdater(unittest.TestCase):
             Controller._model_record_visible_state(file) in {"downloaded", "move_succeeded"}
             for file in post_entry_files if not file.final_move_pending
         ))
+
+    @unittest.skipUnless(PrivateMoveCopy.supported(), "requires POSIX private copy")
+    def test_folder_move_owner_preserves_visible_phase_during_candidate_publication(self):
+        pair_id, root_name = "pair-a", "pending.bin"
+        file_id = ModelFile.build_file_id(root_name, pair_id)
+        controller = self._make_v092_pending_completion_controller(
+            path_pair_id=pair_id, directory_root=True,
+        )
+        builder = controller._Controller__model_builder
+
+        def tree(leaves, *, staging=False):
+            root = SystemFile(root_name, sum(size for _, size in leaves), True, mtime_ns=1)
+            root.path_pair_id = pair_id
+            for name, size in leaves:
+                root.add_child(SystemFile(name, size, False, is_staging=staging, mtime_ns=1))
+            return root
+
+        leaves = [("first.bin", 4), ("last.bin", 6)]
+        builder.set_remote_files([tree(leaves)])
+        builder.set_local_files([tree(leaves)])
+        builder.set_lftp_statuses([])
+        model = controller._Controller__model = builder.build_model()
+        controller._Controller__prev_downloading_file_names.clear()
+        controller._Controller__move_from_staging.return_value = Controller.MoveFromStagingResult.DEFERRED
+        updater = ModelUpdater(controller)
+        copy_started, copy_release = Event(), Event()
+
+        def held_copy(source, destination):
+            copy_started.set()
+            if not copy_release.wait(10):
+                raise TimeoutError("private copy was not released")
+            return shutil.copy2(source, destination)
+
+        with tempfile.TemporaryDirectory() as temp:
+            final = Path(temp, "final")
+            stage = Path(temp, "stage")
+            target = final / root_name
+            source = stage / root_name
+            target.mkdir(parents=True)
+            source.mkdir(parents=True)
+            payload = source / "last.bin"
+            payload.write_bytes(b"staged")
+            owner = PrivateMoveCopy(temp, lambda: None, lambda _: False, scope_key=pair_id)
+            controller._Controller__private_move_copies = {pair_id: owner}
+            controller._Controller__path_pairs_by_id = {pair_id: SimpleNamespace(local_path=str(final))}
+            controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
+            controller._Controller__path_pair_refresh_generation = 1
+            controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
+            controller._automatic_move_copy = lambda selected_pair: owner if selected_pair == pair_id else None
+            lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
+            boundary = _AutomaticMoveBoundary(updater, controller, lock, model.get_file(file_id), None)
+            try:
+                self.assertIsNone(boundary.prepare_copy(
+                    str(payload), str(target / payload.name), str(target), b"snapshot", payload.stat(),
+                    target.stat(), held_copy, lambda: True,
+                ))
+                self.assertTrue(copy_started.wait(5))
+                self.assertTrue(boundary.owns_prepared_copy(str(payload), str(target / payload.name)))
+                listener = MagicMock()
+                model.add_listener(listener)
+
+                # The inventory sees neither current endpoint for the last leaf.
+                builder.set_local_files([tree(leaves[:1])])
+                updater.update()
+                partial = model.get_file(file_id)
+                self.assertEqual(ModelFile.State.DEFAULT, partial.state)
+                self.assertFalse(partial.complete_local_coverage)
+                self.assertEqual(4, partial.local_size)
+                self.assertEqual("moving", Controller._model_record_visible_state(partial))
+                self.assertTrue(Controller._model_file_page_record(partial)["final_move_active"])
+                self.assertTrue(model.published_file(file_id).final_move_active)
+                event = SerializeModel.UpdateEvent(SerializeModel.UpdateEvent.Change.UPDATED, *listener.file_updated.call_args.args)
+                self.assertTrue(json.loads(SerializeModel().update_event(event).split("data: ", 1)[1])["new_file"]["final_move_active"])
+
+                # Full coverage can arrive while the exact private owner still holds the lease.
+                builder.set_local_files([tree(leaves)])
+                updater.update()
+                terminal_candidate = model.get_file(file_id)
+                self.assertEqual(ModelFile.State.DOWNLOADED, terminal_candidate.state)
+                self.assertTrue(terminal_candidate.complete_local_coverage)
+                self.assertEqual("moving", Controller._model_record_visible_state(terminal_candidate))
+
+                controller._Controller__path_pair_refresh_generation += 1
+                builder.request_rebuild()
+                updater.update()
+                self.assertFalse(model.get_file(file_id).final_move_active)
+                controller._Controller__path_pair_refresh_generation -= 1
+
+                controller._Controller__persist.stopped_file_names.add(file_id)
+                controller._Controller__is_explicitly_stopped.return_value = True
+                builder.request_rebuild()
+                updater.update()
+                stopped = model.get_file(file_id)
+                self.assertFalse(stopped.final_move_active)
+                self.assertEqual("stopped", Controller._model_record_visible_state(stopped))
+
+                # Existing verified Final still supplies the terminal state after owner retirement.
+                boundary.finish_prepared_copy()
+                controller._Controller__persist.stopped_file_names.clear()
+                controller._Controller__is_explicitly_stopped.return_value = False
+                builder.request_rebuild()
+                updater.update()
+                complete = model.get_file(file_id)
+                self.assertFalse(complete.final_move_active)
+                self.assertEqual("downloaded", Controller._model_record_visible_state(complete))
+            finally:
+                copy_release.set()
+                owner.close()
 
     def test_pending_completion_diff_publishes_moving_before_terminal_candidate(self):
         controller = self._make_v092_pending_completion_controller(complete=False)

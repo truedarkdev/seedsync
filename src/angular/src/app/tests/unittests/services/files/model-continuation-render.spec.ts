@@ -202,6 +202,26 @@ describe("scoped model continuation through rendered row", () => {
         expect(stream.closed).toBe(true);
     });
 
+    it("renders only the exact active final move through incomplete and complete inventory candidates", () => {
+        const stream = new ReplayEventSource("scope-a");
+        spyOn(ModelEventSourceFactory, "create").and.returnValue(stream as any);
+        model.activateScope("scope-a");
+        const partial = {state: "default", is_dir: true, local_size: 60, transferred_size: 60,
+            complete_local_coverage: false, final_move_pending: false, final_move_active: true};
+        stream.emit("model-page", {model_version: 1, records: [downloadedRecord("scope-a", partial)], next_cursor: null});
+        expect(render()).toContain("Moving files");
+
+        const publish = (version: number, overrides: object): void => stream.emit("model-patch", {
+            model_version: version, records: [downloadedRecord("scope-a", overrides)], removed_file_ids: []
+        });
+        publish(2, {is_dir: true, final_move_pending: false, final_move_active: true});
+        expect(render()).toContain("Moving files");
+        publish(3, {...partial, explicitly_stopped: true});
+        expect(render()).toContain("Stopped");
+        publish(4, {is_dir: true, final_move_pending: false, final_move_active: false, final_move_succeeded: true});
+        expect(render()).toContain("Downloaded");
+    });
+
     it("keeps a completed inventory's delivered update after failure until a new epoch publishes", fakeAsync(() => {
         const first = new ReplayEventSource("scope-a");
         const retry = new ReplayEventSource("scope-a");

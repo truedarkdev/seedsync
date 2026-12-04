@@ -6928,6 +6928,7 @@ class Controller:
             "corrupt_chunks": file.corrupt_chunks,
             "final_move_succeeded": file.final_move_succeeded,
             "final_move_pending": file.final_move_pending,
+            "final_move_active": file.final_move_active,
             # Keep the established object shape without smuggling the tree
             # through a page response.
             "children": [],
@@ -6966,7 +6967,7 @@ class Controller:
 
     @staticmethod
     def _model_record_visible_state(file: ModelFile) -> str:
-        if file.final_move_pending and file.complete_local_coverage and \
+        if (file.final_move_active or file.final_move_pending and file.complete_local_coverage) and \
                 not file.explicitly_stopped and not file.final_move_succeeded and \
                 file.state in {
                     ModelFile.State.DEFAULT,

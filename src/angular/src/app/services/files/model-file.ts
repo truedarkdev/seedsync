@@ -39,6 +39,7 @@ interface IModelFile {
     current_child_active: boolean;
     final_move_succeeded: boolean;
     final_move_pending: boolean;
+    final_move_active: boolean;
 }
 
 // Boiler plate code to set up an immutable class
@@ -76,7 +77,8 @@ const DefaultModelFile: IModelFile = {
     is_stoppable: null,
     current_child_active: false,
     final_move_succeeded: false,
-    final_move_pending: false
+    final_move_pending: false,
+    final_move_active: false
 };
 const ModelFileRecord = Record(DefaultModelFile);
 
@@ -121,6 +123,7 @@ export class ModelFile extends ModelFileRecord implements IModelFile {
     current_child_active: boolean;
     final_move_succeeded: boolean;
     final_move_pending: boolean;
+    final_move_active: boolean;
 
     constructor(props) {
         const source = props != null && typeof props.toObject === "function" ? props.toObject() : props;

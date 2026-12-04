@@ -498,7 +498,10 @@ export class ViewFileService {
         // while a recovery-side scan has not yet supplied remote-content
         // metadata for that exact row.  Do not let the Local Only fallback
         // hide an active Queue or Downloading status.
-        const isLocalOnly: boolean = localPresent && !remoteHasTransferableContent &&
+        const hasActiveFinalMove: boolean = modelFile.final_move_active === true
+            && modelFile.final_move_succeeded !== true && modelFile.explicitly_stopped !== true
+            && [ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.DOWNLOADED].includes(modelFile.state);
+        const isLocalOnly: boolean = localPresent && !remoteHasTransferableContent && !hasActiveFinalMove &&
             !(modelFile.final_move_pending === true && modelFile.complete_local_coverage === true) &&
             ![ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING].includes(modelFile.state);
         if (isLocalOnly) {
@@ -609,11 +612,11 @@ export class ViewFileService {
             && [ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED].includes(modelFile.state)) {
             status = ViewFile.Status.STOPPED;
         }
-        if (modelFile.final_move_pending === true
+        if (hasActiveFinalMove || (modelFile.final_move_pending === true
             && modelFile.complete_local_coverage === true
             && modelFile.final_move_succeeded !== true
             && modelFile.explicitly_stopped !== true
-            && [ViewFile.Status.DOWNLOADED, ViewFile.Status.DOWNLOADING].includes(status)) {
+            && [ViewFile.Status.DOWNLOADED, ViewFile.Status.DOWNLOADING].includes(status))) {
             status = ViewFile.Status.MOVING;
         }
 
