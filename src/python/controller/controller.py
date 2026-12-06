@@ -4022,7 +4022,8 @@ class Controller:
                     operation.file_id,
                     getattr(operation, "download_start_lifecycle_before", None),
                 )
-                self.__retire_startup_folder_presentation(operation.file_id)
+                if operation.file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
+                    self.__retire_startup_folder_presentation(operation.file_id)
             elif operation.action == "stop" and operation.file_id is not None:
                 marker_before_rollback = operation.file_id in self.__persist.stopped_file_names
                 if stop is None or not stop.marker_before:

@@ -9801,6 +9801,15 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
         controller._Controller__startup_recovery_done = False
+        spool = tempfile.TemporaryDirectory()
+        self.addCleanup(spool.cleanup)
+        trace = BreadcrumbTraceCollector(
+            lambda: True, durable_enabled=True, durable_path=spool.name,
+            policy={"default": "off", "rules": {"scan.authority": "info"}},
+        )
+        self.addCleanup(trace.close)
+        controller._Controller__context.breadcrumb_trace = trace
+        controller._Controller__record_breadcrumb = Controller._Controller__record_breadcrumb.__get__(controller)
         recovery = MagicMock(side_effect=lambda _roots, **_kwargs: setattr(
             controller, "_Controller__startup_recovery_done", True,
         ))
@@ -9824,6 +9833,52 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(controller._Controller__startup_recovery_done)
         recovered_roots = recovery.call_args.args[0]
         self.assertEqual(["remote-root"], [root.name for root in recovered_roots])
+        if not trace.flush_durable(2.0):
+            self.assertEqual("nt", os.name)
+            self.assertEqual("windows_acl_unverified", trace.durable_snapshot()["path_safety"])
+        with (Path(spool.name) / "breadcrumbs.jsonl").open(encoding="utf-8") as reader:
+            events = [json.loads(row) for row in reader if row.strip()]
+        attempts = [record for record in events if record.get("message") == "startup_recovery_authority"]
+        self.assertTrue(attempts)
+        gates = [record["details"]["gates"] for record in attempts]
+        authority_correlations = {record["corr_id"] for record in events if record.get("message") == "scan_authority"}
+        self.assertTrue({record["corr_id"] for record in attempts}.issubset(authority_correlations))
+        self.assertEqual({"pair_reconciliation": 1}, gates[0])
+        self.assertEqual({"ready": 1}, gates[-1])
+
+    def test_startup_recovery_refreshes_only_a_saved_pair_with_current_remote_authority(self):
+        pair_id = "pair-a"
+        root = SystemFile("folder", 100, True)
+        root.path_pair_id = pair_id
+        file_id = ModelFile.build_file_id(root.name, pair_id)
+        builder = ModelBuilder()
+        builder.set_remote_files([root])
+        builder.set_unknown_local_path_pair_ids({pair_id})
+        controller, _ = self._make_progressive_update_controller(None, local_scan=None, model_builder=builder)
+        controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+        controller._Controller__persist.folder_resume_intents = {}
+        local = MagicMock(spec=ScannerProcess)
+        remote = MagicMock(spec=ScannerProcess)
+        controller._Controller__local_scan_process = local
+        controller._Controller__remote_scan_process = remote
+        controller._Controller__scan_authority_tokens = {
+            "local": {pair_id: ("local", 2)}, "remote": {pair_id: ("remote", 3)},
+        }
+        local.root_scan_authority_snapshot.return_value = ("local", 2, 2)
+        remote.root_scan_authority_snapshot.return_value = ("remote", 3, 3)
+        request = ModelUpdater(controller)._ModelUpdater__request_startup_local_refresh
+
+        self.assertFalse(request(pair_id, builder))
+        controller._Controller__persist.folder_resume_intents[file_id] = ("a" * 64, "b" * 64)
+        local.root_scan_authority_snapshot.return_value = ("local", 3, 3)
+        self.assertFalse(request(pair_id, builder))
+        local.root_scan_authority_snapshot.return_value = ("local", 2, 2)
+        remote.root_scan_authority_snapshot.return_value = ("remote", 4, 4)
+        self.assertFalse(request(pair_id, builder))
+        remote.root_scan_authority_snapshot.return_value = ("remote", 3, 3)
+        self.assertTrue(request(pair_id, builder))
+        self.assertFalse(request(pair_id, builder))
+        local.force_scan.assert_called_once_with(pair_id)
 
     def test_startup_recovery_recovers_each_targeted_pair_once(self):
         roots = {}

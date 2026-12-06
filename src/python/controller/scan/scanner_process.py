@@ -1823,7 +1823,7 @@ class ScannerProcess:
                 caller = caller if isinstance(caller, str) and caller in {
                     "path_pair_refresh", "debug_full_scan", "priority_fallback",
                     "final_move", "queue_rescan", "delete_local", "manual_move_retry",
-                    "transfer_retirement", "failed_completion_move", "auto_purge",
+                    "transfer_retirement", "failed_completion_move", "auto_purge", "startup_recovery",
                 } else "unspecified"
                 self.__record_breadcrumb("force_scan", {
                     "decision": decision,

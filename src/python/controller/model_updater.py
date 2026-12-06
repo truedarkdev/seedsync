@@ -20,7 +20,7 @@ import os
 import secrets
 import stat
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from itertools import islice
 from types import SimpleNamespace
@@ -6381,6 +6381,7 @@ class ModelUpdater(_ControllerCoreAccess):
             str, tuple[tuple[str, int], tuple[str, int], float]
         ] = {}
         self.__remote_refresh_overlay_expired_remote_tokens: dict[str, tuple[str, int]] = {}
+        self.__startup_local_refresh_remote_tokens: dict[str, tuple[str, int]] = {}
         self.__malformed_status_rechecks: dict[str, _MalformedStatusRecheck] = {}
         self.__active_scan_observed_session: Optional[str] = None
         self.__active_scan_observed_generation = -1
@@ -6407,6 +6408,31 @@ class ModelUpdater(_ControllerCoreAccess):
             return False
         session, generation, floor = snapshot
         return token[0] == session and floor <= token[1] <= generation
+
+    def __request_startup_local_refresh(self, pair_id: Optional[str], builder: ModelBuilder) -> bool:
+        """Revalidate saved folders when an adopted remote refresh leaves local authority unknown."""
+        controller = self._controller
+        if pair_id is None or pair_id not in controller._Controller__reconciled_remote_path_pair_ids or \
+                pair_id not in builder.unknown_local_path_pair_ids_snapshot():
+            return False
+        local = controller._Controller__local_scan_process
+        remote = controller._Controller__remote_scan_process
+        if not isinstance(local, ScannerProcess) or not isinstance(remote, ScannerProcess):
+            return False
+        tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
+        local_token = tokens.get("local", {}).get(pair_id)
+        remote_token = tokens.get("remote", {}).get(pair_id)
+        if remote_token is None or self.__startup_local_refresh_remote_tokens.get(pair_id) == remote_token or \
+                not self._current_pair_scan_token(local, pair_id, local_token) or \
+                not self._current_pair_scan_token(remote, pair_id, remote_token):
+            return False
+        for file_id in controller._Controller__persist.folder_resume_intents:
+            source = builder.get_remote_source_root(file_id)
+            if source is not None and source.is_dir and source.path_pair_id == pair_id:
+                force_scan_with_caller(local, pair_id, caller="startup_recovery")
+                self.__startup_local_refresh_remote_tokens[pair_id] = remote_token
+                return True
+        return False
 
     def next_child_reconcile_deadline(self) -> Optional[float]:
         return min((batch.deadline for batch in self.__child_reconcile_batches.values() if not batch.closed),
@@ -16812,29 +16838,41 @@ class ModelUpdater(_ControllerCoreAccess):
                     selected_root_targets=current_local_scan_root_targets(),
                 )
 
+        startup_recovery_gates = None
         if (latest_local_scan is not None or latest_remote_scan is not None) \
-                and not source_settlement_waiting and not controller._Controller__startup_recovery_done:
+                and not controller._Controller__startup_recovery_done:
             enabled_recovery_scopes: set[Optional[str]] = set(enabled_path_pair_ids) or {None}
             unrecovered_scopes = enabled_recovery_scopes.difference(
                 getattr(controller, "_Controller__startup_recovered_path_pair_ids", set()),
             )
             is_path_pair_reconciled = getattr(controller, "is_path_pair_reconciled", None)
 
-            def recovery_scope_ready(pair_id: Optional[str]) -> bool:
+            def recovery_scope_gate(pair_id: Optional[str]) -> str:
+                if source_settlement_waiting:
+                    return "source_settlement"
                 if not callable(is_path_pair_reconciled) or not is_path_pair_reconciled(pair_id):
-                    return False
+                    return "pair_reconciliation"
                 if pair_id is None:
-                    return remote_reconciliation_established and reconciliation_healthy and not remote_scan_failed
+                    return "ready" if remote_reconciliation_established and reconciliation_healthy and \
+                        not remote_scan_failed else "legacy_remote_authority"
                 for side in ("local", "remote"):
                     process = getattr(controller, f"_Controller__{side}_scan_process")
                     if isinstance(process, ScannerProcess):
                         accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
                         if not isinstance(accumulator, _ProgressiveScanAccumulator) or not \
                                 self._current_pair_scan_token(process, pair_id, accumulator.completed_pair_token(pair_id)):
-                            return False
-                return True
+                            return f"{side}_scan_generation"
+                return "ready"
 
-            recovery_scopes = {pair_id for pair_id in unrecovered_scopes if recovery_scope_ready(pair_id)}
+            recovery_scopes = set()
+            startup_recovery_gates = Counter()
+            for pair_id in unrecovered_scopes:
+                gate = recovery_scope_gate(pair_id)
+                if gate == "pair_reconciliation" and self.__request_startup_local_refresh(pair_id, model_builder):
+                    gate = "local_refresh_requested"
+                startup_recovery_gates[gate] += 1
+                if gate == "ready":
+                    recovery_scopes.add(pair_id)
             if recovery_scopes:
                 controller._Controller__recover_interrupted_downloads(
                     [root for root in model_builder.remote_source_roots_snapshot() if root.path_pair_id in recovery_scopes],
@@ -17253,6 +17291,20 @@ class ModelUpdater(_ControllerCoreAccess):
                         flow_id=correlation,
                         trace_scope="aggregate",
                     )
+                    if startup_recovery_gates:
+                        controller._Controller__record_breadcrumb(
+                            stage="scan_authority",
+                            message="startup_recovery_authority",
+                            details={
+                                "gates": dict(startup_recovery_gates),
+                                "publication_id": standing_snapshot["publication_id"],
+                                "model_version": standing_snapshot["model_version"],
+                                "local_scan_generation": standing_snapshot["local_scan_generation"],
+                                "remote_scan_generation": standing_snapshot["remote_scan_generation"],
+                            },
+                            category="scan.authority", level="info",
+                            corr_id=correlation, flow_id=correlation, trace_scope="aggregate",
+                        )
                 except Exception:
                     logger = getattr(controller, "logger", None)
                     if logger is not None:
