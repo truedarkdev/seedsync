@@ -1,0 +1,288 @@
+"""Inspect staged and finalized folders without holding controller state locks."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from enum import Enum
+from logging import Logger
+from threading import Event, Thread
+import os
+import stat
+import time
+from typing import Generic, TypeVar
+
+from common import Constants
+from system import SystemFile
+
+
+class RootProofKind(Enum):
+    FINAL_ONLY = "final_only"
+    STAGED = "staged"
+    UNPROVEN_STORAGE_LAYOUT = "unproven_storage_layout"
+
+
+def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _path_stamp(path: str) -> tuple[int, ...] | None:
+    try:
+        return _stamp(os.lstat(path))
+    except FileNotFoundError:
+        return None
+
+
+@dataclass(frozen=True)
+class RootProof:
+    kind: RootProofKind
+    boundaries: tuple[tuple[str, tuple[int, ...] | None], ...]
+
+    def is_current(self) -> bool:
+        """Check just the selected roots and absent custody markers at settlement."""
+        try:
+            return all(_path_stamp(path) == expected for path, expected in self.boundaries)
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
+class RootProofPaths:
+    file_id: str
+    name: str
+    staging_root: str
+    final_root: str
+    config_path: str | None
+
+
+def inspect_completed_root(
+        paths: RootProofPaths, remote: SystemFile, deadline: float, *,
+        max_entries: int, max_depth: int,
+        safe_candidate: Callable[[str, str], str | None],
+        journal_path: Callable[[str | None, str, str], str],
+        contains_mount: Callable[[str], bool],
+        open_parent: Callable[[str, list[str], bool], int | None],
+) -> RootProof | None:
+    """Require native no-follow coverage of the exact admitted remote tree."""
+    if time.monotonic() >= deadline:
+        return None
+    if os.name != "posix" or os.stat not in os.supports_dir_fd:
+        return None
+    staging = safe_candidate(paths.staging_root, paths.name)
+    final = safe_candidate(paths.final_root, paths.name)
+    if staging is None or final is None or staging == final:
+        return None
+    absent = (journal_path(paths.config_path, paths.file_id, staging),) + tuple(
+        staging + suffix for suffix in (
+            Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status", Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status",
+        )
+    )
+    if any(_path_stamp(path) is not None for path in absent) or contains_mount(staging) or contains_mount(final):
+        return None
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    entries_left = max_entries
+    files_seen = 0
+    staged_files = 0
+    final_directories_missing = False
+
+    def reserve_entry() -> bool:
+        nonlocal entries_left
+        entries_left -= 1
+        return entries_left >= 0 and time.monotonic() < deadline
+
+    def stat_entry(name: str, parent: int | None) -> os.stat_result | None:
+        if parent is None:
+            return None
+        try:
+            return os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    def inspect(expected: SystemFile, final_fd: int | None, staging_fd: int | None, depth: int) -> bool:
+        nonlocal files_seen, staged_files, final_directories_missing
+        if depth >= max_depth or time.monotonic() >= deadline:
+            return False
+        final_before = _stamp(os.fstat(final_fd)) if final_fd is not None else None
+        staged_before = _stamp(os.fstat(staging_fd)) if staging_fd is not None else None
+        final_directories_missing |= final_fd is None
+        children = {}
+        for child in expected.iter_children():
+            if not reserve_entry() or child.name in ("", ".", "..") or "/" in child.name or "\\" in child.name or \
+                    child.name in children:
+                return False
+            children[child.name] = child
+        staged_names = set()
+        if staging_fd is not None:
+            with os.scandir(staging_fd) as entries:
+                for entry in entries:
+                    child = children.get(entry.name)
+                    if not reserve_entry() or entry.name in staged_names or child is None or not (
+                        entry.is_dir(follow_symlinks=False) if child.is_dir else entry.is_file(follow_symlinks=False)
+                    ):
+                        return False
+                    staged_names.add(entry.name)
+        for name, child in children.items():
+            if time.monotonic() >= deadline:
+                return False
+            final_entry = stat_entry(name, final_fd)
+            staged_entry = stat_entry(name, staging_fd) if name in staged_names else None
+            if (name in staged_names and staged_entry is None) or (final_entry is None and staged_entry is None):
+                return False
+            if not child.is_dir:
+                if final_entry is not None and staged_entry is not None:
+                    return False
+                info = staged_entry if staged_entry is not None else final_entry
+                if info is None or not stat.S_ISREG(info.st_mode) or info.st_size != child.size or type(child.mtime_ns) is not int or \
+                        info.st_mtime_ns // 1_000_000_000 != child.mtime_ns // 1_000_000_000:
+                    return False
+                files_seen += 1
+                staged_files += staged_entry is not None
+                continue
+            final_child = None
+            staging_child = None
+            try:
+                if final_entry is not None:
+                    final_child = os.open(name, flags, dir_fd=final_fd)
+                if staged_entry is not None:
+                    staging_child = os.open(name, flags, dir_fd=staging_fd)
+                if not inspect(child, final_child, staging_child, depth + 1):
+                    return False
+            finally:
+                if staging_child is not None:
+                    os.close(staging_child)
+                if final_child is not None:
+                    os.close(final_child)
+        return (final_fd is None or final_before == _stamp(os.fstat(final_fd))) and (
+            staging_fd is None or staged_before == _stamp(os.fstat(staging_fd)))
+
+    final_fd = None
+    staging_fd = None
+    try:
+        if _path_stamp(final) is not None:
+            final_fd = open_parent(paths.final_root, [paths.name], False)
+            if final_fd is None:
+                return None
+        if _path_stamp(staging) is not None:
+            staging_fd = open_parent(paths.staging_root, [paths.name], False)
+            if staging_fd is None:
+                return None
+        if not inspect(remote, final_fd, staging_fd, 0) or not files_seen:
+            return None
+        if not staged_files and final_directories_missing:
+            return None
+        receipt = RootProof(
+            RootProofKind.STAGED if staged_files else RootProofKind.FINAL_ONLY,
+            tuple((path, _stamp(os.fstat(fd)) if fd is not None else None)
+                  for path, fd in ((final, final_fd), (staging, staging_fd)))
+            + tuple((path, None) for path in absent),
+        )
+        return receipt if receipt.is_current() else None
+    finally:
+        if staging_fd is not None:
+            os.close(staging_fd)
+        if final_fd is not None:
+            os.close(final_fd)
+
+
+@dataclass(frozen=True, eq=False)
+class RootProofAuthority:
+    paths: RootProofPaths
+    pair_id: str
+    remote_path: str
+    peer_roots: tuple[str | None, ...]
+    logical_scopes: tuple[str, ...]
+    remote: SystemFile
+    remote_token: object
+    lifecycle: tuple[int, int]
+    explicitly_stopped: bool
+    selected_scan: tuple[str, int] | None
+    deadline: float
+    invalidated: Event = field(default_factory=Event, repr=False)
+
+
+Command = TypeVar("Command")
+
+
+@dataclass
+class _Inspection(Generic[Command]):
+    authority: RootProofAuthority
+    command: Command | None
+    future: Future[RootProof | None]
+
+
+class CompletedRootRetries(Generic[Command]):
+    """Own a bounded number of read-only inspections and their command continuations.
+
+    The controller serializes admission, invalidation and retirement. Workers
+    use the captured request and wake the controller after their result is ready.
+    A timed-out inspection retains its lane until native I/O actually returns.
+    """
+
+    _CAPACITY = 2
+
+    def __init__(self, wake: Callable[[], None], logger: Logger):
+        self._wake = wake
+        self._logger = logger
+        self._work: dict[str, _Inspection[Command]] = {}
+
+    def submit(
+            self, command: Command, authority: RootProofAuthority, inspect: Callable[[], RootProof | None],
+    ) -> bool:
+        file_id = authority.paths.file_id
+        if file_id in self._work or len(self._work) >= self._CAPACITY:
+            return False
+        future: Future[RootProof | None] = Future()
+
+        def verify() -> None:
+            try:
+                result = inspect()
+            except BaseException as error:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+
+        # A read-only filesystem stall must neither block shutdown nor start
+        # another native read after this lane's bounded command expires.
+        worker = Thread(target=verify, name="seedsync-retry-proof", daemon=True)
+        self._work[file_id] = _Inspection(authority, command, future)
+        try:
+            worker.start()
+        except RuntimeError:
+            del self._work[file_id]
+            return False
+        future.add_done_callback(lambda _: self._wake())
+        return True
+
+    def ready(self) -> Iterator[tuple[Command, RootProofAuthority, RootProof | None]]:
+        for file_id, work in tuple(self._work.items()):
+            done = work.future.done()
+            if done:
+                del self._work[file_id]
+            if work.command is None:
+                continue
+            expired = time.monotonic() >= work.authority.deadline
+            if not (done or expired or work.authority.invalidated.is_set()):
+                continue
+            receipt = None
+            if done and not expired and not work.authority.invalidated.is_set():
+                try:
+                    receipt = work.future.result()
+                except (OSError, ValueError, TypeError):
+                    pass
+                except BaseException:
+                    self._logger.exception("Could not inspect Retry Move folder")
+            command, work.command = work.command, None
+            yield command, work.authority, receipt
+
+    def close(self) -> list[tuple[Command, RootProofAuthority]]:
+        commands = []
+        for file_id, work in tuple(self._work.items()):
+            work.authority.invalidated.set()
+            if work.command is not None:
+                commands.append((work.command, work.authority))
+                work.command = None
+            if work.future.done():
+                del self._work[file_id]
+        return commands

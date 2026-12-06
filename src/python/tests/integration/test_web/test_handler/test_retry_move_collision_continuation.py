@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, RLock, get_ident
 import time
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -486,7 +486,8 @@ def _exercise_expired_idle_retry(
 
                 def slow_build(**kwargs):
                     if not accepted:
-                        assert controller._Controller__work_state_lock._is_owned()
+                        hold = controller._Controller__work_state_lock._hold
+                        assert hold is not None and hold.thread_id == get_ident()
                         assert controller._Controller__last_lftp_statuses is not statuses_before
                         accepted.append(controller._Controller__lftp_status_cache_expires_at)
                         time.sleep(5.1)
