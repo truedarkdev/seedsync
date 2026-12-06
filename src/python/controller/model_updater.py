@@ -99,7 +99,7 @@ from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, Model
 from .scan import ScannerProcess, ScannerResult
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
-from .private_move_copy import PrivateMoveCopy
+from .move_copy_ownership import MoveCopyAttempt
 
 
 # This private, opt-in stream is separate from the lossy breadcrumb queue.
@@ -3299,9 +3299,9 @@ class _AutomaticMoveBoundary:
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
         pair_id = file.path_pair_id
         self.__publication_binding = _move_publication_binding(controller, file)
-        provider = getattr(controller, "_automatic_move_copy", None)
-        copy_preparation = provider(pair_id) if callable(provider) and pair_id is not None and not native_only else None
-        self.__private_copy = copy_preparation if isinstance(copy_preparation, PrivateMoveCopy) else None
+        provider = getattr(controller, "_automatic_root_copy_attempt", None)
+        attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
+        self.__private_copy = attempt if isinstance(attempt, MoveCopyAttempt) else None
         self.__copy_publication_source = _copy_publication_source(file) if self.__private_copy is not None else None
         self.__prepared_source_current: Optional[Callable[[], bool]] = None
         self.__snapshot = self.__capture_authority()
@@ -3583,24 +3583,20 @@ class _AutomaticMoveBoundary:
         return os.path.dirname(dest)
 
     def active_scratch_directory(self) -> Optional[str]:
-        return self.__private_copy.active_scratch_directory(self.__file.file_id) if self.__private_copy else None
+        return self.__private_copy.scratch_directory() if self.__private_copy else None
 
     def owns_prepared_copy(self, source: str, dest: str) -> bool:
-        return self.__private_copy is not None and self.__private_copy.owns_target(
-            self.__file.file_id, self.__publication_binding + (source, dest),
+        return self.__private_copy is not None and self.__private_copy.owns(
+            self.__publication_binding + (source, dest),
         )
 
     def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes, source_stat: os.stat_result,
                      destination_parent: os.stat_result,
                      copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
         assert self.__private_copy is not None
-        key = self.__publication_binding + (
-            source, dest, snapshot, source_stat.st_dev, source_stat.st_ino,
-            destination_parent.st_dev, destination_parent.st_ino,
-        )
-        return self.__private_copy.request(
-            self.__file.file_id, key, source, source_stat, parent, copy_file, source_is_current,
-            publication_source=self.__copy_publication_source, destination_parent=destination_parent,
+        return self.__private_copy.prepare(
+            self.__publication_binding + (source, dest), source, parent, snapshot, source_stat, destination_parent,
+            copy_file, source_is_current, publication_source=self.__copy_publication_source,
         )
 
     def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
@@ -3609,10 +3605,10 @@ class _AutomaticMoveBoundary:
     def finish_prepared_copy(self) -> None:
         self.__prepared_source_current = None
         if self.__private_copy is not None:
-            self.__private_copy.discard(self.__file.file_id)
+            self.__private_copy.discard()
 
     def verify_prepared_copy(self) -> bool:
-        return self.__private_copy is not None and self.__private_copy.verify_ready_directory(self.__file.file_id)
+        return self.__private_copy is not None and self.__private_copy.verify_ready()
 
     def cleanup_private(self, operation: Callable[[], object]) -> object:
         """Yield only deletion of a validated, private source claim."""
@@ -9348,13 +9344,10 @@ class ModelUpdater(_ControllerCoreAccess):
                     or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
                     or getattr(controller, "_Controller__path_pair_refresh_requested", False)):
                 return
-            owners = getattr(controller, "_Controller__private_move_copies", None)
-            owner = owners.get(file.path_pair_id) if isinstance(owners, dict) else None
-            if isinstance(owner, PrivateMoveCopy):
-                binding = _move_publication_binding(controller, file)
-                file.final_move_active = owner.has_current_target(
-                    file.file_id, binding, _copy_publication_source(file),
-                ) and not controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)
+            moving = getattr(controller, "_has_active_root_copy", None)
+            if callable(moving):
+                file.final_move_active = moving(file, _move_publication_binding(controller, file),
+                                                _copy_publication_source(file)) is True
 
         def aggregate_id_set(value: object) -> set[object]:
             if not isinstance(value, (set, frozenset, list, tuple)):
@@ -12367,12 +12360,11 @@ class ModelUpdater(_ControllerCoreAccess):
             # authority becomes available.
             return True
 
-        prepare_provider = getattr(controller, "_automatic_move_copy", None)
+        take_copy_ready = getattr(controller, "_take_root_copy_ready_signal", None)
         authority_wake_ids: set[str] = set()
         for file_id, path_pair_id in current_pending_completion_pairs.items():
             if pending_completion_authority_available(file_id):
-                preparation = prepare_provider(path_pair_id) if callable(prepare_provider) else None
-                preparation_ready = isinstance(preparation, PrivateMoveCopy) and preparation.take_ready_signal(file_id)
+                preparation_ready = callable(take_copy_ready) and take_copy_ready(path_pair_id, file_id) is True
                 if file_id not in pending_authority_rebuild_ids or preparation_ready:
                     record_pending_completion_authority_wake(
                         file_id, "wake_allowed", "authority_available",

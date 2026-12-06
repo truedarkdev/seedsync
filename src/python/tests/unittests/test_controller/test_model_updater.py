@@ -26,6 +26,7 @@ from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQu
 from controller.extract import ExtractCompletedResult
 from controller.persist_keys import KEY_SEP
 from controller.private_move_copy import PrivateMoveCopy
+from controller.move_copy_ownership import MoveCopyOwnership
 from controller.model_updater import (
     ModelUpdater,
     _PendingCompletionPublication,
@@ -18247,13 +18248,18 @@ class TestModelUpdater(unittest.TestCase):
             source.mkdir(parents=True)
             payload = source / "last.bin"
             payload.write_bytes(b"staged")
-            owner = PrivateMoveCopy(temp, lambda: None, lambda _: False, scope_key=pair_id)
-            controller._Controller__private_move_copies = {pair_id: owner}
+            ownership = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
+            ownership.configure(str(Path(temp, "settings.cfg")), {pair_id: (str(final), str(stage))})
+            controller._Controller__copy_ownership = ownership
             controller._Controller__path_pairs_by_id = {pair_id: SimpleNamespace(local_path=str(final))}
             controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
             controller._Controller__path_pair_refresh_generation = 1
             controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
-            controller._automatic_move_copy = lambda selected_pair: owner if selected_pair == pair_id else None
+            controller._automatic_root_copy_attempt = ownership.root_attempt
+            controller._take_root_copy_ready_signal = ownership.take_root_ready_signal
+            controller._has_active_root_copy = lambda file, binding, source: Controller._has_active_root_copy(
+                controller, file, binding, source,
+            )
             lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
             boundary = _AutomaticMoveBoundary(updater, controller, lock, model.get_file(file_id), None)
             try:
@@ -18312,7 +18318,7 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual("downloaded", Controller._model_record_visible_state(complete))
             finally:
                 copy_release.set()
-                owner.close()
+                ownership.close()
 
     def test_pending_completion_diff_publishes_moving_before_terminal_candidate(self):
         controller = self._make_v092_pending_completion_controller(complete=False)

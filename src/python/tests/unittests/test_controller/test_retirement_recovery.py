@@ -389,6 +389,7 @@ class TestRetirementRecovery(unittest.TestCase):
                             patch.object(Controller, "_Controller__write_retirement_journal",
                                          side_effect=AssertionError("progressive child journal creation")), \
                             patch.object(self.controller, "wake_process", new=copy_ready.set):
+                        self.controller._Controller__sync_private_move_copies()
                         result = self.controller._finalize_staging_child("item", "payload")
                         if state == "copy":
                             self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
@@ -397,8 +398,9 @@ class TestRetirementRecovery(unittest.TestCase):
                             self.assertTrue(copy_ready.wait(5))
                             result = self.controller._finalize_staging_child("item", "payload")
                 finally:
-                    for owner in getattr(self.controller, "_Controller__private_move_copies", {}).values():
-                        owner.close()
+                    if self.controller._Controller__copy_ownership is not None:
+                        self.controller._Controller__copy_ownership.close()
+                        self.controller._Controller__copy_ownership = None
                 if state == "copy":
                     self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
                     self.assertEqual(b"child payload", published.read_bytes())

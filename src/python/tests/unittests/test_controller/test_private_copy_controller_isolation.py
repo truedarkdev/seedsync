@@ -233,16 +233,16 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                 deadline = time.monotonic() + 2
                 invalidated = blocked_phase in ("stop_during_ticket", "source_replaced_during_ticket")
                 first_id = ModelFile.build_file_id("staged-folder/completed.bin", pairs[0])
-                first_owner = controller._automatic_move_copy(pairs[0])
+                first_owner = controller._automatic_root_copy_attempt(pairs[0], first_id)
                 assert first_owner is not None
                 while time.monotonic() < deadline:
                     scans[1].run_loop()
                     controller.process()
-                    if first_final.exists() or (invalidated and not first_owner.owns_target(first_id)):
+                    if first_final.exists() or (invalidated and not first_owner.owns(())):
                         break
                     time.sleep(0.01)
                 if invalidated:
-                    assert not first_owner.owns_target(first_id)
+                    assert not first_owner.owns(())
                     assert not first_final.exists()
                     expected = b"verified staged leaf" if blocked_phase == "stop_during_ticket" else b"new staged bytes at the same path"
                     assert first_stage.read_bytes() == expected

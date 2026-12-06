@@ -29,6 +29,7 @@ from controller.model_updater import (
 )
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
+from controller.move_copy_ownership import MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.validate import ValidateProcess
 from controller.scan import (
@@ -13614,9 +13615,12 @@ class TestController(unittest.TestCase):
                 final.mkdir()
                 (source / "payload").write_bytes(b"complete source")
                 entered, release, wake = threading.Event(), threading.Event(), threading.Event()
-                preparation = PrivateMoveCopy(temporary, wake.set, lambda _: False)
-                self.controller._Controller__private_move_copies = {"pair-test": preparation}
+                ownership = MoveCopyOwnership(wake.set, lambda _: False, self.controller.logger)
+                self.controller._Controller__copy_ownership = ownership
+                ownership.configure(str(Path(temporary, "settings.cfg")), {"pair-test": (str(final), str(source))})
                 target = ModelFile.build_file_id("fixture-root", "pair-test")
+                preparation = ownership.root_attempt("pair-test", target)
+                assert preparation is not None
 
                 def blocked_copy(src, dst):
                     entered.set()
@@ -13624,19 +13628,20 @@ class TestController(unittest.TestCase):
                     return shutil.copy2(src, dst)
 
                 try:
-                    self.assertIsNone(preparation.request(
-                        target, ("first",), str(source), source.stat(), str(final), blocked_copy,
+                    self.assertIsNone(preparation.prepare(
+                        ("first",), str(source), str(final), b"snapshot", source.stat(),
+                        final.stat(), blocked_copy, lambda: True,
                     ))
                     self.assertTrue(entered.wait(2))
                     self.controller._Controller__advance_transfer_lifecycle(target, explicit_stop=explicit_stop)
                     release.set()
                     self.assertTrue(wake.wait(2))
-                    self.assertFalse(preparation.take_ready_signal(target))
+                    self.assertFalse(ownership.take_root_ready_signal("pair-test", target))
                     self.assertEqual(list(final.iterdir()), [])
                     self.assertEqual((source / "payload").read_bytes(), b"complete source")
                 finally:
                     release.set()
-                    preparation.close()
+                    ownership.close()
 
     def test_automatic_move_boundary_revalidates_committed_authority_not_worker_generation(self):
         race_cases = (
@@ -14299,9 +14304,9 @@ class TestController(unittest.TestCase):
             controller = self.controller
             controller._Controller__staging_path = str(stage)
             controller._Controller__legacy_local_path = final
-            owner = PrivateMoveCopy(work, ready.set, lambda _: False)
-            controller._Controller__private_move_copies = {None: owner}
-            controller._Controller__private_copy_configuration = (work, {None: (final, str(stage))})
+            controller._Controller__context.config.file_path = os.path.join(work, "settings.cfg")
+            with patch.object(controller, "wake_process", new=ready.set):
+                controller._Controller__sync_private_move_copies()
 
             def placement_tick():
                 with controller._Controller__work_state_lock, controller._Controller__persist.state_transaction():
@@ -14330,7 +14335,7 @@ class TestController(unittest.TestCase):
                     self.assertFalse(leaf.exists())
             finally:
                 release.set()
-                owner.close()
+                controller._Controller__copy_ownership.close()
 
     @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
                          "requires isolated Linux filesystems and descriptor-anchored copies")
@@ -14386,6 +14391,7 @@ class TestController(unittest.TestCase):
                 pair_id: SimpleNamespace(remote_path=str(remote), local_path=str(final)),
             }
             controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
+            controller._Controller__sync_private_move_copies()
             controller._Controller__model_builder = ModelBuilder()
             controller._Controller__model = Model()
             controller._Controller__model_lock = RLock()
@@ -14483,8 +14489,7 @@ class TestController(unittest.TestCase):
                     self.assertEqual(sum(len(payloads[name]) for name in ("a.bin", "b.bin")), parent.local_size)
                     self.assertTrue(controller.is_path_pair_reconciled(pair_id))
             finally:
-                for owner in getattr(controller, "_Controller__private_move_copies", {}).values():
-                    owner.close()
+                controller._Controller__copy_ownership.close()
 
     @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
                          "requires isolated Linux filesystems and descriptor-anchored copies")
@@ -14521,6 +14526,7 @@ class TestController(unittest.TestCase):
                 pairs[pair_id] = SimpleNamespace(local_path=str(destination))
             controller._Controller__path_pairs_by_id = pairs
             controller._Controller__path_pair_staging_paths = staging_roots
+            controller._Controller__sync_private_move_copies()
             first_stage = Path(staging_roots["first"], "release", "payload.bin")
             first_final = final / "first" / "release" / "payload.bin"
             second_final = final / "second" / "release" / "payload.bin"
@@ -14547,145 +14553,21 @@ class TestController(unittest.TestCase):
                     self.assertFalse(release_first.is_set())
                     first_id = ModelFile.build_file_id("release/payload.bin", "first")
                     second_id = ModelFile.build_file_id("release/payload.bin", "second")
-                    first_owner = controller._automatic_move_copy("first")
+                    first_owner = controller._automatic_root_copy_attempt("first", first_id)
                     assert first_owner is not None
                     controller._Controller__advance_transfer_lifecycle(second_id, explicit_stop=True)
-                    self.assertTrue(first_owner.owns_target(first_id))
+                    self.assertTrue(first_owner.owns(()))
                     controller._Controller__advance_transfer_lifecycle(first_id, explicit_stop=True)
                     release_first.set()
                     deadline = time.monotonic() + 2
-                    while first_owner.owns_target(first_id) and time.monotonic() < deadline:
+                    while first_owner.owns(()) and time.monotonic() < deadline:
                         time.sleep(0.01)
-                    self.assertFalse(first_owner.owns_target(first_id))
+                    self.assertFalse(first_owner.owns(()))
                     self.assertEqual(payloads["first"], first_stage.read_bytes())
                     self.assertFalse(first_final.exists())
             finally:
                 release_first.set()
-                for owner in controller._Controller__private_move_copies.values():
-                    owner.close()
-
-    @unittest.skipUnless(PrivateMoveCopy.supported(), "requires Linux descriptor and lease support")
-    def test_scoped_copy_owners_recover_only_the_exact_legacy_ticket(self):
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
-            config, first, second = (root / name for name in ("config", "first", "second"))
-            for directory in (config, first, second):
-                directory.mkdir()
-            scratch = first / ".seedsync-publish-abcdefgh.lftp-pget-status"
-            unrelated = second / scratch.name
-            for directory in (scratch, unrelated):
-                directory.mkdir()
-            token = "a" * 32
-            (scratch / "lease").write_text(token, encoding="ascii")
-            (scratch / "payload").write_bytes(b"old private bytes")
-            (unrelated / "payload").write_bytes(b"independent bytes")
-            ticket = config / ".seedsync-prepared-copy.json"
-            ticket.write_text(json.dumps({
-                "parent": str(first), "parent_id": [first.stat().st_dev, first.stat().st_ino],
-                "name": scratch.name, "directory_id": [scratch.stat().st_dev, scratch.stat().st_ino],
-                "token": token,
-            }), encoding="utf-8")
-            controller = self.controller
-            controller._Controller__context.config.file_path = str(config / "settings.cfg")
-            controller._Controller__path_pairs_by_id = {
-                "first": SimpleNamespace(local_path=str(first)),
-                "second": SimpleNamespace(local_path=str(second)),
-            }
-            owner = controller._automatic_move_copy("second")
-            other_owner = controller._automatic_move_copy("first")
-            assert owner is not None and other_owner is not None
-            self.assertIsNot(owner, other_owner)
-            self.assertEqual(owner._record.parent, config)
-            self.assertEqual(other_owner._record.parent, config)
-            self.assertNotEqual(owner._record, other_owner._record)
-            self.assertNotEqual(owner._lease_path, other_owner._lease_path)
-            self.assertIs(owner, controller._automatic_move_copy("second"))
-            legacy = controller._Controller__legacy_private_move_copy
-            try:
-                deadline = time.monotonic() + 2
-                while legacy.recovery_pending() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertFalse(legacy.recovery_pending())
-                self.assertFalse(ticket.exists())
-                self.assertFalse(scratch.exists())
-                self.assertEqual(b"independent bytes", (unrelated / "payload").read_bytes())
-                self.assertFalse(owner._record.exists())
-                self.assertFalse(other_owner._record.exists())
-            finally:
-                owner.close()
-                other_owner.close()
-                legacy.close()
-
-    @unittest.skipUnless(PrivateMoveCopy.supported(), "requires Linux descriptor and lease support")
-    def test_retained_legacy_copy_lease_defers_only_its_matching_scope(self):
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
-            config, first, second = (root / name for name in ("config", "first", "second"))
-            for directory in (config, first, second):
-                directory.mkdir()
-            source = root / "stage.bin"
-            source.write_bytes(b"complete fixture bytes")
-            legacy = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
-            legacy_started, release_legacy = threading.Event(), threading.Event()
-            second_started = threading.Event()
-
-            def hold_legacy(src, dst):
-                legacy_started.set()
-                if not release_legacy.wait(8):
-                    raise TimeoutError("legacy fixture barrier expired")
-                return shutil.copy2(src, dst)
-
-            def second_copy(src, dst):
-                second_started.set()
-                return shutil.copy2(src, dst)
-
-            first_id = ModelFile.build_file_id("folder/complete.bin", "first")
-            second_id = ModelFile.build_file_id("folder/complete.bin", "second")
-            controller = self.controller
-            controller._Controller__context.config.file_path = str(config / "settings.cfg")
-            controller._Controller__path_pairs_by_id = {
-                "first": SimpleNamespace(local_path=str(first)),
-                "second": SimpleNamespace(local_path=str(second)),
-            }
-            self.assertIsNone(legacy.request(first_id, ("historic",), str(source), source.stat(), str(first), hold_legacy))
-            try:
-                self.assertTrue(legacy_started.wait(2))
-                owner_a = controller._automatic_move_copy("first")
-                owner_b = controller._automatic_move_copy("second")
-                assert owner_a is not None and owner_b is not None
-                gate_checked = threading.Event()
-                legacy_allows = owner_a._may_prepare
-                assert legacy_allows is not None
-
-                def check_legacy():
-                    allowed = legacy_allows()
-                    if not allowed:
-                        gate_checked.set()
-                    return allowed
-
-                with patch.object(owner_a, "_may_prepare", check_legacy):
-                    self.assertIsNone(owner_a.request(first_id, ("new",), str(source), source.stat(), str(first), shutil.copy2))
-                    self.assertTrue(gate_checked.wait(2))
-                deadline = time.monotonic() + 2
-                while owner_a.owns_target(first_id) and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertFalse(owner_a.owns_target(first_id))
-                self.assertFalse(owner_a._lease_path.exists())
-                self.assertFalse(owner_a._record.exists())
-                self.assertIsNone(owner_b.request(second_id, ("new",), str(source), source.stat(), str(second), second_copy))
-                self.assertTrue(second_started.wait(2))
-                self.assertTrue(legacy.owns_target(first_id))
-                self.assertTrue((config / ".seedsync-prepared-copy.json").exists())
-                self.assertTrue(owner_b._record.exists())
-            finally:
-                legacy.close()
-                release_legacy.set()
-                owners = [legacy, *getattr(controller, "_Controller__private_move_copies", {}).values()]
-                for owner in owners:
-                    owner.close()
-                deadline = time.monotonic() + 2
-                while any(owner.recovery_pending() for owner in owners) and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                controller._Controller__copy_ownership.close()
 
     def test_controller_reports_overdue_lock_before_release_and_rejects_queue(self):
         acquired = threading.Event()

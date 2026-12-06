@@ -1,0 +1,232 @@
+"""Own move-copy lanes and recovery independently of model publication."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from logging import Logger
+from typing import Callable, Optional
+import json
+import os
+
+from .private_move_copy import ChildCopyReservations, PrivateMoveCopy
+
+
+_PairPaths = tuple[str, Optional[str]]
+
+
+@dataclass(frozen=True)
+class MoveCopyAttempt:
+    """Preparation access for one target. The publisher still owns its fences."""
+
+    _lane: PrivateMoveCopy
+    _target: str
+    _current: Callable[[], bool]
+
+    def available(self) -> bool:
+        return self._lane.available()
+
+    def owns(self, key: tuple[object, ...]) -> bool:
+        return self._current() and self._lane.owns_target(self._target, key)
+
+    def prepare(
+            self, key: tuple[object, ...], source: str, parent: str, snapshot: bytes,
+            source_stat: os.stat_result, destination_parent: os.stat_result,
+            copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool], *,
+            publication_source: Optional[tuple[object, ...]] = None,
+            child_parents: Optional[tuple[int, int]] = None,
+    ) -> Optional[str]:
+        if not self._current():
+            return None
+        key += (snapshot, source_stat.st_dev, source_stat.st_ino,
+                destination_parent.st_dev, destination_parent.st_ino)
+        return self._lane.request(
+            self._target, key, source, source_stat, parent, copy_file,
+            lambda: self._current() and source_is_current(),
+            publication_source=publication_source, destination_parent=destination_parent,
+            child_parents=child_parents,
+        )
+
+    def scratch_directory(self) -> Optional[str]:
+        return self._lane.active_scratch_directory(self._target) if self._current() else None
+
+    def verify_ready(self) -> bool:
+        return self._current() and self._lane.verify_ready_directory(self._target)
+
+    def discard(self) -> None:
+        if self._current():
+            self._lane.discard(self._target)
+
+
+@dataclass(frozen=True)
+class _PairCopies:
+    paths: Optional[_PairPaths]
+    primary: PrivateMoveCopy
+    additional: PrivateMoveCopy
+
+    @property
+    def lanes(self) -> tuple[PrivateMoveCopy, PrivateMoveCopy]:
+        return self.primary, self.additional
+
+    def for_child(self, pair_id: Optional[str], folder: str) -> PrivateMoveCopy:
+        folder = folder.rstrip("/\\")
+        for lane in self.lanes:
+            for target in lane.attempted_targets():
+                path = target if pair_id is None else json.loads(target)[1]
+                # The scanner reconciles all leaves of this folder together.
+                if path == folder or path.startswith(folder + "/"):
+                    return lane
+        # A saturated pair defers through the primary lane's normal request path.
+        return next((lane for lane in self.lanes if lane.idle()), self.primary)
+
+
+@dataclass(frozen=True)
+class _LegacyRecovery:
+    allowed_parents: frozenset[str]
+    blocked_pairs: frozenset[Optional[str]]
+
+
+class MoveCopyOwnership:
+    """Allocate bounded lanes, revoke attempts and bind restart recovery.
+
+    The controller serializes configuration with placement. Preparation
+    workers only consult the immutable legacy recovery binding and their lane.
+    """
+
+    def __init__(
+            self, wake: Callable[[], None], contains_mount: Callable[[str], bool], logger: Logger,
+    ) -> None:
+        self._wake = wake
+        self._contains_mount = contains_mount
+        self._logger = logger
+        self._supported = PrivateMoveCopy.supported()
+        self._config_dir: Optional[str] = None
+        self._pairs: dict[Optional[str], _PairCopies] = {}
+        self._physical_reservations = ChildCopyReservations()
+        self._legacy: Optional[PrivateMoveCopy] = None
+        self._legacy_recovery = _LegacyRecovery(frozenset(), frozenset())
+
+    def configure(self, config_path: str, pair_paths: dict[Optional[str], _PairPaths]) -> None:
+        if not self._supported:
+            return
+        config_dir = os.path.dirname(os.path.abspath(config_path))
+        enabled = {pair_id: paths for pair_id, paths in pair_paths.items() if os.path.isabs(paths[0])}
+        if config_dir == self._config_dir and enabled == {
+                pair_id: pair.paths for pair_id, pair in self._pairs.items() if pair.paths is not None
+        }:
+            return
+        self._config_dir = config_dir
+        roots = {pair_id: os.path.realpath(paths[0]) for pair_id, paths in enabled.items()}
+        previous_blocks = self._legacy_recovery.blocked_pairs
+        self._configure_legacy(config_dir, roots)
+        new_blocks = self._legacy_recovery.blocked_pairs - previous_blocks
+        for pair_id, pair in self._pairs.items():
+            paths = enabled.get(pair_id)
+            if pair_id in new_blocks or paths != pair.paths:
+                # Retain the lanes and their leases while stale attempts settle.
+                self._pairs[pair_id] = replace(pair, paths=paths)
+                for lane in pair.lanes:
+                    lane.drop_unowned(set())
+        for pair_id, root in roots.items():
+            pair = self._pairs.get(pair_id)
+            if pair is None:
+                pair = self._pairs[pair_id] = _PairCopies(
+                    enabled[pair_id],
+                    self._new_lane(config_dir, pair_id, [pair_id]),
+                    self._new_lane(config_dir, pair_id, [pair_id, "child"]),
+                )
+            for lane in pair.lanes:
+                self._recover(lane, frozenset({root}))
+
+    def _new_lane(self, config_dir: str, pair_id: Optional[str], scope: list[Optional[str]]) -> PrivateMoveCopy:
+        return PrivateMoveCopy(
+            config_dir, self._wake, self._contains_mount,
+            scope_key=json.dumps(scope, separators=(",", ":")),
+            may_prepare=lambda: self._legacy_allows(pair_id),
+            child_reservations=self._physical_reservations,
+        )
+
+    def _configure_legacy(self, config_dir: str, roots: dict[Optional[str], str]) -> None:
+        if self._legacy is None:
+            self._legacy = PrivateMoveCopy(config_dir, self._wake, self._contains_mount)
+        allowed = frozenset(roots.values())
+        try:
+            parent = self._legacy.recovery_parent()
+        except OSError:
+            # An unreadable ticket cannot be attributed safely.
+            self._legacy_recovery = _LegacyRecovery(allowed, frozenset(roots))
+            self._logger.warning("Previous private move copy ticket could not be read")
+            return
+        blocked = frozenset(
+            pair_id for pair_id, root in roots.items()
+            if parent is not None and os.path.commonpath((root, parent)) == root
+        )
+        self._legacy_recovery = _LegacyRecovery(allowed, blocked)
+        self._recover(self._legacy, allowed)
+
+    def _recover(self, lane: PrivateMoveCopy, allowed_parents: frozenset[str]) -> None:
+        try:
+            if lane.available():
+                lane.recover(allowed_parents)
+        except OSError:
+            self._logger.warning("Previous private move copy could not be recovered")
+
+    def _legacy_allows(self, pair_id: Optional[str]) -> bool:
+        recovery = self._legacy_recovery
+        if pair_id not in recovery.blocked_pairs:
+            return True
+        assert self._legacy is not None
+        self._recover(self._legacy, recovery.allowed_parents)
+        return not self._legacy.recovery_pending()
+
+    def _configured_pair(self, pair_id: Optional[str]) -> Optional[_PairCopies]:
+        pair = self._pairs.get(pair_id)
+        return pair if pair is not None and pair.paths is not None else None
+
+    def root_attempt(self, pair_id: str, target: str) -> Optional[MoveCopyAttempt]:
+        pair = self._configured_pair(pair_id)
+        if pair is None:
+            return None
+        return MoveCopyAttempt(pair.primary, target, lambda: self._pairs.get(pair_id) is pair)
+
+    def child_attempt(self, pair_id: Optional[str], folder: str, target: str) -> Optional[MoveCopyAttempt]:
+        pair = self._configured_pair(pair_id)
+        if pair is None:
+            return None
+        return MoveCopyAttempt(pair.for_child(pair_id, folder), target, lambda: self._pairs.get(pair_id) is pair)
+
+    def has_current_root(self, pair_id: str, target: str,
+                         binding: tuple[object, ...], source: tuple[object, ...]) -> bool:
+        pair = self._configured_pair(pair_id)
+        return pair is not None and pair.primary.has_current_target(target, binding, source)
+
+    def take_root_ready_signal(self, pair_id: Optional[str], target: str) -> bool:
+        pair = self._configured_pair(pair_id)
+        return pair is not None and pair.primary.take_ready_signal(target)
+
+    def discard(self, target: str) -> None:
+        pair_ids: tuple[Optional[str], ...] = (None,)
+        if target.startswith("["):
+            try:
+                identity = json.loads(target)
+            except ValueError:
+                identity = None
+            if isinstance(identity, list) and len(identity) == 2 and isinstance(identity[0], str):
+                # A legacy filename can itself look like a scoped file id.
+                pair_ids = (identity[0], None)
+        for pair_id in pair_ids:
+            pair = self._pairs.get(pair_id)
+            if pair is not None:
+                for lane in pair.lanes:
+                    lane.discard(target)
+
+    def retain(self, owned: set[str]) -> None:
+        for pair in self._pairs.values():
+            for lane in pair.lanes:
+                lane.drop_unowned(owned)
+
+    def close(self) -> None:
+        for pair in self._pairs.values():
+            for lane in pair.lanes:
+                lane.close()
+        if self._legacy is not None:
+            self._legacy.close()

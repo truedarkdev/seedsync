@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Callable, Optional
+from typing import AbstractSet, Callable, Optional
 import errno
 import hashlib
 import json
@@ -301,7 +301,7 @@ class PrivateMoveCopy:
             job.thread = Thread(target=self._cleanup, args=(job,), daemon=True, name="SeedSyncPrivateCopyCleanup")
             job.thread.start()
 
-    def recover(self, allowed_parents: set[str]) -> None:
+    def recover(self, allowed_parents: AbstractSet[str]) -> None:
         """Dispose of a prior process's exact directory; never reuse its payload."""
         with self._lock:
             if self._copy is not None or not self._record.exists():
@@ -318,7 +318,7 @@ class PrivateMoveCopy:
         with self._lock:
             return self._copy is not None or self._record.exists()
 
-    def _recover_locked(self, allowed_parents: set[str]) -> bool:
+    def _recover_locked(self, allowed_parents: AbstractSet[str]) -> bool:
         lease = None
         try:
             lease = self._lease()
@@ -342,7 +342,7 @@ class PrivateMoveCopy:
                 os.close(lease)
 
     @staticmethod
-    def _require_recovery_parent(ticket: dict, allowed_parents: set[str]) -> None:
+    def _require_recovery_parent(ticket: dict, allowed_parents: AbstractSet[str]) -> None:
         parent = ticket["parent"]
         if os.path.realpath(parent) != parent or not any(
                 os.path.commonpath((root, parent)) == root for root in allowed_parents
