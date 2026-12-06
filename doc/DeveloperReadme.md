@@ -162,6 +162,14 @@ that the normal folder Queue and progress updates still work for a disjoint
 path. Also verify that operations on overlapping paths preserve staged data
 and do not publish competing results.
 
+During active downloads, aim for visible progress updates every 100 ms to one
+second. A single healthy transfer with advancing bytes should be toward the
+faster end of that range when the implementation stays simple. Measure the
+gaps between updates and the time from a fresh transfer sample to model
+publication and browser display. Investigate gaps over one second and trace
+them to the transfer source, controller scheduling, rendering, publication, or
+browser delivery.
+
 ## Python Dev Build and Run
 
 ### Build scanfs
