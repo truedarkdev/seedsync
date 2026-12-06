@@ -31,6 +31,7 @@ _TOKEN = re.compile(r"[0-9a-f]{32}")
 _DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _LOGGER = logging.getLogger(__name__)
+PhysicalLeaf = tuple[int, int, str]
 
 
 def _identity(fd: int) -> list[int]:
@@ -38,18 +39,38 @@ def _identity(fd: int) -> list[int]:
     return [result.st_dev, result.st_ino]
 
 
+class ChildCopyReservations:
+    """Prevent different path-pair owners from copying an aliased physical leaf."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._active: set[PhysicalLeaf] = set()
+
+    def acquire(self, leaves: frozenset[PhysicalLeaf]) -> bool:
+        with self._lock:
+            if not self._active.isdisjoint(leaves):
+                return False
+            self._active.update(leaves)
+            return True
+
+    def release(self, leaves: frozenset[PhysicalLeaf]) -> None:
+        with self._lock:
+            self._active.difference_update(leaves)
+
+
 @dataclass
 class _Copy:
     target: Optional[str]
     key: tuple[object, ...]
-    ticket: dict
-    lease: int
+    ticket: Optional[dict] = None
+    lease: Optional[int] = None
     publication_source: Optional[tuple[object, ...]] = None
     thread: Optional[Thread] = None
     ready: bool = False
     discard: bool = False
     notified: bool = False
     error: Optional[Exception] = None
+    leaves: frozenset[PhysicalLeaf] = frozenset()
 
 
 @dataclass
@@ -65,7 +86,8 @@ class PrivateMoveCopy:
     def __init__(self, config_dir: str, wake: Callable[[], None],
                  contains_mount: Callable[[str], bool], *,
                  scope_key: Optional[str] = None,
-                 may_prepare: Optional[Callable[[], bool]] = None) -> None:
+                 may_prepare: Optional[Callable[[], bool]] = None,
+                 child_reservations: Optional[ChildCopyReservations] = None) -> None:
         basename = ".seedsync-prepared-copy"
         if scope_key is not None:
             basename += "." + hashlib.sha256(scope_key.encode("utf-8")).hexdigest()
@@ -74,6 +96,7 @@ class PrivateMoveCopy:
         self._wake = wake
         self._contains_mount = contains_mount
         self._may_prepare = may_prepare
+        self._child_reservations = child_reservations
         self._lock = Lock()
         self._copy: Optional[_Copy] = None
         self._failures: dict[str, _FailedCopy] = {}
@@ -166,6 +189,7 @@ class PrivateMoveCopy:
             raise
 
     def _cleanup(self, job: _Copy) -> None:
+        assert job.ticket is not None and job.lease is not None
         failed = False
         try:
             path = os.path.join(job.ticket["parent"], job.ticket["name"])
@@ -208,6 +232,7 @@ class PrivateMoveCopy:
             failed = True
         finally:
             os.close(job.lease)
+            self._release_leaves(job)
             with self._lock:
                 if job.error is not None and job.target is not None and not job.discard:
                     self._failures[job.target] = _FailedCopy(job.key, job.error.with_traceback(None))
@@ -220,6 +245,7 @@ class PrivateMoveCopy:
         # died before rmdir or ticket removal. Never remove any contents
         # without the marker. Only unlink the ticket-owned empty directory.
         ticket = job.ticket
+        assert ticket is not None
         parent = os.open(ticket["parent"], _DIRECTORY_FLAGS)
         try:
             if _identity(parent) != ticket["parent_id"]:
@@ -283,11 +309,7 @@ class PrivateMoveCopy:
             ticket = self._read_ticket()
             if ticket is None:
                 return False
-            parent = ticket["parent"]
-            if os.path.realpath(parent) != parent or not any(
-                    os.path.commonpath((root, parent)) == root for root in allowed_parents
-            ):
-                raise OSError(errno.EAGAIN, "private copy parent no longer configured")
+            self._require_recovery_parent(ticket, allowed_parents)
             job = _Copy(None, (), ticket, lease, discard=True)
             self._copy = job
             job.thread = Thread(target=self._cleanup, args=(job,), daemon=True, name="SeedSyncPrivateCopyCleanup")
@@ -301,11 +323,20 @@ class PrivateMoveCopy:
             if lease is not None:
                 os.close(lease)
 
+    @staticmethod
+    def _require_recovery_parent(ticket: dict, allowed_parents: set[str]) -> None:
+        parent = ticket["parent"]
+        if os.path.realpath(parent) != parent or not any(
+                os.path.commonpath((root, parent)) == root for root in allowed_parents
+        ):
+            raise OSError(errno.EAGAIN, "private copy parent no longer configured")
+
     def request(self, target: str, key: tuple[object, ...], source: str, source_stat: os.stat_result, parent: str,
                 copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None = None,
-                *, publication_source: Optional[tuple[object, ...]] = None) -> Optional[str]:
-        if self._may_prepare is not None and not self._may_prepare():
-            return None
+                *, publication_source: Optional[tuple[object, ...]] = None,
+                child_parents: Optional[tuple[int, int]] = None,
+                destination_parent: Optional[os.stat_result] = None) -> Optional[str]:
+        """Schedule preparation, lending the already anchored child parents when supplied."""
         with self._lock:
             if self._closing:
                 return None
@@ -325,103 +356,172 @@ class PrivateMoveCopy:
                     return None
                 if not job.ready:
                     return None
+                assert job.ticket is not None
                 opened = self._open_owned(job.ticket)
                 for descriptor in opened:
                     os.close(descriptor)
                 return os.path.join(parent, job.ticket["name"], "payload")
-            if self._record.exists() and self._recover_locked({parent}):
-                return None
-            lease = self._lease()
-            if lease is None:
-                return None
             descriptors: list[int] = []
-            temporary: Optional[str] = None
-            registered = False
             try:
-                if self._read_ticket() is not None:
-                    return None
-                is_directory = stat.S_ISDIR(source_stat.st_mode)
-                source_fd = os.open(source, _DIRECTORY_FLAGS if is_directory else _READ_FLAGS)
-                descriptors.append(source_fd)
-                opened_source = os.fstat(source_fd)
-                if not os.path.samestat(opened_source, source_stat) or opened_source.st_ctime_ns != source_stat.st_ctime_ns:
-                    raise OSError(errno.EAGAIN, "copy source identity changed before preparation")
-                parent_fd = os.open(parent, _DIRECTORY_FLAGS)
-                descriptors.append(parent_fd)
-                temporary = tempfile.mkdtemp(prefix=_PREFIX, suffix=_SUFFIX, dir=parent)
-                name = os.path.basename(temporary)
-                child = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
-                descriptors.append(child)
-                token = secrets.token_hex(16)
-                marker = os.open("lease", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=child)
-                with os.fdopen(marker, "wb") as stream:
-                    stream.write(token.encode())
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.fsync(child)
-                os.fsync(parent_fd)
-                ticket = {"parent": parent, "parent_id": _identity(parent_fd), "name": name,
-                          "directory_id": _identity(child), "token": token}
-                self._write_ticket(ticket)
-                registered = True
-                job = _Copy(target, key, ticket, lease, publication_source=publication_source)
-                job.thread = Thread(target=self._prepare,
-                                    args=(job, source_fd, child, is_directory, copy_file, source_is_current),
-                                    daemon=True, name="SeedSyncPrivateMoveCopy")
+                anchors = None
+                if child_parents is not None:
+                    descriptors.append(os.dup(child_parents[0]))
+                    descriptors.append(os.dup(child_parents[1]))
+                    anchors = descriptors[0], descriptors[1]
+                job = _Copy(target, key, publication_source=publication_source)
+                job.thread = Thread(
+                    target=self._prepare, name="SeedSyncPrivateMoveCopy", daemon=True,
+                    args=(job, source, source_stat, parent, destination_parent, anchors, copy_file, source_is_current),
+                )
                 self._copy = job
                 try:
                     job.thread.start()
                 except BaseException:
                     self._copy = None
                     raise
-                descriptors.remove(source_fd)
-                descriptors.remove(child)
-                lease = None
+                descriptors.clear()
                 return None
             finally:
                 for descriptor in descriptors:
                     os.close(descriptor)
-                if lease is not None:
-                    os.close(lease)
-                    if not registered and temporary is not None:
-                        try:
-                            os.unlink(os.path.join(temporary, "lease"))
-                            os.rmdir(temporary)
-                        except OSError:
-                            pass
 
-    def _prepare(self, job: _Copy, source_fd: int, child_fd: int, is_directory: bool,
+    def _prepare(self, job: _Copy, source: str, source_stat: os.stat_result, parent: str,
+                 destination_parent: Optional[os.stat_result], anchors: Optional[tuple[int, int]],
                  copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None) -> None:
         error = None
+        stale = False
+        blocked_recovery = False
+        lease = source_fd = child_fd = None
+        source_parent, parent_fd = anchors if anchors is not None else (None, None)
+        name = None
         try:
-            source, payload = f"/proc/self/fd/{source_fd}", f"/proc/self/fd/{child_fd}/payload"
+            if self._may_prepare is not None and not self._may_prepare():
+                stale = True
+                return
+            with self._lock:
+                if job.discard:
+                    return
+            lease = self._lease()
+            if lease is None:
+                stale = True
+                return
+            try:
+                previous = self._read_ticket()
+                if previous is not None:
+                    self._require_recovery_parent(previous, {parent})
+            except OSError:
+                blocked_recovery = True
+                raise
+            if previous is not None:
+                with self._lock:
+                    job.ticket, job.lease = previous, lease
+                lease = None
+                stale = True
+                return
+
+            is_directory = stat.S_ISDIR(source_stat.st_mode)
+            flags = _DIRECTORY_FLAGS if is_directory else _READ_FLAGS
+            leaf = os.path.basename(source) if source_parent is not None else source
+            source_fd = os.open(leaf, flags, dir_fd=source_parent)
+            opened = os.fstat(source_fd)
+            if not os.path.samestat(opened, source_stat) or opened.st_ctime_ns != source_stat.st_ctime_ns:
+                raise OSError(errno.EAGAIN, "copy source identity changed before preparation")
+            if parent_fd is None:
+                parent_fd = os.open(parent, _DIRECTORY_FLAGS)
+            parent_stat = os.fstat(parent_fd)
+            if not os.path.samestat(parent_stat, os.stat(parent, follow_symlinks=False)) or (
+                    destination_parent is not None and not os.path.samestat(parent_stat, destination_parent)):
+                raise OSError(errno.EAGAIN, "private copy parent changed before preparation")
+            if source_parent is not None and self._child_reservations is not None:
+                source_root = os.fstat(source_parent)
+                leaves = frozenset({(source_root.st_dev, source_root.st_ino, leaf),
+                                    (parent_stat.st_dev, parent_stat.st_ino, leaf)})
+                if not self._child_reservations.acquire(leaves):
+                    stale = True
+                    return
+                job.leaves = leaves
+            temporary = tempfile.mkdtemp(prefix=_PREFIX, suffix=_SUFFIX, dir=f"/proc/self/fd/{parent_fd}")
+            name = os.path.basename(temporary)
+            child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+            token = secrets.token_hex(16)
+            marker = os.open("lease", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=child_fd)
+            with os.fdopen(marker, "wb") as stream:
+                stream.write(token.encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.fsync(child_fd)
+            os.fsync(parent_fd)
+            ticket = {"parent": parent, "parent_id": _identity(parent_fd), "name": name,
+                      "directory_id": _identity(child_fd), "token": token}
+            self._write_ticket(ticket)
+            with self._lock:
+                job.ticket, job.lease = ticket, lease
+                lease = None
+                if job.discard:
+                    return
+            pinned_source, payload = f"/proc/self/fd/{source_fd}", f"/proc/self/fd/{child_fd}/payload"
             if is_directory:
-                shutil.copytree(source, payload, symlinks=True, copy_function=copy_file)
+                shutil.copytree(pinned_source, payload, symlinks=True, copy_function=copy_file)
             else:
-                copy_file(source, payload)
+                copy_file(pinned_source, payload)
+            try:
+                current = os.stat(leaf, dir_fd=source_parent, follow_symlinks=False)
+                stale = not os.path.samestat(opened, current) or current.st_ctime_ns != opened.st_ctime_ns
+                stale = stale or (source_is_current is not None and not source_is_current())
+            except OSError:
+                stale = True
         except Exception as exc:
             error = exc
         finally:
-            os.close(source_fd)
-            os.close(child_fd)
+            if lease is not None:
+                if parent_fd is not None and child_fd is not None and name is not None:
+                    self._remove_unregistered_scratch(parent_fd, child_fd, name)
+                os.close(lease)
+            for descriptor in (source_parent, source_fd, parent_fd, child_fd):
+                if descriptor is not None:
+                    os.close(descriptor)
+            self._finish_preparation(job, stale, blocked_recovery, error)
+
+    @staticmethod
+    def _remove_unregistered_scratch(parent_fd: int, child_fd: int, name: str) -> None:
+        # A failed reservation can only own this empty directory and marker.
         try:
-            stale = source_is_current is not None and not source_is_current()
+            if not os.path.samestat(os.stat(name, dir_fd=parent_fd, follow_symlinks=False), os.fstat(child_fd)):
+                return
+            try:
+                os.unlink("lease", dir_fd=child_fd)
+            except FileNotFoundError:
+                pass
+            os.rmdir(name, dir_fd=parent_fd)
         except OSError:
-            stale = True
+            pass
+
+    def _finish_preparation(self, job: _Copy, stale: bool, blocked_recovery: bool, error: Optional[Exception]) -> None:
+        if job.ticket is None:
+            self._release_leaves(job)
         with self._lock:
             job.discard |= stale
             job.error = error
-            needs_cleanup = job.discard or error is not None
-            job.ready = not needs_cleanup
-        if needs_cleanup:
+            job.ready = not (job.discard or error is not None)
+            if job.ticket is None:
+                self._cleanup_blocked |= blocked_recovery
+                if error is not None and job.target is not None and not job.discard:
+                    self._failures[job.target] = _FailedCopy(job.key, error.with_traceback(None))
+                self._copy = None
+        if not job.ready and job.ticket is not None:
             self._cleanup(job)
-        else:
+        elif job.ready or error is not None:
             self._wake()
+
+    def _release_leaves(self, job: _Copy) -> None:
+        if self._child_reservations is not None and job.leaves:
+            self._child_reservations.release(job.leaves)
+            job.leaves = frozenset()
 
     def verify_ready_directory(self, target: str) -> bool:
         with self._lock:
             job = self._copy
-            if job is None or job.target != target or not job.ready or job.discard or job.error is not None:
+            if job is None or job.target != target or not job.ready or job.discard or job.ticket is None:
                 return False
             parent, child = self._open_owned(job.ticket)
             os.close(child)
@@ -450,14 +550,14 @@ class PrivateMoveCopy:
         """Return the live preparation identity without opening or creating any files."""
         with self._lock:
             job = self._copy
-            return (not self._closing and job is not None and not job.discard and job.error is None
+            return (not self._closing and job is not None and job.ticket is not None and not job.discard and job.error is None
                     and job.target == target and job.key[:len(binding)] == binding
                     and job.publication_source == publication_source)
 
     def active_scratch_directory(self, target: str) -> Optional[str]:
         with self._lock:
             job = self._copy
-            if job is None or job.target != target:
+            if job is None or job.target != target or job.ticket is None:
                 return None
             return os.path.join(job.ticket["parent"], job.ticket["name"])
 

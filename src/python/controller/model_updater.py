@@ -3600,7 +3600,7 @@ class _AutomaticMoveBoundary:
         )
         return self.__private_copy.request(
             self.__file.file_id, key, source, source_stat, parent, copy_file, source_is_current,
-            publication_source=self.__copy_publication_source,
+            publication_source=self.__copy_publication_source, destination_parent=destination_parent,
         )
 
     def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:

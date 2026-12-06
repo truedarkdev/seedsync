@@ -5,6 +5,7 @@ import os
 import stat
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -375,17 +376,29 @@ class TestRetirementRecovery(unittest.TestCase):
                     record = Path(root, ".seedsync-retirement-" + hashlib.sha256(file_id.encode()).hexdigest() + ".json")
                     record.write_bytes(b"preexisting record is outside child authority")
                     records.append(record)
-                with patch.object(Controller, "_Controller__rename_no_replace",
-                                  side_effect=OSError(errno.EXDEV, "forced child copy")), \
-                        patch.object(Controller, "_has_retirement_journal",
-                                     side_effect=AssertionError("progressive child journal lookup")), \
-                        patch.object(Controller, "_Controller__read_retirement_journal",
-                                     side_effect=AssertionError("progressive child journal read")), \
-                        patch.object(Controller, "_Controller__settle_retirement_journal",
-                                     side_effect=AssertionError("progressive child journal settlement")), \
-                        patch.object(Controller, "_Controller__write_retirement_journal",
-                                     side_effect=AssertionError("progressive child journal creation")):
-                    result = self.controller._finalize_staging_child("item", "payload")
+                copy_ready = Event()
+                try:
+                    with patch.object(Controller, "_Controller__rename_no_replace",
+                                      side_effect=OSError(errno.EXDEV, "forced child copy")), \
+                            patch.object(Controller, "_has_retirement_journal",
+                                         side_effect=AssertionError("progressive child journal lookup")), \
+                            patch.object(Controller, "_Controller__read_retirement_journal",
+                                         side_effect=AssertionError("progressive child journal read")), \
+                            patch.object(Controller, "_Controller__settle_retirement_journal",
+                                         side_effect=AssertionError("progressive child journal settlement")), \
+                            patch.object(Controller, "_Controller__write_retirement_journal",
+                                         side_effect=AssertionError("progressive child journal creation")), \
+                            patch.object(self.controller, "wake_process", new=copy_ready.set):
+                        result = self.controller._finalize_staging_child("item", "payload")
+                        if state == "copy":
+                            self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
+                            self.assertEqual(b"child payload", payload.read_bytes())
+                            self.assertFalse(published.exists())
+                            self.assertTrue(copy_ready.wait(5))
+                            result = self.controller._finalize_staging_child("item", "payload")
+                finally:
+                    for owner in getattr(self.controller, "_Controller__private_move_copies", {}).values():
+                        owner.close()
                 if state == "copy":
                     self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
                     self.assertEqual(b"child payload", published.read_bytes())

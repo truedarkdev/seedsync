@@ -44,7 +44,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
-from .private_move_copy import PrivateMoveCopy
+from .private_move_copy import ChildCopyReservations, PrivateMoveCopy
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -966,6 +966,7 @@ class _ChildPublicationBoundary:
                  expected_child_stop: bool = False, *,
                  copy_preparation: Optional[PrivateMoveCopy] = None,
                  copy_paths: Optional[tuple[str, str]] = None,
+                 copy_parents: Optional[tuple[int, int]] = None,
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
                  expected_stage_source: Optional[_ChildPlacementSource] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None) -> None:
@@ -985,6 +986,7 @@ class _ChildPublicationBoundary:
         self._file_id = ModelFile.build_file_id(child, pair_id)
         self._copy = copy_preparation
         self._copy_paths = copy_paths
+        self._copy_parents = copy_parents
         self._copy_key = (self._file_id, self._refresh_generation, self._epochs, self._copy_paths)
         self._prepared_source_current: Optional[Callable[[], bool]] = None
         self._defer_completed_scan = defer_completed_scan
@@ -1017,12 +1019,14 @@ class _ChildPublicationBoundary:
                      source_stat: os.stat_result, destination_parent: os.stat_result,
                      copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
         assert self._copy is not None
-        # request opens the anchored source now and lends its own descriptor
-        # to the worker. Validate the source again with fresh anchors before
-        # publishing. A changed snapshot invalidates this exact preparation.
+        # Lend both anchored parents to the worker. Validate the leaf again
+        # with fresh anchors before publishing a completed preparation.
         key = self._copy_key + (snapshot, source_stat.st_dev, source_stat.st_ino,
                                destination_parent.st_dev, destination_parent.st_ino)
-        return self._copy.request(self._file_id, key, source, source_stat, parent, copy_file, self._scope_epoch_current)
+        return self._copy.request(
+            self._file_id, key, source, source_stat, parent, copy_file, self._scope_epoch_current,
+            child_parents=self._copy_parents, destination_parent=destination_parent,
+        )
 
     def _scope_epoch_current(self) -> bool:
         controller = self._controller
@@ -6238,13 +6242,20 @@ class Controller:
         owners = getattr(self, "_Controller__private_move_copies", None)
         if owners is None:
             owners = self.__private_move_copies = {}
+        child_reservations = getattr(self, "_Controller__private_child_copy_reservations", None)
+        if child_reservations is None:
+            child_reservations = self.__private_child_copy_reservations = ChildCopyReservations()
         for pair_id, owner in owners.items():
             if previous is not None and previous[1].get(pair_id) != configured.get(pair_id):
                 # The worker retains its old exact identities for cleanup.
                 # New publication must wait for that scope's preparation.
                 owner.drop_unowned(set())
         self.__legacy_copy_allowed_parents = set(roots.values())
+        previously_blocked = getattr(self, "_Controller__legacy_copy_blocked_scopes", set())
         self.__bind_legacy_private_copy(config_dir, roots)
+        for pair_id in self.__legacy_copy_blocked_scopes - previously_blocked:
+            if pair_id in owners:
+                owners[pair_id].drop_unowned(set())
         for pair_id, root in roots.items():
             if pair_id not in owners:
                 scope_key = json.dumps([pair_id], separators=(",", ":"))
@@ -6252,6 +6263,7 @@ class Controller:
                     config_dir, self.wake_process, self.__has_linux_mountpoint_at_or_below,
                     scope_key=scope_key,
                     may_prepare=lambda pair_id=pair_id: self.__legacy_private_copy_allows(pair_id),
+                    child_reservations=child_reservations,
                 )
             self.__recover_private_copy(owners[pair_id], {root})
 
@@ -6286,10 +6298,7 @@ class Controller:
             return True
         legacy = self.__legacy_private_move_copy
         self.__recover_private_copy(legacy, self.__legacy_copy_allowed_parents)
-        if legacy.recovery_pending():
-            return False
-        self.__legacy_copy_blocked_scopes.clear()
-        return True
+        return not legacy.recovery_pending()
 
     def _automatic_move_copy(self, path_pair_id: Optional[str]) -> Optional[PrivateMoveCopy]:
         self.__sync_private_move_copies()
@@ -13604,6 +13613,7 @@ class Controller:
                                         stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
                                         copy_preparation=self._automatic_move_copy(path_pair_id),
                                         copy_paths=(source_path, destination_path),
+                                        copy_parents=(source_parent_fd, destination_parent_fd),
                                         defer_completed_scan=defer_completed_scan,
                                         expected_stage_source=expected_stage_source,
                                         batch_authority_current=batch_authority_current,

@@ -14653,8 +14653,25 @@ class TestController(unittest.TestCase):
                 owner_a = controller._automatic_move_copy("first")
                 owner_b = controller._automatic_move_copy("second")
                 assert owner_a is not None and owner_b is not None
-                self.assertIsNone(owner_a.request(first_id, ("new",), str(source), source.stat(), str(first), shutil.copy2))
+                gate_checked = threading.Event()
+                legacy_allows = owner_a._may_prepare
+                assert legacy_allows is not None
+
+                def check_legacy():
+                    allowed = legacy_allows()
+                    if not allowed:
+                        gate_checked.set()
+                    return allowed
+
+                with patch.object(owner_a, "_may_prepare", check_legacy):
+                    self.assertIsNone(owner_a.request(first_id, ("new",), str(source), source.stat(), str(first), shutil.copy2))
+                    self.assertTrue(gate_checked.wait(2))
+                deadline = time.monotonic() + 2
+                while owner_a.owns_target(first_id) and time.monotonic() < deadline:
+                    time.sleep(0.01)
                 self.assertFalse(owner_a.owns_target(first_id))
+                self.assertFalse(owner_a._lease_path.exists())
+                self.assertFalse(owner_a._record.exists())
                 self.assertIsNone(owner_b.request(second_id, ("new",), str(source), source.stat(), str(second), second_copy))
                 self.assertTrue(second_started.wait(2))
                 self.assertTrue(legacy.owns_target(first_id))

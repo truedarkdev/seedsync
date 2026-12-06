@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from controller.private_move_copy import PrivateMoveCopy
+from controller.private_move_copy import ChildCopyReservations, PrivateMoveCopy
 from system import SystemScanner
 
 
@@ -105,6 +105,58 @@ def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
         assert (user / "data").read_bytes() == b"existing user data"
     finally:
         owner.close()
+
+
+def test_anchored_child_preparations_reserve_the_physical_leaf_across_pairs(layout):
+    stage, final, config, _ = layout
+    (stage / "sibling").write_bytes(b"disjoint source")
+    reservations = ChildCopyReservations()
+    owners = [PrivateMoveCopy(str(config), lambda: None, lambda _: False,
+                              scope_key=pair, child_reservations=reservations)
+              for pair in ("one", "alias", "other")]
+    entered, release, alias_entered = Event(), Event(), Event()
+    source_parent = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    final_parent = os.open(final, os.O_RDONLY | os.O_DIRECTORY)
+
+    def request(owner, target, leaf, copy):
+        source = f"/proc/self/fd/{source_parent}/{leaf}"
+        return owner.request(
+            target, (target,), source, os.stat(source), str(final), copy,
+            child_parents=(source_parent, final_parent), destination_parent=os.fstat(final_parent),
+        )
+
+    def hold(source, destination):
+        entered.set()
+        assert release.wait(5)
+        return shutil.copy2(source, destination)
+
+    def copy_alias(source, destination):
+        alias_entered.set()
+        return shutil.copy2(source, destination)
+
+    try:
+        assert request(owners[0], "one", "payload", hold) is None
+        assert entered.wait(3)
+        assert request(owners[1], "alias", "payload", copy_alias) is None
+        wait_for(lambda: not owners[1].owns_target("alias"))
+        assert not alias_entered.is_set()
+        assert request(owners[2], "other", "sibling", shutil.copy2) is None
+        wait_for(lambda: owners[2].take_ready_signal("other"))
+        assert not release.is_set()
+        owners[0].discard("one")
+        release.set()
+        wait_for(lambda: not owners[0].owns_target("one"))
+        assert request(owners[1], "alias", "payload", copy_alias) is None
+        assert alias_entered.wait(3)
+        wait_for(lambda: owners[1].take_ready_signal("alias"))
+        assert (stage / "payload").read_bytes() == b"complete source"
+        assert not (final / "payload").exists()
+    finally:
+        release.set()
+        os.close(source_parent)
+        os.close(final_parent)
+        for owner in owners:
+            owner.close()
 
 
 @pytest.mark.parametrize("crash_state", ["ready", "empty_without_marker", "populated_without_marker", "substituted",
