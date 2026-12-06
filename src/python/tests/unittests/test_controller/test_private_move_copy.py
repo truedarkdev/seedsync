@@ -17,6 +17,21 @@ from system import SystemScanner
 pytestmark = pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires Linux descriptor and lease support")
 
 
+def test_directory_and_child_copy_reservations_cannot_overlap(tmp_path):
+    reservations = ChildCopyReservations()
+    stage = tmp_path / "stage"
+    final = tmp_path / "final"
+    directory = (str(stage / "folder"), str(final / "folder"))
+    leaf = (str(stage / "folder" / "payload"), str(final / "folder" / "payload"))
+    peer = (str(stage / "other"), str(final / "other"))
+    assert reservations.acquire(frozenset(), leaf, False)
+    assert not reservations.acquire(frozenset(), directory, True)
+    assert reservations.acquire(frozenset(), peer, True)
+    reservations.release(frozenset(), leaf)
+    assert reservations.acquire(frozenset(), directory, True)
+    assert not reservations.acquire(frozenset(), leaf, False)
+
+
 def wait_for(predicate, seconds=4):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:

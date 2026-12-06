@@ -46,7 +46,9 @@ def _place_fixture(stage, remote, folder, contents, *, staged):
 
 @pytest.mark.skipif(not PrivateMoveCopy.supported() or not os.path.isdir("/dev/shm"),
                     reason="requires Linux descriptor leases and distinct filesystems")
-@pytest.mark.parametrize("blocked_phase", ["ticket", "fsync", "payload", "stop_during_ticket", "source_replaced_during_ticket"])
+@pytest.mark.parametrize("blocked_phase", [
+    "ticket", "fsync", "payload", "stop_during_ticket", "source_replaced_during_ticket", "same_pair_child",
+])
 def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, blocked_phase):
     entered, release = Event(), Event()
     fixtures = controller_fixtures.TestController()
@@ -70,6 +72,9 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
     controller._Controller__updater.sync_persist_to_all_builders()
 
     pairs = ("pair-a", "pair-b")
+    same_pair = blocked_phase == "same_pair_child"
+    second_pair = pairs[0] if same_pair else pairs[1]
+    second_folder = "other-staged-folder" if same_pair else "staged-folder"
     folder_statuses = []
     if blocked_phase == "stop_during_ticket":
         running = LftpJobStatus(20, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "staged-folder", "")
@@ -88,6 +93,8 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
             (remote / "peer").mkdir()
             (remote / "peer" / "payload.bin").write_bytes(b"x" * 100)
             _place_fixture(stage, remote, "staged-folder", b"verified staged leaf", staged=pair_id == pairs[0])
+            if same_pair and pair_id == second_pair:
+                _place_fixture(stage, remote, second_folder, b"independent staged leaf", staged=False)
             pair_roots[pair_id] = PathPair(str(remote), str(final), name=pair_id, id=pair_id)
             staging[pair_id] = str(stage)
             local_scanners.append(LocalScanner(str(final), False, staging_path=str(stage), path_pair_id=pair_id))
@@ -95,8 +102,9 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
 
         first_stage = Path(staging[pairs[0]]) / "staged-folder" / "completed.bin"
         first_final = Path(output) / pairs[0] / "staged-folder" / "completed.bin"
-        second_stage = Path(staging[pairs[1]]) / "staged-folder" / "completed.bin"
-        second_final = Path(output) / pairs[1] / "staged-folder" / "completed.bin"
+        second_stage = Path(staging[second_pair]) / second_folder / "completed.bin"
+        second_final = Path(output) / second_pair / second_folder / "completed.bin"
+        second_bytes = b"independent staged leaf" if same_pair else b"verified staged leaf"
         controller._Controller__path_pairs_by_id = pair_roots
         controller._Controller__path_pair_staging_paths = staging
         active = MultiPathActiveScanner(staging, use_temp_file=False)
@@ -109,7 +117,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
         originals = (PrivateMoveCopy._write_ticket, Controller._Controller__copy_regular_file_to_temporary)
 
         def held_ticket(owner, ticket):
-            if blocked_phase.endswith("ticket") and ticket["parent"] == str(first_final.parent):
+            if (blocked_phase.endswith("ticket") or same_pair) and ticket["parent"] == str(first_final.parent):
                 entered.set()
                 assert release.wait(8), "ticket barrier expired"
             return originals[0](owner, ticket)
@@ -168,7 +176,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                             controller.queue_command(command)
 
                         second_stage.parent.mkdir()
-                        second_stage.write_bytes(b"verified staged leaf")
+                        second_stage.write_bytes(second_bytes)
                         os.utime(second_stage, ns=(1_700_000_000_000_000_000,) * 2)
                         scans[1].run_loop()
                         samples = []
@@ -199,7 +207,8 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                             scans[1].run_loop()
                             controller.process()
                             time.sleep(0.01)
-                        assert second_final.read_bytes() == b"verified staged leaf"
+                        assert second_final.exists(), "independent child placement waited for the held copy"
+                        assert second_final.read_bytes() == second_bytes
                         assert not second_stage.exists()
                         assert not release.is_set() and not first_final.exists()
                         print(f"Queue callbacks ms {[round((done - queue_started) * 1000, 1) for done in acknowledgements.values()]}; "

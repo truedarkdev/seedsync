@@ -40,22 +40,29 @@ def _identity(fd: int) -> list[int]:
 
 
 class ChildCopyReservations:
-    """Prevent different path-pair owners from copying an aliased physical leaf."""
+    """Reserve physical leaves and prevent a directory copy from overlapping them."""
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._active: set[PhysicalLeaf] = set()
+        self._paths: dict[tuple[str, str], bool] = {}
 
-    def acquire(self, leaves: frozenset[PhysicalLeaf]) -> bool:
+    def acquire(self, leaves: frozenset[PhysicalLeaf], paths: tuple[str, str], directory: bool) -> bool:
         with self._lock:
-            if not self._active.isdisjoint(leaves):
+            if paths in self._paths or not self._active.isdisjoint(leaves):
+                return False
+            if any(os.path.commonpath((old_path, path)) in (old_path, path)
+                   for old_paths, old_directory in self._paths.items() if old_directory or directory
+                   for old_path in old_paths for path in paths):
                 return False
             self._active.update(leaves)
+            self._paths[paths] = directory
             return True
 
-    def release(self, leaves: frozenset[PhysicalLeaf]) -> None:
+    def release(self, leaves: frozenset[PhysicalLeaf], paths: tuple[str, str]) -> None:
         with self._lock:
             self._active.difference_update(leaves)
+            del self._paths[paths]
 
 
 @dataclass
@@ -71,6 +78,7 @@ class _Copy:
     notified: bool = False
     error: Optional[Exception] = None
     leaves: frozenset[PhysicalLeaf] = frozenset()
+    paths: Optional[tuple[str, str]] = None
 
 
 @dataclass
@@ -111,6 +119,16 @@ class PrivateMoveCopy:
     def available(self) -> bool:
         with self._lock:
             return not self._closing and not self._cleanup_blocked
+
+    def idle(self) -> bool:
+        with self._lock:
+            return (not self._closing and not self._cleanup_blocked and
+                    self._copy is None and not self._failures)
+
+    def attempted_targets(self) -> tuple[str, ...]:
+        with self._lock:
+            target = self._copy.target if self._copy is not None else None
+            return (*self._failures, target) if target is not None else tuple(self._failures)
 
     def _lease(self) -> Optional[int]:
         assert fcntl is not None
@@ -232,7 +250,7 @@ class PrivateMoveCopy:
             failed = True
         finally:
             os.close(job.lease)
-            self._release_leaves(job)
+            self._release_reservation(job)
             with self._lock:
                 if job.error is not None and job.target is not None and not job.discard:
                     self._failures[job.target] = _FailedCopy(job.key, job.error.with_traceback(None))
@@ -432,14 +450,18 @@ class PrivateMoveCopy:
             if not os.path.samestat(parent_stat, os.stat(parent, follow_symlinks=False)) or (
                     destination_parent is not None and not os.path.samestat(parent_stat, destination_parent)):
                 raise OSError(errno.EAGAIN, "private copy parent changed before preparation")
-            if source_parent is not None and self._child_reservations is not None:
-                source_root = os.fstat(source_parent)
-                leaves = frozenset({(source_root.st_dev, source_root.st_ino, leaf),
-                                    (parent_stat.st_dev, parent_stat.st_ino, leaf)})
-                if not self._child_reservations.acquire(leaves):
+            if self._child_reservations is not None:
+                leaves: frozenset[PhysicalLeaf] = frozenset()
+                if source_parent is not None:
+                    source_root = os.fstat(source_parent)
+                    leaves = frozenset({(source_root.st_dev, source_root.st_ino, leaf),
+                                        (parent_stat.st_dev, parent_stat.st_ino, leaf)})
+                source_path = os.path.realpath(f"/proc/self/fd/{source_fd}")
+                paths = (source_path, os.path.join(parent, os.path.basename(leaf)))
+                if not self._child_reservations.acquire(leaves, paths, is_directory):
                     stale = True
                     return
-                job.leaves = leaves
+                job.leaves, job.paths = leaves, paths
             temporary = tempfile.mkdtemp(prefix=_PREFIX, suffix=_SUFFIX, dir=f"/proc/self/fd/{parent_fd}")
             name = os.path.basename(temporary)
             child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
@@ -498,7 +520,7 @@ class PrivateMoveCopy:
 
     def _finish_preparation(self, job: _Copy, stale: bool, blocked_recovery: bool, error: Optional[Exception]) -> None:
         if job.ticket is None:
-            self._release_leaves(job)
+            self._release_reservation(job)
         with self._lock:
             job.discard |= stale
             job.error = error
@@ -513,10 +535,11 @@ class PrivateMoveCopy:
         elif job.ready or error is not None:
             self._wake()
 
-    def _release_leaves(self, job: _Copy) -> None:
-        if self._child_reservations is not None and job.leaves:
-            self._child_reservations.release(job.leaves)
+    def _release_reservation(self, job: _Copy) -> None:
+        if self._child_reservations is not None and job.paths is not None:
+            self._child_reservations.release(job.leaves, job.paths)
             job.leaves = frozenset()
+            job.paths = None
 
     def verify_ready_directory(self, target: str) -> bool:
         with self._lock:
