@@ -467,7 +467,7 @@ class Model:
 
     def __full_effective_file(self, file: ModelFile) -> ModelFile:
         """Freeze a recursive legacy callback record outside the hot path."""
-        published = copy.deepcopy(file)
+        published = file.detached_snapshot()
         overlay = self.__active_progress_overlays.get(file.file_id)
         if overlay is not None:
             published.download_progress = overlay.download_progress

@@ -18,6 +18,27 @@ def _send_model_file(connection, file: ModelFile) -> None:
 
 
 class TestModelFile(unittest.TestCase):
+    def test_detached_snapshot_preserves_tree_links_and_runtime_in_isolation(self):
+        root = ModelFile("folder", True)
+        root.download_progress = 60
+        nested = ModelFile("nested", True)
+        leaf = ModelFile("leaf", False)
+        leaf.corrupt_chunks = [2, 4]
+        root.add_child(nested)
+        nested.add_child(leaf)
+
+        snapshot = leaf.detached_snapshot()
+
+        self.assertEqual(copy.deepcopy(leaf), snapshot)
+        self.assertIsNot(leaf, snapshot)
+        self.assertIs(snapshot, snapshot.parent.get_children()[0])
+        self.assertIs(snapshot.parent, snapshot.parent.parent.get_children()[0])
+        self.assertIsNot(root, snapshot.parent.parent)
+        snapshot.corrupt_chunks = [8]
+        snapshot.parent.parent.download_progress = 80
+        self.assertEqual([2, 4], leaf.corrupt_chunks)
+        self.assertEqual(60, root.download_progress)
+
     def test_default_instance_is_compacted_and_runtime_sidecar_is_lazy(self):
         file = ModelFile("test", False)
         self.assertLessEqual(sys.getsizeof(file), 176)

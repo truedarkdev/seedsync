@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from datetime import datetime
 from enum import Enum
 import json
-from typing import Optional, List
+from typing import Optional, List, cast
 import copy
 import os
 import time
@@ -122,6 +122,33 @@ class ModelFile:
 
     def __repr__(self) -> str:
         return str(self.__diagnostic_attributes())
+
+    def detached_snapshot(self) -> "ModelFile":
+        """Copy the file graph for a listener without sharing live model state."""
+        return self.__copy_snapshot(self, {})
+
+    @staticmethod
+    def __copy_snapshot(file: "ModelFile", memo: dict[int, object]) -> "ModelFile":
+        previous = memo.get(id(file))
+        if previous is not None:
+            return cast(ModelFile, previous)
+        if type(file) is not ModelFile:
+            return copy.deepcopy(file, memo)
+
+        snapshot = object.__new__(ModelFile)
+        memo[id(file)] = snapshot
+        _, state = file.__getstate__()
+        state.pop("_ModelFile__parent")
+        state.pop("_ModelFile__children")
+        for field, value in state.items():
+            setattr(snapshot, field, copy.deepcopy(value, memo))
+        parent = file.__parent
+        snapshot.__parent = None if parent is None else ModelFile.__copy_snapshot(parent, memo)
+        children = file.__children
+        snapshot.__children = None if children is None else [
+            ModelFile.__copy_snapshot(child, memo) for child in children
+        ]
+        return snapshot
 
     def __comparison_attributes(self) -> tuple[object, ...]:
         """Fields historically compared through ``__dict__``.
