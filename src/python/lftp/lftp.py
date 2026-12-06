@@ -4010,6 +4010,23 @@ class Lftp:
         """
         return cls.__read_pget_status_file(status_path) is not None
 
+    @staticmethod
+    def has_contiguous_prefix(path: str, expected: os.stat_result) -> bool:
+        """Reject a sparse or replaced partial before a sidecarless resume."""
+        if not hasattr(os, "SEEK_HOLE") or not hasattr(os, "O_NOFOLLOW"):
+            return False
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                current = os.fstat(descriptor)
+                return os.path.samestat(expected, current) and stat.S_ISREG(current.st_mode) and \
+                    expected.st_size == current.st_size and expected.st_ctime_ns == current.st_ctime_ns and \
+                    os.lseek(descriptor, 0, os.SEEK_HOLE) == current.st_size
+            finally:
+                os.close(descriptor)
+        except OSError:
+            return False
+
     def queue(self,
               name: str,
               is_dir: bool,

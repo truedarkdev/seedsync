@@ -14792,6 +14792,9 @@ class Controller:
 
         suffix = Constants.LFTP_TEMP_FILE_SUFFIX
         status_suffix = ".lftp-pget-status"
+        lftp_config = self.__context.config.lftp
+        single_stream_temp = lftp_config.use_temp_file is True and \
+            lftp_config.num_max_connections_per_dir_file == 1
         for directory, directories, filenames in os.walk(stage, onerror=propagate, followlinks=False):
             parent = os.path.relpath(directory, stage).replace(os.sep, "/")
             prefix = "" if parent == "." else parent + "/"
@@ -14837,6 +14840,21 @@ class Controller:
                 elif name + status_suffix in filename_set:
                     # The checkpoint's own entry verifies the exact payload.
                     if relative + status_suffix in remote:
+                        return False
+                elif single_stream_temp and relative not in remote and name.endswith(suffix):
+                    # A one-connection mirror writes a contiguous .lftp partial
+                    # without a pget map. The caller has already matched the
+                    # saved source tree and the configured storage paths.
+                    base_name = name[:-len(suffix)]
+                    remote_payload = remote.get(prefix + base_name)
+                    if remote_payload is None or remote_payload.is_dir or \
+                            remote_payload.mtime_ns is None or local.st_nlink != 1 or \
+                            not 0 <= local.st_size < remote_payload.size or \
+                            base_name + status_suffix in filename_set or \
+                            relative + status_suffix in remote or \
+                            prefix + base_name + status_suffix in remote:
+                        return False
+                    if local.st_size and not Lftp.has_contiguous_prefix(location, local):
                         return False
                 else:
                     remote_payload = remote.get(relative)
