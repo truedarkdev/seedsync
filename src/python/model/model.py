@@ -80,7 +80,7 @@ class Model:
     """
     Represents the entire state of lftp
     """
-    def __init__(self):
+    def __init__(self, pending_startup_folders: Iterable[str] = ()):
         self.logger = logging.getLogger("Model")
         self.__files_by_id: Dict[str, ModelFile] = {}
         self.__ordered_file_ids: list[str] = []
@@ -121,6 +121,8 @@ class Model:
         # boundary as its version notification.  These snapshots are runtime
         # publication state only; scans remain authoritative for ModelFiles.
         self.__published_files_by_id: Dict[str, ModelFile] = {}
+        self.__pending_startup_folders = set(pending_startup_folders)
+        self.__startup_folder_generation = 0
         # A materialized root can outlive its live overlay while the updater
         # hands an LFTP retirement to completion reconciliation.  Bind that
         # committed projection to the exact overlay identity only at the
@@ -248,6 +250,9 @@ class Model:
             published.transferred_size = overlay.transferred_size
             published.downloading_speed = overlay.downloading_speed
             published.eta = overlay.eta
+        if file.state != ModelFile.State.DEFAULT or file.explicitly_stopped:
+            self.__remove_startup_folder_queue(file.file_id)
+        self.__project_startup_folder_queue(published)
         # One selected, diagnostic-only materialization reference.  Identity
         # comparison at projection prevents attribution to a replacement object.
         selected = None
@@ -474,7 +479,38 @@ class Model:
             published.transferred_size = overlay.transferred_size
             published.downloading_speed = overlay.downloading_speed
             published.eta = overlay.eta
+        self.__project_startup_folder_queue(published)
         return published
+
+    def __project_startup_folder_queue(self, file: ModelFile) -> None:
+        if file.is_dir and file.state == ModelFile.State.DEFAULT and not file.explicitly_stopped and \
+                not (file.complete_local_coverage or file.final_move_active or file.final_move_succeeded) and \
+                file.file_id in self.__pending_startup_folders:
+            file.state = ModelFile.State.QUEUED
+
+    def has_startup_folder_queue(self, file_id: str) -> bool:
+        return file_id in self.__pending_startup_folders
+
+    def __remove_startup_folder_queue(self, file_id: str) -> None:
+        if file_id in self.__pending_startup_folders:
+            self.__pending_startup_folders.remove(file_id)
+            self.__startup_folder_generation += 1
+
+    def retire_startup_folder_queue(self, file_id: str) -> None:
+        """Publish the current scan state when a saved request cannot resume."""
+        if file_id not in self.__pending_startup_folders:
+            return
+        file = self.__files_by_id.get(file_id)
+        published = self.__published_files_by_id.get(file_id)
+        corrected = file is not None and published is not None and file.state != published.state
+        old_legacy = self.__full_effective_file(file) if corrected and self.listener_count else None
+        self.__remove_startup_folder_queue(file_id)
+        if corrected:
+            self.__refresh_published_file(file, caller="startup_folder_queue_retired")
+            global_version, scope_version = self.__advance_version(file)
+            if old_legacy is not None:
+                self.__notify_legacy_publication_change(old_legacy, self.__full_effective_file(file))
+            self.__notify_versioned_change(file, global_version, scope_version)
 
     @property
     def version(self) -> int:
@@ -565,6 +601,7 @@ class Model:
 
     def __owner_addition_fence(self) -> tuple:
         return (self.__version, self.__structure_generation, self.__downloaded_timestamp_overlay_generation,
+                self.__startup_folder_generation,
                 tuple(self.__active_progress_overlays.items()),
                 tuple(self.__active_progress_overlay_lifecycle_epochs.items()),
                 tuple(self.__active_progress_overlay_job_identities.items()),
@@ -609,7 +646,7 @@ class Model:
         shape.__pairless_root_count = self.__pairless_root_count
         shape.set_tree_file_count(self.__tree_file_count + count)
         roots = copy.deepcopy(roots)
-        normalizer = Model()
+        normalizer = Model(root.file_id for root in roots if self.has_startup_folder_queue(root.file_id))
         published = {}
         scope_versions = {}
         notifications = []

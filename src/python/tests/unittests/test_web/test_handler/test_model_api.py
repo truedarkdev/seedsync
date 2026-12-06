@@ -52,6 +52,27 @@ class TestModelApi(unittest.TestCase):
         ModelApiHandler(self.controller).add_routes(self.app)
         self.client = TestApp(self.app)
 
+    def test_scoped_startup_queue_page_and_delta_use_committed_state(self):
+        pending = ModelFile("work", True)
+        pending.path_pair_id = "pair-a"
+        pending.local_present = True
+        pending.local_size = 0
+        self.model = Model([pending.file_id])
+        self.controller._Controller__model = self.model
+        self.model.add_file(pending)
+
+        page = self.client.get("/server/model/v1/pairs/pair-a/roots").json
+        delta = self.controller.get_model_root_updates("pair-a", [pending.file_id])
+        self.assertEqual("queued", page["records"][0]["state"])
+        self.assertEqual("queued", delta["records"][0]["state"])
+        self.assertFalse(page["records"][0]["is_stoppable"])
+        self.assertEqual(ModelFile.State.DEFAULT, self.model.get_file(pending.file_id).state)
+
+        self.model.retire_startup_folder_queue(pending.file_id)
+        refreshed = self.client.get("/server/model/v1/pairs/pair-a/roots").json
+        self.assertEqual("default", refreshed["records"][0]["state"])
+        self.assertGreater(refreshed["model_version"], page["model_version"])
+
     def test_scoped_roots_omit_only_empty_unowned_staging_retirement_claim(self):
         pair_id = "pair-a"
 

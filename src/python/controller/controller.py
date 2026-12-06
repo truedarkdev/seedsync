@@ -2236,7 +2236,7 @@ class Controller:
         self.__path_pair_relocation_identities: Dict[str, tuple[str, str, tuple[int, int]]] = {}
 
         # The model
-        self.__model = Model()
+        self.__model = Model(self.__persist.folder_resume_intents)
         self.__model.set_base_logger(self.logger)
         self.__model.set_completion_provenance_diagnostics(
             self._completion_provenance_trace_enabled,
@@ -4022,6 +4022,7 @@ class Controller:
                     operation.file_id,
                     getattr(operation, "download_start_lifecycle_before", None),
                 )
+                self.__retire_startup_folder_presentation(operation.file_id)
             elif operation.action == "stop" and operation.file_id is not None:
                 marker_before_rollback = operation.file_id in self.__persist.stopped_file_names
                 if stop is None or not stop.marker_before:
@@ -7172,8 +7173,8 @@ class Controller:
     def _model_file_progress_presentation(self, file: ModelFile) -> dict[str, object]:
         """Return the one live-progress projection shared by pages and summaries.
 
-        LFTP counters supplement a previously established ModelFile state; they
-        never manufacture Queue/Stop capabilities or a lifecycle state.
+        LFTP counters do not grant command authority. A saved folder Queue can
+        report its own waiting state while the restart scanner revalidates it.
         """
         published = self.__model.published_file(file.file_id)
         if published is None:
@@ -7183,12 +7184,20 @@ class Controller:
                 "downloading_speed": file.downloading_speed,
                 "eta": file.eta,
             }
-        return {
+        presentation = {
             "download_progress": published.download_progress,
             "transferred_size": published.transferred_size,
             "downloading_speed": published.downloading_speed,
             "eta": published.eta,
         }
+        if Controller.__startup_folder_is_published_queued(self.__model, file, published):
+            presentation["state"] = "queued"
+        return presentation
+
+    @staticmethod
+    def __startup_folder_is_published_queued(model: Model, file: ModelFile, published: ModelFile) -> bool:
+        return file.is_dir and file.state == ModelFile.State.DEFAULT and \
+            model.has_startup_folder_queue(file.file_id) is True and published.state == ModelFile.State.QUEUED
 
     @staticmethod
     def _model_record_visible_state(file: ModelFile) -> str:
@@ -7732,10 +7741,10 @@ class Controller:
                     summary["transferred_size"] = int(summary["transferred_size"]) + completed_bytes
                     summary["local_size"] = int(summary["local_size"]) + completed_bytes
                 state_counts = cast(dict[str, int], summary["state_counts"])
-                state = self._model_state_name(file)
+                state = presentation.get("state") or self._model_state_name(file)
                 state_counts[state] = state_counts.get(state, 0) + 1
                 visible_state_counts = cast(dict[str, int], summary["visible_state_counts"])
-                visible_state = self._model_record_visible_state(file)
+                visible_state = presentation.get("state") or self._model_record_visible_state(file)
                 visible_state_counts[visible_state] = visible_state_counts.get(visible_state, 0) + 1
                 if file.state == ModelFile.State.DOWNLOADING or visible_state == "moving":
                     summary["active_count"] = int(summary["active_count"]) + 1
@@ -7752,7 +7761,7 @@ class Controller:
                             summary["active_eta_seconds_max"] = max(
                                 current_eta if isinstance(current_eta, int) else 0, eta
                             )
-                elif file.state == ModelFile.State.QUEUED:
+                elif state == "queued":
                     summary["queued_count"] = int(summary["queued_count"]) + 1
                 elif visible_state in {"downloaded", "extracted"}:
                     summary["completed_count"] = int(summary["completed_count"]) + 1
@@ -8542,6 +8551,8 @@ class Controller:
                 snapshot.transferred_size = published.transferred_size
                 snapshot.downloading_speed = published.downloading_speed
                 snapshot.eta = published.eta
+                if Controller.__startup_folder_is_published_queued(self.__model, snapshot, published):
+                    snapshot.state = ModelFile.State.QUEUED
             model_files.append(snapshot)
         return model_files
 
@@ -14839,7 +14850,15 @@ class Controller:
                     stopped.discard(stopped_id)
                 self.logger.warning("Could not save folder restart intent", exc_info=True)
                 return False
+        if identity is None:
+            self.__retire_startup_folder_presentation(file_id)
         return True
+
+    def __retire_startup_folder_presentation(self, file_id: str) -> None:
+        # Do not acquire another shared lock for ordinary transfers or Stop.
+        if self.__model.has_startup_folder_queue(file_id) is True:
+            with self.__model_lock:
+                self.__model.retire_startup_folder_queue(file_id)
 
     def __cancel_folder_resume_for(self, file: ModelFile, *, stopped: bool = False) -> bool:
         prior = self.__folder_resume_for(file)
@@ -15028,7 +15047,12 @@ class Controller:
         staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
         for path_pair_id in scopes:
             remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
+            folder_intents = self.__startup_recovery_relative_paths(
+                getattr(self.__persist, "folder_resume_intents", {}), path_pair_id,
+            )
             if not remote_files_for_pair:
+                for folder in folder_intents:
+                    self.__retire_startup_folder_presentation(ModelFile.build_file_id(folder, path_pair_id))
                 continue
             staging_path = staging_roots.get(path_pair_id)
             if staging_path is None:
@@ -15041,9 +15065,6 @@ class Controller:
                 continue
             owned_paths = self.__startup_recovery_owned_paths(path_pair_id)
             stopped_paths = self.__startup_recovery_relative_paths(self.__persist.stopped_file_names, path_pair_id)
-            folder_intents = self.__startup_recovery_relative_paths(
-                getattr(self.__persist, "folder_resume_intents", {}), path_pair_id,
-            )
 
             # Root entries retain the historical directory-MIRROR recovery
             # behavior.  Add only nested pget temporary files: an exact
@@ -15071,13 +15092,15 @@ class Controller:
 
             for folder in folder_intents:
                 remote_folder = remote_files_for_pair.get(folder)
+                folder_id = ModelFile.build_file_id(folder, path_pair_id)
                 if remote_folder is None or not remote_folder.is_dir or any(
                         self.__pending_completion_overlaps_scope(other, folder)
                         for other in owned_paths | stopped_paths
                 ):
+                    self.__retire_startup_folder_presentation(folder_id)
                     continue
                 self.queue_command(Controller.Command(
-                    Controller.Command.Action.QUEUE, ModelFile.build_file_id(folder, path_pair_id),
+                    Controller.Command.Action.QUEUE, folder_id,
                     origin="startup_recovery",
                 ))
 
@@ -17261,6 +17284,8 @@ class Controller:
                             retry_move_authority: Optional[dict[str, object]] = None):
             if _command.retry_move_copy is not None:
                 self.__retry_moves.finish(_command)
+            if _command.origin == "startup_recovery":
+                self.__retire_startup_folder_presentation(_command.filename)
             if retry_move_reason is None:
                 self.logger.warning("Command failed. {}".format(_msg))
             elif retry_move_authority is not None:
@@ -17438,8 +17463,9 @@ class Controller:
                     except OSError:
                         self.__startup_recovered_path_pair_ids.discard(file.path_pair_id)
                         self.__startup_recovery_done = False
-                        ready = False
+                        continue
                     if not ready:
+                        self.__retire_startup_folder_presentation(file.file_id)
                         self.logger.info("Saved folder resume is waiting for verified source and staging")
                         continue
 

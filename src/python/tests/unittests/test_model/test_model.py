@@ -12,6 +12,50 @@ from controller.model_updater import _accepted_structural_mirror_identity, _fres
 from lftp import LftpJobStatus
 
 
+def test_saved_folder_queue_projects_only_the_exact_pending_publication():
+    pending = ModelFile("work", True)
+    pending.path_pair_id = "pair-a"
+    pending.local_present = True
+    pending.local_size = 0
+    peer = ModelFile("work", True)
+    peer.path_pair_id = "pair-b"
+    peer.local_present = True
+    model = Model([pending.file_id])
+    listener = MagicMock()
+    model.add_listener(listener)
+    model.add_file(pending)
+    model.add_file(peer)
+
+    pending_view = model.published_file(pending.file_id)
+    assert pending_view.state is ModelFile.State.QUEUED
+    assert listener.file_added.call_args_list[0].args[0].state is ModelFile.State.QUEUED
+    assert model.get_file(pending.file_id).state is ModelFile.State.DEFAULT
+    assert model.published_file(peer.file_id).state is ModelFile.State.DEFAULT
+    prior_version = model.scope_version(pending.path_pair_id)
+    model.retire_startup_folder_queue(pending.file_id)
+
+    assert model.published_file(pending.file_id).state is ModelFile.State.DEFAULT
+    assert pending_view.state is ModelFile.State.QUEUED
+    assert model.scope_version(pending.path_pair_id) == prior_version + 1
+    assert model.scope_version(peer.path_pair_id) == 1
+    assert listener.file_updated.call_args.args[1].state is ModelFile.State.DEFAULT
+
+
+def test_native_folder_state_replaces_saved_queue_without_reviving_it():
+    pending = ModelFile("work", True)
+    model = Model([pending.file_id])
+    model.add_file(pending)
+
+    active = pending.detached_snapshot()
+    active.state = ModelFile.State.DOWNLOADING
+    model.update_file(active)
+    assert model.published_file(pending.file_id).state is ModelFile.State.DOWNLOADING
+    assert not model.has_startup_folder_queue(pending.file_id)
+
+    model.update_file(pending)
+    assert model.published_file(pending.file_id).state is ModelFile.State.DEFAULT
+
+
 class TestStructuralMirrorPublication(unittest.TestCase):
     def fixture(self):
         file = ModelFile("root", True)
