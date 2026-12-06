@@ -19374,9 +19374,13 @@ class TestController(unittest.TestCase):
 
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            intent = self.controller._Controller__deferred_queue_intents[file.file_id]
             self.controller.queue_command(
                 Controller.Command(Controller.Command.Action.STOP, file.file_id)
             )
+            self.controller._Controller__process_commands()
+            if intent.stop_restore is not None:
+                intent.stop_restore.result(timeout=2)
             self.controller._Controller__process_commands()
 
             self.controller._Controller__lftp.queue.assert_not_called()
@@ -19440,9 +19444,13 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(stop_command)
             with patch.object(
                     self.controller,
-                    "_Controller__cancel_and_settle_collision_claim_for_refresh",
-                    return_value=False,
+                    "_Controller__restore_collision_source",
+                    side_effect=OSError(errno.EBUSY, "fixture restore denied"),
             ):
+                self.controller._Controller__process_commands()
+                intent = self.controller._Controller__deferred_queue_intents[file.file_id]
+                intent.stop_restore.result(timeout=2)
+                intent.stop_settlement.deadline = 0.0
                 self.controller._Controller__process_commands()
 
             stop_callback.on_failure.assert_called_once()
@@ -19452,12 +19460,67 @@ class TestController(unittest.TestCase):
 
             # Restoration is now allowed to complete, but the intent remains
             # terminal and only its Queue callback is failed; it is never requeued.
+            stop_callback.on_success.assert_not_called()
+            intent.stop_restore_retry_at = 0.0
+            self.controller._Controller__process_commands()
+            intent.stop_restore.result(timeout=2)
             self.controller._Controller__process_commands()
             self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             self.assertTrue(os.path.exists(staging_leaf))
             self.controller._Controller__lftp.queue.assert_not_called()
             queue_callback.on_failure.assert_called_once()
+            stop_callback.on_success.assert_not_called()
             self.controller._Controller__shutdown_collision_compare_worker()
+
+    @unittest.skipUnless(os.name == "posix", "requires native collision claim identity")
+    def test_deferred_stop_requires_the_original_inode_when_private_name_is_missing(self):
+        for returned_original in (False, True):
+            with self.subTest(returned_original=returned_original):
+                root, intent, _, _, _, _ = self._prepare_incomplete_collision_batch()
+                controller = self.controller
+                self.assertEqual(("deferred", "comparison_pending"),
+                                 controller._Controller__queue_collision_preflight(root, intent.command, intent)[:2])
+                claim = controller._Controller__collision_compare_claim
+                controller._Controller__collision_compare_executor.submit(lambda: None).result(timeout=2)
+                original, private, sidecar = (Path(claim[index]) for index in (0, 1, 4))
+                owned = private.stat()
+                retained = private.with_name("externally-retained.fixture")
+                if returned_original:
+                    private.replace(original)
+                else:
+                    private.replace(retained)
+                    original.write_bytes(b"foreign staged replacement")
+                controller._Controller__deferred_queue_intents[root.file_id] = intent
+                stop = Controller.Command(Controller.Command.Action.STOP, root.file_id)
+                callback = MagicMock()
+                stop.add_callback(callback)
+                controller.queue_command(stop)
+                controller._Controller__process_commands()
+                intent.stop_restore.result(timeout=2)
+                if not returned_original:
+                    intent.stop_settlement.deadline = 0.0
+                controller._Controller__process_commands()
+                controller._Controller__lftp.queue.assert_not_called()
+                if returned_original:
+                    callback.on_success.assert_called_once()
+                    callback.on_failure.assert_not_called()
+                    self.assertTrue(os.path.samestat(owned, original.stat()))
+                    self.assertFalse(sidecar.exists())
+                    self.assertNotIn(root.file_id, controller._Controller__deferred_queue_intents)
+                else:
+                    callback.on_success.assert_not_called()
+                    callback.on_failure.assert_called_once_with("Queue stop is waiting for collision cleanup", 409)
+                    self.assertEqual(b"foreign staged replacement", original.read_bytes())
+                    self.assertTrue(os.path.samestat(owned, retained.stat()))
+                    self.assertTrue(sidecar.exists())
+                    self.assertIs(claim, controller._Controller__collision_compare_claim)
+                controller._Controller__shutdown_collision_compare_worker()
+                # The ambiguous fixture remains quarantined; it belongs to
+                # this subtest and must not become the next fixture's claim.
+                controller._Controller__collision_compare_claim = None
+                controller._Controller__collision_compare_future = None
+                controller._Controller__deferred_queue_intents.pop(root.file_id, None)
+                controller._Controller__persist.stopped_file_names.discard(root.file_id)
 
 
     def test_fractional_queue_file_exclusion_trace_reports_configured_only(self):
