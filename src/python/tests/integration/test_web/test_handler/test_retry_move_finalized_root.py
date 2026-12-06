@@ -6,8 +6,11 @@ from datetime import datetime, timedelta
 import errno
 import os
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 from threading import Event, RLock, get_ident
 import time
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from unittest.mock import Mock, patch
 
@@ -36,7 +39,10 @@ def _settle_request(request, turn):
     "empty-scaffold", "absent-scaffold", "expired-idle", "expired-unknown", "lost-census",
     "pending-child", "owner-during-inspection", "unrelated-owner", "staged-payload", "staged-link", "unknown-dir", "sidecar",
     "verified-staged", "mismatched-staged", "expired-command", "inspection-bound",
-    "missing-final", "stale-final", "unreconciled-source", "held-native-proof",
+    "missing-final", "stale-final", "unreconciled-source", "held-native-proof", "held-native-payload",
+    "held-native-payload-stop", "held-native-payload-replaced-source", "held-native-payload-late-final",
+    "held-native-payload-copy-failure", "held-native-payload-shutdown", "held-native-payload-path-alias",
+    "held-native-payload-admitted-long", "held-native-payload-remote-changed",
     "stop-after-proof", "refresh-after-proof", "stage-replaced-after-proof", "deadline-while-held", "shutdown-while-held",
     "peer-stage-alias-stage", "peer-stage-alias-final", "peer-final-alias-stage", "peer-final-alias-final",
 ])
@@ -60,10 +66,36 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         final_root = Path(fixture.temp_dir) / "finalized-root"
         remote_root = Path(fixture.temp_dir) / "source-root"
         stage_root = final_root / "incomplete" if case == "held-native-proof" else Path(fixture.temp_dir) / "stage-root"
+        held_payload = case.startswith("held-native-payload")
+        aliased_payload = case == "held-native-payload-path-alias"
+        long_payload = case == "held-native-payload-admitted-long"
+        renewing_remote = long_payload or case == "held-native-payload-remote-changed"
+        peer_progress = case in ("held-native-proof", "held-native-payload")
+        held_operation = (held_payload and not aliased_payload) or case == "held-native-proof"
+        if held_payload:
+            mounts = (Path("/test-stage"), Path("/test-final"))
+            if not all(path.is_mount() or path.is_dir() for path in mounts):
+                pytest.skip("requires the native fixture's two same-device volume subpath mounts")
+            stage_temp, final_temp = (TemporaryDirectory(dir=path) for path in mounts)
+            fixture.addCleanup(stage_temp.cleanup)
+            fixture.addCleanup(final_temp.cleanup)
+            stage_root, final_root = Path(stage_temp.name), Path(final_temp.name)
+            if aliased_payload:
+                alias = Path(fixture.temp_dir) / "stage-mount-alias"
+                alias.symlink_to(mounts[0], target_is_directory=True)
+                stage_root = alias / stage_root.name
+            # Linux refuses rename across these mount IDs despite their same
+            # ext4 backing device and disjoint filesystem coordinates.
+            stage_probe = stage_root / "rename-probe"
+            stage_probe.mkdir()
+            with pytest.raises(OSError) as move_error:
+                stage_probe.rename(final_root / stage_probe.name)
+            assert move_error.value.errno == errno.EXDEV and stage_root.stat().st_dev == final_root.stat().st_dev
+            stage_probe.rmdir()
         controller._Controller__path_pairs_by_id[pair] = PathPair(str(remote_root), str(final_root), name=pair, id=pair)
         controller._Controller__path_pair_staging_paths[pair] = str(stage_root)
         final, remote, stage = (root / name for root in (final_root, remote_root, stage_root))
-        for root in (final, remote):
+        for root in (stage if held_payload else final, remote):
             (root / "volume").mkdir(parents=True)
             (root.parent / "Held sibling").mkdir()
             (root.parent / "Held sibling" / "keep.bin").write_bytes(b"held sibling content")
@@ -72,15 +104,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 path.write_bytes(leaf.encode())
                 os.utime(path, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
         local_extra = final / "historical"
-        local_extra.mkdir()
-        (local_extra / "keep.bin").write_bytes(b"historic local-only content")
+        if not held_payload:
+            local_extra.mkdir()
+            (local_extra / "keep.bin").write_bytes(b"historic local-only content")
         if case == "absent-scaffold":
             stage_root.mkdir()
         else:
-            (stage / "volume").mkdir(parents=True)
+            (stage / "volume").mkdir(parents=True, exist_ok=held_payload)
         if case in ("verified-staged", "mismatched-staged"):
             (final / "volume/one.bin").rename(stage / "volume/one.bin")
-        if case == "held-native-proof":
+        if peer_progress:
             peer = remote_root / "Peer transfer"
             peer.mkdir()
             (peer / "transfer.bin").write_bytes(b"x" * 100)
@@ -109,6 +142,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         source = scanner(remote_root)
         controller._Controller__local_scan_process = local
         controller._Controller__remote_scan_process = source
+        if held_payload:
+            config = Path(fixture.temp_dir) / "config"
+            config.mkdir()
+            controller._Controller__context.config.file_path = str(config / "settings.cfg")
+            controller._Controller__sync_private_move_copies()
+            fixture.addCleanup(controller._Controller__copy_ownership.close)
         fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
         persist = controller._Controller__persist
         count = Controller._Controller__MAX_MOVE_FAILURES
@@ -181,11 +220,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 rows[str(path)] = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             return rows
 
-        observed_roots = (stage, final) if case == "held-native-proof" else (stage_root, final_root)
+        observed_roots = (stage, final) if held_operation else (stage_root, final_root)
         before = tuple(map(topology, observed_roots))
         existing_time = persist.downloaded_timestamps[file_id]
         enqueue = controller.queue_command
         dequeued = Event()
+        payload_commands, payload_outcomes = [], []
 
         def drain(command):
             if command.action is Controller.Command.Action.RETRY_MOVE:
@@ -193,6 +233,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                     command.retry_move_census_deadline = time.monotonic() - 0.1
                 elif case == "deadline-while-held":
                     command.retry_move_census_deadline = time.monotonic() + 0.25
+                if renewing_remote:
+                    payload_commands.append(command)
+                    command.add_callback(SimpleNamespace(
+                        on_success=lambda: payload_outcomes.append(200),
+                        on_failure=lambda _, code: payload_outcomes.append(code),
+                    ))
             enqueue(command)
             dequeued.set()
 
@@ -233,18 +279,20 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
 
             inspect_hook = patch.object(controller_module, "inspect_completed_root", held_receipt)
 
-        with inspect_hook, patch.object(ControllerHandler, "_ACTION_TIMEOUT", 5), \
+        with inspect_hook, patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload else 5), \
                 patch.object(controller, "_Controller__move_from_staging",
                                        wraps=controller._Controller__move_from_staging) as move, \
                 ThreadPoolExecutor(max_workers=2) as requests:
             url = "/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id})
-            if case == "held-native-proof":
+            if held_operation:
                 controller._FINALIZED_RETRY_INSPECTION_SECONDS = 5.0
                 controller._Controller__started = True
                 controller._Controller__mp_logger = Mock()
                 entered, release = Event(), Event()
                 nested_stage = (stage / "volume").stat()
                 scandir = os.scandir
+                copyfile = shutil.copyfile
+                payload = (stage / "volume/one.bin").stat() if held_payload else None
 
                 def held_scandir(path):
                     if isinstance(path, int) and os.path.samestat(nested_stage, os.fstat(path)):
@@ -252,61 +300,137 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         assert release.wait(5), "native descriptor barrier expired"
                     return scandir(path)
 
-                with patch.object(os, "scandir", held_scandir), \
+                def held_copyfile(src, dst, **kwargs):
+                    if os.path.samestat(payload, os.stat(src)):
+                        entered.set()
+                        assert release.wait(5), "native copy barrier expired"
+                        if case == "held-native-payload-copy-failure":
+                            raise OSError(errno.EIO, "synthetic payload read error")
+                    return copyfile(src, dst, **kwargs)
+
+                hold_native = patch.object(shutil, "copyfile", held_copyfile) if held_payload else \
+                    patch.object(os, "scandir", held_scandir)
+                with hold_native, \
                         patch.object(ControllerHandler, "_queue_action_timeout", return_value=3), \
                         ThreadPoolExecutor(max_workers=1) as processing:
                     retry = requests.submit(app.post, url, expect_errors=True)
                     try:
                         assert dequeued.wait(1), "Retry Move did not reach command admission"
-                        work = processing.submit(controller.process)
-                        assert entered.wait(1), "Retry Move did not reach the native nested Stage proof"
+                        admission_deadline = time.monotonic() + 2.0
+                        while not entered.is_set():
+                            work = processing.submit(controller.process)
+                            while not work.done() and not entered.wait(0.005):
+                                assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
+                            if work.done():
+                                work.result()
+                            assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
                         work.result(timeout=0.5)
                         assert not retry.done(), "Retry Move replied before its physical proof"
+                        if held_payload:
+                            assert not final.exists() and os.path.samestat(payload, (stage / "volume/one.bin").stat())
                         for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
                                      controller._Controller__command_flow_lock, persist._ControllerPersist__lock):
-                            assert lock.acquire(blocking=False), "native Stage inspection held a shared lock"
+                            assert lock.acquire(blocking=False), "native Stage operation held a shared lock"
                             lock.release()
-                        for alias in ("incomplete", f"incomplete/{name}/volume/one.bin"):
-                            assert controller._reserve_move_attempt(ModelFile.build_file_id(alias, pair)) is None
-                        peer_id = ModelFile.build_file_id(peer.name, pair)
-                        peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({"file_id": peer_id})
-                        dequeued.clear()
-                        started_at = time.monotonic()
-                        queue = requests.submit(app.post, peer_url, expect_errors=True)
-                        assert dequeued.wait(1), "same-pair folder Queue did not reach admission"
-                        assert _settle_request(queue, controller.process).status_code == 200
-                        queue_ms = (time.monotonic() - started_at) * 1000
-                        versions, progress_ms = [], []
-                        for transferred in (15, 35, 60):
-                            job = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
-                                                peer.name, "", remote_path=str(peer), local_path=str(stage_root))
-                            job.path_pair_id = pair
-                            job.total_transfer_state = LftpJobStatus.TransferState(
-                                transferred, 100, transferred, 100, 1,
-                            )
-                            backend._status_with_private_census.return_value = ([job], True, True)
-                            produced = time.monotonic()
-                            while time.monotonic() < produced + 1:
-                                if controller._Controller__lftp_status_future is None:
-                                    controller._Controller__next_lftp_status_poll_at = datetime.now()
-                                controller.process()
-                                scoped = controller.get_model_root_updates(pair, [peer_id])
-                                if scoped["records"][0]["transferred_size"] == transferred:
-                                    versions.append(scoped["model_version"])
-                                    progress_ms.append(round((time.monotonic() - produced) * 1000, 1))
-                                    break
-                                time.sleep(0.005)
+                        if not held_payload:
+                            for alias in ("incomplete", f"incomplete/{name}/volume/one.bin"):
+                                assert controller._reserve_move_attempt(ModelFile.build_file_id(alias, pair)) is None
+                        if case == "held-native-payload-stop":
+                            dequeued.clear()
+                            stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
+                            assert dequeued.wait(1)
+                            assert _settle_request(stop, controller.process).status_code == 200
+                            assert _settle_request(retry, controller.process).status_code == 409
+                            assert not release.is_set()
+                        elif case == "held-native-payload-replaced-source":
+                            leaf = stage / "volume/one.bin"
+                            replacement = leaf.with_suffix(".replace")
+                            replacement.write_bytes(b"new.bin")
+                            os.utime(replacement, ns=(payload.st_atime_ns, payload.st_mtime_ns))
+                            replacement.replace(leaf)
+                            assert not os.path.samestat(payload, leaf.stat())
+                            before = tuple(map(topology, observed_roots))
+                        elif case == "held-native-payload-late-final":
+                            final.mkdir()
+                            (final / "keep.bin").write_bytes(b"external destination")
+                            before = tuple(map(topology, observed_roots))
+                        elif case == "held-native-payload-shutdown":
+                            # The fixture pumps a constructed controller; it
+                            # never starts the real PTY or scanner children.
+                            controller._Controller__started = False
+                            controller.exit()
+                            assert retry.result(timeout=1).status_code == 503
+                            assert not release.is_set()
+                        elif renewing_remote:
+                            command, = payload_commands
+                            old_token = controller._Controller__scan_authority_tokens["remote"][pair]
+                            old_source = builder.get_remote_source_root(file_id)
+                            if long_payload:
+                                # Advance past the admission deadline after
+                                # the native worker owns the payload. Let the
+                                # actual HTTP waiter expire independently.
+                                command.retry_move_census_deadline = time.monotonic() - 0.1
+                                assert retry.result(timeout=2).status_code == 504
+                                assert not payload_outcomes and not release.is_set()
+                                (remote_root / "Held sibling/keep.bin").write_bytes(b"new unrelated remote bytes")
                             else:
-                                pytest.fail(f"same-pair browser model never published {transferred} bytes: "
-                                            f"{scoped['records'][0]}, status polls "
-                                            f"{backend._status_with_private_census.call_count}, "
-                                            f"accepted {controller._Controller__last_lftp_statuses}")
-                            assert not retry.done() and not release.is_set()
-                        assert versions[0] < versions[1] < versions[2]
-                        print(f"held Retry Move: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
+                                remote_leaf = remote / "volume/one.bin"
+                                remote_leaf.write_bytes(b"new remote bytes")
+                                os.utime(remote_leaf, ns=(1_700_000_020_000_000_000,) * 2)
+                            source.run_loop()
+                            controller.process()
+                            new_token = controller._Controller__scan_authority_tokens["remote"][pair]
+                            assert new_token[0] == old_token[0] and new_token[1] > old_token[1]
+                            assert (builder.get_remote_source_root(file_id) == old_source) is long_payload
+                            assert not payload_outcomes and not release.is_set()
+                        if peer_progress:
+                            peer_id = ModelFile.build_file_id(peer.name, pair)
+                            peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({"file_id": peer_id})
+                            dequeued.clear()
+                            started_at = time.monotonic()
+                            queue = requests.submit(app.post, peer_url, expect_errors=True)
+                            assert dequeued.wait(1), "same-pair folder Queue did not reach admission"
+                            assert _settle_request(queue, controller.process).status_code == 200
+                            queue_ms = (time.monotonic() - started_at) * 1000
+                            versions, progress_ms = [], []
+                            for transferred in (15, 35, 60):
+                                job = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
+                                                    peer.name, "", remote_path=str(peer), local_path=str(stage_root))
+                                job.path_pair_id = pair
+                                job.total_transfer_state = LftpJobStatus.TransferState(
+                                    transferred, 100, transferred, 100, 1,
+                                )
+                                backend._status_with_private_census.return_value = ([job], True, True)
+                                produced = time.monotonic()
+                                while time.monotonic() < produced + 1:
+                                    if controller._Controller__lftp_status_future is None:
+                                        controller._Controller__next_lftp_status_poll_at = datetime.now()
+                                    controller.process()
+                                    scoped = controller.get_model_root_updates(pair, [peer_id])
+                                    if scoped["records"][0]["transferred_size"] == transferred:
+                                        versions.append(scoped["model_version"])
+                                        progress_ms.append(round((time.monotonic() - produced) * 1000, 1))
+                                        break
+                                    time.sleep(0.005)
+                                else:
+                                    pytest.fail(f"same-pair browser model never published {transferred} bytes: "
+                                                f"{scoped['records'][0]}, status polls "
+                                                f"{backend._status_with_private_census.call_count}, "
+                                                f"accepted {controller._Controller__last_lftp_statuses}")
+                                assert not retry.done() and not release.is_set()
+                            assert versions[0] < versions[1] < versions[2]
+                            print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
                     finally:
                         release.set()
                     response = _settle_request(retry, controller.process)
+                    if long_payload:
+                        settlement_deadline = time.monotonic() + 2.0
+                        while not payload_outcomes and time.monotonic() < settlement_deadline:
+                            controller.process()
+                            time.sleep(0.005)
+                        assert payload_outcomes == [200]
+                    elif renewing_remote:
+                        assert payload_outcomes == [409]
             elif altered_after_proof:
                 turn = controller._Controller__process_commands
                 retry = requests.submit(app.post, url, expect_errors=True)
@@ -353,20 +477,41 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 retry = requests.submit(app.post, url, expect_errors=True)
                 assert dequeued.wait(1)
                 response = _settle_request(retry, controller._Controller__process_commands)
-            if case == "verified-staged":
+            if aliased_payload:
+                move.assert_called_once_with(name, pair)
+            elif held_payload:
+                assert move.called
+            elif case == "verified-staged":
                 move.assert_called_once_with(name, pair)
             else:
                 move.assert_not_called()
-        success = peer_alias or case in ("empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner",
-                                         "verified-staged", "held-native-proof")
+        success = peer_alias or long_payload or case in ("empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner",
+                                         "verified-staged", "held-native-proof", "held-native-payload")
         if peer_alias:
             assert fallback_observations == [True]
-        if case == "shutdown-while-held":
+        if case in ("shutdown-while-held", "held-native-payload-shutdown"):
             assert (response.status_code, response.text) == (503, "Move retry outcome unavailable during shutdown")
+        elif long_payload:
+            assert (response.status_code, response.text) == (504, "Operation timed out")
+        elif aliased_payload or case == "held-native-payload-copy-failure":
+            assert (response.status_code, response.text) == (500, "Final move failed")
+        elif held_payload and not success:
+            assert response.status_code == 409
         else:
             assert (response.status_code, response.text) == ((200, "Move retry completed") if success else
                                                             (409, "Final move requires current collision-free coverage"))
-        if case == "verified-staged":
+        if held_payload:
+            cleanup_deadline = time.monotonic() + 2
+            while list(final_root.glob(".seedsync-publish-*")) and time.monotonic() < cleanup_deadline:
+                time.sleep(0.005)
+            assert not list(final_root.glob(".seedsync-publish-*"))
+            assert not controller._Controller__move_attempt_reservations
+        if held_payload and success:
+            assert not stage.exists()
+            assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+            assert (final / "volume/two.bin").read_bytes() == b"two.bin"
+            assert file_id in persist.final_move_succeeded_file_names
+        elif case == "verified-staged":
             assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert (final / "volume/two.bin").read_bytes() == b"two.bin"
             assert (local_extra / "keep.bin").read_bytes() == b"historic local-only content"
@@ -378,7 +523,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         assert persist.stopped_file_names == {file_id, sibling_id}
         assert persist.move_failure_counts == ({sibling_id: count} if success else {file_id: count, sibling_id: count})
         assert file_id in persist.downloaded_file_names
-        if case == "held-native-proof":
+        if peer_progress:
             backend.queue.assert_called_once()
         else:
             backend.queue.assert_not_called()

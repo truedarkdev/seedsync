@@ -25,6 +25,9 @@ class MoveCopyAttempt:
     def available(self) -> bool:
         return self._lane.available()
 
+    def idle(self) -> bool:
+        return self._current() and self._lane.idle()
+
     def owns(self, key: tuple[object, ...]) -> bool:
         return self._current() and self._lane.owns_target(self._target, key)
 
