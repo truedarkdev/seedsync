@@ -315,7 +315,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 mode_path = Path(private)
                 staged_payload = mode_path.read_bytes()
                 if scenario == 'other-owner':
-                    controller._Controller__manual_retry_collision_claim = None
+                    controller._Controller__retry_moves.collision_claim = None
                 elif scenario == 'source-changed':
                     origin_path = remote / Path(source).relative_to(stage)
                     os.utime(origin_path, ns=(base_ns + 2_000_000_000, base_ns + 2_000_000_000))
@@ -453,7 +453,7 @@ def _exercise_expired_idle_retry(
         controller._Controller__process_commands()
         if not callback.wait(0):
             assert callback.on_success.call_count + callback.on_failure.call_count == 0
-            assert controller._Controller__retry_move_census_owner is command
+            assert controller._Controller__retry_moves.census_owner is command
             assert controller._Controller__collision_compare_claim is comparison_before
             assert stage.exists()
             if existing_poll is None:
@@ -467,14 +467,14 @@ def _exercise_expired_idle_retry(
                 assert controller._Controller__lftp_status_future is existing_poll
             controller._Controller__process_commands()
             assert not callback.wait(0)
-            assert controller._Controller__retry_move_census_owner is command
+            assert controller._Controller__retry_moves.census_owner is command
             updater.update()
             backend._status_with_private_census.assert_called_once()
             if scenario == 'renew-guard-inflight-timeout':
                 command.retry_move_census_deadline = time.monotonic() - 1
                 controller._Controller__process_commands()
                 assert callback.wait(0)
-                assert controller._Controller__retry_move_census_owner is None
+                assert controller._Controller__retry_moves.census_owner is None
                 assert controller._Controller__collision_compare_claim is None
                 assert controller._Controller__lftp_status_future is existing_poll
             release.set()
@@ -540,7 +540,7 @@ def _exercise_expired_idle_retry(
                 assert checks == [True, False]
             else:
                 controller._Controller__process_commands()
-            assert controller._Controller__retry_move_census_owner is None
+            assert controller._Controller__retry_moves.census_owner is None
         callback_counts.append(callback.on_success.call_count + callback.on_failure.call_count)
 
     controller.queue_command = drain

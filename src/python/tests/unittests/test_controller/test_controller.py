@@ -31,7 +31,6 @@ from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
-from controller.retry_root_proof import CompletedRootRetries
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -76,6 +75,7 @@ class TestController(unittest.TestCase):
     def setUp(self):
         self.controller = Controller.__new__(Controller)
         self.controller.logger = MagicMock()
+        self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__command_flow_lock = Lock()
         self.controller._Controller__process_wake_condition = threading.Condition()
@@ -87,9 +87,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_completion_file_names = set()
         self.controller._Controller__move_retry_due = {}
         self.controller._Controller__move_attempt_reservations = {}
-        self.controller._Controller__completed_root_retries = CompletedRootRetries(
-            self.controller.wake_process, self.controller.logger,
-        )
         self.controller._Controller__move_attempt_lock = Lock()
         self.controller._Controller__deferred_move_file_ids = set()
         self.controller._Controller__pending_auto_purge_file_ids = set()

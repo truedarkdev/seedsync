@@ -46,10 +46,15 @@ from .scan import (
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
-from .retry_root_proof import (
-    CompletedRootRetries, RootProof, RootProofAuthority, RootProofKind, RootProofPaths, inspect_completed_root,
+from .retry_move import (
+    MoveFromStagingResult, RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
+    RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
+    RetryMoveRootEvidence, RetryMoveRootOperations,
 )
-from .storage_geometry import backing_directory, path_contains, retry_root_layout_is_disjoint, retry_root_logical_scopes
+from .retry_root_proof import (
+    RootProof, RootProofAuthority, RootProofPaths, inspect_completed_root,
+)
+from .storage_geometry import backing_directory, path_contains
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -1140,6 +1145,9 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         # custody transaction outlive the waiting HTTP request if necessary.
         return self.copy_started or time.monotonic() < self.command.retry_move_census_deadline
 
+    def continuation_is_current(self) -> bool:
+        return self._scope_epoch_current() and self.admission_is_current()
+
     def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
         if self._copy is None or not self._copy.available() or not stat.S_ISDIR(source_kind):
             return None
@@ -1467,27 +1475,11 @@ _RETIREMENT_CLEANUP_REASONS = frozenset((
 ))
 
 
-@dataclass(frozen=True)
-class _RetryMoveCensus:
-    file_id: str
-    lifecycle: tuple[int, int]
-    publication_epoch: int
-    previous_statuses: Optional[list[LftpJobStatus]]
-    comparison_claim: Optional[tuple]
-    previous_status_witness: object
-
-
 class Controller:
     """
     Top-level class that controls the behaviour of the app
     """
-    class MoveFromStagingResult(Enum):
-        COMPLETED = 0
-        ALREADY_COMPLETED = 1
-        DEFERRED = 2
-        FAILED = 3
-        NO_MOVE_APPLICABLE = 4
-        CONFLICT = 5
+    MoveFromStagingResult = MoveFromStagingResult
 
     __MAX_MOVE_FAILURES = 4
     __MOVE_RETRY_DELAYS = (2, 10, 30)
@@ -1706,7 +1698,7 @@ class Controller:
                 time.monotonic() + Controller._RETRY_MOVE_CENSUS_TIMEOUT_SECONDS
                 if action == Controller.Command.Action.RETRY_MOVE else 0.0
             )
-            self.retry_move_census: Optional[_RetryMoveCensus] = None
+            self.retry_move_census: Optional[RetryMoveCensus] = None
             self.retry_root_result: Optional[tuple[RootProofAuthority, Optional[RootProof]]] = None
             self.retry_move_copy: Optional[_ManualRetryMove] = None
 
@@ -2195,7 +2187,6 @@ class Controller:
         self.__lftp_status_future: Optional[Future[object]] = None
         self.__lftp_status_future_correlation: Optional[str] = None
         self.__lftp_status_future_publication_epoch: Optional[int] = None
-        self.__retry_move_census_owner: Optional[Controller.Command] = None
 
     def __init__(self,
                  context: Context,
@@ -2207,7 +2198,6 @@ class Controller:
         self.logger = context.logger.getChild("Controller")
         self.__process_wake_condition = Condition()
         self.__process_wake_generation = 0
-        self.__completed_root_retries = CompletedRootRetries[Controller.Command](self.wake_process, self.logger)
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
         if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
@@ -2241,7 +2231,7 @@ class Controller:
         self.__pending_validation_file_ids: set[str] = set()
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
         self.__retry_move_incarnation = secrets.token_hex(16)
-        self.__manual_retry_status_refresh: Optional[tuple[tuple, Future, str, datetime, float]] = None
+        self.__retry_moves = self.__make_retry_moves()
         self.__path_pair_relocation_reservations: frozenset[str] = frozenset()
         self.__path_pair_relocation_identities: Dict[str, tuple[str, str, tuple[int, int]]] = {}
 
@@ -6382,9 +6372,10 @@ class Controller:
                 delays.append(0.0)
         else:
             delays.append(max(0.0, (next_lftp_poll - now).total_seconds()))
-        refresh = getattr(self, "_Controller__manual_retry_status_refresh", None)
-        if refresh is not None:
-            delays.append(max(0.0, min((refresh[3] - now).total_seconds(), refresh[4] - now_monotonic)))
+        retry_moves = getattr(self, "_Controller__retry_moves", None)
+        retry_poll = retry_moves.pending_poll_delay(now, now_monotonic) if retry_moves is not None else None
+        if retry_poll is not None:
+            delays.append(retry_poll)
         next_active_scan = getattr(self, "_Controller__next_active_scan_force_at", None)
         if isinstance(next_active_scan, datetime):
             delays.append(max(0.0, (next_active_scan - now).total_seconds()))
@@ -6882,14 +6873,7 @@ class Controller:
             lock_monitor.stop()
         if self.__copy_ownership is not None:
             self.__copy_ownership.close()
-        interrupted = []
-        for command, authority in self.__completed_root_retries.close():
-            self._release_move_attempt(authority.paths.file_id, authority)
-            interrupted.append(command)
-        for attempt in self.__manual_retry_moves():
-            self.__finish_manual_retry_move(attempt)
-            interrupted.append(attempt.command)
-        for command in interrupted:
+        for command in self.__retry_moves.close(self.__manual_retry_moves()):
             for callback in command.callbacks:
                 self.__best_effort_teardown(
                     "Retry Move callback",
@@ -9875,9 +9859,7 @@ class Controller:
         elif settled_claim == "retry":
             self.__collision_merge_deferred = True
             return False
-        elif settled_claim == "terminal" and claim_before_settle is getattr(
-                self, "_Controller__manual_retry_collision_claim", None,
-        ):
+        elif settled_claim == "terminal" and claim_before_settle is self.__held_retry_move_claim():
             return False
         elif settled_claim == "failed":
             raise OSError(errno.EAGAIN, "collision claim could not be safely restored")
@@ -10029,7 +10011,7 @@ class Controller:
     def __completed_manual_retry_collision_claim(self, file_id: str) -> Optional[tuple]:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         future = getattr(self, "_Controller__collision_compare_future", None)
-        if claim is not None and claim is getattr(self, "_Controller__manual_retry_collision_claim", None) and \
+        if claim is not None and claim is self.__held_retry_move_claim() and \
                 len(claim) == 7 and claim[6] == file_id and future is not None and future.done():
             return claim
         return None
@@ -13541,11 +13523,6 @@ class Controller:
             return tuple(owner for owner in self.__move_attempt_reservations.values()
                          if isinstance(owner, _ManualRetryMove))
 
-    def __finish_manual_retry_move(self, attempt: _ManualRetryMove) -> None:
-        attempt.command.retry_move_copy = None
-        attempt.finish_prepared_copy()
-        self._release_move_attempt(attempt.authority.paths.file_id, attempt)
-
     def _prune_child_finalization_retry_state(self, candidate_file_ids: set[str]) -> None:
         """Forget retry state once scanner proof no longer names the child."""
         if self.__copy_ownership is not None:
@@ -14168,21 +14145,28 @@ class Controller:
         return any(operation.action != "status" and (operation.file_id is None or overlaps(operation.file_id))
                    for operation in self.__lftp_operations)
 
-    def __retry_root_paths(self, file: ModelFile) -> Optional[RootProofPaths]:
-        pair = self.__get_path_pair(file.path_pair_id)
-        if pair is None or not pair.enabled or file.path_pair_id not in self.__reconciled_remote_path_pair_ids:
+    def __capture_retry_move_root(self, file: ModelFile) -> Optional[RetryMoveRootEvidence]:
+        pair_id = file.path_pair_id
+        if pair_id is None or pair_id not in self.__reconciled_remote_path_pair_ids or self.__path_pair_refresh_requested:
             return None
-        staging_root = self.__get_staging_path(file.path_pair_id)
-        if not staging_root or not pair.local_path:
+        pair = self.__get_path_pair(pair_id)
+        if pair is None or not pair.enabled:
             return None
-        return RootProofPaths(
-            file.file_id, file.name, staging_root, pair.local_path,
-            getattr(self.__context.config, "file_path", None),
+        staging = self.__get_staging_path(pair_id)
+        if not staging or not pair.local_path:
+            return None
+        return RetryMoveRootEvidence(
+            RootProofPaths(file.file_id, file.name, staging, pair.local_path,
+                           getattr(self.__context.config, "file_path", None)),
+            pair_id, pair.remote_path, tuple(
+                path for key, other in self.__path_pairs_by_id.items() if key != pair_id and other.enabled
+                for path in (self.__get_staging_path(key), other.local_path)
+            ),
+            self.__model_builder.get_remote_source_root(file.file_id),
+            self.__scan_authority_tokens.get("remote", {}).get(pair_id),
+            self.remote_delete_lifecycle_token(file),
+            self.__is_explicitly_stopped(file.name, pair_id),
         )
-
-    def __retry_root_peer_roots(self, pair_id: Optional[str]) -> tuple[Optional[str], ...]:
-        return tuple(path for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
-                     for path in (self.__get_staging_path(key), pair.local_path))
 
     def __completed_root_inspection(self, authority: RootProofAuthority) -> Callable[[], Optional[RootProof]]:
         return partial(
@@ -14194,104 +14178,10 @@ class Controller:
             open_parent=Controller.__open_contained_finalization_parent,
         )
 
-    def __request_completed_root_retry_proof(
-            self, command: Command, file: ModelFile, *, selected_scan: Optional[tuple[str, int]] = None,
-    ) -> bool:
-        pair_id = file.path_pair_id
-        deadline = min(command.retry_move_census_deadline, time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS)
-        paths = self.__retry_root_paths(file)
-        if pair_id is None or paths is None or time.monotonic() >= deadline or self.__path_pair_refresh_requested:
-            return False
-        scopes = retry_root_logical_scopes(paths.name, paths.staging_root, paths.final_root)
-        remote = self.__model_builder.get_remote_source_root(file.file_id)
-        remote_token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
-        if remote is None or not remote.is_dir or remote.name != file.name or remote_token is None or \
-                self.__finalized_retry_has_live_owner(file, scopes):
-            return False
-        authority = RootProofAuthority(
-            paths, pair_id, self.__path_pairs_by_id[pair_id].remote_path, self.__retry_root_peer_roots(pair_id),
-            scopes, remote, remote_token,
-            self.remote_delete_lifecycle_token(file), selected_scan is None, selected_scan, deadline,
-        )
-        if self._reserve_move_attempt(file.file_id, root_proof=authority) is None:
-            return False
-        # The worker receives only immutable bindings and the published scanner tree.
-        inspect = self.__completed_root_inspection(authority)
-
-        def verify_disjoint_root() -> Optional[RootProof]:
-            if not retry_root_layout_is_disjoint(
-                    paths.name, paths.staging_root, paths.final_root, authority.peer_roots,
-                    Controller.__linux_mountinfo_roots()):
-                return RootProof(RootProofKind.UNPROVEN_STORAGE_LAYOUT, ())
-            return inspect()
-
-        if self.__completed_root_retries.submit(command, authority, verify_disjoint_root):
-            return True
-        self._release_move_attempt(file.file_id, authority)
-        return False
-
-    def __consume_completed_root_retry_proof(
-            self, command: Command, file: ModelFile, *, selected_scan: Optional[tuple[str, int]] = None,
-    ) -> Optional[RootProofKind]:
-        result = command.retry_root_result
-        if result is None:
-            return None
-        authority, proof = result
-        attempt = command.retry_move_copy
-        admission_current = (lambda: time.monotonic() < authority.deadline) if attempt is None else attempt.admission_is_current
-        pair = self.__get_path_pair(file.path_pair_id)
-        if attempt is not None and self.__move_attempt_reservations.get(file.file_id) is not attempt:
-            return None
-        if proof is None or pair is None or authority.invalidated.is_set() or not admission_current() or \
-                self.__path_pair_refresh_requested or self.__retry_root_paths(file) != authority.paths or \
-                self.__retry_root_peer_roots(file.path_pair_id) != authority.peer_roots or \
-                pair.remote_path != authority.remote_path or authority.selected_scan != selected_scan or \
-                self.__is_explicitly_stopped(file.name, file.path_pair_id) != authority.explicitly_stopped or \
-                self.remote_delete_lifecycle_token(file) != authority.lifecycle or \
-                not self.__retry_remote_source_current(authority, attempt) or \
-                self.__finalized_retry_has_live_owner(file, authority.logical_scopes, attempt):
-            return None
-        if proof.kind is RootProofKind.UNPROVEN_STORAGE_LAYOUT:
-            # Keep the original in-drain inspection for storage whose aliases
-            # cannot be ruled out across controller turns.
-            try:
-                proof = self.__completed_root_inspection(authority)()
-            except (OSError, ValueError, TypeError):
-                return None
-        if proof is None or not proof.is_current():
-            return None
-        if not admission_current() or self.__path_pair_refresh_requested or \
-                self.remote_delete_lifecycle_token(file) != authority.lifecycle:
-            return None
-        return proof.kind
-
-    def __retry_remote_source_current(self, authority: RootProofAuthority, attempt: Optional[_ManualRetryMove]) -> bool:
-        source = self.__model_builder.get_remote_source_root(authority.paths.file_id)
-        token = self.__scan_authority_tokens.get("remote", {}).get(authority.pair_id)
-        if source is authority.remote and token == authority.remote_token:
-            return True
-        original = authority.remote_token
-        if attempt is None or not attempt.copy_started or not isinstance(source, SystemFile) or \
-                not isinstance(original, tuple) or not isinstance(token, tuple) or len(original) != 2 or len(token) != 2:
-            return False
-        # A scan can adopt new objects and advance its generation even when
-        # the selected tree is unchanged. The native proof bounded this tree.
-        return (token[0] == original[0] and type(token[1]) is int and type(original[1]) is int and
-                token[1] >= original[1] and source == authority.remote)
-
-    def __new_manual_retry_move(self, command: Command, file: ModelFile) -> Optional[_ManualRetryMove]:
-        result = command.retry_root_result
-        if result is None:
-            return None
-        authority, proof = result
-        if proof is None or proof.kind is not RootProofKind.STAGED:
-            return None
-        (final, final_info), (staging, _), *_ = proof.boundaries
-        # The private lane's recovery ticket belongs to a canonical parent.
-        # Keep the existing publisher when a configured ancestor is an alias.
-        if final_info is not None or any(os.path.realpath(path) != path for path in (staging, final)):
-            return None
-        attempt = self._automatic_root_copy_attempt(authority.pair_id, file.file_id)
+    def __bind_manual_retry_copy(
+            self, command: Command, authority: RootProofAuthority, staging: str, final: str,
+    ) -> Optional[_ManualRetryMove]:
+        attempt = self._automatic_root_copy_attempt(authority.pair_id, authority.paths.file_id)
         if attempt is None:
             return None
 
@@ -14300,22 +14190,263 @@ class Controller:
 
         return _ManualRetryMove(self, command, authority, attempt, (staging, final), overlaps)
 
-    def __queue_manual_retry_moves(self) -> None:
-        for attempt in self.__manual_retry_moves():
-            authority = attempt.authority
-            if attempt._scope_epoch_current() and attempt.admission_is_current():
-                if authority.pair_id not in self.__reconciled_remote_path_pair_ids or \
-                        not self.__has_current_lftp_ownership_census():
-                    continue
-                attempt.copy_ready |= self._take_root_copy_ready_signal(authority.pair_id, authority.paths.file_id)
-                if not attempt.copy_ready:
-                    if attempt.copy_started and not attempt.owns_copy():
-                        authority.invalidated.set()
-                    elif not attempt.copy_lane_idle():
-                        continue
-            # Keep accepted commands ahead of this continuation so a Stop
-            # admitted during private preparation can revoke it.
-            self.__command_queue.put(attempt.command)
+    def __make_retry_moves(self) -> RetryMoveCoordinator:
+        return RetryMoveCoordinator(
+            self.wake_process, self.logger,
+            RetryMoveOperations(
+                observe_claim=self.get_retry_move_claim_observation,
+                has_failed_move=self.__retry_move_is_failed,
+                inspect_collision=self.__retry_move_collision,
+                collision_evidence=self.__retry_move_collision_evidence,
+                complete_membership=self._has_current_complete_lftp_membership,
+                idle_for_collision=self.__retry_move_idle_for_collision,
+                explain_refusal=self.__retry_move_explain_refusal,
+                request_poll=self.__request_retry_move_status_poll,
+                target_epoch=self.remote_delete_lifecycle_token,
+                publication_epoch=self.__retry_move_publication_epoch,
+                stopped_completed_root=self.__retry_move_stopped_root,
+                complete_coverage=lambda file_id: self.__model_builder.has_complete_local_coverage(file_id),
+                selected_scan=self.__retry_move_selected_scan,
+                reserve_selected_scan=self.__reserve_retry_move_selected_scan,
+                bind_copy=self.__bind_manual_retry_copy,
+                reserve=lambda file_id, owner: self._reserve_move_attempt(file_id, root_proof=owner),
+                release=self._release_move_attempt,
+                place=self.__place_manual_retry_move,
+                publish_completion=self.__publish_retry_move_completion,
+                defer_collision=self.__hold_retry_move_collision,
+            ),
+            RetryMoveRootOperations(
+                capture=self.__capture_retry_move_root,
+                admission_seconds=lambda: self._FINALIZED_RETRY_INSPECTION_SECONDS,
+                inspect=self.__completed_root_inspection,
+                mounts=Controller.__linux_mountinfo_roots,
+                has_live_owner=self.__finalized_retry_has_live_owner,
+                owns_copy=lambda file_id, copy: self.__move_attempt_reservations.get(file_id) is copy,
+                scope_current=lambda file, lifecycle: not self.__path_pair_refresh_requested and
+                self.remote_delete_lifecycle_token(file) == lifecycle,
+            ),
+        )
+
+    def __retry_move_is_failed(self, file: ModelFile) -> bool:
+        return (file.state == ModelFile.State.MOVE_FAILED and
+                self.__persist.move_failure_counts.get(file.file_id, 0) >= self.__MAX_MOVE_FAILURES)
+
+    def __retry_move_stopped_root(self, file: ModelFile) -> bool:
+        return (file.path_pair_id is not None and file.is_dir and file.full_path == file.name and
+                self.__is_explicitly_stopped(file.name, file.path_pair_id) and
+                self.__is_previously_downloaded(file.name, file.path_pair_id))
+
+    def __retry_move_selected_scan(self, file: ModelFile) -> Optional[tuple[str, int]]:
+        if file.path_pair_id is None or not file.is_dir or file.full_path != file.name or \
+                self.__finalized_retry_has_live_owner(file):
+            return None
+        selected = self.__current_local_root_scan_proof(file)
+        if selected is None:
+            return None
+        _, session, generation = selected
+        if self.__model_builder.has_complete_local_coverage(
+                file.file_id,
+                local_scan_session=session,
+                local_scan_generation=generation,
+                reconciled_remote_path_pair_ids={file.path_pair_id},
+                local_scan_scope_tokens={file.path_pair_id: (session, generation, generation)},
+        ):
+            return session, generation
+        return None
+
+    def __reserve_retry_move_selected_scan(self, file: ModelFile) -> tuple[bool, Optional[object]]:
+        scanner = getattr(self, "_Controller__local_scan_process", None)
+        lock = getattr(scanner, "root_scan_admission_lock", None)
+        if not callable(getattr(lock, "__enter__", None)):
+            return False, None
+        # Move ownership is bound to the current scan. Native mutation uses its own fences.
+        with lock:
+            if not self.__has_current_local_root_scan_proof(file):
+                return False, None
+            return True, self._reserve_move_attempt(file.file_id)
+
+    def __retry_move_census_current(self, pair_id: str) -> bool:
+        return pair_id in self.__reconciled_remote_path_pair_ids and self.__has_current_lftp_ownership_census()
+
+    def __retry_move_collision(self, file: ModelFile) -> RetryMoveCollision:
+        prior_claim = getattr(self, "_Controller__collision_compare_claim", None)
+        in_scope = prior_claim is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id)
+        owned_claim = self.__completed_manual_retry_collision_claim(file.file_id)
+        claimed_paths = self.__manual_retry_collision_paths(file, owned_claim) \
+            if owned_claim is not None and file.is_dir else None
+        conflicts = in_scope and (owned_claim is None or file.is_dir and claimed_paths is None)
+        unresolved = not conflicts and (
+            claimed_paths is not None or self.__model_builder.has_unresolved_staging_collision(file.file_id)
+        )
+        return RetryMoveCollision(prior_claim, owned_claim, claimed_paths, conflicts, unresolved)
+
+    def __retry_move_collision_evidence(
+            self, file: ModelFile, collision: RetryMoveCollision, guard: Optional[str],
+    ) -> RetryMoveCollisionEvidence:
+        # A terminal collision needs scanner identity. Equally sized and
+        # timestamped local leaves may both be stale relative to remote.
+        terminalizable = self.__model_builder.get_terminalizable_staging_collision_file_ids()
+        identity = getattr(self.__model_builder, "has_verified_staging_collision_remote_identity", None)
+        paths = collision.claimed_paths
+        verified = callable(identity) and (
+            identity(file.file_id, claimed_paths=paths) is True if paths is not None else
+            file.file_id in terminalizable and identity(file.file_id) is True
+        )
+        reconciled = self.is_path_pair_reconciled(file.path_pair_id)
+        held_scan = (not reconciled and file.path_pair_id is not None and paths is not None and
+                     collision.owned_claim is collision.prior_claim and verified and
+                     self.__has_current_local_root_scan_proof(file))
+        if held_scan and guard is None:
+            subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
+            held_scan = self.get_retry_move_claim_observation(subject)["state"] == "equal"
+
+        statuses = getattr(self, "_Controller__last_lftp_statuses", None)
+        active = {
+            ModelFile.build_file_id(name, pair) for name, pair, _ in
+            (*self.__active_downloading_file_names, *self.__active_extracting_file_names)
+        }
+        active.update(status.file_id for status in statuses or [] if getattr(status, "state", None) in (
+            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
+        ))
+        active.update(process.file_id for process in self.__active_command_processes
+                      if isinstance(getattr(process, "file_id", None), str))
+        active.update(file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
+                      if isinstance(file_id, str) and file_id != file.file_id)
+        for attribute in ("_Controller__pending_extract_file_ids", "_Controller__pending_validation_file_ids"):
+            active.update(file_id for file_id in getattr(self, attribute, ()) if isinstance(file_id, str))
+        pending_dispatches = getattr(self, "_Controller__pending_queue_dispatches", None)
+        if isinstance(pending_dispatches, dict):
+            active.update(file_id for file_id in pending_dispatches if isinstance(file_id, str))
+        pending_intents = getattr(self, "_Controller__deferred_queue_intents", None)
+        if isinstance(pending_intents, dict):
+            active.update(pending_intents)
+        refusal = None
+        if not reconciled and not held_scan:
+            refusal = "selected_scan_unreconciled"
+        elif file.path_pair_id is None and (
+                not getattr(self, "_Controller__last_local_reconciliation_healthy", False) or
+                not getattr(self, "_Controller__last_remote_reconciliation_healthy", False)):
+            refusal = "legacy_scan_unhealthy"
+        elif not verified:
+            refusal = "collision_identity_unverified"
+        elif file.file_id in active:
+            refusal = "target_work_active"
+        elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
+            refusal = "target_stopped"
+
+        expires_at = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
+        return RetryMoveCollisionEvidence(
+            held_scan, refusal, active, statuses,
+            getattr(self, "_Controller__lftp_status_future", None) is not None,
+            getattr(self.__lftp, "last_status_poll_healthy", False) is True and
+            not bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False)),
+            not isinstance(expires_at, datetime) or datetime.now() > expires_at,
+            getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True,
+            self.__uses_async_lftp_owner(), self.remote_delete_lifecycle_token(file),
+            self.__retry_move_publication_epoch(), getattr(self, "_Controller__status_diagnostic_snapshot", None),
+        )
+
+    def __retry_move_idle_for_collision(self, file: ModelFile) -> bool:
+        return not self.__path_pair_busy_file_ids_locked(
+            file.path_pair_id, file.file_id,
+            pending_completion_scope=file.full_path if file.path_pair_id is not None else None,
+        ) and not any(operation.action != "status" for operation in getattr(self, "_Controller__lftp_operations", ()))
+
+    def __retry_move_explain_refusal(
+            self, file: ModelFile, evidence: RetryMoveCollisionEvidence, renewal: Optional[RetryMoveCensus],
+    ) -> dict[str, object]:
+        return self.__retry_move_authority_details(
+            file, evidence.active_file_ids, evidence.statuses, renewal, evidence.poll_pending,
+        )
+
+    def __retry_move_publication_epoch(self) -> int:
+        return getattr(self, "_Controller__progress_publication_epoch", 0)
+
+    def __request_retry_move_status_poll(self, now: datetime) -> None:
+        self.__next_lftp_status_poll_at = now
+
+    def __place_manual_retry_move(
+            self, file: ModelFile, collision: bool, manual: Optional[_ManualRetryMove],
+    ) -> MoveFromStagingResult:
+        if collision:
+            return self.__move_from_staging(file.full_path, file.path_pair_id, require_collision_proof=True)
+        if manual is not None:
+            return self.__move_from_staging(file.full_path, file.path_pair_id, automatic_move_boundary=manual)
+        return self.__move_from_staging(file.full_path, file.path_pair_id)
+
+    def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: Optional[tuple]) -> None:
+        claim = getattr(self, "_Controller__collision_compare_claim", None)
+        if claim is None or claim is prior_claim or len(claim) != 7 or claim[5:] != (file.path_pair_id, file.file_id):
+            return
+        self.__retry_moves.collision_claim = claim
+        if command.retry_move_guard is not None:
+            self.__retry_moves.arm_guarded_poll(
+                claim, self.__collision_compare_future, self.__retry_move_incarnation,
+                self.__lftp_status_cache_expires_at, self.__lftp_status_poll_retry_seconds,
+            )
+        if file.path_pair_id is not None:
+            try:
+                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
+            except Exception:
+                self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
+
+    def __publish_retry_move_completion(
+            self, file: ModelFile, result: MoveFromStagingResult, already_proved_final: bool,
+    ) -> None:
+        self.__persist.move_failure_counts.pop(file.file_id, None)
+        self._reset_move_retry_rebuild_gate(file.file_id)
+        self.__deferred_move_file_ids.discard(file.file_id)
+        self.__move_retry_due.pop(file.file_id, None)
+        if not already_proved_final:
+            self._record_download_completion(file)
+        self.__persist.downloaded_file_names.add(file.file_id)
+        if file.parent is None:
+            self._record_completion_scan_join_breadcrumb(
+                file.file_id, "downloaded_marker_added",
+                {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
+            )
+        self.__persist.resume_source_identities.pop(file.file_id, None)
+        if result == MoveFromStagingResult.COMPLETED:
+            self.__persist.final_move_succeeded_file_names.add(file.file_id)
+            self._mark_successful_final_move_handoff(file.file_id)
+            self._mark_current_process_final_publication(file.file_id)
+        self._complete_download_start_lifecycle(file.file_id)
+        if not already_proved_final:
+            self.clear_extracted_marker(file)
+        self.__pending_completion_file_names = {
+            entry for entry in self.__pending_completion_file_names
+            if ModelFile.build_file_id(entry[0], entry[1]) != file.file_id
+        }
+        getattr(self, "_Controller__pending_completion_authority_rebuild_ids", set()).discard(file.file_id)
+        getattr(self, "_Controller__pending_completion_progress_floors", {}).pop(
+            file.file_id,
+            None,
+        )
+        getattr(self, "_Controller__pending_completion_publications", {}).pop(
+            file.file_id,
+            None,
+        )
+        self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
+        self._sync_final_move_succeeded_files_to_model()
+        record_completion_arbitration = getattr(
+            self.__model_builder, "record_lifecycle_completion_arbitration", None,
+        )
+        if callable(record_completion_arbitration):
+            record_completion_arbitration(
+                file.file_id,
+                "completed" if result == MoveFromStagingResult.COMPLETED
+                else "already_completed",
+                self.has_current_process_final_publication(file),
+            )
+        self.__model_builder.set_move_failed_files({
+            file_id for file_id, count in self.__persist.move_failure_counts.items()
+            if count >= Controller.__MAX_MOVE_FAILURES
+        })
+        if not already_proved_final:
+            if file.path_pair_id is None:
+                force_scan_with_caller(self.__local_scan_process, caller="manual_move_retry")
+            else:
+                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
 
     def __complete_delete_local_lifecycle(
             self, file_id: str, path_pair_id: Optional[str], file_name: Optional[str] = None,
@@ -17124,7 +17255,7 @@ class Controller:
                             *, retry_move_reason: Optional[str] = None,
                             retry_move_authority: Optional[dict[str, object]] = None):
             if _command.retry_move_copy is not None:
-                self.__finish_manual_retry_move(_command.retry_move_copy)
+                self.__retry_moves.finish(_command)
             if retry_move_reason is None:
                 self.logger.warning("Command failed. {}".format(_msg))
             elif retry_move_authority is not None:
@@ -17172,22 +17303,16 @@ class Controller:
         joined_queue_commands = self.__prepare_deferred_queue_retries()
         pending_queue_dispatches = self.__queue_dispatch_pending()
         stopped_queue_lifecycle_ids: set[str] = set()
-        for completed_command, authority, proof in self.__completed_root_retries.ready():
-            completed_command.retry_root_result = (authority, proof)
-            # Already queued commands keep precedence over proof settlement.
-            self.__command_queue.put(completed_command)
-        self.__queue_manual_retry_moves()
+        # Commands already queued keep precedence over proof and copy settlement.
+        retry_moves = self.__retry_moves
+        for continuation in retry_moves.continuations(
+                self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
+        ):
+            self.__command_queue.put(continuation)
         while not self.__command_queue.empty():
             command = self.__command_queue.get()
-            if command.retry_root_result is not None and command.retry_move_copy is None:
-                authority, _ = command.retry_root_result
-                self._release_move_attempt(authority.paths.file_id, authority)
-            attempt = command.retry_move_copy
-            if attempt is not None and attempt._scope_epoch_current() and attempt.admission_is_current() and \
-                    (attempt.authority.pair_id not in self.__reconciled_remote_path_pair_ids or
-                     not self.__has_current_lftp_ownership_census()):
-                # An earlier, disjoint command may have invalidated the
-                # status census in this same drain. Keep the existing owner.
+            if command.action == Controller.Command.Action.RETRY_MOVE and \
+                    not retry_moves.dequeued(command, self.__retry_move_census_current):
                 continue
             joined_handoff = joined_queue_commands.get(command)
             if joined_handoff is not None:
@@ -17195,10 +17320,6 @@ class Controller:
                 if self.__deferred_queue_intents_map().get(joined_intent.file_id) is not joined_intent or \
                         joined_intent.stop_requested:
                     continue
-            if getattr(self, "_Controller__retry_move_census_owner", None) is command:
-                # The command must prove its ownership again on this turn.
-                # Clear it even if model resolution or relocation rejects it.
-                self.__retry_move_census_owner = None
             pending_exact = pending_queue_dispatches.get(command.filename)
             if (command.action == Controller.Command.Action.QUEUE and pending_exact is not None
                     and (pending_exact.guarded_child is not None or pending_exact.guarded_staging is not None)):
@@ -18808,453 +18929,12 @@ class Controller:
                 )
 
             elif command.action == Controller.Command.Action.RETRY_MOVE:
-                if getattr(self, "_Controller__retry_move_census_owner", None) is not None:
-                    _notify_failure(command, "Move retry is temporarily unavailable", 409, file,
-                                    retry_move_reason="renewal_pending")
+                def fail_retry(failure: RetryMoveFailure) -> None:
+                    _notify_failure(command, failure.message, failure.status, file,
+                                    retry_move_reason=failure.reason, retry_move_authority=failure.authority)
+
+                if not retry_moves.run(command, file, deferred_commands, fail_retry):
                     continue
-                if command.retry_move_guard is not None:
-                    subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
-                    observation = self.get_retry_move_claim_observation(subject)
-                    incarnation = observation["incarnation"]
-                    state = observation["state"]
-                    claim_token = observation["claim_token"]
-                    observed_guard = None
-                    if isinstance(incarnation, str):
-                        if state == "absent":
-                            observed_guard = incarnation + ":" + subject + ":initial"
-                        elif state == "equal" and isinstance(claim_token, str):
-                            observed_guard = incarnation + ":" + subject + ":" + claim_token
-                    if observed_guard != command.retry_move_guard:
-                        _notify_failure(command, "Retry Move comparison changed", 409, file,
-                                        retry_move_reason="claim_changed")
-                        continue
-                if file.state != ModelFile.State.MOVE_FAILED or \
-                        self.__persist.move_failure_counts.get(file.file_id, 0) < Controller.__MAX_MOVE_FAILURES:
-                    _notify_failure(command, "Final move is not failed for this file", 409, file,
-                                    retry_move_reason="terminal_state_unavailable")
-                    continue
-                # Manual retries are allowed only after current scanner/model
-                # evidence proves the staging tree still matches the remote
-                # identity.  A terminal collision may contain equally sized,
-                # equally timestamped final/staging leaves that are both stale
-                # relative to the remote source; filesystem-only merging must
-                # never delete that staging evidence.  The collision path is
-                # therefore narrower than the ordinary coverage path: it must
-                # be terminalizable, have exact scanner identity, and be
-                # backed by fresh local+remote reconciliation with no active
-                # transfer or comparison claim.
-                prior_claim = getattr(self, "_Controller__collision_compare_claim", None)
-                guarded_initial = command.retry_move_guard is not None and prior_claim is None
-                collision_claim_in_scope = prior_claim is not None and self._has_active_collision_comparison(
-                    file.full_path, file.path_pair_id,
-                )
-                owned_claim = self.__completed_manual_retry_collision_claim(file.file_id)
-                claimed_paths = self.__manual_retry_collision_paths(file, owned_claim) \
-                    if owned_claim is not None and file.is_dir else None
-                if collision_claim_in_scope and (owned_claim is None or file.is_dir and claimed_paths is None):
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                    retry_move_reason="claim_conflict")
-                    continue
-                has_unresolved_collision = claimed_paths is not None or \
-                    self.__model_builder.has_unresolved_staging_collision(file.file_id)
-                completed_root_retry = (
-                    command.retry_move_guard is None and not has_unresolved_collision and
-                    file.path_pair_id is not None and file.is_dir and file.full_path == file.name and
-                    self.__is_explicitly_stopped(file.name, file.path_pair_id) and
-                    self.__is_previously_downloaded(file.name, file.path_pair_id)
-                )
-                finalized_retry = False
-                renewal = command.retry_move_census
-                if guarded_initial and (not has_unresolved_collision or
-                                        time.monotonic() >= command.retry_move_census_deadline):
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                    retry_move_reason="initial_expired" if has_unresolved_collision else "collision_missing")
-                    continue
-                if renewal is not None and (
-                        not has_unresolved_collision or renewal.comparison_claim is not prior_claim or
-                        (prior_claim is not None and owned_claim is not prior_claim) or
-                        renewal.file_id != file.file_id or
-                        renewal.lifecycle != self.remote_delete_lifecycle_token(file) or
-                        renewal.publication_epoch != getattr(self, "_Controller__progress_publication_epoch", 0) or
-                        time.monotonic() >= command.retry_move_census_deadline):
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                    retry_move_reason="renewal_superseded")
-                    continue
-                refusal = None
-                retry_move_authority = None
-                held_root_scan_authority = False
-                if command.retry_root_result is not None and has_unresolved_collision:
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                    retry_move_reason="claim_changed")
-                    continue
-                if has_unresolved_collision:
-                    terminalizable_collision_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-                    collision_identity_check = getattr(
-                        self.__model_builder,
-                        "has_verified_staging_collision_remote_identity",
-                        None,
-                    )
-                    active_file_ids = {
-                        ModelFile.build_file_id(name, path_pair_id)
-                        for name, path_pair_id, _ in (
-                            list(getattr(self, "_Controller__active_downloading_file_names", []))
-                            + list(getattr(self, "_Controller__active_extracting_file_names", []))
-                        )
-                    }
-                    active_file_ids.update(
-                        status.file_id
-                        for status in (getattr(self, "_Controller__last_lftp_statuses", None) or [])
-                        if getattr(status, "state", None) in (
-                            LftpJobStatus.State.QUEUED,
-                            LftpJobStatus.State.RUNNING,
-                        )
-                    )
-                    active_file_ids.update(
-                        getattr(process, "file_id", None)
-                        for process in getattr(self, "_Controller__active_command_processes", [])
-                        if isinstance(getattr(process, "file_id", None), str)
-                    )
-                    active_file_ids.update(
-                        file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
-                        if isinstance(file_id, str) and file_id != file.file_id
-                    )
-                    active_file_ids.update(
-                        file_id for file_id in getattr(self, "_Controller__pending_extract_file_ids", set())
-                        if isinstance(file_id, str)
-                    )
-                    active_file_ids.update(
-                        file_id for file_id in getattr(self, "_Controller__pending_validation_file_ids", set())
-                        if isinstance(file_id, str)
-                    )
-                    pending_queue_dispatches = getattr(self, "_Controller__pending_queue_dispatches", {})
-                    if isinstance(pending_queue_dispatches, dict):
-                        active_file_ids.update(
-                            file_id for file_id in pending_queue_dispatches
-                            if isinstance(file_id, str)
-                        )
-                    collision_proof = callable(collision_identity_check) and (
-                        collision_identity_check(file.file_id, claimed_paths=claimed_paths) is True
-                        if claimed_paths is not None else file.file_id in terminalizable_collision_ids and
-                        collision_identity_check(file.file_id) is True
-                    )
-                    pair_scan_authority = self.is_path_pair_reconciled(file.path_pair_id)
-                    # A directory whose exact comparison is already owned can
-                    # use the admitted root scan while another local root is
-                    # unreconciled. Remote and collision identity still apply.
-                    held_root_scan_authority = (
-                        not pair_scan_authority and file.path_pair_id is not None and
-                        claimed_paths is not None and owned_claim is prior_claim and collision_proof and
-                        self.__has_current_local_root_scan_proof(file)
-                    )
-                    if held_root_scan_authority and command.retry_move_guard is None:
-                        subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
-                        held_root_scan_authority = self.get_retry_move_claim_observation(subject)["state"] == "equal"
-                    status_cache_expires_at = getattr(
-                        self, "_Controller__lftp_status_cache_expires_at", None
-                    )
-                    now = datetime.now()
-                    status_healthy = (
-                        getattr(self.__lftp, "last_status_poll_healthy", False) is True and
-                        not bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False))
-                    )
-                    status_expired = not isinstance(status_cache_expires_at, datetime) or now > status_cache_expires_at
-                    statuses = getattr(self, "_Controller__last_lftp_statuses", None)
-                    status_future = getattr(self, "_Controller__lftp_status_future", None)
-                    census_refusal = None
-                    if not status_healthy:
-                        census_refusal = "native_poll_unhealthy"
-                    elif status_expired:
-                        census_refusal = "native_census_expired"
-                    elif command.retry_move_guard is not None or renewal is not None or held_root_scan_authority:
-                        if status_future is not None:
-                            census_refusal = "native_poll_pending"
-                        elif not self._has_current_complete_lftp_membership(statuses):
-                            census_refusal = "native_membership_incomplete"
-                        elif any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                                 for status in statuses or []):
-                            census_refusal = "native_membership_active"
-                        elif held_root_scan_authority and statuses:
-                            census_refusal = "native_membership_nonempty"
-                    current_status_authority = census_refusal is None
-                    pending_intents = getattr(self, "_Controller__deferred_queue_intents", {})
-                    if isinstance(pending_intents, dict):
-                        active_file_ids.update(pending_intents)
-                    # The unscoped legacy route still needs both global
-                    # scan-health checks.
-                    if not pair_scan_authority and not held_root_scan_authority:
-                        refusal = "selected_scan_unreconciled"
-                    elif file.path_pair_id is None and (
-                            not getattr(self, "_Controller__last_local_reconciliation_healthy", False) or
-                            not getattr(self, "_Controller__last_remote_reconciliation_healthy", False)):
-                        refusal = "legacy_scan_unhealthy"
-                    elif not collision_proof:
-                        refusal = "collision_identity_unverified"
-                    elif file.file_id in active_file_ids:
-                        refusal = "target_work_active"
-                    elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
-                        refusal = "target_stopped"
-                    collision_admissible = refusal is None
-                    cached_idle_renewal = (
-                        status_expired and status_future is None and isinstance(statuses, list) and not statuses and
-                        getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True
-                    )
-                    # A named initial retry or an exact guarded continuation
-                    # can request an inventory without cached idle authority.
-                    # Reuse any existing poll and require a replacement snapshot
-                    # with same-epoch empty membership before a move.
-                    current_census_renewal = (status_expired or status_future is not None) and (
-                        command.retry_move_guard is not None or
-                        (file.path_pair_id is not None and prior_claim is None)
-                    )
-                    idle_renewal_due = (
-                        (cached_idle_renewal or current_census_renewal) and
-                        self.__uses_async_lftp_owner() and time.monotonic() < command.retry_move_census_deadline
-                    )
-                    if renewal is not None or guarded_initial or idle_renewal_due or held_root_scan_authority:
-                        # A held comparison can request another census only
-                        # through the exact guarded continuation. The same
-                        # completed claim must still own its files on every
-                        # deferred command turn.
-                        claim_can_renew = prior_claim is None or (
-                            command.retry_move_guard is not None and owned_claim is prior_claim
-                        )
-                        idle_collision_admissible = (
-                            collision_admissible and (claim_can_renew or held_root_scan_authority) and
-                            not active_file_ids and status_healthy and
-                            not self.__path_pair_busy_file_ids_locked(
-                                file.path_pair_id, file.file_id,
-                                pending_completion_scope=file.full_path if file.path_pair_id is not None else None,
-                            ) and
-                            not any(operation.action != "status" for operation in
-                                    getattr(self, "_Controller__lftp_operations", ()))
-                        )
-                    else:
-                        claim_can_renew = False
-                        idle_collision_admissible = False
-                    if renewal is not None:
-                        if idle_collision_admissible and statuses is renewal.previous_statuses:
-                            self.__retry_move_census_owner = command
-                            deferred_commands.append(command)
-                            continue
-                        # The accepted poll must replace the cached snapshot.
-                        # A new partial snapshot cannot authorize file effects.
-                        collision_retry_authorized = (
-                            idle_collision_admissible and current_status_authority and not statuses
-                        )
-                    else:
-                        if idle_collision_admissible and idle_renewal_due and claim_can_renew:
-                            command.retry_move_census = _RetryMoveCensus(
-                                file.file_id, self.remote_delete_lifecycle_token(file),
-                                getattr(self, "_Controller__progress_publication_epoch", 0), statuses, prior_claim,
-                                getattr(self, "_Controller__status_diagnostic_snapshot", None),
-                            )
-                            # The updater owns the native poll and harvests its
-                            # result after this drain releases the work lock.
-                            self.__next_lftp_status_poll_at = now
-                            self.__retry_move_census_owner = command
-                            deferred_commands.append(command)
-                            continue
-                        collision_retry_authorized = (
-                            collision_admissible and current_status_authority and
-                            (not (guarded_initial or held_root_scan_authority) or idle_collision_admissible)
-                        )
-                    if not collision_retry_authorized and refusal is None:
-                        refusal = census_refusal or "competing_work"
-                        try:
-                            retry_move_authority = self.__retry_move_authority_details(
-                                file, active_file_ids, statuses, renewal, status_future is not None,
-                            )
-                            retry_move_authority.update({
-                                "cached_idle_renewal": cached_idle_renewal,
-                                "current_census_renewal": current_census_renewal,
-                                "renewal_due": idle_renewal_due,
-                                "claim_can_renew": claim_can_renew,
-                                "eligible_to_renew": idle_collision_admissible,
-                                "async_lftp_owner": self.__uses_async_lftp_owner(),
-                                "status_healthy": status_healthy,
-                                "status_expired": status_expired,
-                            })
-                        except Exception:
-                            retry_move_authority = {"available": False}
-                elif completed_root_retry:
-                    if command.retry_root_result is None and self.__request_completed_root_retry_proof(command, file):
-                        continue
-                    proof = self.__consume_completed_root_retry_proof(command, file)
-                    finalized_retry = proof is RootProofKind.FINAL_ONLY
-                    collision_retry_authorized = finalized_retry or (
-                        proof is RootProofKind.STAGED and
-                        self.__model_builder.has_complete_local_coverage(file.file_id)
-                    )
-                    if not collision_retry_authorized:
-                        refusal = "finalized_root_unproven"
-                else:
-                    collision_retry_authorized = command.retry_root_result is None and \
-                        self.__model_builder.has_complete_local_coverage(file.file_id)
-                    if not collision_retry_authorized and file.path_pair_id is not None and file.is_dir and \
-                            file.full_path == file.name and not self.__finalized_retry_has_live_owner(file):
-                        selected_proof = self.__current_local_root_scan_proof(file)
-                        if selected_proof is not None:
-                            _, session, generation = selected_proof
-                            collision_retry_authorized = self.__model_builder.has_complete_local_coverage(
-                                file.file_id,
-                                local_scan_session=session,
-                                local_scan_generation=generation,
-                                reconciled_remote_path_pair_ids={file.path_pair_id},
-                                local_scan_scope_tokens={file.path_pair_id: (session, generation, generation)},
-                            )
-                            if collision_retry_authorized:
-                                # The scanner omits some entries, such as directory symlinks.
-                                # Recheck the real tree before permitting ordinary placement.
-                                selected_scan = (session, generation)
-                                if command.retry_root_result is None and self.__request_completed_root_retry_proof(
-                                        command, file, selected_scan=selected_scan):
-                                    continue
-                                collision_retry_authorized = self.__consume_completed_root_retry_proof(
-                                    command, file, selected_scan=selected_scan,
-                                ) is RootProofKind.FINAL_ONLY
-                                held_root_scan_authority = collision_retry_authorized
-                    if not collision_retry_authorized:
-                        refusal = "local_coverage_incomplete"
-                if not collision_retry_authorized:
-                    _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                    retry_move_reason=refusal, retry_move_authority=retry_move_authority)
-                    continue
-                manual = command.retry_move_copy
-                if manual is not None:
-                    move_token = manual
-                elif held_root_scan_authority:
-                    scanner = getattr(self, "_Controller__local_scan_process", None)
-                    admission_lock = getattr(scanner, "root_scan_admission_lock", None)
-                    root_current = False
-                    move_token = None
-                    if callable(getattr(admission_lock, "__enter__", None)):
-                        # Bind the in-process reservation to current scan
-                        # admission. Release it before any collision filesystem work.
-                        with admission_lock:
-                            root_current = self.__has_current_local_root_scan_proof(file)
-                            if root_current:
-                                move_token = self._reserve_move_attempt(file.file_id)
-                    if not root_current:
-                        _notify_failure(command, "Final move requires current collision-free coverage", 409, file,
-                                        retry_move_reason="selected_scan_unreconciled")
-                        continue
-                else:
-                    if not finalized_retry and not has_unresolved_collision:
-                        manual = self.__new_manual_retry_move(command, file)
-                    move_token = self._reserve_move_attempt(file.file_id, root_proof=manual)
-                    if move_token is not None:
-                        command.retry_move_copy = manual
-                if move_token is None:
-                    _notify_failure(command, "Move retry is already active", 409, file,
-                                    retry_move_reason="move_already_owned")
-                    continue
-                awaiting_copy = False
-                if manual is not None:
-                    manual.waiting_for_copy = False
-                try:
-                    if finalized_retry:
-                        result = Controller.MoveFromStagingResult.ALREADY_COMPLETED
-                    elif has_unresolved_collision:
-                        result = self.__move_from_staging(
-                            file.full_path,
-                            file.path_pair_id,
-                            require_collision_proof=True,
-                        )
-                    else:
-                        if manual is None:
-                            result = self.__move_from_staging(file.full_path, file.path_pair_id)
-                        else:
-                            result = self.__move_from_staging(file.full_path, file.path_pair_id,
-                                                              automatic_move_boundary=manual)
-                    if result in (
-                        Controller.MoveFromStagingResult.COMPLETED,
-                        Controller.MoveFromStagingResult.ALREADY_COMPLETED,
-                    ):
-                        self.__persist.move_failure_counts.pop(file.file_id, None)
-                        self._reset_move_retry_rebuild_gate(file.file_id)
-                        self.__deferred_move_file_ids.discard(file.file_id)
-                        self.__move_retry_due.pop(file.file_id, None)
-                        if not finalized_retry:
-                            self._record_download_completion(file)
-                        self.__persist.downloaded_file_names.add(file.file_id)
-                        if file.parent is None:
-                            self._record_completion_scan_join_breadcrumb(
-                                file.file_id, "downloaded_marker_added",
-                                {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
-                            )
-                        self.__persist.resume_source_identities.pop(file.file_id, None)
-                        if result == Controller.MoveFromStagingResult.COMPLETED:
-                            self.__persist.final_move_succeeded_file_names.add(file.file_id)
-                            self._mark_successful_final_move_handoff(file.file_id)
-                            self._mark_current_process_final_publication(file.file_id)
-                        self._complete_download_start_lifecycle(file.file_id)
-                        if not finalized_retry:
-                            self.clear_extracted_marker(file)
-                        self.__pending_completion_file_names = {
-                            entry for entry in self.__pending_completion_file_names
-                            if ModelFile.build_file_id(entry[0], entry[1]) != file.file_id
-                        }
-                        getattr(self, "_Controller__pending_completion_authority_rebuild_ids", set()).discard(file.file_id)
-                        getattr(self, "_Controller__pending_completion_progress_floors", {}).pop(
-                            file.file_id,
-                            None,
-                        )
-                        getattr(self, "_Controller__pending_completion_publications", {}).pop(
-                            file.file_id,
-                            None,
-                        )
-                        self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
-                        self._sync_final_move_succeeded_files_to_model()
-                        record_completion_arbitration = getattr(
-                            self.__model_builder, "record_lifecycle_completion_arbitration", None,
-                        )
-                        if callable(record_completion_arbitration):
-                            record_completion_arbitration(
-                                file.file_id,
-                                "completed" if result == Controller.MoveFromStagingResult.COMPLETED
-                                else "already_completed",
-                                self.has_current_process_final_publication(file),
-                            )
-                        self.__model_builder.set_move_failed_files({
-                            file_id for file_id, count in self.__persist.move_failure_counts.items()
-                            if count >= Controller.__MAX_MOVE_FAILURES
-                        })
-                        if not finalized_retry:
-                            if file.path_pair_id is None:
-                                force_scan_with_caller(self.__local_scan_process, caller="manual_move_retry")
-                            else:
-                                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
-                    elif result == Controller.MoveFromStagingResult.DEFERRED:
-                        if manual is not None and manual.waiting_for_copy and manual._scope_epoch_current() and \
-                                manual.admission_is_current():
-                            awaiting_copy = True
-                            continue
-                        claim = getattr(self, "_Controller__collision_compare_claim", None)
-                        if has_unresolved_collision and claim is not None and claim is not prior_claim and \
-                                len(claim) == 7 and claim[5:] == (file.path_pair_id, file.file_id):
-                            self.__manual_retry_collision_claim = claim
-                            if command.retry_move_guard is not None:
-                                self.__arm_manual_retry_status_refresh(claim)
-                            if file.path_pair_id is not None:
-                                # A new claim changes staging after the prior scan.
-                                # The named request coalesces with pending scan work.
-                                try:
-                                    force_scan_with_caller(
-                                        self.__local_scan_process, file.path_pair_id, caller="manual_move_retry",
-                                    )
-                                except Exception:
-                                    self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
-                        _notify_failure(command, "Move retry is temporarily unavailable", 409, file)
-                        continue
-                    else:
-                        _notify_failure(command, "Final move failed", 500, file)
-                        continue
-                finally:
-                    if not awaiting_copy:
-                        if manual is None:
-                            self._release_move_attempt(file.file_id, move_token)
-                        elif command.retry_move_copy is manual:
-                            self.__finish_manual_retry_move(manual)
 
             elif command.action == Controller.Command.Action.DELETE_REMOTE:
                 if getattr(command, "origin", "manual") == "auto_queue" and (
@@ -19402,7 +19082,7 @@ class Controller:
 
     def __retry_move_authority_details(
             self, file: ModelFile, active_file_ids: set[str], statuses: Optional[list[LftpJobStatus]],
-            renewal: Optional[_RetryMoveCensus], poll_inflight: bool,
+            renewal: Optional[RetryMoveCensus], poll_inflight: bool,
     ) -> dict[str, object]:
         """Explain a refused renewal without exposing file or pair identifiers."""
         file_id, pair_id = file.file_id, file.path_pair_id
@@ -19454,45 +19134,21 @@ class Controller:
             and not statuses and self._has_current_complete_lftp_membership(statuses),
         }
 
-    def __arm_manual_retry_status_refresh(self, claim: tuple) -> None:
-        self.__manual_retry_status_refresh = None
-        future = self.__collision_compare_future
-        expires_at = self.__lftp_status_cache_expires_at
-        if future is None or expires_at is None:
-            return
-        seconds_left = (expires_at - datetime.now()).total_seconds()
-        if seconds_left <= 0:
-            return
-        retry_seconds = self.__lftp_status_poll_retry_seconds
-        due = expires_at - timedelta(seconds=retry_seconds)
-        self.__manual_retry_status_refresh = (
-            claim, future, self.__retry_move_incarnation, due,
-            time.monotonic() + seconds_left + retry_seconds,
-        )
+    def __held_retry_move_claim(self) -> Optional[tuple]:
+        retry_moves = getattr(self, "_Controller__retry_moves", None)
+        return retry_moves.collision_claim if retry_moves is not None else None
 
     def take_manual_retry_status_refresh(self, now: datetime) -> bool:
         """Consume one native status poll request from the current guarded claim."""
-        refresh = getattr(self, "_Controller__manual_retry_status_refresh", None)
-        if refresh is None:
+        retry_moves = getattr(self, "_Controller__retry_moves", None)
+        if retry_moves is None or not retry_moves.has_guarded_poll():
             return False
-        claim, future, incarnation, due, deadline = refresh
         cancelled = getattr(self, "_Controller__collision_compare_cancel_event", None)
-        if (time.monotonic() >= deadline or incarnation != self.__retry_move_incarnation
-                or claim is not self.__manual_retry_collision_claim or claim is not self.__collision_compare_claim
-                or future is not self.__collision_compare_future or future.cancelled()
-                or (cancelled is not None and cancelled.is_set())):
-            self.__manual_retry_status_refresh = None
-            return False
-        if now < due:
-            return False
-        subject = hashlib.sha256(claim[6].encode("utf-8")).hexdigest()
-        state = self.get_retry_move_claim_observation(subject, distinguish_busy=True)["state"]
-        if state == "busy":
-            retry = now + timedelta(seconds=self._ACTIVE_PROCESS_INTERVAL_SECONDS)
-            self.__manual_retry_status_refresh = (claim, future, incarnation, retry, deadline)
-            return False
-        self.__manual_retry_status_refresh = None
-        return state in ("pending", "equal")
+        return retry_moves.take_guarded_poll(
+            now, self.__collision_compare_claim, self.__collision_compare_future, self.__retry_move_incarnation,
+            cancelled is not None and cancelled.is_set(), self._ACTIVE_PROCESS_INTERVAL_SECONDS,
+            lambda subject: self.get_retry_move_claim_observation(subject, distinguish_busy=True)["state"],
+        )
 
     def get_retry_move_claim_observation(
             self, subject_sha256: str, *, distinguish_busy: bool = False,
@@ -19516,7 +19172,7 @@ class Controller:
             future = getattr(self, "_Controller__collision_compare_future", None)
             if claim is None and future is None:
                 return result("absent")
-            if claim is not getattr(self, "_Controller__manual_retry_collision_claim", None) or \
+            if claim is not self.__held_retry_move_claim() or \
                     not isinstance(claim, tuple) or len(claim) != 7 or not isinstance(claim[6], str) or \
                     hashlib.sha256(claim[6].encode("utf-8")).hexdigest() != subject_sha256:
                 return result("unknown")
