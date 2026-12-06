@@ -1,4 +1,5 @@
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +13,29 @@ class TestControllerCommandIdentities(unittest.TestCase):
         controller = Controller.__new__(Controller)
         controller._Controller__model = model
         controller._Controller__model_lock = threading.RLock()
+        controller._Controller__context = SimpleNamespace()
         return controller
+
+    def test_legacy_file_snapshot_keeps_committed_progress_and_owns_children(self):
+        root = ModelFile("folder", True)
+        root.download_progress = 40
+        root.transferred_size = 400
+        child = ModelFile("file.bin", False)
+        child.local_size = 400
+        root.add_child(child)
+        model = Model()
+        model.add_file(root)
+        controller = self._controller_for_model(model)
+
+        root.download_progress = 60
+        root.transferred_size = 600
+        snapshot, = controller.get_model_files()
+        self.assertEqual(40, snapshot.download_progress)
+        self.assertEqual(400, snapshot.transferred_size)
+        child.local_size = 600
+        copied_child, = snapshot.get_children()
+        self.assertIs(copied_child.parent, snapshot)
+        self.assertEqual(400, copied_child.local_size)
 
     def test_returns_immutable_rendered_metadata_without_copying_children(self):
         root = ModelFile("release", True)
@@ -26,7 +49,8 @@ class TestControllerCommandIdentities(unittest.TestCase):
         model.add_file(root)
         controller = self._controller_for_model(model)
 
-        with patch("controller.controller.copy.deepcopy", side_effect=AssertionError):
+        with patch("copy.deepcopy", side_effect=AssertionError), \
+                patch.object(ModelFile, "detached_snapshot", side_effect=AssertionError):
             controller._refresh_model_file_command_identities_locked()
             identities = controller.get_model_file_command_identities()
 

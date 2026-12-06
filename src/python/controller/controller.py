@@ -11,7 +11,6 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, Timeo
 from queue import Empty, Queue
 from enum import Enum
 from datetime import datetime, timedelta, timezone
-import copy
 import hashlib
 import json
 import heapq
@@ -8148,7 +8147,7 @@ class Controller:
                 if entry is None or entry.state != "eligible":
                     continue
                 try:
-                    file = copy.deepcopy(self.__model.get_file(status.file_id))
+                    file = self.__model.get_file(status.file_id).detached_snapshot()
                 except ModelError:
                     continue
                 # Commit the once-per-lifecycle decision before any listener
@@ -8469,7 +8468,7 @@ class Controller:
         identifiers = self.__model.get_file_ids()
         for identifier in identifiers:
             published = self.__model.published_file(identifier)
-            snapshot = copy.deepcopy(self.__model.get_file(identifier))
+            snapshot = self.__model.get_file(identifier).detached_snapshot()
             if published is not None:
                 snapshot.download_progress = published.download_progress
                 snapshot.transferred_size = published.transferred_size
@@ -14465,7 +14464,7 @@ class Controller:
             process=process,
             post_callback=post_callback,
             await_completion=True,
-            event_file=copy.deepcopy(file),
+            event_file=file.detached_snapshot(),
         )
         command_wrapper.delete_local_result_queue = result_queue
         command_wrapper.delete_local_planned_location_count = planned_locations if result_queue is not None else None
@@ -19110,7 +19109,7 @@ class Controller:
                         process=process,
                         post_callback=post_callback,
                         await_completion=False,
-                        event_file=copy.deepcopy(file),
+                        event_file=file.detached_snapshot(),
                     )
                     with self.__command_state_lock():
                         self.__active_command_processes.append(command_wrapper)
