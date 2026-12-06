@@ -48,13 +48,12 @@ from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .retry_move import (
     MoveFromStagingResult, RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
-    RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
-    RetryMoveRootEvidence, RetryMoveRootOperations,
+    RetryMoveAdmissionSnapshot, RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
 )
 from .retry_root_proof import (
-    RootProof, RootProofAuthority, RootProofPaths, inspect_completed_root,
+    RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
 )
-from .storage_geometry import backing_directory, path_contains
+from .storage_geometry import backing_directory, path_contains, retry_root_logical_scopes
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -1131,9 +1130,10 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         self.copy_ready = False
         self.copy_started = False
         self._copy_identity: Optional[tuple[object, ...]] = None
-        name = authority.paths.name
+        target = authority.target
+        name = target.name
         super().__init__(
-            controller, name, name, authority.pair_id, self._scope_epoch_current, authority.explicitly_stopped,
+            controller, name, name, target.pair_id, self._scope_epoch_current, target.explicitly_stopped,
             copy_preparation=attempt, copy_paths=copy_paths, command_scope=overlaps,
         )
 
@@ -13484,10 +13484,11 @@ class Controller:
         return owner if isinstance(owner, RootProofAuthority) else None
 
     def __retry_root_overlaps(self, authority: RootProofAuthority, file_id: str) -> bool:
-        if not self.__file_id_targets_path_pair(file_id, authority.pair_id):
+        target = authority.target
+        if not self.__file_id_targets_path_pair(file_id, target.pair_id):
             return False
         path = json.loads(file_id)[1]
-        return any(self.__pending_completion_overlaps_scope(path, name) for name in authority.logical_scopes)
+        return any(self.__pending_completion_overlaps_scope(path, name) for name in target.logical_scopes)
 
     def _reserve_move_attempt(self, file_id: str, *,
                               root_proof: Optional[RootProofAuthority | _ManualRetryMove] = None) -> Optional[object]:
@@ -13528,7 +13529,7 @@ class Controller:
         if self.__copy_ownership is not None:
             pending_ids = {ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in
                            self.__pending_completion_file_names}
-            manual_ids = {attempt.authority.paths.file_id for attempt in self.__manual_retry_moves()}
+            manual_ids = {attempt.authority.target.file_id for attempt in self.__manual_retry_moves()}
             self.__copy_ownership.retain(pending_ids | candidate_file_ids | manual_ids)
         for attribute in ("_Controller__child_final_move_failure_counts", "_Controller__child_final_move_retry_due"):
             state = getattr(self, attribute, None)
@@ -14122,12 +14123,11 @@ class Controller:
         return protected
 
     def __finalized_retry_has_live_owner(
-            self, file: ModelFile, protected_names: Optional[tuple[str, ...]] = None,
+            self, file: ModelFile, names: tuple[str, ...],
             ignored_move_attempt: Optional[_ManualRetryMove] = None,
     ) -> bool:
         if not self.__has_current_lftp_ownership_census():
             return True
-        names = protected_names if protected_names is not None else (file.name,)
 
         def overlaps(file_id: str) -> bool:
             if not self.__file_id_targets_path_pair(file_id, file.path_pair_id):
@@ -14138,39 +14138,77 @@ class Controller:
         busy = self.__path_pair_busy_file_ids_locked(
             file.path_pair_id, file.file_id, ignored_move_attempt=ignored_move_attempt,
         )
-        if any(overlaps(file_id) for file_id in busy) or \
-                any(overlaps(file_id) for file_id in self.__deferred_queue_intents_map()) or \
-                any(overlaps(file_id) for file_id in self.__accepted_child_resumes):
+        busy.update(self.__deferred_queue_intents_map())
+        busy.update(self.__accepted_child_resumes)
+        if any(map(overlaps, busy)):
             return True
         return any(operation.action != "status" and (operation.file_id is None or overlaps(operation.file_id))
                    for operation in self.__lftp_operations)
 
-    def __capture_retry_move_root(self, file: ModelFile) -> Optional[RetryMoveRootEvidence]:
+    def __capture_retry_move_admission(self, command: Command, file: ModelFile) -> RetryMoveAdmissionSnapshot:
         pair_id = file.path_pair_id
-        if pair_id is None or pair_id not in self.__reconciled_remote_path_pair_ids or self.__path_pair_refresh_requested:
-            return None
+        named_root = pair_id is not None and file.is_dir and file.full_path == file.name
+        stopped = named_root and self.__is_explicitly_stopped(file.name, pair_id)
+        stopped_root = stopped and command.retry_move_guard is None and self.__is_previously_downloaded(file.name, pair_id)
+        receipt = command.retry_root_result
+        coverage = self.__model_builder.has_complete_local_coverage
+        if not stopped_root and receipt is None and coverage(file.file_id):
+            return RetryMoveAdmissionSnapshot(covered=True)
+
+        rejected = RetryMoveAdmissionSnapshot(stopped_root=stopped_root)
+        if not named_root or stopped != stopped_root or pair_id not in self.__reconciled_remote_path_pair_ids or \
+                self.__path_pair_refresh_requested:
+            return rejected
+        copy = command.retry_move_copy
+        if copy is not None and self.__move_attempt_reservations.get(file.file_id) is not copy:
+            return rejected
+        if receipt is not None and (receipt[1] is None or receipt[0].invalidated.is_set()):
+            return rejected
         pair = self.__get_path_pair(pair_id)
         if pair is None or not pair.enabled:
-            return None
+            return rejected
         staging = self.__get_staging_path(pair_id)
         if not staging or not pair.local_path:
-            return None
-        return RetryMoveRootEvidence(
-            RootProofPaths(file.file_id, file.name, staging, pair.local_path,
-                           getattr(self.__context.config, "file_path", None)),
+            return rejected
+        scopes = retry_root_logical_scopes(file.name, staging, pair.local_path)
+
+        selected_scan = None
+        if not stopped_root:
+            proof = self.__current_local_root_scan_proof(file)
+            if proof is None:
+                return rejected
+            _, session, generation = proof
+            if not coverage(
+                    file.file_id, local_scan_session=session, local_scan_generation=generation,
+                    reconciled_remote_path_pair_ids={pair_id},
+                    local_scan_scope_tokens={pair_id: (session, generation, generation)},
+            ):
+                return rejected
+            selected_scan = session, generation
+        deadline = min(command.retry_move_census_deadline, time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS)
+        remote = self.__model_builder.get_remote_source_root(file.file_id)
+        token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
+        if remote is None or not remote.is_dir or remote.name != file.name or token is None:
+            return rejected
+        target = RootProofTarget(
+            file.file_id, file.name, staging, pair.local_path, getattr(self.__context.config, "file_path", None),
             pair_id, pair.remote_path, tuple(
                 path for key, other in self.__path_pairs_by_id.items() if key != pair_id and other.enabled
                 for path in (self.__get_staging_path(key), other.local_path)
             ),
-            self.__model_builder.get_remote_source_root(file.file_id),
-            self.__scan_authority_tokens.get("remote", {}).get(pair_id),
-            self.remote_delete_lifecycle_token(file),
-            self.__is_explicitly_stopped(file.name, pair_id),
+            scopes, remote, token, self.remote_delete_lifecycle_token(file), stopped, selected_scan,
         )
+        staged = stopped_root and receipt is not None and receipt[1] is not None and \
+            receipt[1].kind in (RootProofKind.STAGED, RootProofKind.UNPROVEN_STORAGE_LAYOUT)
+        covered = staged and coverage(file.file_id)
+        # Queue ingress can introduce an overlap while the coverage tree is built.
+        if self.__finalized_retry_has_live_owner(file, scopes, copy):
+            return rejected
+        return RetryMoveAdmissionSnapshot(covered, stopped_root, target, deadline)
 
     def __completed_root_inspection(self, authority: RootProofAuthority) -> Callable[[], Optional[RootProof]]:
         return partial(
-            inspect_completed_root, authority.paths, authority.remote, authority.deadline,
+            inspect_completed_root, authority.target, authority.deadline,
             max_entries=self._FINALIZED_RETRY_MAX_ENTRIES, max_depth=self._FINALIZED_RETRY_MAX_DEPTH,
             safe_candidate=Controller.__safe_final_move_candidate,
             journal_path=Controller.__retirement_journal_marker,
@@ -14181,12 +14219,13 @@ class Controller:
     def __bind_manual_retry_copy(
             self, command: Command, authority: RootProofAuthority, staging: str, final: str,
     ) -> Optional[_ManualRetryMove]:
-        attempt = self._automatic_root_copy_attempt(authority.pair_id, authority.paths.file_id)
+        target = authority.target
+        attempt = self._automatic_root_copy_attempt(target.pair_id, target.file_id)
         if attempt is None:
             return None
 
         def overlaps(relative: str) -> bool:
-            return any(self.__pending_completion_overlaps_scope(relative, name) for name in authority.logical_scopes)
+            return any(self.__pending_completion_overlaps_scope(relative, name) for name in target.logical_scopes)
 
         return _ManualRetryMove(self, command, authority, attempt, (staging, final), overlaps)
 
@@ -14200,13 +14239,13 @@ class Controller:
                 collision_evidence=self.__retry_move_collision_evidence,
                 complete_membership=self._has_current_complete_lftp_membership,
                 idle_for_collision=self.__retry_move_idle_for_collision,
-                explain_refusal=self.__retry_move_explain_refusal,
+                explain_refusal=self.__retry_move_authority_details,
                 request_poll=self.__request_retry_move_status_poll,
-                target_epoch=self.remote_delete_lifecycle_token,
-                publication_epoch=self.__retry_move_publication_epoch,
-                stopped_completed_root=self.__retry_move_stopped_root,
-                complete_coverage=lambda file_id: self.__model_builder.has_complete_local_coverage(file_id),
-                selected_scan=self.__retry_move_selected_scan,
+                target_snapshot=self.__capture_retry_move_admission,
+                inspect_root=self.__completed_root_inspection,
+                mounts=Controller.__linux_mountinfo_roots,
+                root_scope_current=lambda file, lifecycle: not self.__path_pair_refresh_requested and
+                self.remote_delete_lifecycle_token(file) == lifecycle,
                 reserve_selected_scan=self.__reserve_retry_move_selected_scan,
                 bind_copy=self.__bind_manual_retry_copy,
                 reserve=lambda file_id, owner: self._reserve_move_attempt(file_id, root_proof=owner),
@@ -14215,53 +14254,28 @@ class Controller:
                 publish_completion=self.__publish_retry_move_completion,
                 defer_collision=self.__hold_retry_move_collision,
             ),
-            RetryMoveRootOperations(
-                capture=self.__capture_retry_move_root,
-                admission_seconds=lambda: self._FINALIZED_RETRY_INSPECTION_SECONDS,
-                inspect=self.__completed_root_inspection,
-                mounts=Controller.__linux_mountinfo_roots,
-                has_live_owner=self.__finalized_retry_has_live_owner,
-                owns_copy=lambda file_id, copy: self.__move_attempt_reservations.get(file_id) is copy,
-                scope_current=lambda file, lifecycle: not self.__path_pair_refresh_requested and
-                self.remote_delete_lifecycle_token(file) == lifecycle,
-            ),
         )
 
     def __retry_move_is_failed(self, file: ModelFile) -> bool:
         return (file.state == ModelFile.State.MOVE_FAILED and
                 self.__persist.move_failure_counts.get(file.file_id, 0) >= self.__MAX_MOVE_FAILURES)
 
-    def __retry_move_stopped_root(self, file: ModelFile) -> bool:
-        return (file.path_pair_id is not None and file.is_dir and file.full_path == file.name and
-                self.__is_explicitly_stopped(file.name, file.path_pair_id) and
-                self.__is_previously_downloaded(file.name, file.path_pair_id))
-
-    def __retry_move_selected_scan(self, file: ModelFile) -> Optional[tuple[str, int]]:
-        if file.path_pair_id is None or not file.is_dir or file.full_path != file.name or \
-                self.__finalized_retry_has_live_owner(file):
-            return None
-        selected = self.__current_local_root_scan_proof(file)
-        if selected is None:
-            return None
-        _, session, generation = selected
-        if self.__model_builder.has_complete_local_coverage(
-                file.file_id,
-                local_scan_session=session,
-                local_scan_generation=generation,
-                reconciled_remote_path_pair_ids={file.path_pair_id},
-                local_scan_scope_tokens={file.path_pair_id: (session, generation, generation)},
-        ):
-            return session, generation
-        return None
-
-    def __reserve_retry_move_selected_scan(self, file: ModelFile) -> tuple[bool, Optional[object]]:
+    def __reserve_retry_move_selected_scan(
+            self, file: ModelFile, selected_scan: Optional[tuple[str, int]],
+    ) -> tuple[bool, Optional[object]]:
         scanner = getattr(self, "_Controller__local_scan_process", None)
         lock = getattr(scanner, "root_scan_admission_lock", None)
         if not callable(getattr(lock, "__enter__", None)):
             return False, None
         # Move ownership is bound to the current scan. Native mutation uses its own fences.
         with lock:
-            if not self.__has_current_local_root_scan_proof(file):
+            if selected_scan is None:
+                # The guarded collision route retains its established current-scan gate.
+                scan_current = self.__has_current_local_root_scan_proof(file)
+            else:
+                proof = self.__current_local_root_scan_proof(file)
+                scan_current = proof is not None and proof[1:] == selected_scan
+            if not scan_current:
                 return False, None
             return True, self._reserve_move_attempt(file.file_id)
 
@@ -14343,7 +14357,8 @@ class Controller:
             not isinstance(expires_at, datetime) or datetime.now() > expires_at,
             getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True,
             self.__uses_async_lftp_owner(), self.remote_delete_lifecycle_token(file),
-            self.__retry_move_publication_epoch(), getattr(self, "_Controller__status_diagnostic_snapshot", None),
+            getattr(self, "_Controller__progress_publication_epoch", 0),
+            getattr(self, "_Controller__status_diagnostic_snapshot", None),
         )
 
     def __retry_move_idle_for_collision(self, file: ModelFile) -> bool:
@@ -14351,16 +14366,6 @@ class Controller:
             file.path_pair_id, file.file_id,
             pending_completion_scope=file.full_path if file.path_pair_id is not None else None,
         ) and not any(operation.action != "status" for operation in getattr(self, "_Controller__lftp_operations", ()))
-
-    def __retry_move_explain_refusal(
-            self, file: ModelFile, evidence: RetryMoveCollisionEvidence, renewal: Optional[RetryMoveCensus],
-    ) -> dict[str, object]:
-        return self.__retry_move_authority_details(
-            file, evidence.active_file_ids, evidence.statuses, renewal, evidence.poll_pending,
-        )
-
-    def __retry_move_publication_epoch(self) -> int:
-        return getattr(self, "_Controller__progress_publication_epoch", 0)
 
     def __request_retry_move_status_poll(self, now: datetime) -> None:
         self.__next_lftp_status_poll_at = now
@@ -19081,8 +19086,7 @@ class Controller:
         }
 
     def __retry_move_authority_details(
-            self, file: ModelFile, active_file_ids: set[str], statuses: Optional[list[LftpJobStatus]],
-            renewal: Optional[RetryMoveCensus], poll_inflight: bool,
+            self, file: ModelFile, evidence: RetryMoveCollisionEvidence, renewal: Optional[RetryMoveCensus],
     ) -> dict[str, object]:
         """Explain a refused renewal without exposing file or pair identifiers."""
         file_id, pair_id = file.file_id, file.path_pair_id
@@ -19109,13 +19113,14 @@ class Controller:
         pair_busy = self.__path_pair_busy_file_ids_locked(
             pair_id, file_id, pending_completion_scope=file.full_path if pair_id is not None else None,
         )
+        statuses = evidence.statuses
         cached_active = {
             status.file_id for status in statuses or []
             if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
         }
         status_witness = getattr(self, "_Controller__status_diagnostic_snapshot", None)
         return {
-            "active_owners": summarize(active_file_ids),
+            "active_owners": summarize(evidence.active_file_ids),
             "cached_active": summarize(cached_active),
             "pair_busy": summarize(pair_busy),
             "pair_busy_outside_completion_registries": summarize(pair_busy - pending_completion - deferred_moves),
@@ -19127,7 +19132,7 @@ class Controller:
             "pending_validation": summarize(set(self.__pending_validation_file_ids)),
             "non_status_lftp_operation": any(operation.action != "status" for operation in self.__lftp_operations),
             "poll_requested": renewal is not None,
-            "poll_inflight": poll_inflight,
+            "poll_inflight": evidence.poll_pending,
             "poll_result_observed": renewal is not None and status_witness is not None
             and status_witness is not renewal.previous_status_witness,
             "replacement_complete_empty": renewal is not None and statuses is not renewal.previous_statuses

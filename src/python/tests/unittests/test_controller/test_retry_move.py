@@ -10,14 +10,14 @@ def test_shutdown_releases_all_retry_move_reservations_before_notifying_waiters(
 
     coordinator = RetryMoveCoordinator(
         lambda: None, logging.getLogger(__name__),
-        SimpleNamespace(release=lambda file_id, _: retained.remove(file_id)), None,
+        SimpleNamespace(release=lambda file_id, _: retained.remove(file_id)),
     )
     attempts = []
     for file_id in sorted(retained):
         command = SimpleNamespace(filename=file_id)
         copy = SimpleNamespace(
             command=command,
-            authority=SimpleNamespace(paths=SimpleNamespace(file_id=file_id)),
+            authority=SimpleNamespace(target=SimpleNamespace(file_id=file_id)),
             finish_prepared_copy=lambda selected=file_id: discarded.add(selected),
         )
         command.retry_move_copy = copy

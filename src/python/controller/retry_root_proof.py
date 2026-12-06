@@ -48,16 +48,26 @@ class RootProof:
 
 
 @dataclass(frozen=True)
-class RootProofPaths:
+class RootProofTarget:
     file_id: str
     name: str
     staging_root: str
     final_root: str
     config_path: str | None
+    pair_id: str
+    remote_path: str
+    peer_roots: tuple[str | None, ...]
+    logical_scopes: tuple[str, ...]
+    # Source identity and scan-token renewal are checked separately at settlement.
+    remote: SystemFile = field(compare=False)
+    remote_token: object = field(compare=False)
+    lifecycle: tuple[int, int]
+    explicitly_stopped: bool
+    selected_scan: tuple[str, int] | None
 
 
 def inspect_completed_root(
-        paths: RootProofPaths, remote: SystemFile, deadline: float, *,
+        target: RootProofTarget, deadline: float, *,
         max_entries: int, max_depth: int,
         safe_candidate: Callable[[str, str], str | None],
         journal_path: Callable[[str | None, str, str], str],
@@ -69,11 +79,11 @@ def inspect_completed_root(
         return None
     if os.name != "posix" or os.stat not in os.supports_dir_fd:
         return None
-    staging = safe_candidate(paths.staging_root, paths.name)
-    final = safe_candidate(paths.final_root, paths.name)
+    staging = safe_candidate(target.staging_root, target.name)
+    final = safe_candidate(target.final_root, target.name)
     if staging is None or final is None or staging == final:
         return None
-    absent = (journal_path(paths.config_path, paths.file_id, staging),) + tuple(
+    absent = (journal_path(target.config_path, target.file_id, staging),) + tuple(
         staging + suffix for suffix in (
             Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status", Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status",
         )
@@ -161,14 +171,14 @@ def inspect_completed_root(
     staging_fd = None
     try:
         if _path_stamp(final) is not None:
-            final_fd = open_parent(paths.final_root, [paths.name], False)
+            final_fd = open_parent(target.final_root, [target.name], False)
             if final_fd is None:
                 return None
         if _path_stamp(staging) is not None:
-            staging_fd = open_parent(paths.staging_root, [paths.name], False)
+            staging_fd = open_parent(target.staging_root, [target.name], False)
             if staging_fd is None:
                 return None
-        if not inspect(remote, final_fd, staging_fd, 0) or not files_seen:
+        if not inspect(target.remote, final_fd, staging_fd, 0) or not files_seen:
             return None
         if not staged_files and final_directories_missing:
             return None
@@ -188,16 +198,7 @@ def inspect_completed_root(
 
 @dataclass(frozen=True, eq=False)
 class RootProofAuthority:
-    paths: RootProofPaths
-    pair_id: str
-    remote_path: str
-    peer_roots: tuple[str | None, ...]
-    logical_scopes: tuple[str, ...]
-    remote: SystemFile
-    remote_token: object
-    lifecycle: tuple[int, int]
-    explicitly_stopped: bool
-    selected_scan: tuple[str, int] | None
+    target: RootProofTarget
     deadline: float
     invalidated: Event = field(default_factory=Event, repr=False)
 
@@ -230,7 +231,7 @@ class CompletedRootRetries(Generic[Command]):
     def submit(
             self, command: Command, authority: RootProofAuthority, inspect: Callable[[], RootProof | None],
     ) -> bool:
-        file_id = authority.paths.file_id
+        file_id = authority.target.file_id
         if file_id in self._work or len(self._work) >= self._CAPACITY:
             return False
         future: Future[RootProof | None] = Future()

@@ -543,7 +543,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
 
 @pytest.mark.skipif(os.name != "posix", reason="needs Linux scanner authority")
 @pytest.mark.parametrize("case", [
-    "current", "peer-scan", "missing-proof", "expired-proof", "empty-leaf", "changed-final",
+    "current", "peer-scan", "missing-proof", "expired-proof", "scan-advanced-at-publication",
+    "overlap-during-selected-coverage", "empty-leaf", "changed-final",
     "stopped", "active-child", "late-staged-leaf", "hidden-stage-link",
 ])
 def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monkeypatch):
@@ -688,7 +689,10 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
             "reconciled_remote_path_pair_ids": {pair},
             "local_scan_scope_tokens": {pair: scope_token},
         }
-        retained = case in ("current", "peer-scan", "late-staged-leaf", "hidden-stage-link")
+        retained = case in (
+            "current", "peer-scan", "scan-advanced-at-publication", "overlap-during-selected-coverage",
+            "late-staged-leaf", "hidden-stage-link",
+        )
         if case in ("current", "peer-scan"):
             page = app.get(f"/server/model/v1/pairs/{pair}/roots").json
             row = next(item for item in page["records"] if item["file_id"] == file_id)
@@ -716,13 +720,55 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
             dequeued.set()
 
         controller.queue_command = enqueue_only
-        with ThreadPoolExecutor(max_workers=1) as requests:
+        publication_check = nullcontext()
+        scan_advanced = Event()
+        selected_reads = []
+        if case == "scan-advanced-at-publication":
+            current = controller_module.RootProof.is_current
+            controller_thread = get_ident()
+
+            def advance_after_native_witness(receipt):
+                result = current(receipt)
+                if get_ident() == controller_thread:
+                    assert result
+                    local.prioritize_scan(pair)
+                    local.run_loop()
+                    assert local.root_scan_authority_snapshot(pair)[2] > selected_generation
+                    scan_advanced.set()
+                return result
+
+            publication_check = patch.object(controller_module.RootProof, "is_current", advance_after_native_witness)
+        elif case == "overlap-during-selected-coverage":
+            coverage = builder.has_complete_local_coverage
+
+            def enqueue_overlap_after_coverage(target_id, **kwargs):
+                result = coverage(target_id, **kwargs)
+                if target_id == file_id and kwargs.get("local_scan_session") is not None:
+                    selected_reads.append(result)
+                    if len(selected_reads) == 2:
+                        child = ModelFile.build_file_id(name + "/pending-child", pair)
+                        enqueue(Controller.Command(Controller.Command.Action.VALIDATE, child))
+                return result
+
+            publication_check = patch.object(builder, "has_complete_local_coverage", enqueue_overlap_after_coverage)
+        with publication_check, patch.object(
+                controller, "_Controller__path_pair_busy_file_ids_locked",
+                wraps=controller._Controller__path_pair_busy_file_ids_locked,
+        ) as owner_reads, ThreadPoolExecutor(max_workers=1) as requests:
             url = "/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id})
             retry = requests.submit(app.post, url, expect_errors=True)
             assert dequeued.wait(1)
             response = _settle_request(retry, controller._Controller__process_commands)
         moved = case in ("current", "peer-scan")
         assert response.status_code == (200 if moved else 409)
+        if case == "current":
+            # One overlap scan to dispatch the proof and one to consume it.
+            assert sum(call.args == (pair, file_id) and "ignored_move_attempt" in call.kwargs
+                       for call in owner_reads.call_args_list) == 2
+        if case == "scan-advanced-at-publication":
+            assert scan_advanced.is_set()
+        if case == "overlap-during-selected-coverage":
+            assert selected_reads == [True, True]
         for path, before in original.items():
             after = path.stat()
             assert (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
