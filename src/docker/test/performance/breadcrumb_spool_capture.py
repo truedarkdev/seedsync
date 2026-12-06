@@ -59,7 +59,7 @@ _STAGES = frozenset(
         "admission", "dispatch", "publication", "terminal", "queue_lifecycle", "queue_authority_handoff",
         "queue_readiness", "queue_ingress", "queue_exclusion", "model", "model_progress", "model_delta", "model_update",
         "model_publication", "model_summary", "model_finalization", "scan", "scan_adoption", "scan_authority",
-        "model_builder_input_arbitration", "remote_scanner_stream",
+        "model_arbitration", "model_builder_input_arbitration", "remote_scanner_stream",
         "scan_accumulator", "extract", "controller", "controller_boundary", "persist_transaction", "lifecycle",
         "completion_gate", "final_move_publication", "finalization_child", "transfer_stop", "command",
         "lftp_executor", "lftp_sidecar_validation", "lftp_path_pair_annotation", "lftp_status_poll",
@@ -2129,6 +2129,11 @@ def _projection(row: Mapping[str, object], *,
     if details.get("schema") == "queue_ingress.v1" and queue_ingress is None:
         return None, True
     numbers = _numeric_values(row, metadata, details)
+    inherited_count = details.get("inherited_remote_queued_child_count")
+    if source == "model_builder" and category == "model.lifecycle" and stage == "model_arbitration" and \
+            event_type == "diagnostic" and level == "info" and message == "stop_resume_trace" and \
+            details.get("event") == "arbitration" and type(inherited_count) is int and 0 <= inherited_count <= 2**31 - 1:
+        numbers["inherited_remote_queued_child_count"] = inherited_count
     scanner_process_event = (
         _scanner_process_facts(details, message, row.get("corr_id", metadata.get("corr_id")))
         if source == "scanner_process" and category == "scanner_process" and stage == "scan" else None

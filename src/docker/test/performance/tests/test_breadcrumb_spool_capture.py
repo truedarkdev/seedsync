@@ -344,6 +344,132 @@ def _prepare(tmp_path: Path) -> tuple[Path, Path]:
     return spool, tmp_path / "capture.jsonl"
 
 
+def test_folder_arbitration_retains_independent_children_without_inherited_fanout(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from web.serialize.serialize_model import SerializeModel
+
+    root_id = "fixture-folder"
+    selected_id = root_id + "/selected.bin"
+    observed_id = root_id + "/observed.bin"
+    stopped_id = root_id + "/stopped.bin"
+    staged_id = root_id + "/staged.bin"
+    inherited_count = 1_196
+    monkeypatch.setenv("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID", selected_id)
+    spool, artifact = _prepare(tmp_path)
+    trace = BreadcrumbTraceCollector(
+        lambda: True, max_entries=128, policy={"default": "off", "rules": {"model.lifecycle": "info"}},
+        durable_enabled=True, durable_path=str(spool),
+    )
+    reader = _reader(spool, artifact, max_records=128)
+    outputs = []
+    try:
+        trace.record("controller", "boundary", category="model.lifecycle", level="info")
+        assert trace.wait_for_ingress(3) and trace.flush_durable(3)
+        reader.start()
+        for mode in ("enabled", "disabled", "fault"):
+            builder = ModelBuilder()
+            remote = SystemFile(root_id, (inherited_count + 4) * 100, True)
+            for name in ("selected.bin", "observed.bin", "stopped.bin", "staged.bin"):
+                remote.add_child(SystemFile(name, 100, False))
+            for index in range(inherited_count):
+                remote.add_child(SystemFile("inherited-{:04d}.bin".format(index), 100, False))
+            local = SystemFile(root_id, 11, True)
+            local.add_child(SystemFile("staged.bin", 11, False, is_staging=True))
+            builder.set_remote_files([remote])
+            builder.set_local_files([local])
+            builder.set_stopped_files({stopped_id})
+            emitter = trace.create_emitter()
+            builder.set_stop_resume_trace_breadcrumb(emitter)
+            modes = []
+            with ExitStack() as stack:
+                if mode == "disabled":
+                    stack.enter_context(patch.object(emitter, "is_effectively_enabled", return_value=False))
+                if mode == "fault":
+                    failed = stack.enter_context(patch.object(emitter, "record", side_effect=RuntimeError("fixture-fault")))
+                emit = stack.enter_context(patch.object(
+                    builder, "_ModelBuilder__trace_cycle_event", wraps=builder._ModelBuilder__trace_cycle_event,
+                ))
+                for completed_bytes in (23, 47, None):
+                    root_status = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, root_id, "")
+                    root_status.total_transfer_state = LftpJobStatus.TransferState(
+                        completed_bytes or 47, remote.size, 0, 100, 1,
+                    )
+                    statuses = [root_status]
+                    if completed_bytes is not None:
+                        observed_status = LftpJobStatus(
+                            2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, observed_id, "",
+                        )
+                        observed_status.total_transfer_state = LftpJobStatus.TransferState(
+                            completed_bytes, 100, completed_bytes, 100, 1,
+                        )
+                        statuses.append(observed_status)
+                    builder.set_lftp_statuses(statuses)
+                    root = builder.build_model().get_file(root_id)
+                    children = {child.file_id: child for child in root.iter_children()}
+                    assert children[selected_id].state == ModelFile.State.QUEUED
+                    assert children[stopped_id].explicitly_stopped
+                    if completed_bytes is not None:
+                        assert children[observed_id].transferred_size == completed_bytes
+                        assert children[observed_id].state == ModelFile.State.DOWNLOADING
+                    modes.append(SerializeModel().model([root]))
+                    attempted = [
+                        args[1]["resolved_identity"]["file_id"]
+                        for args, _ in emit.call_args_list if args[0] == "arbitration"
+                    ]
+                    if mode == "enabled":
+                        assert len(attempted) == 5
+                        assert set(attempted) == {root_id, selected_id, observed_id, stopped_id, staged_id}
+                    elif mode == "disabled":
+                        assert not attempted
+                    emit.reset_mock()
+                builder.set_stopped_files({root_id, stopped_id})
+                builder.set_lftp_statuses([])
+                stopped = builder.build_model().get_file(root_id)
+                assert stopped.explicitly_stopped and stopped.state == ModelFile.State.DEFAULT
+                modes.append(SerializeModel().model([stopped]))
+                if mode == "fault":
+                    assert failed.called
+            outputs.append(modes)
+        assert outputs[0] == outputs[1] == outputs[2]
+        assert trace.wait_for_ingress(3) and trace.flush_durable(3)
+        rows = [
+            row for row in _artifacts(spool / "breadcrumbs.jsonl")
+            if row.get("stage") == "model_arbitration"
+        ]
+        by_id = {}
+        for row in rows:
+            file_id = row["details"]["resolved_identity"]["file_id"]
+            by_id.setdefault(file_id, []).append(row)
+        assert set(by_id) == {root_id, selected_id, observed_id, stopped_id, staged_id}
+        assert {row["details"]["inherited_remote_queued_child_count"] for row in by_id[root_id]} == {0, inherited_count}
+        assert all(
+            row["details"]["inherited_remote_queued_child_count"] == (0 if row["details"]["stopped"] else inherited_count)
+            for row in by_id[root_id]
+        )
+        assert {row["details"]["raw_lftp_status"]["state"] for row in by_id[observed_id]} == {"RUNNING", None}
+        assert {row["details"]["arbitration_source"] for row in by_id[selected_id]} == {"queued_by_root_state"}
+        assert all(row["details"]["stopped"] for row in by_id[stopped_id])
+        assert all(row["details"]["matched_local"] == {"present": True, "is_staging": True} for row in by_id[staged_id])
+        for _ in range(4):
+            if reader.poll() == 0:
+                break
+        captured = [
+            row["capture"]["projection"] for row in _artifacts(artifact)
+            if row["capture"].get("state") == "record"
+            and row["capture"]["projection"].get("stage") == "model_arbitration"
+        ]
+        assert [row["numbers"]["version"] for row in captured] == [row["version"] for row in rows]
+        assert [row["numbers"]["inherited_remote_queued_child_count"] for row in captured
+                if "inherited_remote_queued_child_count" in row["numbers"]] == [
+            row["details"]["inherited_remote_queued_child_count"] for row in by_id[root_id]
+        ]
+        assert all(label not in artifact.read_text() for label in (root_id, "selected.bin", "observed.bin", "fixture-fault"))
+    finally:
+        reader.close()
+        trace.close()
+
+
 def test_queue_ingress_actual_producer_survives_full_capture_window(tmp_path: Path) -> None:
     spool, artifact = _prepare(tmp_path)
     trace = BreadcrumbTraceCollector(

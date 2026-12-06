@@ -468,7 +468,7 @@ _CAPTURE_STAGES = frozenset({
     "root_progress_numeric_publication", "root_progress_numeric_json", "root_progress_numeric_sse",
     "admission", "dispatch", "publication", "terminal", "queue_lifecycle", "queue_authority_handoff", "queue_readiness", "queue_ingress",
     "queue_exclusion", "model", "model_progress", "model_delta", "model_update", "model_publication", "model_summary",
-    "model_builder_input_arbitration", "remote_scanner_stream",
+    "model_arbitration", "model_builder_input_arbitration", "remote_scanner_stream",
     "model_finalization", "model_page_snapshot", "scan", "scan_adoption", "scan_authority", "scan_accumulator", "extract", "controller",
     "controller_boundary", "persist_transaction", "lifecycle", "completion_gate", "final_move_publication",
     "finalization_child", "transfer_stop", "command", "lftp_executor", "lftp_sidecar_validation",
@@ -1624,6 +1624,11 @@ def _sanitize_capture_projection(value: object) -> Mapping[str, object]:
                 continue
             if abs(item) <= 2 ** 63 - 1:
                 bounded[key] = item
+        inherited_count = numbers.get("inherited_remote_queued_child_count")
+        if result["source"] == "model_builder" and result["category"] == "model.lifecycle" and \
+                result["stage"] == "model_arbitration" and result["event_type"] == "diagnostic" and \
+                result["level"] == "info" and type(inherited_count) is int and 0 <= inherited_count <= 2**31 - 1:
+            bounded["inherited_remote_queued_child_count"] = inherited_count
         if bounded:
             result["numbers"] = bounded
     admission_timing = value.get("command_admission_timing")

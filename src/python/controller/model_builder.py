@@ -2624,6 +2624,7 @@ class ModelBuilder:
                 "presence",
                 "arbitration_source",
                 "stopped",
+                "inherited_remote_queued_child_count",
             )
             for key in safe_detail_keys:
                 if key in payload:
@@ -2678,12 +2679,13 @@ class ModelBuilder:
                                    local_freshness: str,
                                    status: Optional[LftpJobStatus],
                                    transfer_state: Optional[_TransferState],
-                                   arbitration_source: str) -> None:
+                                   arbitration_source: str,
+                                   inherited_remote_queued_child_count: Optional[int] = None) -> None:
         if not self.__is_stop_resume_trace_enabled():
             return
         if not self.__is_relevant_trace_file(model_file, is_stopped):
             return
-        self.__trace_cycle_event("arbitration", {
+        payload: dict[str, object] = {
             "model_source": "rebuilt",
             "snapshot_source": ModelBuilder.__summarize_snapshot_source(arbitration_source),
             "local_freshness": local_freshness,
@@ -2727,7 +2729,10 @@ class ModelBuilder:
             },
             "arbitration_source": arbitration_source,
             "final_model": ModelBuilder.__summarize_rendered_model(model_file),
-        })
+        }
+        if inherited_remote_queued_child_count is not None:
+            payload["inherited_remote_queued_child_count"] = inherited_remote_queued_child_count
+        self.__trace_cycle_event("arbitration", payload)
 
     @staticmethod
     def __is_authoritative_local_file(local_file: Optional[SystemFile]) -> bool:
@@ -9217,7 +9222,7 @@ class ModelBuilder:
                     input_facts["numeric_live_credit"] = file_id in live_transferred_file_ids
             except Exception:
                 pass
-            self.__build_children(
+            inherited_remote_queued_child_count = self.__build_children(
                 model_file,
                 remote,
                 local,
@@ -9354,7 +9359,8 @@ class ModelBuilder:
                     ModelBuilder.__summarize_local_freshness(local),
                     status,
                     raw_current_transfer_state,
-                    arbitration_source
+                    arbitration_source,
+                    inherited_remote_queued_child_count,
                 )
             if self.__is_target_archive_trace_enabled():
                 try:
@@ -9658,7 +9664,7 @@ class ModelBuilder:
         root_file_id: Optional[str] = None,
         input_witness: Optional[dict] = None,
         input_facts: Optional[dict] = None,
-    ) -> None:
+    ) -> Optional[int]:
         # Traverse SystemFile children tree in BFS order
         # Store (remote, local, status, model_file) tuple in traversal frontier where remote and local
         # correspond to the same node in both remote and local SystemFile trees, status corresponds
@@ -9671,6 +9677,9 @@ class ModelBuilder:
             ModelFile, Optional[SystemFile], Optional[SystemFile], bool,
             str, str, tuple[str, ...]
         ]] = deque()
+        trace_arbitration = self.__is_stop_resume_trace_enabled()
+        inherited_remote_queued_child_count = 0
+        downloaded_files = self.__downloaded_files
         if remote or local:
             _root_full_path = root_model_file.full_path
             _root_file_id = root_file_id if root_file_id is not None else root_model_file.file_id
@@ -9866,20 +9875,41 @@ class ModelBuilder:
                         input_witness, input_facts, _child_model_file,
                         leaf=True, leaf_facts=split_leaf_facts,
                     )
-                if self.__is_stop_resume_trace_enabled():
-                    self.__trace_target_arbitration(
-                        _child_model_file,
-                        _root_file_id,
-                        _child_is_stopped,
-                        _remote_child is not None,
-                        _local_child is not None,
-                        _local_child,
-                        _child_file_id in self.__active_file_ids,
-                        ModelBuilder.__summarize_local_freshness(_local_child),
-                        _child_live_status,
-                        _child_current_transfer_state,
-                        _child_arbitration_source
+                if trace_arbitration:
+                    # The root row covers leaves that only inherited its
+                    # queue state. Keep individual evidence for any child
+                    # selected or observed independently of that state.
+                    inherits_queue_only = (
+                        _child_arbitration_source == "queued_by_root_state"
+                        and _local_child is None
+                        and _child_status is None
+                        and _child_file_id != self.__target_archive_trace_file_id
+                        and _child_file_id not in self.__active_file_ids
+                        and _child_file_id not in self.__ambiguous_lftp_status_file_ids
+                        and _child_file_id not in self.__recent_live_transfer_snapshots
+                        and _child_file_id not in self.__retained_stopped_transfer_snapshots
+                        and _child_file_id not in self.__current_child_ownership
+                        and not _child_model_file.final_move_succeeded
+                        and (downloaded_files is None or _child_file_id not in downloaded_files)
+                        and _child_file_id not in self.__move_failed_files
+                        and (_child_file_id, "arbitration") not in self.__stop_resume_trace_last_signatures
                     )
+                    if inherits_queue_only:
+                        inherited_remote_queued_child_count += 1
+                    else:
+                        self.__trace_target_arbitration(
+                            _child_model_file,
+                            _root_file_id,
+                            _child_is_stopped,
+                            _remote_child is not None,
+                            _local_child is not None,
+                            _local_child,
+                            _child_file_id in self.__active_file_ids,
+                            ModelBuilder.__summarize_local_freshness(_local_child),
+                            _child_live_status,
+                            _child_current_transfer_state,
+                            _child_arbitration_source,
+                        )
                 # add child to frontier
                 frontier.append((
                     _remote_child, _local_child, _status, _child_model_file, _root_remote, _root_local,
@@ -9887,6 +9917,9 @@ class ModelBuilder:
                     bool(getattr(_local_child, "has_staging_collision", False)),
                     _child_full_path, _child_file_id, (_model_file_id,) + _ancestor_file_ids,
                 ))
+        if trace_arbitration and root_model_file.is_dir:
+            return min(inherited_remote_queued_child_count, 2**31 - 1)
+        return None
 
     def __fill_model_file(
         self,
