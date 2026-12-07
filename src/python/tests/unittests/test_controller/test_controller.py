@@ -26554,14 +26554,16 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"source")
             Path(replacement).write_bytes(b"replacement")
             original_snapshot = retirement_journal.source_tree_snapshot
-            snapshot_calls = 0
+            replaced = False
 
             def snapshot_then_replace(path, *args, **kwargs):
-                nonlocal snapshot_calls
-                result = original_snapshot(path)
-                snapshot_calls += 1
-                if snapshot_calls == 3:
+                nonlocal replaced
+                result = original_snapshot(path, *args, **kwargs)
+                # Replace Stage after its post-publication stability check,
+                # before cleanup can claim the source inode.
+                if path == source and os.path.lexists(destination) and not replaced:
                     os.replace(replacement, source)
+                    replaced = True
                 return result
 
             with patch.object(
@@ -26572,6 +26574,7 @@ class TestController(unittest.TestCase):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
+            self.assertTrue(replaced)
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertEqual(b"replacement", Path(source).read_bytes())
             self.assertEqual(b"source", Path(destination).read_bytes())

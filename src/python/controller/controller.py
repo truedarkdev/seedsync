@@ -11821,9 +11821,8 @@ class Controller:
                 destination_path=dst,
                 temporary_created=False,
             )
-        source_stat = os.lstat(src)
-        source_snapshot = retirement_journal.source_tree_snapshot(src)
-        source_claim_snapshot = retirement_journal.source_tree_snapshot(src, ignore_root_ctime=True)
+        stage_witness = retirement_journal.source_tree_witness(src)
+        source_stat, source_snapshot = stage_witness.root_stat, stage_witness.snapshot
         temporary_path: Optional[str] = None
         temporary_root: Optional[str] = None
         prepared_copy: Optional[PreparedMoveCopy] = None
@@ -11871,7 +11870,7 @@ class Controller:
                 if not callable(cleanup_private):
                     cleanup_private = None
                 cls.__remove_published_source(
-                    src, source_stat, source_claim_snapshot,
+                    src, source_stat, stage_witness.claim_snapshot,
                     publication_metrics=publication_metrics,
                     cleanup_private=cleanup_private,
                     retirement_diagnostics=retirement_diagnostics,

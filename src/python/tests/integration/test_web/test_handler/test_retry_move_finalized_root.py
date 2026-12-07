@@ -8,6 +8,7 @@ import errno
 import os
 from pathlib import Path
 import shutil
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, RLock, get_ident
 import time
@@ -50,6 +51,7 @@ def _settle_request(request, turn):
     "held-native-payload-final-tree", "held-native-payload-final-tree-stop",
     "held-native-payload-final-tree-rewritten", "held-native-payload-final-tree-error",
     "held-native-payload-final-tree-shutdown", "held-native-payload-final-tree-after-proof",
+    "held-native-payload-final-tree-stage-witnesses",
     "held-native-payload-manifest-late-final", "held-native-payload-manifest-replaced-scratch",
     "held-native-payload-manifest-fallback", "held-native-payload-manifest-fallback-mismatched-receipt",
     "held-native-payload-manifest-fallback-foreign-final", "held-native-payload-manifest-atomic-mismatched-receipt",
@@ -82,6 +84,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         held_payload = case.startswith("held-native-payload")
         held_final_sync = case.startswith("held-native-payload-final-sync")
         held_final_tree = case.startswith("held-native-payload-final-tree")
+        check_stage_witnesses = case == "held-native-payload-final-tree-stage-witnesses"
         final_published = held_final_sync or held_final_tree
         held_manifest = case.startswith("held-native-payload-manifest")
         check_stage_retry = case == "held-native-payload-manifest-stage-retry"
@@ -91,7 +94,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         aliased_payload = case == "held-native-payload-path-alias"
         long_payload = case == "held-native-payload-admitted-long"
         renewing_remote = long_payload or case == "held-native-payload-remote-changed"
-        peer_progress = check_stage_retry or case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest",
+        peer_progress = check_stage_retry or check_stage_witnesses or case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest",
                                  "held-native-payload-final-sync", "held-native-payload-final-tree")
         held_operation = (held_payload and not aliased_payload) or case == "held-native-proof"
         if held_payload:
@@ -401,6 +404,18 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 copyfile = shutil.copyfile
                 fsync = os.fsync
                 payload = (stage / "volume/one.bin").stat() if held_payload else None
+                witness_reads = []
+
+                def admission_witness_walk():
+                    frame = sys._getframe(1)
+                    inside_journal = False
+                    while frame is not None:
+                        if frame.f_code.co_filename == retirement_journal.__file__:
+                            inside_journal = True
+                        if frame.f_code.co_filename == controller_module.__file__:
+                            return inside_journal and frame.f_code.co_name == "__publish_staging_no_replace"
+                        frame = frame.f_back
+                    return False
 
                 def held_final_parent_sync(descriptor):
                     parent = Path(os.path.realpath(f"/proc/self/fd/{descriptor}"))
@@ -413,7 +428,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
 
                 def held_scandir(path):
                     if held_final_tree:
-                        if not isinstance(path, int) and Path(os.path.realpath(path)) == final / "volume" and                                 stage.is_dir() and not entered.is_set():
+                        resolved = None if isinstance(path, int) else Path(os.path.realpath(path))
+                        if check_stage_witnesses and resolved in (stage, stage / "volume") and admission_witness_walk():
+                            lock = controller._Controller__work_state_lock._hold
+                            witness_reads.append((resolved.relative_to(stage).as_posix(),
+                                                  lock is not None and lock.thread_id == get_ident()))
+                        if resolved == final / "volume" and stage.is_dir() and not entered.is_set():
                             entered.set()
                             assert release.wait(5), "native Final tree scandir barrier expired"
                             if case == "held-native-payload-final-tree-error":
@@ -666,6 +686,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             work.result(timeout=2)
                             assert _settle_request(duplicate_queue, controller.process).status_code == 200
                     response = _settle_request(retry, controller.process)
+                    if check_stage_witnesses:
+                        print(f"prepared Stage witness scandir observations: {witness_reads}")
+                        assert [path for path, _ in witness_reads] == [".", "volume"] * 2, \
+                            "prepared Stage admission repeated the same native witness walk"
                     if check_stage_retry:
                         assert len(scans) == 1, "prepared Retry Move repeated the unused native Stage manifest"
                     if long_payload:
@@ -738,6 +762,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
+            "held-native-payload-final-tree-stage-witnesses",
         )
         if force_fallback:
             assert fallback_attempts == [str(final)]

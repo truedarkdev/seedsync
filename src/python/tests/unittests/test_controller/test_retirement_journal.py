@@ -24,6 +24,33 @@ def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):
     assert journal.names(str(settings), max_entries=1) is None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires native rename and symlink metadata")
+@pytest.mark.parametrize("kind", ["directory", "regular", "symlink"])
+def test_source_witness_matches_exact_and_rename_safe_snapshots(tmp_path, kind):
+    source, claim = tmp_path / "source", tmp_path / "claim"
+    if kind == "directory":
+        nested = source / "nested"
+        nested.mkdir(parents=True)
+        (nested / "payload").write_bytes(b"complete")
+        (source / "link").symlink_to("nested/payload")
+    elif kind == "regular":
+        source.write_bytes(b"complete")
+    else:
+        source.symlink_to("missing")
+
+    witness = journal.source_tree_witness(str(source))
+    assert os.path.samestat(witness.root_stat, source.lstat())
+    assert witness.snapshot == journal.source_tree_snapshot(str(source))
+    assert witness.claim_snapshot == journal.source_tree_snapshot(str(source), ignore_root_ctime=True)
+    assert witness.snapshot != witness.claim_snapshot
+
+    source.rename(claim)
+    assert witness.claim_snapshot == journal.source_tree_snapshot(str(claim), ignore_root_ctime=True)
+    if kind == "directory":
+        (claim / "nested/payload").write_bytes(b"changed size")
+        assert witness.claim_snapshot != journal.source_tree_snapshot(str(claim), ignore_root_ctime=True)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires durable directory entries")
 def test_directory_recovery_keeps_payload_until_only_owned_directories_remain(tmp_path):
     staging, final = tmp_path / "stage", tmp_path / "final"

@@ -10,6 +10,7 @@ import re
 import secrets
 import stat
 import tempfile
+from dataclasses import dataclass
 from typing import Callable, Literal, Optional, Protocol, TypedDict, cast
 
 from common import Constants
@@ -484,21 +485,45 @@ def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
         raise OSError(errno.EAGAIN, "regular link retirement pending", src)
 
 
-def source_tree_snapshot(path: str, ignore_root_ctime: bool = False) -> bytes:
-    """Return stable, no-follow source evidence before source deletion."""
+@dataclass(frozen=True)
+class SourceTreeWitness:
+    root_stat: os.stat_result
+    snapshot: bytes
+    claim_snapshot: bytes
+
+
+def _read_source_tree(path: str, ignore_root_ctime: bool = False,
+                      record_claim: Callable[[bytes], None] | None = None) -> tuple[os.stat_result, bytes]:
     digest = hashlib.sha256()
 
-    def visit(candidate: str, relative: str) -> None:
-        candidate_stat = os.lstat(candidate)
-        target = os.readlink(candidate) if stat.S_ISLNK(candidate_stat.st_mode) else None
-        digest.update(retirement_entry(relative, candidate_stat, target, ignore_root_ctime=ignore_root_ctime))
-        if stat.S_ISDIR(candidate_stat.st_mode):
+    def visit(candidate: str, relative: str) -> os.stat_result:
+        info = os.lstat(candidate)
+        target = os.readlink(candidate) if stat.S_ISLNK(info.st_mode) else None
+        encoded = retirement_entry(relative, info, target, ignore_root_ctime=ignore_root_ctime)
+        digest.update(encoded)
+        if record_claim is not None:
+            # Only the root ctime is ignored for the later custody rename.
+            record_claim(retirement_entry(relative, info, target, ignore_root_ctime=True) if relative == "." else encoded)
+        if stat.S_ISDIR(info.st_mode):
             with os.scandir(candidate) as entries:
                 for entry in sorted(entries, key=lambda item: item.name):
                     visit(entry.path, os.path.join(relative, entry.name))
+        return info
 
-    visit(path, ".")
-    return digest.digest()
+    root = visit(path, ".")
+    return root, digest.digest()
+
+
+def source_tree_snapshot(path: str, ignore_root_ctime: bool = False) -> bytes:
+    """Return stable, no-follow source evidence before source deletion."""
+    return _read_source_tree(path, ignore_root_ctime)[1]
+
+
+def source_tree_witness(path: str) -> SourceTreeWitness:
+    """Record exact and rename-safe witnesses from the same Stage inventory."""
+    claim = hashlib.sha256()
+    root, snapshot = _read_source_tree(path, record_claim=claim.update)
+    return SourceTreeWitness(root, snapshot, claim.digest())
 
 
 def descriptor_identity_matches(
