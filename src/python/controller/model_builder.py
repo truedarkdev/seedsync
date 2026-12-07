@@ -4189,6 +4189,10 @@ class ModelBuilder:
             self, remote_file: Optional[SystemFile],
             cache: dict[tuple[object, ...], bool],
     ) -> bool:
+        if remote_file is None:
+            return False
+        if not remote_file.is_dir:
+            return True
         key = self.__build_local_predicate_key("remote_transferable", remote_file, None)
         if key in cache:
             return cache[key]
@@ -5816,6 +5820,8 @@ class ModelBuilder:
             self, remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
             cache: dict[tuple[object, ...], bool],
     ) -> bool:
+        if remote_file is None or local_file is None or not remote_file.is_dir or not local_file.is_dir:
+            return ModelBuilder.__directory_leaves_cover_remote_for_presentation(remote_file, local_file)
         key = self.__build_local_predicate_key("presentation_coverage", remote_file, local_file)
         if key in cache:
             return cache[key]
@@ -8373,6 +8379,10 @@ class ModelBuilder:
                 MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
                 affected_file_ids=changed_file_ids,
             )
+
+    @property
+    def downloaded_timestamp_overlay_generation(self) -> int:
+        return self.__downloaded_timestamp_overlay_generation
 
     def set_extract_statuses(self, extract_statuses: List[ExtractStatus]) -> None:
         prev_extract_statuses = self.__extract_statuses
