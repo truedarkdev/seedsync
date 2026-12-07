@@ -67,6 +67,10 @@ from .retry_root_proof import (
 from .storage_geometry import backing_directory, path_contains, retry_root_logical_scopes
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
+from .startup_resume import (
+    FileResumePermission, classify_startup_checkpoint, discover_nested_checkpoints, file_resume_permission,
+    file_resume_queue_options,
+)
 from .command_cleanup import CommandProcess, CommandProcessCleanup, delete_local_timing_correlation
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpQueueResult as _LftpQueueResult,
@@ -7432,32 +7436,25 @@ class Controller:
             return None
         return size, mtime_ns // 1_000_000_000
 
+    def __file_resume_permission(
+            self, file_id: str, is_dir: bool, source_identity: Optional[tuple[int, int]],
+    ) -> FileResumePermission:
+        return file_resume_permission(
+            file_id, is_dir, source_identity, self.__persist.resume_source_identities,
+            self.__persist.downloaded_timestamps,
+        )
+
     def __allow_file_resume(
             self, file_id: str, is_dir: bool, source_identity: Optional[tuple[int, int]],
     ) -> bool:
-        if is_dir or not isinstance(source_identity, tuple) or len(source_identity) != 2 or \
-                type(source_identity[0]) is not int or type(source_identity[1]) is not int:
-            return False
-        return self.__persist.resume_source_identities.get(file_id) == source_identity
+        return file_resume_permission(
+            file_id, is_dir, source_identity, self.__persist.resume_source_identities,
+        ) is FileResumePermission.SOURCE_BOUND
 
     def __allow_legacy_file_resume(
             self, file_id: str, is_dir: bool, source_identity: Optional[tuple[int, int]],
     ) -> bool:
-        """Allow one verified contiguous resume while migrating v0.9.2 starts.
-
-        Older persistence recorded the time at which an LFTP start was observed,
-        but not the source revision.  That evidence cannot authorize a pget
-        segment map.  It can only authorize LFTP's separately guarded get -c
-        path when the source has not become newer since that confirmed start.
-        """
-        if is_dir or file_id in self.__persist.resume_source_identities or \
-                not isinstance(source_identity, tuple) or len(source_identity) != 2 or \
-                type(source_identity[0]) is not int or type(source_identity[1]) is not int:
-            return False
-        start_timestamp = self.__persist.downloaded_timestamps.get(file_id)
-        if type(start_timestamp) not in (int, float) or not math.isfinite(start_timestamp):
-            return False
-        return source_identity[1] <= start_timestamp
+        return self.__file_resume_permission(file_id, is_dir, source_identity) is FileResumePermission.LEGACY_GET
 
     def remove_remote_delete_success_listener(self, listener: Callable[[ModelFile], None]):
         with self.__remote_delete_success_listeners_lock:
@@ -13359,13 +13356,16 @@ class Controller:
         intent = intents.get(folder_id) if isinstance(intents, dict) else None
         return (folder_id, intent) if intent is not None else None
 
-    def __folder_resume_identity(self, file: ModelFile) -> Optional[tuple[str, str]]:
+    def __folder_resume_identity(
+            self, file: ModelFile, source: Optional[SystemFile] = None,
+    ) -> Optional[tuple[str, str]]:
         if not isinstance(self.__lftp, Lftp) or not file.is_dir or file.full_path != file.name:
             return None
         pair = self.__get_path_pair(file.path_pair_id)
         if file.path_pair_id is not None and pair is None:
             return None
-        source = self.__model_builder.get_remote_source_root(file.file_id)
+        if source is None:
+            source = self.__model_builder.get_remote_source_root(file.file_id)
         paths = self.__resolve_safe_final_move_paths(file.name, file.path_pair_id)
         if source is None or not source.is_dir or paths is None:
             return None
@@ -13516,7 +13516,6 @@ class Controller:
             return
         retry_scopes: set[Optional[str]] = set()
         dispatched = stopped = owned = 0
-        suffix = Constants.LFTP_TEMP_FILE_SUFFIX
         remote_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
         def add_remote_file(remote_file: SystemFile, relative_path: str, path_pair_id: Optional[str]) -> None:
             remote_files_by_pair.setdefault(path_pair_id, {})[relative_path] = remote_file
@@ -13552,29 +13551,10 @@ class Controller:
             owned_paths = self.__startup_recovery_owned_paths(path_pair_id)
             stopped_paths = self.__startup_recovery_relative_paths(self.__persist.stopped_file_names, path_pair_id)
 
-            # Root entries retain the historical directory-MIRROR recovery
-            # behavior.  Add only nested pget temporary files: an exact
-            # recursive remote-file match is still required below, and the
-            # safe-entry check validates every path component before use.
-            nested_checkpoint_roots: set[str] = set()
-            try:
-                for current_root, directories, files in os.walk(staging_path, followlinks=False):
-                    relative_root = os.path.relpath(current_root, staging_path)
-                    if relative_root in (".", ""):
-                        # The saved directory Queue will validate its own
-                        # staging tree without the historical leaf launcher.
-                        directories[:] = [name for name in directories if name not in folder_intents]
-                        continue
-                    for filename in files:
-                        relative_file = os.path.join(relative_root, filename).replace(os.sep, "/")
-                        sidecar_path = self.__safe_recovery_staging_entry(
-                            staging_path, relative_file + ".lftp-pget-status", False,
-                        )
-                        if sidecar_path is not None and Lftp.is_valid_pget_status_file(sidecar_path):
-                            staging_entries.append(relative_file)
-                            nested_checkpoint_roots.add(relative_file.split("/", 1)[0])
-            except OSError:
-                pass
+            nested_checkpoint_roots = discover_nested_checkpoints(
+                staging_path, staging_entries, folder_intents, self.__safe_recovery_staging_entry,
+            )
+            entry_names = set(staging_entries)
 
             for folder in folder_intents:
                 remote_folder = remote_files_for_pair.get(folder)
@@ -13590,115 +13570,24 @@ class Controller:
                     origin="startup_recovery",
                 ))
 
+            def legacy_identity(name: str, source: SystemFile) -> Optional[tuple[int, int]]:
+                identity = self.__resume_source_identity(source)
+                file_id = ModelFile.build_file_id(name, path_pair_id)
+                return identity if self.__allow_legacy_file_resume(file_id, False, identity) else None
+
             for entry in staging_entries:
                 if entry.split("/", 1)[0] in folder_intents:
                     # The normal directory Queue owns its retained children.
                     continue
-                entry_path = self.__safe_recovery_staging_entry(staging_path, entry, False)
-                if entry.endswith(suffix):
-                    if entry_path is None:
-                        continue
-                    file_name = entry[:-len(suffix)]
-                    remote_file = remote_files_for_pair.get(file_name)
-                    if getattr(remote_file, "is_dir", None) is not False or \
-                            remote_files_for_pair.get(entry) is not None:
-                        continue
-                    # A direct target beside its historical temp form is an
-                    # ambiguous legacy partial. Let neither artifact reach a
-                    # resume command; LFTP cannot prove which bytes belong to
-                    # the observed v0.9.2 start.
-                    if file_name in staging_entries:
-                        continue
-                    is_dir = False
-                elif (directory_path := self.__safe_recovery_staging_entry(
-                        staging_path, entry, True)) is not None:
-                    if entry in nested_checkpoint_roots:
-                        continue
-                    entry_path = directory_path
-                    try:
-                        directory_children = os.listdir(entry_path)
-                        has_temp_children = any(child.endswith(suffix) for child in directory_children)
-                        # A nested PGET temp is never safe to flatten into an
-                        # ancestor MIRROR.  A valid matching sidecar permits
-                        # standalone resume; a missing or invalid sidecar is
-                        # deliberately left untouched and fails closed.
-                        has_nested_pget_temp = False
-                        has_ambiguous_nested_suffix = False
-                        for nested_root, _nested_dirs, nested_files in os.walk(entry_path, followlinks=False):
-                            nested_relative_root = os.path.relpath(nested_root, staging_path)
-                            for child in nested_files:
-                                if not child.endswith(suffix):
-                                    continue
-                                has_temp_children = True
-                                relative_file = os.path.join(
-                                    nested_relative_root, child,
-                                ).replace(os.sep, "/")
-                                non_suffix_remote = remote_files_for_pair.get(
-                                    relative_file[:-len(suffix)],
-                                )
-                                suffix_remote = remote_files_for_pair.get(relative_file)
-                                is_non_suffix_leaf = non_suffix_remote is not None and \
-                                    getattr(non_suffix_remote, "is_dir", None) is False
-                                is_suffix_payload = suffix_remote is not None and \
-                                    getattr(suffix_remote, "is_dir", None) is False
-                                # A suffix local artifact is a PGET temp only
-                                # when the exact non-suffix remote leaf exists.
-                                # A suffix remote leaf alone is a real payload;
-                                # every other association is ambiguous.
-                                if is_non_suffix_leaf and suffix_remote is None:
-                                    has_nested_pget_temp = True
-                                elif not is_suffix_payload or non_suffix_remote is not None:
-                                    has_ambiguous_nested_suffix = True
-                                    break
-                            if has_ambiguous_nested_suffix:
-                                break
-                    except OSError:
-                        continue
-                    if not has_temp_children or has_nested_pget_temp or has_ambiguous_nested_suffix:
-                        continue
-                    file_name = entry
-                    is_dir = True
-                else:
-                    direct_sidecar = self.__safe_recovery_staging_entry(
-                        staging_path, entry + ".lftp-pget-status", False,
-                    )
-                    if direct_sidecar is not None and Lftp.is_valid_pget_status_file(direct_sidecar):
-                        file_name = entry
-                        is_dir = False
-                    else:
-                    # v0.9.2 could leave a direct sidecarless get target.
-                    # Discover it only when the persisted confirmed-start
-                    # evidence already satisfies the legacy migration gate and
-                    # its physical shape is one bounded regular partial. Any
-                    # map or second target remains fail-closed.
-                        if entry_path is None:
-                            continue
-                        remote_file = remote_files_for_pair.get(entry)
-                        file_id = ModelFile.build_file_id(entry, path_pair_id)
-                        source_identity = self.__resume_source_identity(remote_file) if remote_file is not None else None
-                        if remote_file is None or not self.__allow_legacy_file_resume(
-                                file_id, False, source_identity,
-                        ) or any(candidate in staging_entries for candidate in (
-                            entry + suffix,
-                            entry + ".lftp-pget-status",
-                            entry + suffix + ".lftp-pget-status",
-                        )):
-                            continue
-                        try:
-                            entry_stat = os.lstat(entry_path)
-                        except OSError:
-                            continue
-                        if not stat.S_ISREG(entry_stat.st_mode) or \
-                                entry_stat.st_size > source_identity[0]:
-                            continue
-                        file_name = entry
-                        is_dir = False
-
-                remote_file = remote_files_for_pair.get(file_name)
-                if remote_file is None or \
-                        not isinstance(getattr(remote_file, "is_dir", None), bool) or \
-                        remote_file.is_dir != is_dir or \
-                        self.__is_previously_downloaded(file_name, path_pair_id):
+                checkpoint = classify_startup_checkpoint(
+                    staging_path, entry, entries=entry_names, remote=remote_files_for_pair,
+                    nested_roots=nested_checkpoint_roots, safe_entry=self.__safe_recovery_staging_entry,
+                    legacy_identity=legacy_identity,
+                )
+                if checkpoint is None:
+                    continue
+                file_name, is_dir, remote_file = checkpoint.target, checkpoint.is_dir, checkpoint.source
+                if self.__is_previously_downloaded(file_name, path_pair_id):
                     continue
                 if any(file_name == path or file_name.startswith(path + "/") or
                        (is_dir and path.startswith(file_name + "/")) for path in stopped_paths):
@@ -13722,10 +13611,7 @@ class Controller:
                     file_id = ModelFile.build_file_id(file_name, path_pair_id)
                     operation_sequence = self.__next_lftp_operation_sequence(file_id)
                     source_identity = self.__resume_source_identity(remote_file)
-                    allow_resume = self.__allow_file_resume(file_id, is_dir, source_identity)
-                    allow_legacy_get_resume = self.__allow_legacy_file_resume(
-                        file_id, is_dir, source_identity,
-                    )
+                    permission = self.__file_resume_permission(file_id, is_dir, source_identity)
                     self.__log_stop_resume_trace(
                         "recover_interrupted_download",
                         file_id,
@@ -13744,11 +13630,7 @@ class Controller:
                     if exclude_patterns:
                         queue_kwargs["exclude_patterns"] = exclude_patterns
                     if self.__uses_async_lftp_owner() and not is_dir:
-                        queue_kwargs["allow_resume"] = allow_resume
-                        if source_identity is not None:
-                            queue_kwargs["expected_size"] = source_identity[0]
-                        if allow_legacy_get_resume:
-                            queue_kwargs["allow_legacy_get_resume"] = True
+                        queue_kwargs.update(file_resume_queue_options(source_identity, permission))
                     # Startup recovery is outside the exact normal Queue
                     # breadcrumb path.  Preserve its transfer behavior while
                     # preventing the generic executor fallback from attaching
@@ -13782,7 +13664,7 @@ class Controller:
                     if self.__uses_async_lftp_owner():
                         self.__queue_dispatch_pending()[file_id] = PendingQueueDispatch(
                             time.monotonic(), file_name, path_pair_id, is_dir, operation_sequence,
-                            source_identity if not allow_resume else None,
+                            source_identity if permission is not FileResumePermission.SOURCE_BOUND else None,
                         )
                         if not self.__submit_lftp_operation(
                                 "queue", queue_lftp, file_id, operation_sequence,
@@ -16023,7 +15905,7 @@ class Controller:
                     not self.__has_pending_completion_transaction(file.file_id) and \
                     not self.__model_builder.has_complete_local_coverage(file.file_id) and \
                     not self.__model_builder.has_unresolved_staging_collision(file.file_id) and \
-                    self.__folder_resume_identity(file) == recovery_intent and \
+                    self.__folder_resume_identity(file, source) == recovery_intent and \
                     self.__folder_resume_staging_matches(file, source)
             except OSError:
                 self.__startup_recovered_path_pair_ids.discard(file.path_pair_id)
@@ -16481,18 +16363,10 @@ class Controller:
                         if not isinstance(source_identity, tuple) or len(source_identity) != 2 or \
                                 type(source_identity[0]) is not int or type(source_identity[1]) is not int:
                             source_identity = None
-                        allow_resume = self.__allow_file_resume(
-                            file.file_id, file.is_dir, source_identity,
-                        )
-                        allow_legacy_get_resume = self.__allow_legacy_file_resume(
-                            file.file_id, file.is_dir, source_identity,
-                        )
+                        permission = self.__file_resume_permission(file.file_id, file.is_dir, source_identity)
+                        allow_resume = permission is FileResumePermission.SOURCE_BOUND
                         if self.__uses_async_lftp_owner() and not file.is_dir:
-                            queue_kwargs["allow_resume"] = allow_resume
-                            if source_identity is not None:
-                                queue_kwargs["expected_size"] = source_identity[0]
-                            if allow_legacy_get_resume:
-                                queue_kwargs["allow_legacy_get_resume"] = True
+                            queue_kwargs.update(file_resume_queue_options(source_identity, permission))
                         if self.__uses_async_lftp_owner() and queue_trace_flow_id is not None and \
                                 self.__lftp_queue_flow_trace_is_enabled():
                             queue_kwargs["trace_flow_id"] = queue_trace_flow_id

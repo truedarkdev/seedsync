@@ -108,6 +108,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist = MagicMock()
         self.controller._Controller__persist.downloaded_file_names = set()
         self.controller._Controller__persist.downloaded_timestamps = {}
+        self.controller._Controller__persist.resume_source_identities = {}
         self.controller._Controller__persist.extracted_file_names = set()
         self.controller._Controller__persist.stopped_file_names = set()
         self.controller._Controller__persist.move_failure_counts = {}
@@ -24402,6 +24403,42 @@ class TestController(unittest.TestCase):
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
         self.assertTrue(queue_kwargs["allow_resume"])
         self.assertEqual(100, queue_kwargs["expected_size"])
+
+    def test_startup_recovery_selects_source_bound_permission_with_one_binding_read(self):
+        class ResumeBindings(dict):
+            reads = 0
+
+            def get(self, key, default=None):
+                self.reads += 1
+                return super().get(key, default)
+
+            def __contains__(self, key):
+                self.reads += 1
+                return super().__contains__(key)
+
+        controller = self.controller
+        source = SystemFile("movie.mkv", 100, False, mtime_ns=1700000000000000000)
+        file_id = ModelFile.build_file_id(source.name, None)
+        bindings = ResumeBindings({file_id: (100, 1700000000)})
+        controller._Controller__persist.resume_source_identities = bindings
+        controller._Controller__persist.downloaded_timestamps = {file_id: 1700000001.0}
+        controller._Controller__lftp.backend_name = "lftp"
+
+        with tempfile.TemporaryDirectory() as staging_path, tempfile.TemporaryDirectory() as final_path:
+            target = Path(staging_path, source.name + Constants.LFTP_TEMP_FILE_SUFFIX)
+            target.write_bytes(b"valid partial")
+            controller._Controller__staging_path = staging_path
+            controller._Controller__legacy_local_path = final_path
+            controller._Controller__recover_interrupted_downloads([source])
+            controller._Controller__lftp_executor.shutdown(wait=True)
+            self.assertEqual(b"valid partial", target.read_bytes())
+
+        self.assertIn(file_id, controller._Controller__pending_queue_dispatches)
+        controller._Controller__lftp.queue.assert_called_once_with(
+            source.name, False, remote_base_dir_path=None, local_base_dir_path=staging_path,
+            allow_resume=True, expected_size=100,
+        )
+        self.assertEqual(1, bindings.reads)
 
     def test_recover_interrupted_downloads_skips_previously_downloaded_path_pair_file(self):
         file_id = ModelFile.build_file_id("dup.mkv", "movies")
