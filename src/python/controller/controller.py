@@ -52,6 +52,9 @@ from .placement_manifest import TreeManifest, publication_tree_manifest, verify_
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
 from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
+from .queue_status_reconciliation import (
+    QueueDisposition, acknowledge_queue_status, latest_queue_operations,
+)
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .retry_move import (
@@ -13972,34 +13975,31 @@ class Controller:
         already-consumed opaque correlation for this exact status poll; it is
         projected only alongside one exact, retained target row.
         """
-        def record_ack(file_id: str, dispatch: PendingQueueDispatch, acknowledgement: str,
-                       future_outcome: str, result: str, **evidence: str) -> None:
-            _record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                "status_acknowledgement": acknowledgement, "future_outcome": future_outcome,
-                "result": result, **evidence,
-            }, flow_id=_fractional_queue_flow_id(self, file_id, dispatch.operation_sequence))
-
         pending = self.__queue_dispatch_pending()
+        recovery_owners = self.__startup_recovery_owners
+        if not pending and not recovery_owners:
+            return set()
+
         status_counts: dict[str, int] = {}
         membership_is_exact = diagnostic_statuses is not None
         membership_statuses = diagnostic_statuses if diagnostic_statuses is not None else statuses
-        membership_statuses_by_file_id = {
-            status.file_id: status for status in membership_statuses
-            if isinstance(status, LftpJobStatus)
-        }
+        membership_statuses_by_file_id = {}
+        for status in membership_statuses:
+            if isinstance(status, LftpJobStatus):
+                file_id = status.file_id
+                membership_statuses_by_file_id[file_id] = status
+                if isinstance(file_id, str):
+                    status_counts[file_id] = status_counts.get(file_id, 0) + 1
         statuses_by_file_id = {
             status.file_id: status for status in statuses if isinstance(status, LftpJobStatus)
         }
-        for status in membership_statuses:
-            if isinstance(status, LftpJobStatus) and isinstance(status.file_id, str):
-                status_counts[status.file_id] = status_counts.get(status.file_id, 0) + 1
         active_file_ids = set(statuses_by_file_id) if statuses_by_file_id else {
             file_id for file_id in statuses if isinstance(file_id, str)
         }
         retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
-        for file_id in list(pending):
-            if pending[file_id].guarded_staging is not None:
+        idle_operations = None
+        for file_id, dispatch in list(pending.items()):
+            if dispatch.guarded_staging is not None:
                 # The staged-folder admission still owns its HTTP callback
                 # and restart intent until the exact worker result is harvested.
                 continue
@@ -14009,7 +14009,6 @@ class Controller:
             # Do not infer identity from a global status poll or oldest pending
             # dispatch.
             try:
-                dispatch = pending[file_id]
                 membership_recorder = self.__incoming_recovery_flow_recorder(
                     file_id, dispatch.operation_sequence, create=False,
                 )
@@ -14076,88 +14075,37 @@ class Controller:
                     membership_recorder("status_membership", membership_fields)
             except Exception:
                 pass
-            status = statuses_by_file_id.get(file_id)
-            if file_id in active_file_ids:
-                dispatch = pending[file_id]
-                if status is not None and status.state == LftpJobStatus.State.QUEUED:
-                    record_ack(file_id, dispatch, "queued", "not_observed", "pending")
-                    # A raw QUEUED row is only acknowledgement that the
-                    # backend accepted the operation.  Keep the accepted
-                    # dispatch until RUNNING is authoritative or a fresh
-                    # healthy idle snapshot transfers it to completion
-                    # ownership, including dispatches without resume data.
-                    continue
-                if dispatch.resume_source_identity is not None:
-                    if status is None or status.state != LftpJobStatus.State.RUNNING or status.type not in (
-                            LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET,
-                    ):
-                        record_ack(file_id, dispatch, "ambiguous", "not_observed", "pending",
-                                   reason="running_identity_unproven")
-                        # A queued status has not reset an old map yet. Keep
-                        # this existing dispatch until a running GET/PGET is
-                        # authoritative; otherwise a restart could trust the
-                        # stale on-disk map under the replacement identity.
-                        continue
-                    # A replacement binding is durable only after LFTP has
-                    # authoritatively started the fresh GET/PGET.  Recording
-                    # it at prompt acknowledgement could authorize an old map
-                    # after a crash before the queued job starts.
-                    self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
-                # A fresh healthy transport snapshot has made the accepted
-                # lifecycle authoritative. The model's active-state guard now
-                # owns duplicate suppression.
-                record_ack(file_id, dispatch, "running", "not_observed", "accepted",
-                           retirement_reason="running_status_observed")
+            if not active_file_ids and idle_operations is None:
+                idle_operations = latest_queue_operations(getattr(self, "_Controller__lftp_operations", ()))
+            operation = idle_operations.get((file_id, dispatch.operation_sequence)) if idle_operations else None
+            acknowledgement = acknowledge_queue_status(
+                statuses_by_file_id.get(file_id),
+                target_present=file_id in active_file_ids,
+                any_active_work=bool(active_file_ids),
+                resume_binding_required=dispatch.resume_source_identity is not None,
+                operation=operation,
+                completion_proven=idle_completion_proven_file_ids is None or
+                file_id in idle_completion_proven_file_ids,
+            )
+            disposition = acknowledgement.disposition
+            if disposition is QueueDisposition.RUNNING and dispatch.resume_source_identity is not None:
+                self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
+            if disposition is QueueDisposition.IDLE_COMPLETION:
                 del pending[file_id]
-                continue
-
-            if active_file_ids:
-                # The snapshot is not idle, so an absent job remains
-                # ambiguous until its next authoritative reconciliation.
-                dispatch = pending[file_id]
-                record_ack(file_id, dispatch, "ambiguous", "not_observed", "pending",
-                           reason="other_active_work")
-                continue
-            dispatch = pending[file_id]
-            matching_queue_operations = [
-                operation for operation in getattr(self, "_Controller__lftp_operations", [])
-                if operation.action == "queue" and operation.file_id == file_id and
-                operation.operation_sequence == dispatch.operation_sequence
-            ]
-            future_outcome = "not_observed"
-            if matching_queue_operations:
-                operation = matching_queue_operations[-1]
-                if not operation.future.done():
-                    record_ack(file_id, dispatch, "future_pending", "pending", "pending")
-                    continue
-                completion = LftpCompletion.harvest(operation)
-                future_outcome = completion.queue_future_outcome
-                if completion.failed:
-                    record_ack(file_id, dispatch, "rejected", future_outcome, "rejected",
-                               retirement_reason="queue_future_rejected")
-                    # Let the ordinary queue failure path restore its command
-                    # lifecycle, but never let its stale intent become a
-                    # completion candidate in the interim.
-                    del pending[file_id]
-                    continue
-            if idle_completion_proven_file_ids is not None and file_id not in idle_completion_proven_file_ids:
-                record_ack(file_id, dispatch, "ambiguous", future_outcome, "pending",
-                           reason="physical_completion_unproven")
-                # An empty status alone cannot distinguish an accepted Queue
-                # that never started from a fast completed GET. ModelUpdater
-                # supplies exact reconciled staging proof for the latter.
-                continue
-            del pending[file_id]
-            record_ack(file_id, dispatch, "idle_completion", future_outcome, "accepted",
-                       retirement_reason="fresh_idle_without_active_status")
-            if not self.__is_explicitly_stopped(dispatch.name, dispatch.path_pair_id):
+            _record_fractional_queue_trace(
+                self, file_id, "queue_status_ack", acknowledgement.trace_details,
+                flow_id=_fractional_queue_flow_id(self, file_id, dispatch.operation_sequence),
+            )
+            if disposition in (QueueDisposition.RUNNING, QueueDisposition.FUTURE_REJECTED):
+                # The command drain still owns rollback for a failed receipt.
+                del pending[file_id]
+            if disposition is QueueDisposition.IDLE_COMPLETION and not self.__is_explicitly_stopped(
+                    dispatch.name, dispatch.path_pair_id,
+            ):
+                pair = self.__get_path_pair(dispatch.path_pair_id)
                 retired_without_running.add((
-                    dispatch.name,
-                    dispatch.path_pair_id,
-                    self.__get_path_pair(dispatch.path_pair_id).name
-                    if self.__get_path_pair(dispatch.path_pair_id) is not None else None,
+                    dispatch.name, dispatch.path_pair_id, pair.name if pair is not None else None,
                 ))
-        recovery_owners = self.__startup_recovery_owners
         if recovery_owners and isinstance(diagnostic_statuses, list) and (
                 not isinstance(self.__lftp, Lftp)
                 or self._has_current_complete_lftp_membership(diagnostic_statuses)

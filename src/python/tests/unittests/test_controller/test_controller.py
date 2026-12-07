@@ -9206,6 +9206,51 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), retired)
         self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
 
+    def test_idle_queue_reconciliation_indexes_exact_receipts_once_and_keeps_held_peer(self):
+        class OperationCensus(list):
+            reads = 0
+
+            def __iter__(self):
+                self.reads += 1
+                return super().__iter__()
+
+        class HeldReceipt(Future):
+            def result(self, timeout=None):
+                if not self.done():
+                    raise AssertionError("reconciliation tried to await a pending Queue receipt")
+                return super().result(timeout)
+
+        controller = self.controller
+        held, failed, complete = (ModelFile("same-name.bin", False) for _ in range(3))
+        for file, pair_id in zip((held, failed, complete), ("pair-a", "pair-b", "pair-c")):
+            file.path_pair_id = pair_id
+        pending = {
+            file.file_id: PendingQueueDispatch(0.0, file.name, file.path_pair_id, False, 2)
+            for file in (held, failed, complete)
+        }
+        controller._Controller__pending_queue_dispatches = pending
+        held_future, cancelled, accepted = HeldReceipt(), Future(), Future()
+        cancelled.cancel()
+        accepted.set_result(True)
+        operations = OperationCensus([
+            _LftpOperation("queue", accepted, held.file_id, 2),
+            _LftpOperation("queue", held_future, held.file_id, 2),
+            _LftpOperation("queue", cancelled, failed.file_id, 2),
+            _LftpOperation("queue", accepted, complete.file_id, 2),
+            _LftpOperation("queue", cancelled, complete.file_id, 1),
+            _LftpOperation("stop", cancelled, complete.file_id, 2),
+        ])
+        controller._Controller__lftp_operations = operations
+
+        retired = controller._reconcile_pending_queue_dispatches_from_fresh_status(
+            [], idle_completion_proven_file_ids=set(pending),
+        )
+
+        self.assertEqual({(complete.name, complete.path_pair_id, None)}, retired)
+        self.assertEqual({held.file_id}, set(pending))
+        self.assertFalse(held_future.done())
+        self.assertEqual(1, operations.reads)
+
     def test_fresh_idle_failed_or_cancelled_queue_dispatch_does_not_handoff_completion(self):
         for cancelled in (False, True):
             with self.subTest(cancelled=cancelled):
