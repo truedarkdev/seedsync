@@ -100,7 +100,7 @@ from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, Model
 from .scan import ScannerProcess, ScannerResult
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
-from .move_copy_ownership import MoveCopyAttempt
+from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .private_move_copy import PreparedMoveCopy
 
 
@@ -3626,13 +3626,12 @@ class _AutomaticMoveBoundary:
             self.__publication_binding + (source, dest),
         )
 
-    def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes, source_stat: os.stat_result,
-                     destination_parent: os.stat_result,
-                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[PreparedMoveCopy]:
+    def prepare_copy(self, admission: MoveCopyAdmission,
+                     copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:
         assert self.__private_copy is not None
         return self.__private_copy.prepare(
-            self.__publication_binding + (source, dest), source, parent, snapshot, source_stat, destination_parent,
-            copy_file, source_is_current, publication_source=self.__copy_publication_source,
+            self.__publication_binding + (admission.source, admission.destination), admission,
+            copy_file, admission.stage_is_current, publication_source=self.__copy_publication_source,
         )
 
     def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:

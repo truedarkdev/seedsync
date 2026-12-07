@@ -47,7 +47,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
-from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
+from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
@@ -974,21 +974,15 @@ class _ChildPublicationBoundary:
     def owns_prepared_copy(self, source: str, dest: str) -> bool:
         return self._copy is not None and self._copy.owns(self._copy_key)
 
-    def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes,
-                     source_stat: os.stat_result, destination_parent: os.stat_result,
-                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[PreparedMoveCopy]:
+    def prepare_copy(self, admission: MoveCopyAdmission,
+                     copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:
         assert self._copy is not None
         # Lend both anchored parents to the worker. Validate the leaf again
-        # with fresh anchors before publishing a completed preparation.
-        current: Callable[[], bool] = self._scope_epoch_current
-        if self._copy_parents is None:
-            # A root has stable configured paths, so the worker can also
-            # verify the admitted tree after copying from its descriptor.
-            current = lambda: self._scope_epoch_current() and source_is_current()
-        return self._copy.prepare(
-            self._copy_key, source, parent, snapshot, source_stat, destination_parent,
-            copy_file, current, child_parents=self._copy_parents,
-        )
+        # with fresh anchors. A root also checks its stable Stage path.
+        def current() -> bool:
+            return self._scope_epoch_current() and (self._copy_parents is not None or admission.stage_is_current())
+
+        return self._copy.prepare(self._copy_key, admission, copy_file, current, child_parents=self._copy_parents)
 
     def _scope_epoch_current(self) -> bool:
         controller = self._controller
@@ -1086,7 +1080,7 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         self.copy_ready = False
         self.copy_started = False
         self.pending_final_verification: _PendingFinalVerification | None = None
-        self._copy_identity: Optional[tuple[object, ...]] = None
+        self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
         target = authority.target
         name = target.name
         super().__init__(
@@ -1118,18 +1112,16 @@ class _ManualRetryMove(_ChildPublicationBoundary):
     def owns_copy(self) -> bool:
         return self._copy is not None and self._copy.owns(self._copy_key)
 
-    def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes,
-                     source_stat: os.stat_result, destination_parent: os.stat_result,
-                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[PreparedMoveCopy]:
+    def prepare_copy(self, admission: MoveCopyAdmission,
+                     copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:
         if not self.admission_is_current():
             raise _MovePublicationDeferred()
-        identity = (snapshot, source_stat.st_dev, source_stat.st_ino, destination_parent.st_dev, destination_parent.st_ino)
+        identity = admission.identity
         if self._copy_identity is None:
             self._copy_identity = identity
         elif self._copy_identity != identity:
             raise _MovePublicationDeferred()
-        result = super().prepare_copy(source, dest, parent, snapshot, source_stat, destination_parent,
-                                      copy_file, source_is_current)
+        result = super().prepare_copy(admission, copy_file)
         self.copy_started |= result is not None or self.owns_copy()
         self.waiting_for_copy = result is None
         self.copy_ready = False
@@ -11298,17 +11290,13 @@ class Controller:
             with os.scandir(temporary_path) as entries:
                 for entry in entries:
                     destination_child = os.path.join(dst, entry.name)
-                    try:
-                        rename_child = lambda: cls.__rename_no_replace(entry.path, destination_child)
-                        if automatic_move_boundary is None:
-                            rename_child()
-                        elif automatic_move_boundary.publish_no_replace(rename_child) is not True:
-                            raise _MovePublicationDeferred()
+                    unavailable = cls.__placement_rename(
+                        lambda: cls.__strict_placement_rename(entry.path, destination_child), automatic_move_boundary,
+                    )
+                    if unavailable is None:
                         if mutation_tracker is not None:
                             mutation_tracker.mutated()
-                    except OSError as error:
-                        if not cls.__is_no_replace_capability_error(error):
-                            raise
+                    else:
                         cls.__publish_temporary_no_replace(
                             entry.path, destination_child, mutation_tracker,
                             automatic_move_boundary,
@@ -11328,8 +11316,6 @@ class Controller:
             os.rmdir(temporary_path)
             if mutation_tracker is not None and automatic_move_boundary is not None:
                 mutation_tracker.published_directory = (dst, published_stat, expected_manifest)
-        except BaseException:
-            raise
         finally:
             if directory_fd is not None:
                 os.close(directory_fd)
@@ -11822,24 +11808,14 @@ class Controller:
         try:
             try:
                 if prepare_copy:
-                    destination_parent_stat = os.lstat(prepared_root)
-
-                    def source_is_current() -> bool:
-                        return retirement_journal.source_tree_snapshot(src) == source_snapshot
-
+                    admission = MoveCopyAdmission(src, dst, prepared_root, stage_witness, os.lstat(prepared_root))
+                    copy_file = cls.__copy_regular_file_to_temporary
                     if stat.S_ISDIR(source_stat.st_mode):
                         cls.__reject_nested_mounts_or_reparse_points(src)
-                        copy_file = cls.__copy_regular_file_to_temporary
                     else:
-                        def copy_file(source, temporary):
-                            return cls.__copy_regular_file_to_temporary(
-                                source, temporary, follow_source_descriptor=True,
-                            )
+                        copy_file = partial(copy_file, follow_source_descriptor=True)
                     try:
-                        prepared_copy = automatic_move_boundary.prepare_copy(
-                            src, dst, prepared_root, source_snapshot, source_stat, destination_parent_stat, copy_file,
-                            source_is_current,
-                        )
+                        prepared_copy = automatic_move_boundary.prepare_copy(admission, copy_file)
                     except (FileNotFoundError, BlockingIOError) as error:
                         raise _MovePublicationDeferred() from error
                     except OSError as error:
@@ -11855,23 +11831,18 @@ class Controller:
                             return (automatic_move_boundary.verify_prepared_copy() is True and
                                     (cls.__same_path_identity(prepared_copy.path, prepared_copy.identity)
                                      if prepared_directory_fallback else prepared_copy.is_current()) and
-                                    cls.__same_path_identity(prepared_root, destination_parent_stat) and
-                                    private_copy_root(src, dst, source_kind) == prepared_root and
-                                    source_is_current() and
+                                    cls.__same_path_identity(admission.parent, admission.parent_stat) and
+                                    private_copy_root(src, dst, source_kind) == admission.parent and
+                                    admission.stage_is_current() and
                                     (not journal_eligible or retirement_journal.roots_proof(src, dst, retirement_roots) == root_authority))
                         except OSError:
                             return False
 
                     automatic_move_boundary.bind_prepared_source(prepared_source_current)
-                elif mutation_tracker is None:
-                    copy_operation = lambda: cls.__copy_to_publish_temporary(src, destination_parent)
                 else:
-                    copy_operation = lambda: cls.__copy_to_publish_temporary(
-                        src, destination_parent,
-                        mutation_tracker=mutation_tracker,
-                        destination_path=dst,
-                    )
-                if not prepare_copy:
+                    copy_operation = partial(cls.__copy_to_publish_temporary, src, destination_parent)
+                    if mutation_tracker is not None:
+                        copy_operation = partial(copy_operation, mutation_tracker=mutation_tracker, destination_path=dst)
                     if automatic_move_boundary is None:
                         temporary_path, temporary_root = copy_operation()
                     else:

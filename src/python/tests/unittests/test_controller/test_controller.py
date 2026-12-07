@@ -30,7 +30,7 @@ from controller.model_updater import (
 )
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
-from controller.move_copy_ownership import MoveCopyOwnership
+from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.validate import ValidateProcess
 from controller.scan import (
@@ -13747,17 +13747,20 @@ class TestController(unittest.TestCase):
     def test_private_move_copy_discarded_by_controller_lifecycle(self):
         for explicit_stop in (False, True):
             with self.subTest(explicit_stop=explicit_stop), tempfile.TemporaryDirectory() as temporary:
-                source, final = (Path(temporary) / name for name in ("stage", "final"))
-                source.mkdir()
+                staging, final = (Path(temporary) / name for name in ("stage", "final"))
+                source = staging / "fixture-root"
+                source.mkdir(parents=True)
                 final.mkdir()
                 (source / "payload").write_bytes(b"complete source")
                 entered, release, wake = threading.Event(), threading.Event(), threading.Event()
                 ownership = MoveCopyOwnership(wake.set, lambda _: False, self.controller.logger)
                 self.controller._Controller__copy_ownership = ownership
-                ownership.configure(str(Path(temporary, "settings.cfg")), {"pair-test": (str(final), str(source))})
-                target = ModelFile.build_file_id("fixture-root", "pair-test")
+                ownership.configure(str(Path(temporary, "settings.cfg")), {"pair-test": (str(final), str(staging))})
+                target = ModelFile.build_file_id(source.name, "pair-test")
                 preparation = ownership.root_attempt("pair-test", target)
                 assert preparation is not None
+                admission = MoveCopyAdmission(str(source), str(final / source.name), str(final),
+                                             retirement_journal.source_tree_witness(str(source)), final.stat())
 
                 def blocked_copy(src, dst):
                     entered.set()
@@ -13766,8 +13769,7 @@ class TestController(unittest.TestCase):
 
                 try:
                     self.assertIsNone(preparation.prepare(
-                        ("first",), str(source), str(final), b"snapshot", source.stat(),
-                        final.stat(), blocked_copy, lambda: True,
+                        ("first",), admission, blocked_copy, admission.stage_is_current,
                     ))
                     self.assertTrue(entered.wait(2))
                     self.controller._Controller__advance_transfer_lifecycle(target, explicit_stop=explicit_stop)
@@ -26341,6 +26343,39 @@ class TestController(unittest.TestCase):
                 self.assertEqual(gate_failure_index - 1, copy_private.call_count)
                 self.assertEqual(b"fixture", source.read_bytes())
                 self.assertFalse(destination.exists())
+
+    @unittest.skipUnless(os.name == "posix", "native directory fallback")
+    def test_native_directory_child_gate_error_cannot_authorize_fallback(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, destination = Path(root, "source"), Path(root, "destination")
+            source.mkdir()
+            (source / "payload").write_bytes(b"fixture")
+            failure = OSError(errno.ENOTSUP, "cannot inspect scoped child publication authority")
+            attempts = 0
+
+            def publish(operation):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 4:
+                    # The prior calls tried Stage and scratch renames, then reserved Final.
+                    raise failure
+                operation()
+                return True
+
+            boundary = SimpleNamespace(publish_no_replace=publish, copy_private=lambda operation: operation())
+            with patch.object(Controller, "_Controller__rename_no_replace",
+                              side_effect=OSError(errno.ENOSYS, "unsupported")) as rename, \
+                    patch.object(Controller, "_Controller__rename_owned_directory",
+                                 return_value=OSError(errno.EXDEV, "different device")):
+                with self.assertRaises(OSError) as caught:
+                    Controller._Controller__publish_staging_no_replace(
+                        str(source), str(destination), automatic_move_boundary=boundary,
+                    )
+            self.assertIs(failure, caught.exception)
+            self.assertEqual(4, attempts)
+            self.assertEqual(2, rename.call_count)
+            self.assertEqual(b"fixture", (source / "payload").read_bytes())
+            self.assertEqual([], list(destination.iterdir()))
 
     def test_retirement_residue_is_bounded_and_never_follows_symlinks(self):
         with tempfile.TemporaryDirectory() as root:

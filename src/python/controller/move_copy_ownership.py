@@ -10,9 +10,30 @@ import json
 import os
 
 from .private_move_copy import ChildCopyReservations, PreparedMoveCopy, PrivateMoveCopy
+from . import retirement_journal
 
 
 _PairPaths = tuple[str, Optional[str]]
+
+
+@dataclass(frozen=True)
+class MoveCopyAdmission:
+    """The Stage witness and scratch parent admitted for one publication."""
+
+    source: str
+    destination: str
+    parent: str
+    stage: retirement_journal.SourceTreeWitness
+    parent_stat: os.stat_result
+
+    @property
+    def identity(self) -> tuple[bytes, int, int, int, int]:
+        source = self.stage.root_stat
+        return (self.stage.snapshot, source.st_dev, source.st_ino,
+                self.parent_stat.st_dev, self.parent_stat.st_ino)
+
+    def stage_is_current(self) -> bool:
+        return retirement_journal.source_tree_snapshot(self.source) == self.stage.snapshot
 
 
 @dataclass(frozen=True)
@@ -33,20 +54,18 @@ class MoveCopyAttempt:
         return self._current() and self._lane.owns_target(self._target, key)
 
     def prepare(
-            self, key: tuple[object, ...], source: str, parent: str, snapshot: bytes,
-            source_stat: os.stat_result, destination_parent: os.stat_result,
+            self, key: tuple[object, ...], admission: MoveCopyAdmission,
             copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool], *,
             publication_source: Optional[tuple[object, ...]] = None,
             child_parents: Optional[tuple[int, int]] = None,
     ) -> Optional[PreparedMoveCopy]:
         if not self._current():
             return None
-        key += (snapshot, source_stat.st_dev, source_stat.st_ino,
-                destination_parent.st_dev, destination_parent.st_ino)
         return self._lane.request(
-            self._target, key, source, source_stat, parent, copy_file,
+            self._target, key + admission.identity, admission.source, admission.stage.root_stat,
+            admission.parent, copy_file,
             lambda: self._current() and source_is_current(),
-            publication_source=publication_source, destination_parent=destination_parent,
+            publication_source=publication_source, destination_parent=admission.parent_stat,
             child_parents=child_parents,
         )
 

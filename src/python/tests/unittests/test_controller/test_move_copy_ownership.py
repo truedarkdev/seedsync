@@ -10,7 +10,8 @@ import time
 
 import pytest
 
-from controller.move_copy_ownership import MoveCopyOwnership
+from controller import retirement_journal
+from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.private_move_copy import PrivateMoveCopy
 from model import ModelFile
 
@@ -50,8 +51,9 @@ def _write_old_ticket(config: Path, parent: Path, scope: list[str] | None = None
 
 def _start(attempt, source, final, copy=shutil.copy2):
     assert attempt is not None
-    assert attempt.prepare(("fixture",), str(source), str(final), b"snapshot", source.stat(),
-                           final.stat(), copy, lambda: True) is None
+    admission = MoveCopyAdmission(str(source), str(final / source.name), str(final),
+                                 retirement_journal.source_tree_witness(str(source)), final.stat())
+    assert attempt.prepare(("fixture",), admission, copy, admission.stage_is_current) is None
 
 
 def test_recovers_legacy_and_both_scoped_ticket_namespaces(tmp_path):

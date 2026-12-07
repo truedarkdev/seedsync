@@ -28,7 +28,7 @@ from controller.extract import ExtractCompletedResult
 from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.persist_keys import KEY_SEP
 from controller.private_move_copy import PrivateMoveCopy
-from controller.move_copy_ownership import MoveCopyOwnership
+from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.model_updater import (
     ModelUpdater,
     _PendingCompletionPublication,
@@ -18409,10 +18409,9 @@ class TestModelUpdater(unittest.TestCase):
             lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
             boundary = _AutomaticMoveBoundary(updater, controller, lock, model.get_file(file_id), None)
             try:
-                self.assertIsNone(boundary.prepare_copy(
-                    str(payload), str(target / payload.name), str(target), b"snapshot", payload.stat(),
-                    target.stat(), held_copy, lambda: True,
-                ))
+                admission = MoveCopyAdmission(str(payload), str(target / payload.name), str(target),
+                                             retirement_journal.source_tree_witness(str(payload)), target.stat())
+                self.assertIsNone(boundary.prepare_copy(admission, held_copy))
                 self.assertTrue(copy_started.wait(5))
                 self.assertTrue(boundary.owns_prepared_copy(str(payload), str(target / payload.name)))
                 listener = MagicMock()
