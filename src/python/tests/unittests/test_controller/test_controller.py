@@ -18660,7 +18660,7 @@ class TestController(unittest.TestCase):
             root.file_id, "nested", frozenset({"pair-a"}))[0])
         outcome = self._drive_incomplete_collision_batch(root, intent)
         self.assertEqual(("deferred", "collision_equal_scoped_rescan"), outcome[:2])
-        self.assertEqual(2, intent.collision_leaf_index)
+        self.assertEqual(2, intent.collision_leaf_batch.index)
         self.assertEqual(2, intent.scoped_rescan_attempts)  # No reset of the spent initial fence.
         self.assertTrue(Path(staging, "release", "nested", "partial.bin.lftp-pget-status").exists())
         self.assertEqual(b"part", Path(staging, "release", "nested", "partial.bin").read_bytes())
