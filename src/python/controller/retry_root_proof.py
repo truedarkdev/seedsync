@@ -46,6 +46,12 @@ class RootProof:
         except OSError:
             return False
 
+    def with_published_final(self, path: str, identity: os.stat_result) -> RootProof | None:
+        """Advance only the absent Final boundary changed by this publisher."""
+        if self.kind is not RootProofKind.STAGED or not self.boundaries or self.boundaries[0] != (path, None):
+            return None
+        return RootProof(self.kind, ((path, _stamp(identity)), *self.boundaries[1:]))
+
 
 @dataclass(frozen=True)
 class RootProofTarget:

@@ -195,12 +195,16 @@ class RetryMoveCoordinator:
             if attempt.continuation_is_current():
                 if not census_current(target.pair_id):
                     continue
-                attempt.copy_ready |= take_copy_ready(target.pair_id, target.file_id)
-                if not attempt.copy_ready:
-                    if attempt.copy_started and not attempt.owns_copy():
-                        authority.invalidated.set()
-                    elif not attempt.copy_lane_idle():
+                if attempt.pending_final_sync is not None:
+                    if not attempt.pending_final_sync.future.done():
                         continue
+                else:
+                    attempt.copy_ready |= take_copy_ready(target.pair_id, target.file_id)
+                    if not attempt.copy_ready:
+                        if attempt.copy_started and not attempt.owns_copy():
+                            authority.invalidated.set()
+                        elif not attempt.copy_lane_idle():
+                            continue
             yield attempt.command
 
     def dequeued(self, command: Controller.Command, census_current: Callable[[str], bool]) -> bool:
@@ -440,6 +444,15 @@ class RetryMoveCoordinator:
         collision = operations.inspect_collision(file)
         if collision.conflicts:
             return RetryMoveFailure.coverage("claim_conflict")
+        copy = command.retry_move_copy
+        if copy is not None and copy.pending_final_sync is not None:
+            if not copy.continuation_is_current():
+                return RetryMoveFailure.coverage("publication_superseded")
+            if collision.owned_claim is not None:
+                return RetryMoveFailure.coverage("claim_changed")
+            # This exact reservation has already published Final by no-replace.
+            # The root admission below proves that binding again before retirement.
+            return RetryMoveCollision(None, None, None, False, False)
         expired = time.monotonic() >= command.retry_move_census_deadline
         if command.retry_move_guard is not None and collision.prior_claim is None:
             if not collision.unresolved or expired:

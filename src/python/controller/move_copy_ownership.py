@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from logging import Logger
 from typing import Callable, Optional
@@ -54,6 +55,9 @@ class MoveCopyAttempt:
 
     def verify_ready(self) -> bool:
         return self._current() and self._lane.verify_ready_directory(self._target)
+
+    def sync_published_parent(self, sync: Callable[[int], None]) -> Future[None] | None:
+        return self._lane.sync_published_parent(self._target, sync) if self._current() else None
 
     def discard(self) -> None:
         if self._current():

@@ -48,7 +48,7 @@ from .scan import (
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
-from .placement_manifest import TreeManifest, publication_tree_manifest
+from .placement_manifest import TreeManifest, publication_tree_identity, publication_tree_manifest
 from .private_move_copy import PreparedMoveCopy
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .retry_move import (
@@ -1058,6 +1058,14 @@ class _ChildPublicationBoundary:
                     return True
 
 
+@dataclass
+class _PendingFinalParentSync:
+    future: Future[None]
+    settle: Callable[[Future[None]], None]
+    tracker: _MoveMutationTracker
+    invalidation: tuple[str, int] | None = None
+
+
 class _ManualRetryMove(_ChildPublicationBoundary):
     """Use the native publisher's private-copy path for one fully staged root."""
 
@@ -1069,6 +1077,7 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         self.waiting_for_copy = False
         self.copy_ready = False
         self.copy_started = False
+        self.pending_final_sync: _PendingFinalParentSync | None = None
         self._copy_identity: Optional[tuple[object, ...]] = None
         target = authority.target
         name = target.name
@@ -1122,6 +1131,46 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         # A stale or unavailable lane must not fall through to a synchronous
         # payload copy inside the manual command drain.
         raise _MovePublicationDeferred()
+
+    def defer_final_parent_sync(
+            self, destination: str, identity: os.stat_result, tracker: _MoveMutationTracker,
+            sync: Callable[[int], None], settle: Callable[[Future[None]], None],
+    ) -> bool:
+        receipt = self.command.retry_root_result
+        if self._copy is None or receipt is None or receipt[0] is not self.authority or receipt[1] is None:
+            return False
+        published = receipt[1].with_published_final(destination, identity)
+        if published is None:
+            return False
+        future = self._copy.sync_published_parent(sync)
+        if future is None:
+            return False
+        self.command.retry_root_result = (receipt[0], published)
+        self.pending_final_sync = _PendingFinalParentSync(future, settle, tracker)
+        # The private payload name has been consumed by the atomic rename.
+        self._prepared_source_current = published.is_current
+        self.waiting_for_copy = True
+        return True
+
+    def settle_final_parent_sync(self, source: str, destination: str) -> None:
+        pending = self.pending_final_sync
+        if (pending is None or self._copy_paths != (source, destination) or not pending.future.done() or
+                not self.run_if_scope_current()):
+            raise _MovePublicationDeferred()
+        pending.settle(pending.future)
+
+    def finish_prepared_copy(self) -> None:
+        pending = self.pending_final_sync
+        self.pending_final_sync = None
+        super().finish_prepared_copy()
+        if pending is not None and pending.invalidation is not None:
+            # On cancellation Final may already exist, but Stage is still
+            # recoverable. Fence scans that started before the rename.
+            updater = getattr(self._controller, "_Controller__updater", None)
+            finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
+            if callable(finish):
+                root, token = pending.invalidation
+                finish(root, self._pair_id, token, True)
 
 
 class ControllerError(AppError):
@@ -9288,12 +9337,14 @@ class Controller:
                 "source_exists": os.path.exists(src),
                 "same_path": os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)),
             })
-        mutation_tracker = _MoveMutationTracker(
+        manual_move = automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None
+        pending_final = manual_move.pending_final_sync if manual_move is not None else None
+        mutation_tracker = pending_final.tracker if pending_final is not None else _MoveMutationTracker(
             trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
         )
         journal_path, retirement_context = None, None
         native_only = getattr(automatic_move_boundary, "native_only", False) is True
-        if retirement_journal_enabled:
+        if retirement_journal_enabled and pending_final is None:
             try:
                 journal_path, retirement_context = self.__retirement_binding(
                     name, path_pair_id, src, dst, (staging_path, final_path),
@@ -9347,6 +9398,8 @@ class Controller:
             if not native_only:
                 self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
         if not os.path.exists(src):
+            if pending_final is not None:
+                return Controller.MoveFromStagingResult.DEFERRED
             if require_collision_proof:
                 if self.__completed_owned_collision_claim_matches(src, dst):
                     settled_claim = self.__settle_collision_claim_for_tree(src, dst)
@@ -9380,7 +9433,10 @@ class Controller:
                     "result": "same_path",
                 })
             return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
-        if self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id):
+        # A published copy already passed this walk. Its settlement requires the
+        # exact pre-publication Stage tree, including every nested entry, and the
+        # continuation revalidates the remote source used to classify artifacts.
+        if pending_final is None and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id):
             self.logger.warning(
                 "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
                 name,
@@ -9397,8 +9453,9 @@ class Controller:
 
         local_root_invalidation: Optional[tuple[str, int]] = None
         move_completed_at: Optional[datetime] = None
-        mutation_tracker.retirement_journal_path = journal_path
-        mutation_tracker.retirement_context = retirement_context
+        if pending_final is None:
+            mutation_tracker.retirement_journal_path = journal_path
+            mutation_tracker.retirement_context = retirement_context
         try:
             # Re-resolve immediately before the mutation to narrow the window
             # for a path component to be replaced with a symlink.
@@ -9412,14 +9469,19 @@ class Controller:
             updater = getattr(self, "_Controller__updater", None)
             invalidate = getattr(updater, "begin_final_move_local_root_invalidation", None)
             root_name = name.replace("\\", "/").split("/", 1)[0]
-            if callable(invalidate) and isinstance(local_generation, int) and root_name:
+            if pending_final is not None:
+                local_root_invalidation = pending_final.invalidation
+                pending_final.invalidation = None
+            elif callable(invalidate) and isinstance(local_generation, int) and root_name:
                 token = invalidate(root_name, path_pair_id, local_generation)
                 if isinstance(token, int):
                     local_root_invalidation = (root_name, token)
                     bind_invalidation = getattr(automatic_move_boundary, "bind_move_invalidation", None)
                     if callable(bind_invalidation):
                         bind_invalidation(path_pair_id, root_name, local_generation, token)
-            if self.__safe_existing_directory(src) and self.__safe_existing_directory(dst):
+            if pending_final is not None:
+                manual_move.settle_final_parent_sync(src, dst)
+            elif self.__safe_existing_directory(src) and self.__safe_existing_directory(dst):
                 if isinstance(automatic_move_boundary, _ManualRetryMove):
                     # The accepted route owns an absent destination. Leave a
                     # newly appeared tree for normal collision admission.
@@ -9515,6 +9577,9 @@ class Controller:
                     force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
             return Controller.MoveFromStagingResult.COMPLETED
         except _MovePublicationDeferred:
+            if manual_move is not None and manual_move.pending_final_sync is not None:
+                manual_move.pending_final_sync.invalidation = local_root_invalidation
+                local_root_invalidation = None
             if should_trace:
                 self.__trace_target_archive_event("move_from_staging_result", {
                     "file_id": trace_file_id,
@@ -11765,6 +11830,92 @@ class Controller:
         if mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled():
             publication_metrics = {key: None for key in _FINAL_MOVE_REMOVE_SOURCE_METRICS}
             retirement_diagnostics = {"retirement_failure_phase": "none"}
+        final_sync_deferred = False
+
+        def verify_copied_final(published_stat: os.stat_result, manifest: TreeManifest,
+                                tree_identity: bytes | None = None) -> None:
+            if not cls.__same_path_identity(dst, published_stat):
+                raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
+            observed = publication_tree_identity(dst) if tree_identity is not None else (publication_tree_manifest(dst), None)
+            if observed != (manifest, tree_identity):
+                raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
+            if mutation_tracker is not None:
+                mutation_tracker.capture_regular_destination(
+                    dst, published_stat)
+                if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
+                    mutation_tracker.published_directory = (dst, published_stat, manifest)
+            if mutation_tracker is not None:
+                mutation_tracker.record_publication(
+                    "verify", "verify", "destination",
+                    source_path=src,
+                    temporary_path=temporary_path,
+                    destination_parent_path=destination_parent,
+                    destination_path=dst,
+                    temporary_created=temporary_created,
+                )
+
+        def retire_copied_source(revalidate: Optional[Callable[[], None]] = None) -> None:
+            try:
+                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck"):
+                    started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
+                    try:
+                        if retirement_journal.source_tree_snapshot(src) != source_snapshot:
+                            raise OSError(errno.EAGAIN, "staging source changed during publication", src)
+                    finally:
+                        _MoveMutationTracker.finish_publication_phase(
+                            publication_metrics, "outer_source_recheck_ns", started_ns,
+                        )
+                if revalidate is not None:
+                    revalidate()
+                cleanup_private = getattr(automatic_move_boundary, "cleanup_private", None) \
+                    if automatic_move_boundary is not None else None
+                if not callable(cleanup_private):
+                    cleanup_private = None
+                cls.__remove_published_source(
+                    src, source_stat, source_claim_snapshot,
+                    publication_metrics=publication_metrics,
+                    cleanup_private=cleanup_private,
+                    retirement_diagnostics=retirement_diagnostics,
+                    verified_destination=dst if journal_eligible else None,
+                    retirement_journal_path=journal_path,
+                    retirement_context=retirement_context,
+                    retirement_roots=retirement_roots,
+                    expected_root_authority=root_authority,
+                )
+                if journal_eligible and cls.__settle_retirement_journal(
+                        src, dst, journal_path, retirement_context, retirement_roots) is not True:
+                    raise OSError(errno.EAGAIN, "source retirement remains pending", src)
+                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "caller_parent_sync"):
+                    started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
+                    try:
+                        cls.__sync_directory_if_supported(os.path.dirname(src))
+                    finally:
+                        _MoveMutationTracker.finish_publication_phase(
+                            publication_metrics, "caller_parent_sync_ns", started_ns,
+                        )
+            except BaseException as error:
+                if mutation_tracker is not None:
+                    mutation_tracker.record_publication(
+                        "remove_source", "remove_source", "source", error,
+                        source_path=src,
+                        destination_parent_path=destination_parent,
+                        destination_path=dst,
+                        temporary_created=temporary_created,
+                        publication_metrics=publication_metrics,
+                        retirement_diagnostics=retirement_diagnostics,
+                    )
+                raise
+            if mutation_tracker is not None:
+                mutation_tracker.record_publication(
+                    "remove_source", "remove_source", "source",
+                    source_path=src,
+                    destination_parent_path=destination_parent,
+                    destination_path=dst,
+                    temporary_created=temporary_created,
+                    publication_metrics=publication_metrics,
+                    retirement_diagnostics=retirement_diagnostics,
+                )
+
         try:
             try:
                 if prepare_copy:
@@ -11876,25 +12027,38 @@ class Controller:
                 if not os.path.lexists(dst) or os.path.lexists(temporary_path):
                     raise OSError(errno.EIO, "temporary publication did not reach the expected final state", dst)
                 published_stat = os.lstat(dst)
+                if (journal_eligible and isinstance(automatic_move_boundary, _ManualRetryMove) and prepared_copy is not None and
+                        prepared_copy.tree_identity is not None and mutation_tracker is not None):
+                    if not os.path.samestat(prepared_copy.identity, published_stat):
+                        raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
+
+                    def revalidate() -> None:
+                        if not automatic_move_boundary.run_if_scope_current():
+                            raise _MovePublicationDeferred()
+
+                    def settle_after_sync(future: Future[None]) -> None:
+                        try:
+                            future.result()
+                            verify_copied_final(published_stat, temporary_manifest, prepared_copy.tree_identity)
+                        except BaseException as error:
+                            mutation_tracker.record_publication(
+                                "verify", "verify", "destination", error,
+                                source_path=src, temporary_path=temporary_path,
+                                destination_parent_path=destination_parent, destination_path=dst,
+                                temporary_created=True,
+                            )
+                            raise
+                        retire_copied_source(revalidate)
+
+                    def sync_bound_parent(descriptor: int) -> None:
+                        cls.__sync_directory_if_supported(f"/proc/self/fd/{descriptor}")
+
+                    if automatic_move_boundary.defer_final_parent_sync(
+                            dst, published_stat, mutation_tracker, sync_bound_parent, settle_after_sync):
+                        final_sync_deferred = True
+                        raise _MovePublicationDeferred()
                 cls.__sync_directory_if_supported(os.path.dirname(dst))
-                if not cls.__same_path_identity(dst, published_stat):
-                    raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                if publication_tree_manifest(dst) != temporary_manifest:
-                    raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                if mutation_tracker is not None:
-                    mutation_tracker.capture_regular_destination(
-                        dst, published_stat)
-                    if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
-                        mutation_tracker.published_directory = (dst, published_stat, temporary_manifest)
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "verify", "verify", "destination",
-                        source_path=src,
-                        temporary_path=temporary_path,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=temporary_created,
-                    )
+                verify_copied_final(published_stat, temporary_manifest)
             except OSError as error:
                 if temporary_rename_completed or not cls.__is_no_replace_capability_error(error):
                     if mutation_tracker is not None:
@@ -11950,71 +12114,15 @@ class Controller:
                         temporary_created=temporary_created,
                     )
             temporary_path = None
-            try:
-                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck"):
-                    started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                    try:
-                        if retirement_journal.source_tree_snapshot(src) != source_snapshot:
-                            raise OSError(errno.EAGAIN, "staging source changed during publication", src)
-                    finally:
-                        _MoveMutationTracker.finish_publication_phase(
-                            publication_metrics, "outer_source_recheck_ns", started_ns,
-                        )
-                cleanup_private = getattr(automatic_move_boundary, "cleanup_private", None) \
-                    if automatic_move_boundary is not None else None
-                if not callable(cleanup_private):
-                    cleanup_private = None
-                cls.__remove_published_source(
-                    src, source_stat, source_claim_snapshot,
-                    publication_metrics=publication_metrics,
-                    cleanup_private=cleanup_private,
-                    retirement_diagnostics=retirement_diagnostics,
-                    verified_destination=dst if journal_eligible else None,
-                    retirement_journal_path=journal_path,
-                    retirement_context=retirement_context,
-                    retirement_roots=retirement_roots,
-                    expected_root_authority=root_authority,
-                )
-                if journal_eligible and cls.__settle_retirement_journal(
-                        src, dst, journal_path, retirement_context, retirement_roots) is not True:
-                    raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "caller_parent_sync"):
-                    started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                    try:
-                        cls.__sync_directory_if_supported(os.path.dirname(src))
-                    finally:
-                        _MoveMutationTracker.finish_publication_phase(
-                            publication_metrics, "caller_parent_sync_ns", started_ns,
-                        )
-            except BaseException as error:
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "remove_source", "remove_source", "source", error,
-                        source_path=src,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=temporary_created,
-                        publication_metrics=publication_metrics,
-                        retirement_diagnostics=retirement_diagnostics,
-                    )
-                raise
-            if mutation_tracker is not None:
-                mutation_tracker.record_publication(
-                    "remove_source", "remove_source", "source",
-                    source_path=src,
-                    destination_parent_path=destination_parent,
-                    destination_path=dst,
-                    temporary_created=temporary_created,
-                    publication_metrics=publication_metrics,
-                    retirement_diagnostics=retirement_diagnostics,
-                )
+            retire_copied_source()
         except BaseException:
             publication_error = True
             raise
         finally:
             cleanup_paths = []
             if prepared_copy is not None:
-                automatic_move_boundary.finish_prepared_copy()
+                if not final_sync_deferred:
+                    automatic_move_boundary.finish_prepared_copy()
             else:
                 if temporary_path is not None:
                     cleanup_paths.append(temporary_path)
