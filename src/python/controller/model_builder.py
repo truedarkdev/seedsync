@@ -8380,6 +8380,10 @@ class ModelBuilder:
                 affected_file_ids=changed_file_ids,
             )
 
+    @property
+    def downloaded_timestamp_overlay_generation(self) -> int:
+        return self.__downloaded_timestamp_overlay_generation
+
     def set_extract_statuses(self, extract_statuses: List[ExtractStatus]) -> None:
         prev_extract_statuses = self.__extract_statuses
         self.__extract_statuses = {

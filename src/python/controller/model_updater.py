@@ -13510,6 +13510,11 @@ class ModelUpdater(_ControllerCoreAccess):
                     )
         if active_delta_file_ids is not None:
             active_delta_timing: dict[str, object] = {}
+            # The partial builder copies this generation. If it already
+            # differs from the live model, the render cannot pass authorization.
+            timestamp_overlay_rejected = type(model_builder) is ModelBuilder and isinstance(model, Model) and (
+                model_builder.downloaded_timestamp_overlay_generation != model.downloaded_timestamp_overlay_generation
+            )
             def record_active_delta_timing(phase: str, duration_ms: int) -> None:
                 key = {
                     "selected_pair": "selected_pair_duration_bucket",
@@ -13518,21 +13523,21 @@ class ModelUpdater(_ControllerCoreAccess):
                 }.get(phase)
                 if key is not None:
                     active_delta_timing[key] = _progress_lineage_duration_bucket(duration_ms)
-            try:
-                if isinstance(model_builder, ModelBuilder) and _active_delta_rejection_trace_enabled(controller):
-                    partial_build = active_delta_builder(active_delta_file_ids, record_active_delta_timing)
-                else:
-                    partial_build = active_delta_builder(active_delta_file_ids)
-                partial_model = partial_build.model
-            except Exception:
-                # A temporary renderer is an optimization only.  Preserve the
-                # dirty builder and let the established full reconciliation
-                # rebuild instead of aborting this controller tick.
-                partial_build = None
-                partial_model = None
-            _record_progress_lineage(
-                controller, lftp_status_poll_correlation, "active_delta_builder", active_delta_timing,
-            )
+            partial_build = None
+            partial_model = None
+            if not timestamp_overlay_rejected:
+                try:
+                    if isinstance(model_builder, ModelBuilder) and _active_delta_rejection_trace_enabled(controller):
+                        partial_build = active_delta_builder(active_delta_file_ids, record_active_delta_timing)
+                    else:
+                        partial_build = active_delta_builder(active_delta_file_ids)
+                    partial_model = partial_build.model
+                except Exception:
+                    # Preserve the dirty builder for the ordinary full reconciliation.
+                    partial_build = None
+                _record_progress_lineage(
+                    controller, lftp_status_poll_correlation, "active_delta_builder", active_delta_timing,
+                )
 
             def tree_file_count(file: ModelFile) -> int:
                 return 1 + sum(tree_file_count(child) for child in file.get_children())
@@ -13563,8 +13568,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     # from the live model, it cannot publish selected roots
                     # and must not suppress the established full-build path.
                     active_transfer_delta_rejected = True
-                    active_delta_authorization_rejected = authorization_called and \
-                        authorization_outcome == "ok"
+                    active_delta_authorization_rejected = timestamp_overlay_rejected or (
+                        authorization_called and authorization_outcome == "ok"
+                    )
                     partial_model = None
                     if _active_delta_rejection_trace_enabled(controller):
                         diagnostics_reader = getattr(model_builder, "active_transfer_delta_diagnostics", None)

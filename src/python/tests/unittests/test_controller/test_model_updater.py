@@ -15074,6 +15074,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp.status.return_value = [initial_status]
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
+        builder.build_active_transfer_roots = MagicMock(wraps=builder.build_active_transfer_roots)
         updater = ModelUpdater(controller)
 
         updater.update()
@@ -15081,6 +15082,7 @@ class TestModelUpdater(unittest.TestCase):
         builder.build_model.assert_called_once_with(
             diagnostic_target_root_ids=("root",),
         )
+        builder.build_active_transfer_roots.assert_not_called()
         self.assertEqual(1, live_model.downloaded_timestamp_overlay_generation)
         self.assertEqual(25, live_model.get_file("root").transferred_size)
 
@@ -15167,12 +15169,14 @@ class TestModelUpdater(unittest.TestCase):
         )
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
+        builder.build_active_transfer_roots = MagicMock(wraps=builder.build_active_transfer_roots)
 
         ModelUpdater(controller).update()
 
         self.assertEqual(25, live_model.get_file("root").transferred_size)
         self.assertFalse(builder.has_changes())
         builder.build_model.assert_not_called()
+        builder.build_active_transfer_roots.assert_called_once()
 
     def test_scoped_active_scan_delta_preserves_exact_model_identity(self):
         builder = ModelBuilder()
