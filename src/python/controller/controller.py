@@ -5014,6 +5014,10 @@ class Controller:
                         ordinary.invalidate()
                 except Exception:
                     ordinary.invalidate()
+            if explicit_stop:
+                self.__model.withdraw_folder_progress_for_stop(
+                    file_id, getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
+                )
             if peers:
                 self.__model.clear_active_progress_overlays_except(peers)
             else:

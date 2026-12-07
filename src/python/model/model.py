@@ -1150,6 +1150,27 @@ class Model:
             self.__notify_legacy_overlay_correction_if_needed(file_id, file)
             self.__notify_versioned_change(file, global_version, scope_version)
 
+    def withdraw_folder_progress_for_stop(self, file_id: str, lifecycle_epoch: int) -> None:
+        """Revoke a running folder's overlay without republishing its old base."""
+        published, owner = self.published_file_with_job_identity(file_id)
+        overlay = self.__active_progress_overlays.get(file_id)
+        if (published is None or published.state != ModelFile.State.DOWNLOADING or
+                not published.is_dir or not published.is_stoppable or published.explicitly_stopped or
+                owner is None or owner[1] != "mirror" or
+                self.__active_progress_overlay_job_identities.get(file_id) != owner or
+                self.__active_progress_overlay_lifecycle_epochs.get(file_id) != lifecycle_epoch or
+                overlay is None or type(overlay.transferred_size) is not int or overlay.transferred_size <= 0 or
+                published.transferred_size != overlay.transferred_size):
+            return
+        self.__active_progress_overlays.pop(file_id)
+        self.__active_progress_overlay_job_identities.pop(file_id)
+        self.__active_progress_overlay_lifecycle_epochs.pop(file_id)
+        self.clear_published_file_job_identity_if_matches(file_id, owner)
+        # Scoped readers can still read the last committed projection. The
+        # normal stopped-row mutation will replace it with current scan evidence.
+        self.__legacy_overlay_correction_file_ids.discard(file_id)
+        self.__legacy_overlay_correction_old_files.pop(file_id, None)
+
     def clear_active_progress_overlays_except(self, preserved_file_ids: Set[str]) -> set[str]:
         """Clear only live projections outside one protected root set.
 
