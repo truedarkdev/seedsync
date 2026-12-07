@@ -4713,6 +4713,9 @@ class ModelBuilder:
                                          matching_lftp_job_id: Optional[int] = None,
                                          matching_lftp_job_type: Optional[LftpJobStatus.Type | str] = None,
                                          ) -> Optional[_TransferState]:
+        # A cold build can ask for this at every node before any transfer exists.
+        if not self.__recent_live_transfer_snapshots:
+            return None
         root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
         if matching_lftp_job_id is not None:
             resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(

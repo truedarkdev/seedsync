@@ -6843,6 +6843,28 @@ class TestModelBuilder(unittest.TestCase):
         model = self.model_builder.build_model()
         self.assertEqual(1, model.get_file("a").download_progress)
 
+    def test_build_with_empty_recent_transfer_store_skips_scoped_snapshot_resolution(self):
+        remote = SystemFile("folder", 200, True)
+        remote.path_pair_id = "pair-a"
+        remote.add_child(SystemFile("leaf.bin", 200, False))
+        local = SystemFile("folder", 100, True)
+        local.path_pair_id = "pair-a"
+        local.add_child(SystemFile("leaf.bin", 100, False))
+        self.model_builder.set_remote_files([remote])
+        self.model_builder.set_local_files([local])
+
+        with patch.object(
+                self.model_builder,
+                "_ModelBuilder__resolve_recent_live_transfer_snapshot",
+                wraps=self.model_builder._ModelBuilder__resolve_recent_live_transfer_snapshot,
+        ) as resolve:
+            model = self.model_builder.build_model()
+
+        root = model.get_file(ModelFile.build_file_id("folder", "pair-a"))
+        self.assertEqual(ModelFile.State.DEFAULT, root.state)
+        self.assertEqual(100, root.get_children()[0].local_size)
+        resolve.assert_not_called()
+
     def test_build_recent_live_transfer_snapshot_handoff(self):
         self.model_builder.clear()
         self.model_builder.set_remote_files([SystemFile("a", 1000, False)])
