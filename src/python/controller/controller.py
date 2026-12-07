@@ -51,6 +51,7 @@ from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
+from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .retry_move import (
@@ -14786,6 +14787,237 @@ class Controller:
 
     __external_initial_rescan_failure_reason = staticmethod(external_scan_failure_reason)
 
+    def __queue_retry_diagnostics_enabled(self) -> bool:
+        try:
+            return self.queue_http_wait_trace_enabled()
+        except Exception:
+            return False
+
+    def __trace_initial_rescan_rejection(
+            self, intent: DeferredQueueIntent, failure_reason: str, proof: dict[str, object],
+    ) -> None:
+        try:
+            allowed_failure_reasons = {
+                "initial_local_scan_failed", "initial_local_scan_recoverable_failed",
+                "initial_local_scan_unknown", "initial_local_scan_recoverable_unknown",
+                "initial_local_scan_session_changed", "initial_local_scan_generation_reset",
+                "initial_remote_scan_failed", "initial_remote_scan_unknown",
+                "initial_remote_scan_session_changed", "initial_remote_scan_generation_reset",
+            }
+            allowed_proof_reasons = {
+                "root_shape", "remote_not_ready", "builder_reader_unavailable",
+                "overlay_unknown_unavailable", "overlay_not_unknown",
+                "scan_reader_unavailable", "scan_snapshot_unknown", "source_absent",
+                "source_shape_unknown", "run_mismatch", "below_work_floor",
+                "ahead_of_process", "builder_proof_mismatch", "inspection_error",
+                "baseline_unavailable", "baseline_run_mismatch", "baseline_not_newer",
+                "accepted",
+            }
+            allowed_accumulator_gates = {
+                "invalid_root", "no_active_generation", "no_current_outcome",
+                "outcome_generation_mismatch", "root_outcome_missing",
+                "root_outcome_invalid", "root_incomplete", "confirmed_delete",
+                "source_absent", "source_shape", "accepted",
+            }
+            generations = intent.rescan_generations
+            baseline_generation = None
+            if isinstance(generations, tuple) and len(generations) == 2 and \
+                    isinstance(generations[0], tuple) and len(generations[0]) == 2:
+                candidate = generations[0][1]
+                if type(candidate) is int and 0 <= candidate <= 2**63 - 1:
+                    baseline_generation = candidate
+
+            def bounded_generation(value: object) -> object:
+                return value if type(value) is int and 0 <= value <= 2**63 - 1 else "unknown"
+
+            proof_result = proof.get("result")
+            proof_result = proof_result if proof_result in ("accepted", "rejected") else "unknown"
+            proof_reason = proof.get("reason")
+            proof_reason = proof_reason if proof_reason in allowed_proof_reasons else "unknown"
+            root_proof_gate = proof.get("root_proof_gate")
+            root_proof_gate = root_proof_gate if isinstance(root_proof_gate, dict) else {}
+            accumulator_gate = root_proof_gate.get("gate")
+            accumulator_gate = accumulator_gate if accumulator_gate in allowed_accumulator_gates else "unknown"
+            relation = proof.get("generation_vs_baseline")
+            relation = relation if relation in ("newer", "equal", "older", "unknown") else "unknown"
+            self.logger.warning(
+                "Deferred Queue final rejection corr=%s reason=%s proof=%s proof_reason=%s "
+                "accumulator_gate=%s accumulator_generation=%s outcome_generation=%s "
+                "root_final_complete=%s root_staging_complete=%s delete_fence_generation=%s "
+                "baseline_generation=%s root_generation=%s process_generation=%s "
+                "work_floor=%s generation_vs_baseline=%s remote_ready=%s "
+                "run_matches_current=%s builder_proof_matches_source=%s",
+                "fractional-mtime:{}".format(opaque_trace_correlation(intent.file_id)),
+                failure_reason if failure_reason in allowed_failure_reasons else "unknown",
+                proof_result,
+                proof_reason,
+                accumulator_gate,
+                bounded_generation(root_proof_gate.get("active_generation")),
+                bounded_generation(root_proof_gate.get("outcome_generation")),
+                root_proof_gate.get("root_final_complete")
+                if type(root_proof_gate.get("root_final_complete")) is bool else "unknown",
+                root_proof_gate.get("root_staging_complete")
+                if type(root_proof_gate.get("root_staging_complete")) is bool else "unknown",
+                bounded_generation(root_proof_gate.get("confirmed_delete_generation")),
+                baseline_generation if baseline_generation is not None else "unknown",
+                bounded_generation(proof.get("root_generation")),
+                bounded_generation(proof.get("process_generation")),
+                bounded_generation(proof.get("effective_work_floor")),
+                relation,
+                proof.get("remote_ready") if type(proof.get("remote_ready")) is bool else "unknown",
+                proof.get("run_matches_current")
+                if type(proof.get("run_matches_current")) is bool else "unknown",
+                proof.get("builder_proof_matches_source")
+                if type(proof.get("builder_proof_matches_source")) is bool else "unknown",
+            )
+        except Exception:
+            # The final rejection mirror is diagnostic-only.
+            pass
+
+    def __settle_initial_rescan_deadline(self, intent: DeferredQueueIntent, wait: InitialScanWait) -> None:
+        grace = wait is InitialScanWait.GRACE
+        reason = "awaiting_scan_publication" if grace else "initial_scan_authority_deadline"
+        if grace:
+            # Scanner results publish after command processing. Give an
+            # arrived result one turn to become authoritative.
+            intent.rescan_deadline_grace_consumed = True
+            intent.rescan_deadline_monotonic = time.monotonic() + self._ACTIVE_PROCESS_INTERVAL_SECONDS
+        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
+            "schema": "queue_readiness.v1",
+            "phase": "rescan_deadline_grace" if grace else "rescan_deadline",
+            "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
+            "outcome": "pending" if grace else "timeout",
+            "reason": reason,
+            "ready": False,
+        })
+        if grace:
+            return
+        # Snapshot old waiters before callbacks, which can synchronously
+        # enqueue a new attempt. A retained claim still has to be restored.
+        waiters = self.__take_queued_deferred_queue_waiters(intent.file_id)
+        self.__retire_deferred_queue_intent(intent.file_id, reason)
+        intent.rescan_deadline_monotonic = None
+        self.__notify_deferred_queue_failure(intent, reason)
+        for waiter in waiters:
+            self.__notify_queue_failure_callbacks(waiter, reason)
+
+    def __advance_initial_queue_rescan(
+            self, intent: DeferredQueueIntent, deferred_file: ModelFile,
+    ) -> InitialScanHandoff | None:
+        """Consume this turn or return the authority for a normal Queue retry."""
+        failure_reason = self.__initial_rescan_failure_reason(intent)
+        allow_local_root_proof = False
+        proof_diagnostic: dict[str, object] | None = None
+        diagnostics = self.__queue_retry_diagnostics_enabled()
+        if failure_reason in (
+                "initial_local_scan_recoverable_failed",
+                "initial_local_scan_recoverable_unknown",
+        ) and getattr(intent.command, "origin", "manual") == "manual":
+            if diagnostics:
+                proof_diagnostic = {}
+            allow_local_root_proof = self.__has_fresh_local_root_scan_proof(
+                deferred_file, intent, proof_diagnostic,
+            )
+            if proof_diagnostic is not None:
+                try:
+                    self.__record_queue_readiness_trace(
+                        intent.file_id, "queue_rescan_readiness", {
+                            "schema": "queue_readiness.v1",
+                            "phase": "rescan_ready" if allow_local_root_proof else "rescan_unknown",
+                            "origin": "manual",
+                            "outcome": "ready" if allow_local_root_proof else "unknown",
+                            "reason": "authoritative_local_root" if allow_local_root_proof else
+                            self.__external_initial_rescan_failure_reason(failure_reason),
+                            "ready": allow_local_root_proof,
+                            "fresh_root_proof": proof_diagnostic,
+                        },
+                    )
+                except Exception:
+                    # Predicate diagnostics never alter Queue retry behavior.
+                    pass
+            if allow_local_root_proof:
+                failure_reason = None
+        if failure_reason is not None:
+            if any(failure_reason.startswith(f"initial_{side}_scan_")
+                   for side in intent.joined_rescan_tokens):
+                deadline = self.__ensure_initial_rescan_deadline(intent)
+                if deadline is not None and time.monotonic() < deadline:
+                    # A joined scan was already underway. Fall back
+                    # once to a new scan within this caller's deadline.
+                    intent.rescan_requested = False
+                    if self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
+                        intent.rescan_failure_reason = None
+                        return None
+            external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
+            if self.__retire_deferred_queue_intent(intent.file_id, external_reason):
+                if diagnostics:
+                    self.__trace_initial_rescan_rejection(intent, failure_reason, proof_diagnostic or {})
+                self.__notify_deferred_queue_failure(intent, external_reason)
+            return None
+
+        # A published result wins over the deadline. Selected-root proof may
+        # establish local readiness while the rest of the scan still runs.
+        if not allow_local_root_proof and intent.command.origin == "manual":
+            allow_local_root_proof = self.__queue_missing_root_token(deferred_file, probe=False) is not None
+        joined = bool(intent.joined_rescan_tokens)
+        observation = {} if diagnostics and (joined or not allow_local_root_proof) else None
+        if self.__queue_scoped_rescan_ready(
+                intent, deferred_file, allow_recoverable_local_root_proof=allow_local_root_proof,
+                diagnostic=observation,
+        ):
+            return InitialScanHandoff(allow_local_root_proof)
+        deadline = self.__ensure_initial_rescan_deadline(intent)
+        if deadline is not None:
+            wait = initial_scan_wait(deadline, time.monotonic(), intent.rescan_deadline_grace_consumed)
+            if wait is not InitialScanWait.PENDING:
+                self.__settle_initial_rescan_deadline(intent, wait)
+                return None
+
+        if not joined and allow_local_root_proof:
+            # A selected-root inspection can fail a stronger process fence
+            # while the ordinary pair result is still authoritative. The
+            # ordinary result needs a separate check only in this case.
+            observation = {} if diagnostics else None
+            if observation is not None and proof_diagnostic is not None:
+                observation["fresh_root_proof"] = proof_diagnostic
+            if self.__queue_scoped_rescan_ready(intent, diagnostic=observation):
+                return InitialScanHandoff(False, pair_fallback=True)
+        if observation is not None:
+            self.__record_deferred_queue_wait(intent, observation)
+        return None
+
+    def __ordinary_queue_rescan_ready(self, intent: DeferredQueueIntent, file: ModelFile) -> bool:
+        readiness_observation = {} if self.__queue_retry_diagnostics_enabled() else None
+        if not self.__queue_scoped_rescan_ready(
+                intent,
+                allow_recoverable_local_root_proof=True,
+                diagnostic=readiness_observation,
+        ):
+            if readiness_observation is not None:
+                try:
+                    now = time.monotonic()
+                    last_wait = intent.diagnostic_last_wait_monotonic
+                    recent_wait = type(last_wait) in (int, float) and \
+                        math.isfinite(float(last_wait)) and now >= last_wait and \
+                        now - last_wait < 10.0
+                    if type(now) in (int, float) and math.isfinite(float(now)) and \
+                            not recent_wait:
+                        proof_diagnostic = {}
+                        # This is an observation only. The
+                        # readiness decision above remains the
+                        # authority result.
+                        self.__has_fresh_local_root_scan_proof(
+                            file, intent, proof_diagnostic,
+                        )
+                        readiness_observation["fresh_root_proof"] = proof_diagnostic
+                except Exception:
+                    # Optional proof observation cannot change
+                    # whether this intent remains deferred.
+                    pass
+                self.__record_deferred_queue_wait(intent, readiness_observation)
+            return False
+        return True
+
     def __prepare_deferred_queue_retries(self) -> dict[Command, tuple[DeferredQueueIntent, bool]]:
         """Put only ready intents back into the normal command flow."""
         joined_commands = {}
@@ -14800,10 +15032,6 @@ class Controller:
             }
             queued_commands = {id(command) for command in self.__command_queue.queue}
         for file_id, intent in list(intents.items()):
-            # Keep optional proof facts local to this retained-intent turn.
-            # Ordinary rescan diagnostics may populate them later, while the
-            # initial-rescan path can reuse its existing proof read.
-            proof_diagnostic: Optional[dict[str, object]] = None
             if intent.stop_requested:
                 # Restoration may complete on a later turn, but this intent
                 # is terminal for Queue admission and must never re-enqueue.
@@ -14823,7 +15051,6 @@ class Controller:
                 continue
             if file_id in queued_stops or intent.command.filename in queued_stops:
                 continue
-            ready_phase = None
             try:
                 if self.__is_explicitly_stopped(deferred_file.full_path, intent.path_pair_id) and \
                         not intent.stop_marker_at_defer:
@@ -14834,284 +15061,39 @@ class Controller:
                 if self.__retire_deferred_queue_intent(file_id, "stop_state_unknown"):
                     self.__notify_deferred_queue_failure(intent, "stop_state_unknown")
                 continue
-            if intent.phase == "initial_rescan":
-                failure_reason = self.__initial_rescan_failure_reason(intent)
-                allow_local_root_proof = False
-                readiness_diagnostics_enabled = False
-                try:
-                    readiness_diagnostics_enabled = self.queue_http_wait_trace_enabled()
-                except Exception:
-                    pass
-                if failure_reason in (
-                        "initial_local_scan_recoverable_failed",
-                        "initial_local_scan_recoverable_unknown",
-                ) and getattr(intent.command, "origin", "manual") == "manual":
-                    if readiness_diagnostics_enabled:
-                        proof_diagnostic = {}
-                    allow_local_root_proof = self.__has_fresh_local_root_scan_proof(
-                        deferred_file, intent, proof_diagnostic,
-                    )
-                    if proof_diagnostic is not None:
-                        try:
-                            self.__record_queue_readiness_trace(
-                                intent.file_id, "queue_rescan_readiness", {
-                                    "schema": "queue_readiness.v1",
-                                    "phase": "rescan_ready" if allow_local_root_proof else "rescan_unknown",
-                                    "origin": "manual",
-                                    "outcome": "ready" if allow_local_root_proof else "unknown",
-                                    "reason": "authoritative_local_root" if allow_local_root_proof else
-                                    self.__external_initial_rescan_failure_reason(failure_reason),
-                                    "ready": allow_local_root_proof,
-                                    "fresh_root_proof": proof_diagnostic,
-                                },
-                            )
-                        except Exception:
-                            # Predicate diagnostics never alter Queue retry behavior.
-                            pass
-                    if allow_local_root_proof:
-                        failure_reason = None
-                if failure_reason is not None:
-                    if any(failure_reason.startswith(f"initial_{side}_scan_")
-                           for side in intent.joined_rescan_tokens):
-                        deadline = self.__ensure_initial_rescan_deadline(intent)
-                        if deadline is not None and time.monotonic() < deadline:
-                            # A joined scan was already underway. Fall back
-                            # once to a new scan within this caller's deadline.
-                            intent.rescan_requested = False
-                            if self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
-                                intent.rescan_failure_reason = None
-                                continue
-                    external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
-                    if self.__retire_deferred_queue_intent(file_id, external_reason):
-                        try:
-                            if readiness_diagnostics_enabled:
-                                proof = proof_diagnostic if isinstance(proof_diagnostic, dict) else {}
-                                allowed_failure_reasons = {
-                                    "initial_local_scan_failed", "initial_local_scan_recoverable_failed",
-                                    "initial_local_scan_unknown", "initial_local_scan_recoverable_unknown",
-                                    "initial_local_scan_session_changed", "initial_local_scan_generation_reset",
-                                    "initial_remote_scan_failed", "initial_remote_scan_unknown",
-                                    "initial_remote_scan_session_changed", "initial_remote_scan_generation_reset",
-                                }
-                                allowed_proof_reasons = {
-                                    "root_shape", "remote_not_ready", "builder_reader_unavailable",
-                                    "overlay_unknown_unavailable", "overlay_not_unknown",
-                                    "scan_reader_unavailable", "scan_snapshot_unknown", "source_absent",
-                                    "source_shape_unknown", "run_mismatch", "below_work_floor",
-                                    "ahead_of_process", "builder_proof_mismatch", "inspection_error",
-                                    "baseline_unavailable", "baseline_run_mismatch", "baseline_not_newer",
-                                    "accepted",
-                                }
-                                allowed_accumulator_gates = {
-                                    "invalid_root", "no_active_generation", "no_current_outcome",
-                                    "outcome_generation_mismatch", "root_outcome_missing",
-                                    "root_outcome_invalid", "root_incomplete", "confirmed_delete",
-                                    "source_absent", "source_shape", "accepted",
-                                }
-                                generations = intent.rescan_generations
-                                baseline_generation = None
-                                if isinstance(generations, tuple) and len(generations) == 2 and \
-                                        isinstance(generations[0], tuple) and len(generations[0]) == 2:
-                                    candidate = generations[0][1]
-                                    if type(candidate) is int and 0 <= candidate <= 2**63 - 1:
-                                        baseline_generation = candidate
-
-                                def bounded_generation(value: object) -> object:
-                                    return value if type(value) is int and 0 <= value <= 2**63 - 1 else "unknown"
-
-                                proof_result = proof.get("result")
-                                proof_result = proof_result if proof_result in ("accepted", "rejected") else "unknown"
-                                proof_reason = proof.get("reason")
-                                proof_reason = proof_reason if proof_reason in allowed_proof_reasons else "unknown"
-                                root_proof_gate = proof.get("root_proof_gate")
-                                root_proof_gate = root_proof_gate if isinstance(root_proof_gate, dict) else {}
-                                accumulator_gate = root_proof_gate.get("gate")
-                                accumulator_gate = accumulator_gate if accumulator_gate in allowed_accumulator_gates else "unknown"
-                                relation = proof.get("generation_vs_baseline")
-                                relation = relation if relation in ("newer", "equal", "older", "unknown") else "unknown"
-                                self.logger.warning(
-                                    "Deferred Queue final rejection corr=%s reason=%s proof=%s proof_reason=%s "
-                                    "accumulator_gate=%s accumulator_generation=%s outcome_generation=%s "
-                                    "root_final_complete=%s root_staging_complete=%s delete_fence_generation=%s "
-                                    "baseline_generation=%s root_generation=%s process_generation=%s "
-                                    "work_floor=%s generation_vs_baseline=%s remote_ready=%s "
-                                    "run_matches_current=%s builder_proof_matches_source=%s",
-                                    "fractional-mtime:{}".format(opaque_trace_correlation(file_id)),
-                                    failure_reason if failure_reason in allowed_failure_reasons else "unknown",
-                                    proof_result,
-                                    proof_reason,
-                                    accumulator_gate,
-                                    bounded_generation(root_proof_gate.get("active_generation")),
-                                    bounded_generation(root_proof_gate.get("outcome_generation")),
-                                    root_proof_gate.get("root_final_complete")
-                                    if type(root_proof_gate.get("root_final_complete")) is bool else "unknown",
-                                    root_proof_gate.get("root_staging_complete")
-                                    if type(root_proof_gate.get("root_staging_complete")) is bool else "unknown",
-                                    bounded_generation(root_proof_gate.get("confirmed_delete_generation")),
-                                    baseline_generation if baseline_generation is not None else "unknown",
-                                    bounded_generation(proof.get("root_generation")),
-                                    bounded_generation(proof.get("process_generation")),
-                                    bounded_generation(proof.get("effective_work_floor")),
-                                    relation,
-                                    proof.get("remote_ready") if type(proof.get("remote_ready")) is bool else "unknown",
-                                    proof.get("run_matches_current")
-                                    if type(proof.get("run_matches_current")) is bool else "unknown",
-                                    proof.get("builder_proof_matches_source")
-                                    if type(proof.get("builder_proof_matches_source")) is bool else "unknown",
-                                )
-                        except Exception:
-                            # The final rejection mirror is diagnostic-only.
-                            pass
-                        self.__notify_deferred_queue_failure(intent, external_reason)
-                    continue
-                # A scan result that was published before the boundary is
-                # authoritative even when this controller turn reached the
-                # deadline.  Admit it into the ordinary collision preflight
-                # rather than turning a healthy handoff into a timeout.
-                # The exact native probe can supply local readiness while the
-                # rest of the scan runs. Require the deferred action's fences.
-                if not allow_local_root_proof and intent.command.origin == "manual":
-                    allow_local_root_proof = self.__queue_missing_root_token(deferred_file, probe=False) is not None
-                joined_wait_diagnostic = {} if intent.joined_rescan_tokens and readiness_diagnostics_enabled else None
-                if self.__queue_scoped_rescan_ready(
-                        intent,
-                        deferred_file,
-                        allow_recoverable_local_root_proof=allow_local_root_proof,
-                        diagnostic=joined_wait_diagnostic,
-                ):
-                    if intent.joined_rescan_tokens:
-                        joined_commands[intent.command] = (intent, allow_local_root_proof)
-                    else:
-                        intents.pop(file_id, None)
-                        intent.phase = "collision"
-                        intent.rescan_requested = False
-                        intent.rescan_generations = None
-                        intent.rescan_deadline_monotonic = None
-                    if id(intent.command) not in queued_commands:
-                        self.__command_queue.put(intent.command)
-                    self._record_authority_handoff_breadcrumb(
-                        intent.file_id,
-                        event="intent_reenqueued",
-                        side="both",
-                        outcome="reenqueued",
-                    )
-                    continue
-                deadline = self.__ensure_initial_rescan_deadline(intent)
-                if deadline is not None and time.monotonic() >= deadline:
-                    if not intent.rescan_deadline_grace_consumed:
-                        intent.rescan_deadline_grace_consumed = True
-                        intent.rescan_deadline_monotonic = (
-                            time.monotonic() + self._ACTIVE_PROCESS_INTERVAL_SECONDS
-                        )
-                        self.__record_queue_readiness_trace(file_id, "queue_rescan_readiness", {
-                            "schema": "queue_readiness.v1",
-                            "phase": "rescan_deadline_grace",
-                            "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                            "outcome": "pending",
-                            "reason": "awaiting_scan_publication",
-                            "ready": False,
-                        })
-                        continue
-                    self.__record_queue_readiness_trace(file_id, "queue_rescan_readiness", {
-                        "schema": "queue_readiness.v1",
-                        "phase": "rescan_deadline",
-                        "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                        "outcome": "timeout",
-                        "reason": "initial_scan_authority_deadline",
-                        "ready": False,
-                    })
-                    # Snapshot old waiters before callbacks. A callback may
-                    # synchronously submit a new Queue request; that request
-                    # belongs to the next attempt and must remain queued.
-                    waiters = self.__take_queued_deferred_queue_waiters(file_id)
-                    self.__retire_deferred_queue_intent(
-                        file_id, "initial_scan_authority_deadline",
-                    )
-                    intent.rescan_deadline_monotonic = None
-                    # Claim restoration can legitimately take later turns.
-                    # The retained intent stays fail-closed in that case, but
-                    # its caller still receives one terminal result now.
-                    self.__notify_deferred_queue_failure(
-                        intent, "initial_scan_authority_deadline",
-                    )
-                    for waiter in waiters:
-                        self.__notify_queue_failure_callbacks(
-                            waiter, "initial_scan_authority_deadline",
-                        )
+            phase = intent.phase
+            announce_existing_handoff = False
+            if phase == "initial_rescan":
+                handoff = self.__advance_initial_queue_rescan(intent, deferred_file)
+                if handoff is None:
                     continue
                 if intent.joined_rescan_tokens:
-                    if joined_wait_diagnostic is not None:
-                        self.__record_deferred_queue_wait(intent, joined_wait_diagnostic)
-                    continue
-            if intent.phase == "collision":
-                future = getattr(self, "_Controller__collision_compare_future", None)
-                if future is not None and not future.done():
-                    readiness_diagnostics_enabled = False
-                    try:
-                        readiness_diagnostics_enabled = self.queue_http_wait_trace_enabled()
-                    except Exception:
-                        pass
-                    if readiness_diagnostics_enabled:
-                        self.__record_deferred_queue_wait(intent, {
-                            "reason": "comparison_pending", "proof": "unknown",
-                        })
-                    continue
-            elif intent.phase in ("rescan", "initial_rescan"):
-                if intent.phase == "initial_rescan":
-                    retained_trace_enabled = readiness_diagnostics_enabled
+                    joined_commands[intent.command] = (intent, handoff.allow_local_root_proof)
                 else:
-                    retained_trace_enabled = False
-                    try:
-                        retained_trace_enabled = self.queue_http_wait_trace_enabled()
-                    except Exception:
-                        pass
-                readiness_observation: Optional[dict[str, object]] = (
-                    {} if retained_trace_enabled else None
-                )
-                if readiness_observation is not None and isinstance(proof_diagnostic, dict):
-                    readiness_observation["fresh_root_proof"] = proof_diagnostic
-                if not self.__queue_scoped_rescan_ready(
-                        intent,
-                        allow_recoverable_local_root_proof=intent.phase == "rescan",
-                        diagnostic=readiness_observation,
-                ):
-                    if readiness_observation is not None:
-                        if intent.phase == "rescan":
-                            try:
-                                now = time.monotonic()
-                                last_wait = intent.diagnostic_last_wait_monotonic
-                                recent_wait = type(last_wait) in (int, float) and \
-                                    math.isfinite(float(last_wait)) and now >= last_wait and \
-                                    now - last_wait < 10.0
-                                if type(now) in (int, float) and math.isfinite(float(now)) and \
-                                        not recent_wait:
-                                    proof_diagnostic = {}
-                                    # This is an observation only. The
-                                    # readiness decision above remains the
-                                    # authority result.
-                                    self.__has_fresh_local_root_scan_proof(
-                                        deferred_file, intent, proof_diagnostic,
-                                    )
-                                    readiness_observation["fresh_root_proof"] = proof_diagnostic
-                            except Exception:
-                                # Optional proof observation cannot change
-                                # whether this intent remains deferred.
-                                proof_diagnostic = None
-                        self.__record_deferred_queue_wait(intent, readiness_observation)
-                    continue
-                ready_phase = intent.phase
-                if intent.phase == "initial_rescan":
-                    # The initial scan fence only establishes a trustworthy
-                    # model boundary. Consume it before normal collision
-                    # preflight so any cleanup gets a fresh fence of its own.
+                    # Only collision cleanup after this handoff can require
+                    # its own fresh scanner fence.
                     intents.pop(file_id, None)
                     intent.phase = "collision"
                     intent.rescan_requested = False
                     intent.rescan_generations = None
-            if id(intent.command) in queued_commands:
+                    if not handoff.pair_fallback:
+                        intent.rescan_deadline_monotonic = None
+                announce_existing_handoff = not handoff.pair_fallback
+            elif phase == "collision":
+                future = getattr(self, "_Controller__collision_compare_future", None)
+                if future is not None and not future.done():
+                    if self.__queue_retry_diagnostics_enabled():
+                        self.__record_deferred_queue_wait(intent, {
+                            "reason": "comparison_pending", "proof": "unknown",
+                        })
+                    continue
+            elif phase == "rescan" and not self.__ordinary_queue_rescan_ready(intent, deferred_file):
                 continue
-            self.__command_queue.put(intent.command)
-            if ready_phase is not None:
+
+            enqueue = id(intent.command) not in queued_commands
+            if enqueue:
+                self.__command_queue.put(intent.command)
+            if announce_existing_handoff or (enqueue and phase in ("initial_rescan", "rescan")):
                 self._record_authority_handoff_breadcrumb(
                     intent.file_id,
                     event="intent_reenqueued",

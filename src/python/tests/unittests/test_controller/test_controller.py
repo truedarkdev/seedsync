@@ -16776,6 +16776,41 @@ class TestController(unittest.TestCase):
             callback.on_success.assert_called_once_with()
             callback.on_failure.assert_not_called()
 
+    def test_manual_directory_queue_reads_ordinary_initial_authority_once_per_turn(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        controller.queue_command(command)
+        controller._Controller__process_commands()
+        intent = controller._Controller__deferred_queue_intents[file.file_id]
+        self.assertFalse(intent.joined_rescan_tokens)
+
+        ready = controller._Controller__queue_scoped_rescan_ready
+        with patch.object(controller, "_Controller__queue_scoped_rescan_ready", wraps=ready) as check:
+            controller._Controller__process_commands()
+        self.assertEqual([False], [call.kwargs.get("allow_recoverable_local_root_proof", False)
+                                  for call in check.call_args_list])
+        self.assertIs(intent, controller._Controller__deferred_queue_intents[file.file_id])
+        controller._Controller__lftp.queue.assert_not_called()
+        callback.on_success.assert_not_called()
+
+        # A selected-root inspection is a different authority path. The
+        # ordinary pair fence still gets its own check when that path waits.
+        with patch.object(controller, "_Controller__queue_missing_root_token", return_value=("local-test-session", 1)), \
+                patch.object(controller, "_Controller__queue_scoped_rescan_ready", wraps=ready) as check:
+            controller._Controller__process_commands()
+        self.assertEqual([True, False], [call.kwargs.get("allow_recoverable_local_root_proof", False)
+                                        for call in check.call_args_list])
+        self.assertIs(intent, controller._Controller__deferred_queue_intents[file.file_id])
+
+        self._release_manual_directory_scan_readiness_fixture(file)
+        controller._Controller__process_commands()
+        controller._Controller__lftp.queue.assert_called_once()
+        callback.on_success.assert_called_once_with()
+        callback.on_failure.assert_not_called()
+
     def test_manual_directory_queue_initial_fence_requires_later_tokens_on_both_sides(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         callback = MagicMock()
