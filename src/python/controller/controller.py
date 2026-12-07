@@ -8,7 +8,7 @@ from functools import partial
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
-from queue import Empty, Queue
+from queue import Queue
 from enum import Enum
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -59,6 +59,7 @@ from .retry_root_proof import (
 )
 from .storage_geometry import backing_directory, path_contains, retry_root_logical_scopes
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
+from .command_cleanup import CommandProcess, CommandProcessCleanup, delete_local_timing_correlation
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import (
@@ -73,16 +74,12 @@ from .ownership_census import (
     unavailable_ownership_census,
 )
 from common import (
-    AppError, AppOneShotProcess, AppProcess, Args, Config, Constants, Context,
+    AppError, AppProcess, Args, Config, Constants, Context,
     Localization, MultiprocessingLogger, PathPair, PathPairManager, PathPairError,
 )
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_AUXILIARY_REAP,
     DURATION_CONTROLLER_CLEANUP_COMMANDS,
-    DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-    DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
-    DURATION_CONTROLLER_CLEANUP_POST_CALLBACK,
-    DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
     DURATION_CONTROLLER_CONFIGURATION,
     DURATION_CONTROLLER_DIAGNOSTICS,
     DURATION_CONTROLLER_PROCESS,
@@ -100,7 +97,6 @@ from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
-from ssh import RemoteRemovePermissionError
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
@@ -1644,31 +1640,7 @@ class Controller:
         def add_callback(self, callback: ICallback) -> None:
             self.callbacks.append(callback)
 
-    class CommandProcessWrapper:
-        """
-        Wraps any one-shot command processes launched by the controller
-        """
-        def __init__(
-            self,
-            command: "Controller.Command",
-            file_id: str,
-            file_name: str,
-            process: AppOneShotProcess,
-            post_callback: Callable[[], None],
-            await_completion: bool,
-            started_at_monotonic: float | None = None,
-            event_file: Optional[ModelFile] = None,
-        ):
-            self.command = command
-            self.file_id = file_id
-            self.file_name = file_name
-            self.process = process
-            self.post_callback = post_callback
-            self.await_completion = await_completion
-            self.started_at_monotonic = time.monotonic() if started_at_monotonic is None else started_at_monotonic
-            self.event_file = event_file
-            self.delete_local_result_queue = None
-            self.delete_local_planned_location_count: Optional[int] = None
+    CommandProcessWrapper = CommandProcess
 
     _MAX_CONCURRENT_COMMAND_PROCESSES = 8
     _MAX_PENDING_DELETE_COMMANDS = _MAX_CONCURRENT_COMMAND_PROCESSES * 2
@@ -5699,6 +5671,13 @@ class Controller:
     def next_process_delay_seconds(self) -> float:
         """Return the nearest real runtime or bounded health deadline."""
         if self.has_active_runtime_work():
+            deadline = min(
+                (owner.result_deadline for owner in self.__active_command_processes
+                 if isinstance(owner, CommandProcess) and owner.result_deadline is not None),
+                default=None,
+            )
+            if deadline is not None:
+                return min(self._ACTIVE_PROCESS_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic()))
             return self._ACTIVE_PROCESS_INTERVAL_SECONDS
         now = datetime.now()
         now_monotonic = time.monotonic()
@@ -6179,6 +6158,8 @@ class Controller:
                 "active command process {}".format(getattr(command_process.process, "name", "?")),
                 command_process.process,
             )
+            if isinstance(command_process, CommandProcess):
+                command_process.close_result_queue()
 
         with self.__command_state_lock():
             self.__active_command_processes = []
@@ -7713,7 +7694,8 @@ class Controller:
                 self.__command_timing_stamp(timing, "flow_lock_acquired_ns")
                 duplicate_delete_command = self.__find_pending_delete_command_unlocked(
                     delete_identity,
-                    command.action
+                    command.action,
+                    for_coalescing=True,
                 )
                 if not duplicate_delete_command:
                     queued_delete_count = self.__pending_delete_command_count_unlocked()
@@ -8783,13 +8765,6 @@ class Controller:
             return file.path_pair_id or file.file_id or command.filename
         return command.filename
 
-    @staticmethod
-    def __delete_local_timing_correlation(command: "Controller.Command") -> Optional[str]:
-        if command.action != Controller.Command.Action.DELETE_LOCAL:
-            return None
-        flow_id = getattr(command, "flow_id", None)
-        return opaque_trace_correlation(flow_id) if isinstance(flow_id, str) else None
-
     def begin_queue_ingress_trace(self) -> Optional[str]:
         """Start an explicitly enabled, request-local diagnostic join."""
         try:
@@ -8925,7 +8900,7 @@ class Controller:
         timing_correlation = (
             opaque_trace_correlation(command.flow_id)
             if timing is not None and isinstance(getattr(command, "flow_id", None), str)
-            else self.__delete_local_timing_correlation(command)
+            else delete_local_timing_correlation(command)
         )
         record_started_ns = None
         if timing is not None:
@@ -13961,9 +13936,13 @@ class Controller:
     def __find_pending_delete_command_unlocked(
         self,
         file_id: str,
-        action: Optional["Controller.Command.Action"] = None
+        action: Optional["Controller.Command.Action"] = None,
+        *,
+        for_coalescing: bool = False,
     ) -> Optional["Controller.Command"]:
         for command_process in self.__active_command_processes:
+            if for_coalescing and not getattr(command_process, "accepts_callback_waiters", True):
+                continue
             if self.__active_command_matches_delete(command_process, file_id, action):
                 return command_process.command
 
@@ -14041,14 +14020,6 @@ class Controller:
                 if deferred_command in deferred_refs:
                     deferred_refs.remove(deferred_command)
                 self.__command_queue.put(deferred_command)
-
-    def __delete_command_is_stale(self, command_process: "Controller.CommandProcessWrapper", now_monotonic: float) -> bool:
-        started_at_monotonic = getattr(command_process, "started_at_monotonic", None)
-        if started_at_monotonic is None:
-            return False
-        if not self.__is_delete_command_action(command_process.command.action):
-            return False
-        return (now_monotonic - started_at_monotonic) >= Controller._DELETE_COMMAND_STALE_TIMEOUT_IN_SECS
 
     def __should_auto_purge_local_file(self, file: ModelFile) -> bool:
         if file.is_dir or file.remote_size is not None or file.local_size != 0:
@@ -18819,436 +18790,40 @@ class Controller:
             trace_scope="aggregate",
         )
 
-    def __cleanup_commands(self):
-        """
-        Cleanup the list of active commands and do any callbacks
-        :return:
-        """
-        self.__temp_diag("cleanup_commands", active_command_count=len(self.__active_command_processes))
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-
-        def observe_stage(metric, failure_counter, operation):
-            started_at = None
-            try:
-                if diagnostics is not None:
-                    started_at = diagnostics.begin_duration(metric)
-            except Exception:
-                pass
-            try:
-                return operation()
-            except Exception:
-                try:
-                    if diagnostics is not None:
-                        diagnostics.increment(failure_counter)
-                except Exception:
-                    pass
-                raise
-            finally:
-                try:
-                    if diagnostics is not None:
-                        diagnostics.finish_duration(metric, started_at)
-                except Exception:
-                    pass
-
-        def increment(metric):
-            try:
-                if diagnostics is not None:
-                    diagnostics.increment(metric)
-            except Exception:
-                pass
-
-        def invoke_callbacks(command_process, method, *args):
-            for callback in command_process.command.callbacks:
-                getattr(callback, method)(*args)
-
-        def notify_callbacks(command_process, method, *args):
-            return observe_stage(
-                DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-                "controller_cleanup_callback_exceptions",
-                lambda: invoke_callbacks(command_process, method, *args),
+    def __complete_delete_remote_lifecycle(self, file_id: str, event_file: Optional[ModelFile]) -> None:
+        self.__advance_transfer_lifecycle(file_id)
+        self._clear_download_start_lifecycle(file_id)
+        if not isinstance(getattr(self.__persist, "downloaded_timestamps", None), dict):
+            self.__persist.downloaded_timestamps = {}
+        self.__persist.downloaded_timestamps.pop(file_id, None)
+        self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
+        self.__persist.resume_source_identities.pop(file_id, None)
+        if event_file is not None:
+            Controller.__clear_persist_key(
+                self.__persist.downloaded_file_names, event_file.full_path, event_file.path_pair_id,
             )
+            self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
+            self.__persist.final_move_succeeded_file_names.discard(file_id)
+            getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file_id)
+            self._sync_final_move_succeeded_files_to_model()
+        self.__notify_remote_delete_success(event_file)
 
-        def delete_local_result_details(command_process) -> dict[str, object]:
-            planned = getattr(command_process, "delete_local_planned_location_count", None)
-            result_queue = getattr(command_process, "delete_local_result_queue", None)
-            if type(planned) is not int or not 0 <= planned <= 2 or result_queue is None:
-                return {}
-            outcome = None
-            try:
-                outcome = result_queue.get(timeout=0.5)
-            except (Empty, OSError, EOFError, ValueError):
-                pass
-            finally:
-                command_process.delete_local_result_queue = None
-                try:
-                    result_queue.close()
-                    result_queue.join_thread()
-                except Exception:
-                    pass
-            removed = outcome.get("removed") if isinstance(outcome, dict) else None
-            known = isinstance(outcome, dict) and outcome.get("known") is True and \
-                type(removed) is int and 0 <= removed <= planned
-            partial = outcome.get("partial") if known else None
-            if type(partial) is not bool:
-                partial = None
-            return {
-                "delete_local_planned_location_count": planned,
-                "delete_local_removed_location_count": removed if known else None,
-                "delete_local_result_known": known,
-                "delete_local_partial_failure": partial,
-            }
-
-        def is_multi_location_delete(command_process) -> bool:
-            planned = getattr(command_process, "delete_local_planned_location_count", None)
-            return command_process.command.action == Controller.Command.Action.DELETE_LOCAL and \
-                type(planned) is int and 1 < planned <= 2
-
-        def rescan_failed_delete(command_process) -> None:
-            if not is_multi_location_delete(command_process):
-                return
-            try:
-                observe_cleanup_stage(
-                    command_process,
-                    "post_callback",
-                    DURATION_CONTROLLER_CLEANUP_POST_CALLBACK,
-                    "controller_cleanup_post_callback_exceptions",
-                    command_process.post_callback,
-                )
-            except Exception:
-                # A failed delete still requests reconciliation, but its
-                # observer/callback failure cannot replace the delete result.
-                self.logger.warning("Delete Local post-failure rescan callback failed", exc_info=True)
-
-        def observe_cleanup_stage(command_process, phase, metric, failure_counter, operation):
-            """Record sparse Delete Local cleanup timing without owning its outcome."""
-            is_delete_local = command_process.command.action == Controller.Command.Action.DELETE_LOCAL
-
-            def record(outcome):
-                if not is_delete_local:
-                    return
-                try:
-                    started_at = getattr(command_process, "started_at_monotonic", None)
-                    if isinstance(started_at, (int, float)):
-                        elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
-                    else:
-                        elapsed_ms = 0
-                    timing_correlation = Controller.__delete_local_timing_correlation(
-                        command_process.command,
-                    )
-                    if timing_correlation is None:
-                        return
-                    self.__record_breadcrumb(
-                        stage="command",
-                        message="delete_local_cleanup_timing",
-                        details={
-                            "action": "DELETE_LOCAL",
-                            "phase": phase,
-                            "outcome": outcome,
-                            "elapsed_ms": elapsed_ms,
-                        },
-                        corr_id=timing_correlation,
-                        flow_id=timing_correlation,
-                        category="controller",
-                        level="info",
-                        event_type="failure" if outcome == "failed" else "state_transition",
-                    )
-                except Exception:
-                    # Timing evidence must never change cleanup or callback behavior.
-                    pass
-
-            try:
-                result = operation() if metric is None else observe_stage(metric, failure_counter, operation)
-            except Exception:
-                record("failed")
-                raise
-            record("completed")
-            return result
-
-        now_monotonic = time.monotonic()
-        still_active_processes: list[Controller.CommandProcessWrapper] = []
-        for command_process in self.__active_command_processes:
-            if command_process.process.is_alive():
-                if self.__delete_command_is_stale(command_process, now_monotonic):
-                    started_at_monotonic = getattr(command_process, "started_at_monotonic", now_monotonic)
-                    elapsed_seconds = now_monotonic - started_at_monotonic
-                    self.logger.warning(
-                        "Stale delete command %s for file %s timed out after %.1fs; terminating",
-                        command_process.command.action,
-                        command_process.file_name,
-                        elapsed_seconds,
-                    )
-                    try:
-                        command_process.process.terminate()
-                    except Exception as error:
-                        self.logger.warning(
-                            "Failed to terminate stale delete command %s for file %s: %s",
-                            command_process.command.action,
-                            command_process.file_name,
-                            error,
-                            exc_info=True
-                        )
-                    try:
-                        timeout_details: dict[str, object] = {
-                            "command": getattr(command_process.command.action, "name", str(command_process.command.action)),
-                            "message": "Delete command timed out",
-                            "error_code": 504,
-                            "file_name": command_process.file_name,
-                            "lifecycle_phase": "cleanup",
-                            "completion": "timed_out",
-                            "timeout_seconds": Controller._DELETE_COMMAND_STALE_TIMEOUT_IN_SECS,
-                            "elapsed_seconds": elapsed_seconds,
-                        }
-                        timeout_details.update(delete_local_result_details(command_process))
-                        self.__record_command_breadcrumb(
-                            command=command_process.command,
-                            message="command_failed",
-                            details=timeout_details,
-                            event_type="failure",
-                        )
-                        if command_process.await_completion:
-                            self.__persist.stopped_file_names.discard(command_process.file_id)
-                            rescan_failed_delete(command_process)
-                            observe_cleanup_stage(
-                                command_process,
-                                "callback_signal",
-                                DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-                                "controller_cleanup_callback_exceptions",
-                                lambda: invoke_callbacks(
-                                    command_process,
-                                    "on_failure",
-                                    "Delete command for file '{}' timed out".format(command_process.file_name),
-                                    504,
-                                ),
-                            )
-                        else:
-                            notify_callbacks(
-                                command_process,
-                                "on_failure",
-                                "Delete command for file '{}' timed out".format(command_process.file_name),
-                                504,
-                            )
-                    finally:
-                        self.__teardown_process("stale delete command process", command_process.process, terminate=False)
-                    continue
-                still_active_processes.append(command_process)
-            else:
-                observe_cleanup_stage(
-                    command_process, "child_complete", None, None, lambda: None,
-                )
-                increment("controller_cleanup_process_completed")
-                try:
-                    if command_process.await_completion:
-                        try:
-                            observe_cleanup_stage(
-                                command_process,
-                                "worker_propagation",
-                                DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
-                                "controller_cleanup_worker_exceptions",
-                                command_process.process.propagate_exception,
-                            )
-                        except FileNotFoundError as error:
-                            failure_details: dict[str, object] = {
-                                "command": getattr(command_process.command.action, "name", str(command_process.command.action)),
-                                "message": "Delete Local failed" if is_multi_location_delete(command_process) else str(error),
-                                "error_code": 404,
-                                "file_name": command_process.file_name,
-                                "lifecycle_phase": "cleanup",
-                            }
-                            failure_details.update(delete_local_result_details(command_process))
-                            self.__record_command_breadcrumb(
-                                command=command_process.command,
-                                message="command_failed",
-                                details=failure_details,
-                                event_type="failure",
-                            )
-                            self.logger.warning(
-                                "Command {} for file {} failed: {}".format(
-                                    command_process.command.action,
-                                    command_process.file_name,
-                                    error
-                                )
-                            )
-                            self.__persist.stopped_file_names.discard(command_process.file_id)
-                            rescan_failed_delete(command_process)
-                            observe_cleanup_stage(
-                                command_process,
-                                "callback_signal",
-                                DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-                                "controller_cleanup_callback_exceptions",
-                                lambda: invoke_callbacks(
-                                    command_process,
-                                    "on_failure",
-                                    "File '{}' does not exist locally".format(command_process.file_name),
-                                    404,
-                                ),
-                            )
-                        except Exception as error:
-                            failure_details = {
-                                "command": getattr(command_process.command.action, "name", str(command_process.command.action)),
-                                "message": "Delete Local failed" if is_multi_location_delete(command_process) else str(error),
-                                "error_code": 500,
-                                "file_name": command_process.file_name,
-                                "lifecycle_phase": "cleanup",
-                            }
-                            failure_details.update(delete_local_result_details(command_process))
-                            self.__record_command_breadcrumb(
-                                command=command_process.command,
-                                message="command_failed",
-                                details=failure_details,
-                                event_type="failure",
-                            )
-                            self.logger.warning(
-                                "Command {} for file {} failed: {}".format(
-                                    command_process.command.action,
-                                    command_process.file_name,
-                                    error
-                                )
-                            )
-                            self.__persist.stopped_file_names.discard(command_process.file_id)
-                            rescan_failed_delete(command_process)
-                            observe_cleanup_stage(
-                                command_process,
-                                "callback_signal",
-                                DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-                                "controller_cleanup_callback_exceptions",
-                                lambda: invoke_callbacks(
-                                    command_process,
-                                    "on_failure",
-                                    "Failed to delete local file '{}'".format(command_process.file_name),
-                                    500,
-                                ),
-                            )
-                        else:
-                            invalidated_ancestor_count = 0
-                            observe_cleanup_stage(
-                                command_process,
-                                "post_callback",
-                                DURATION_CONTROLLER_CLEANUP_POST_CALLBACK,
-                                "controller_cleanup_post_callback_exceptions",
-                                command_process.post_callback,
-                            )
-                            if command_process.command.action == Controller.Command.Action.DELETE_LOCAL:
-                                invalidated_ancestor_count = observe_cleanup_stage(
-                                    command_process,
-                                    "delete_lifecycle",
-                                    DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
-                                    "controller_cleanup_delete_lifecycle_exceptions",
-                                    lambda: self.__complete_delete_local_lifecycle(
-                                        command_process.file_id,
-                                        getattr(command_process.event_file, "path_pair_id", None),
-                                        command_process.file_name,
-                                        getattr(command_process.event_file, "full_path", None),
-                                    ),
-                                )
-                            observe_cleanup_stage(
-                                command_process,
-                                "callback_signal",
-                                DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-                                "controller_cleanup_callback_exceptions",
-                                lambda: invoke_callbacks(command_process, "on_success"),
-                            )
-                            completion_details = {
-                                "command": getattr(command_process.command.action, "name", str(command_process.command.action)),
-                                "lifecycle_phase": "cleanup",
-                                "completion": "completed",
-                            }
-                            if command_process.command.action == Controller.Command.Action.DELETE_LOCAL:
-                                completion_details["invalidated_ancestor_count"] = invalidated_ancestor_count
-                                completion_details.update(delete_local_result_details(command_process))
-                            self.__record_command_breadcrumb(
-                                command=command_process.command,
-                                message="command_finished",
-                                details=completion_details,
-                            )
-                    else:
-                        # Do the post callback
-                        observe_stage(
-                            DURATION_CONTROLLER_CLEANUP_POST_CALLBACK,
-                            "controller_cleanup_post_callback_exceptions",
-                            command_process.post_callback,
-                        )
-                        # Propagate the exception without crashing the controller loop
-                        try:
-                            observe_stage(
-                                DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
-                                "controller_cleanup_worker_exceptions",
-                                command_process.process.propagate_exception,
-                            )
-                        except Exception as error:
-                            self.logger.warning(
-                                "Command process failed: %s",
-                                command_process.process.name,
-                                exc_info=True
-                            )
-                            self.__record_command_breadcrumb(
-                                command=command_process.command,
-                                message="command_failed",
-                                details={
-                                    "command": getattr(command_process.command.action, "name", str(command_process.command.action)),
-                                    "message": str(error),
-                                    "error_code": 500,
-                                    "file_name": command_process.file_name,
-                                    "lifecycle_phase": "cleanup",
-                                },
-                                event_type="failure",
-                            )
-                            failure_message = "Failed to delete remote file '{}'".format(command_process.file_name)
-                            if (command_process.command.action == Controller.Command.Action.DELETE_REMOTE and
-                                    isinstance(error, RemoteRemovePermissionError)):
-                                failure_message = "Failed to delete remote file: permission denied on the remote server."
-                            notify_callbacks(
-                                command_process,
-                                "on_failure",
-                                failure_message,
-                                500,
-                            )
-                        else:
-                            if command_process.command.action == Controller.Command.Action.DELETE_REMOTE:
-                                self.__advance_transfer_lifecycle(command_process.file_id)
-                                self._clear_download_start_lifecycle(command_process.file_id)
-                                event_file = command_process.event_file
-                                if not isinstance(getattr(self.__persist, "downloaded_timestamps", None), dict):
-                                    self.__persist.downloaded_timestamps = {}
-                                self.__persist.downloaded_timestamps.pop(command_process.file_id, None)
-                                self.__model_builder.set_downloaded_timestamps(
-                                    self.__persist.downloaded_timestamps
-                                )
-                                self.__persist.resume_source_identities.pop(
-                                    command_process.file_id, None
-                                )
-                                if event_file is not None:
-                                    Controller.__clear_persist_key(
-                                        self.__persist.downloaded_file_names,
-                                        event_file.full_path,
-                                        event_file.path_pair_id,
-                                    )
-                                    self.__model_builder.set_downloaded_files(
-                                        self.__persist.downloaded_file_names
-                                    )
-                                    # Remote deletion clears the existing
-                                    # completion identity, matching downloaded.
-                                    self.__persist.final_move_succeeded_file_names.discard(
-                                        command_process.file_id
-                                    )
-                                    getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(
-                                        command_process.file_id
-                                    )
-                                    self._sync_final_move_succeeded_files_to_model()
-                                self.__notify_remote_delete_success(command_process.event_file)
-                            notify_callbacks(command_process, "on_success")
-                            self.__record_command_breadcrumb(
-                                command=command_process.command,
-                                message="command_finished",
-                                details={
-                                    "command": getattr(command_process.command.action, "name", str(command_process.command.action)),
-                                    "lifecycle_phase": "cleanup",
-                                    "completion": "completed",
-                                },
-                            )
-                finally:
-                    self.__teardown_process("completed command process", command_process.process, terminate=False)
-        with self.__command_state_lock():
-            self.__active_command_processes = still_active_processes
+    def __cleanup_commands(self) -> None:
+        active = self.__active_command_processes
+        self.__temp_diag("cleanup_commands", active_command_count=len(active))
+        if active:
+            CommandProcessCleanup(
+                logger=self.logger,
+                diagnostics=getattr(self.__context, "performance_diagnostics", None),
+                command_lock=self.__command_state_lock(),
+                stale_timeout=self._DELETE_COMMAND_STALE_TIMEOUT_IN_SECS,
+                record_command=self.__record_command_breadcrumb,
+                record_timing=self.__record_breadcrumb,
+                complete_local=self.__complete_delete_local_lifecycle,
+                complete_remote=self.__complete_delete_remote_lifecycle,
+                clear_stopped=lambda file_id: self.__persist.stopped_file_names.discard(file_id),
+                teardown=self.__teardown_process,
+            ).run(active)
 
     _Controller__active_extracting_file_tuple = __active_extracting_file_tuple
     _Controller__extract_status_matches_failed_result = __extract_status_matches_failed_result

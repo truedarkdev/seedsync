@@ -1,0 +1,331 @@
+"""Settle one-shot command processes on the controller owner thread."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from logging import Logger
+from multiprocessing.queues import Queue
+from queue import Empty
+from time import monotonic
+from typing import TYPE_CHECKING, Callable, ContextManager
+
+from common import AppOneShotProcess
+from common.breadcrumb_trace import opaque_trace_correlation
+from common.performance_diagnostics import (
+    DURATION_CONTROLLER_CLEANUP_CALLBACKS,
+    DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
+    DURATION_CONTROLLER_CLEANUP_POST_CALLBACK,
+    DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
+    PerformanceDiagnosticsCollector,
+)
+from model import ModelFile
+from ssh import RemoteRemovePermissionError
+
+if TYPE_CHECKING:
+    from .controller import Controller
+
+
+_RESULT_TIMEOUT_SECONDS = 0.5
+
+
+def delete_local_timing_correlation(command: Controller.Command) -> str | None:
+    flow_id = getattr(command, "flow_id", None)
+    if command.action.name == "DELETE_LOCAL" and isinstance(flow_id, str):
+        return opaque_trace_correlation(flow_id)
+    return None
+
+
+@dataclass
+class _TerminalOutcome:
+    details: dict[str, object]
+    failure: tuple[str, str, int] | None = None
+
+
+@dataclass(eq=False)
+class CommandProcess:
+    command: Controller.Command
+    file_id: str
+    file_name: str
+    process: AppOneShotProcess
+    post_callback: Callable[[], None]
+    await_completion: bool
+    started_at_monotonic: float | None = None
+    event_file: ModelFile | None = None
+    delete_local_result_queue: Queue[dict[str, object]] | None = None
+    delete_local_planned_location_count: int | None = None
+    result_deadline: float | None = None
+    stale_elapsed: float | None = None
+    force_termination_at: float | None = None
+    accepts_callback_waiters: bool = True
+    outcome: _TerminalOutcome | None = None
+    callbacks_signaled: int = 0
+
+    def __post_init__(self) -> None:
+        if self.started_at_monotonic is None:
+            self.started_at_monotonic = monotonic()
+
+    def close_result_queue(self) -> None:
+        result_queue = self.delete_local_result_queue
+        self.delete_local_result_queue = None
+        if result_queue is not None:
+            try:
+                # Only the child puts results, so the parent has no feeder to join.
+                result_queue.close()
+            except Exception:
+                pass
+
+    def poll_result(self) -> dict[str, object] | None:
+        """Return a diagnostic result, or None while its existing grace window is open."""
+        planned = self.delete_local_planned_location_count
+        result_queue = self.delete_local_result_queue
+        if type(planned) is not int or not 0 <= planned <= 2 or result_queue is None:
+            return {}
+        now = monotonic()
+        if self.result_deadline is None:
+            self.result_deadline = now + _RESULT_TIMEOUT_SECONDS
+        outcome = None
+        if now < self.result_deadline:
+            try:
+                outcome = result_queue.get(block=False)
+            except Empty:
+                return None
+            except (OSError, EOFError, ValueError):
+                pass
+        self.close_result_queue()
+        removed = outcome.get("removed") if isinstance(outcome, dict) else None
+        known = isinstance(outcome, dict) and outcome.get("known") is True and \
+            type(removed) is int and 0 <= removed <= planned
+        partial = outcome.get("partial") if known else None
+        return {
+            "delete_local_planned_location_count": planned,
+            "delete_local_removed_location_count": removed if known else None,
+            "delete_local_result_known": known,
+            "delete_local_partial_failure": partial if type(partial) is bool else None,
+        }
+
+
+class CommandProcessCleanup:
+    """Own process retirement, terminal notification, and bounded result collection."""
+
+    def __init__(
+        self, *, logger: Logger, diagnostics: PerformanceDiagnosticsCollector | None,
+        command_lock: ContextManager[object], stale_timeout: float,
+        record_command: Callable[..., None], record_timing: Callable[..., None],
+        complete_local: Callable[[str, str | None, str, str | None], int],
+        complete_remote: Callable[[str, ModelFile | None], None],
+        clear_stopped: Callable[[str], None], teardown: Callable[..., bool],
+    ) -> None:
+        self._logger = logger
+        self._diagnostics = diagnostics
+        self._command_lock = command_lock
+        self._stale_timeout = stale_timeout
+        self._record_command = record_command
+        self._record_timing = record_timing
+        self._complete_local = complete_local
+        self._complete_remote = complete_remote
+        self._clear_stopped = clear_stopped
+        self._teardown = teardown
+
+    def run(self, active: list[CommandProcess]) -> None:
+        now = monotonic()
+        with self._command_lock:
+            snapshot = tuple(active)
+        for owner in snapshot:
+            if owner.outcome is None and not self._observe_terminal(owner, now):
+                continue
+            finished = True
+            try:
+                if owner.outcome is None:
+                    owner.outcome = self._prepare_outcome(owner)
+                    if owner.outcome.failure is None:
+                        # As before, a successful delete signals its outcome
+                        # before reading the optional physical-result report.
+                        self._signal(owner, final=False)
+                result = owner.poll_result()
+                if result is None:
+                    # Preserve the selected transfer fence and coalesced waiters
+                    # while the controller dispatches and publishes other paths.
+                    finished = False
+                    continue
+                owner.outcome.details.update(result)
+                if owner.outcome.failure is not None:
+                    self._fail(owner, owner.outcome.details, *owner.outcome.failure)
+                else:
+                    self._signal(owner)
+                    self._record_command(command=owner.command, message="command_finished", details=owner.outcome.details)
+            finally:
+                if finished:
+                    label = "completed command process" if owner.stale_elapsed is None else "stale delete command process"
+                    try:
+                        owner.close_result_queue()
+                        self._teardown(label, owner.process, terminate=False)
+                    finally:
+                        with self._command_lock:
+                            active.remove(owner)
+
+    def _observe_terminal(self, owner: CommandProcess, now: float) -> bool:
+        if not owner.process.is_alive():
+            if owner.stale_elapsed is None:
+                self._timing(owner, "child_complete", "completed")
+                self._diagnostic("increment", "controller_cleanup_process_completed")
+            return True
+        if owner.stale_elapsed is not None:
+            if owner.force_termination_at is not None and now >= owner.force_termination_at:
+                owner.force_termination_at = None
+                self._signal_stale_process(owner, owner.process.force_termination)
+            return False
+        started = owner.started_at_monotonic
+        if started is None or owner.command.action.name not in {"DELETE_LOCAL", "DELETE_REMOTE"}:
+            return False
+        elapsed = now - started
+        if elapsed < self._stale_timeout:
+            return False
+        owner.stale_elapsed = elapsed
+        owner.force_termination_at = now + AppOneShotProcess.TERMINATION_GRACE_SECONDS
+        self._logger.warning(
+            "Stale delete command %s for file %s timed out after %.1fs; terminating",
+            owner.command.action, owner.file_name, elapsed,
+        )
+        self._signal_stale_process(owner, owner.process.request_termination)
+        return False
+
+    def _signal_stale_process(self, owner: CommandProcess, signal: Callable[[], None]) -> None:
+        try:
+            signal()
+        except Exception as error:
+            self._logger.warning(
+                "Failed to terminate stale delete command %s for file %s: %s",
+                owner.command.action, owner.file_name, error, exc_info=True,
+            )
+
+    def _prepare_outcome(self, owner: CommandProcess) -> _TerminalOutcome:
+        action = owner.command.action.name
+        details: dict[str, object] = {"command": action, "lifecycle_phase": "cleanup"}
+        if owner.stale_elapsed is not None:
+            details.update(completion="timed_out", timeout_seconds=self._stale_timeout,
+                           elapsed_seconds=owner.stale_elapsed)
+            return _TerminalOutcome(details, ("Delete command timed out",
+                                   f"Delete command for file '{owner.file_name}' timed out", 504))
+
+        if not owner.await_completion:
+            self._post_callback(owner)
+        try:
+            with self._stage(owner, "worker_propagation", DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
+                             "controller_cleanup_worker_exceptions"):
+                owner.process.propagate_exception()
+        except Exception as error:
+            return _TerminalOutcome(details, self._worker_failure(owner, error))
+
+        if owner.await_completion:
+            self._post_callback(owner)
+            if action == "DELETE_LOCAL":
+                with self._stage(owner, "delete_lifecycle", DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
+                                 "controller_cleanup_delete_lifecycle_exceptions"):
+                    details["invalidated_ancestor_count"] = self._complete_local(
+                        owner.file_id, getattr(owner.event_file, "path_pair_id", None), owner.file_name,
+                        getattr(owner.event_file, "full_path", None),
+                    )
+        elif action == "DELETE_REMOTE":
+            self._complete_remote(owner.file_id, owner.event_file)
+        details["completion"] = "completed"
+        return _TerminalOutcome(details)
+
+    def _worker_failure(self, owner: CommandProcess, error: Exception) -> tuple[str, str, int]:
+        code = 500
+        if owner.await_completion:
+            self._logger.warning("Command {} for file {} failed: {}".format(
+                owner.command.action, owner.file_name, error,
+            ))
+            if isinstance(error, FileNotFoundError):
+                message = f"File '{owner.file_name}' does not exist locally"
+                code = 404
+            else:
+                message = f"Failed to delete local file '{owner.file_name}'"
+        else:
+            self._logger.warning("Command process failed: %s", owner.process.name, exc_info=True)
+            message = f"Failed to delete remote file '{owner.file_name}'"
+            if owner.command.action.name == "DELETE_REMOTE" and isinstance(error, RemoteRemovePermissionError):
+                message = "Failed to delete remote file: permission denied on the remote server."
+        breadcrumb = "Delete Local failed" if self._is_multi_location_delete(owner) else str(error)
+        return breadcrumb, message, code
+
+    def _fail(self, owner: CommandProcess, details: dict[str, object], breadcrumb: str, message: str, code: int) -> None:
+        details.update(message=breadcrumb, error_code=code, file_name=owner.file_name)
+        self._record_command(command=owner.command, message="command_failed", details=details, event_type="failure")
+        if owner.await_completion:
+            self._clear_stopped(owner.file_id)
+            if self._is_multi_location_delete(owner):
+                try:
+                    self._post_callback(owner)
+                except Exception:
+                    self._logger.warning("Delete Local post-failure rescan callback failed", exc_info=True)
+        self._signal(owner, message, code)
+
+    @staticmethod
+    def _is_multi_location_delete(owner: CommandProcess) -> bool:
+        planned = owner.delete_local_planned_location_count
+        return owner.command.action.name == "DELETE_LOCAL" and type(planned) is int and 1 < planned <= 2
+
+    def _post_callback(self, owner: CommandProcess) -> None:
+        with self._stage(owner, "post_callback", DURATION_CONTROLLER_CLEANUP_POST_CALLBACK,
+                         "controller_cleanup_post_callback_exceptions"):
+            owner.post_callback()
+
+    def _signal(self, owner: CommandProcess, failure: str | None = None, code: int = 0, *, final: bool = True) -> None:
+        with self._command_lock:
+            if final:
+                owner.accepts_callback_waiters = False
+            callbacks = tuple(owner.command.callbacks[owner.callbacks_signaled:])
+            owner.callbacks_signaled += len(callbacks)
+        if final and failure is None and not callbacks:
+            return
+        with self._stage(owner, "callback_signal", DURATION_CONTROLLER_CLEANUP_CALLBACKS,
+                         "controller_cleanup_callback_exceptions"):
+            for callback in callbacks:
+                if failure is None:
+                    callback.on_success()
+                else:
+                    callback.on_failure(failure, code)
+
+    def _diagnostic(self, method: str, *args):
+        try:
+            if self._diagnostics is not None:
+                return getattr(self._diagnostics, method)(*args)
+        except Exception:
+            pass
+        return None
+
+    @contextmanager
+    def _stage(self, owner: CommandProcess, phase: str, metric: str, failure_counter: str):
+        started = self._diagnostic("begin_duration", metric)
+        outcome = None
+        try:
+            yield
+        except Exception:
+            outcome = "failed"
+            self._diagnostic("increment", failure_counter)
+            raise
+        else:
+            outcome = "completed"
+        finally:
+            self._diagnostic("finish_duration", metric, started)
+            if outcome is not None:
+                self._timing(owner, phase, outcome)
+
+    def _timing(self, owner: CommandProcess, phase: str, outcome: str) -> None:
+        try:
+            correlation = delete_local_timing_correlation(owner.command)
+            if correlation is None:
+                return
+            started = owner.started_at_monotonic
+            elapsed_ms = max(0, int((monotonic() - started) * 1000)) if isinstance(started, (int, float)) else 0
+            self._record_timing(
+                stage="command", message="delete_local_cleanup_timing",
+                details={"action": "DELETE_LOCAL", "phase": phase, "outcome": outcome, "elapsed_ms": elapsed_ms},
+                corr_id=correlation, flow_id=correlation, category="controller", level="info",
+                event_type="failure" if outcome == "failed" else "state_transition",
+            )
+        except Exception:
+            # Timing evidence must never change cleanup or callback behavior.
+            pass

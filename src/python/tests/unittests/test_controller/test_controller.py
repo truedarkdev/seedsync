@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from threading import Lock, RLock
 from unittest.mock import ANY, MagicMock, PropertyMock, mock_open, patch
 from types import SimpleNamespace
@@ -12098,13 +12098,27 @@ class TestController(unittest.TestCase):
         ]
 
         self.controller.queue_command(duplicate_command)
-        self.controller._Controller__cleanup_commands()
+        now = time.monotonic()
+        with patch("controller.command_cleanup.monotonic", return_value=now) as clock:
+            self.controller._Controller__cleanup_commands()
+            process.request_termination.assert_called_once_with()
+            process.join.assert_not_called()
+            callback.on_failure.assert_not_called()
+            self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
+            clock.return_value += 1
+            self.controller._Controller__cleanup_commands()
+            process.force_termination.assert_called_once_with()
+            process.join.assert_not_called()
+            callback.on_failure.assert_not_called()
+            self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
+            process.is_alive.return_value = False
+            self.controller._Controller__cleanup_commands()
 
         post_callback.assert_not_called()
         duplicate_callback.on_success.assert_not_called()
-        process.terminate.assert_called_once_with()
+        process.terminate.assert_not_called()
         process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
-        process.close_queues.assert_not_called()
+        process.close_queues.assert_called_once_with()
         callback.on_failure.assert_called_once_with("Delete command for file 'dup' timed out", 504)
         duplicate_callback.on_failure.assert_called_once_with("Delete command for file 'dup' timed out", 504)
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
@@ -12148,11 +12162,18 @@ class TestController(unittest.TestCase):
         ]
 
         self.controller._Controller__cleanup_commands()
+        self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
+        callback.on_failure.assert_not_called()
+        process.join.assert_not_called()
+        process.is_alive.return_value = False
+        self.controller._Controller__cleanup_commands()
 
         post_callback.assert_not_called()
-        process.terminate.assert_called_once_with()
+        process.request_termination.assert_called_once_with()
+        process.terminate.assert_not_called()
+        process.force_termination.assert_not_called()
         process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
-        process.close_queues.assert_not_called()
+        process.close_queues.assert_called_once_with()
         self.assertEqual([], self.controller._Controller__active_command_processes)
         callback.on_failure.assert_called_once_with("Delete command for file 'dup' timed out", 504)
         breadcrumb_calls = [
@@ -12163,6 +12184,62 @@ class TestController(unittest.TestCase):
         self.assertEqual(1, len(breadcrumb_calls))
         self.assertEqual(504, breadcrumb_calls[0].args[2]["error_code"])
         self.assertEqual("timed_out", breadcrumb_calls[0].args[2]["completion"])
+
+    def test_completed_delete_ignores_late_result_and_fails_coalesced_waiters_once(self):
+        command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "file")
+        original_callback = MagicMock()
+        command.add_callback(original_callback)
+        process = MagicMock()
+        process.is_alive.return_value = False
+        process.propagate_exception.side_effect = FileNotFoundError("worker-target")
+        rescan = MagicMock()
+        owner = Controller.CommandProcessWrapper(command, "file", "file", process, rescan, True)
+        owner.delete_local_planned_location_count = 2
+        owner.delete_local_result_queue = transport = MagicMock()
+        transport.get.side_effect = Empty
+        self.controller._Controller__active_command_processes.append(owner)
+        self.controller._Controller__persist.stopped_file_names.add("file")
+
+        request = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "file")
+        duplicate_callback = MagicMock()
+        request.add_callback(duplicate_callback)
+        now = time.monotonic()
+        with patch("controller.command_cleanup.monotonic", return_value=now) as clock:
+            self.controller._Controller__cleanup_commands()
+            self.controller.queue_command(request)
+            clock.return_value += 0.499
+            self.controller._Controller__cleanup_commands()
+            process.propagate_exception.assert_called_once_with()
+            original_callback.on_failure.assert_not_called()
+            duplicate_callback.on_failure.assert_not_called()
+            self.assertTrue(self.controller._has_active_command_for_file("file"))
+
+            clock.return_value = now + 0.5
+            transport.get.side_effect = None
+            transport.get.return_value = {"known": True, "removed": 1, "partial": True}
+            self.controller._Controller__cleanup_commands()
+            self.controller._Controller__cleanup_commands()
+
+        self.assertEqual(2, transport.get.call_count)
+        transport.get.assert_called_with(block=False)
+        transport.close.assert_called_once_with()
+        transport.join_thread.assert_not_called()
+        rescan.assert_called_once_with()
+        self.assertFalse(self.controller._has_active_command_for_file("file"))
+        self.assertNotIn("file", self.controller._Controller__persist.stopped_file_names)
+        for callback in (original_callback, duplicate_callback):
+            callback.on_failure.assert_called_once_with("File 'file' does not exist locally", 404)
+            callback.on_success.assert_not_called()
+        self.assertTrue(self.controller._Controller__command_queue.empty())
+        failed, = (
+            call.args[2] for call in self.controller._Controller__context.breadcrumb_trace.record.call_args_list
+            if len(call.args) >= 3 and call.args[1] == "command_failed"
+        )
+        self.assertEqual("Delete Local failed", failed["message"])
+        self.assertEqual(404, failed["error_code"])
+        self.assertIs(failed["delete_local_result_known"], False)
+        self.assertIsNone(failed["delete_local_removed_location_count"])
+        self.assertIsNone(failed["delete_local_partial_failure"])
 
     def test_queue_delete_local_process_without_command_uses_synthetic_no_callback_command(self):
         file = ModelFile("dup", False)

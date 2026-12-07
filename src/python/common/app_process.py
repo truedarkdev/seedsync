@@ -52,7 +52,7 @@ class AppProcess(Process):
     """
 
     # Timeout before process is force terminated
-    __DEFAULT_TERMINATE_TIMEOUT_MS = 1000
+    TERMINATION_GRACE_SECONDS = 1.0
     __TERMINATE_WAIT_POLL_INTERVAL_S = 0.01
 
     def __init__(self, name: str):
@@ -129,7 +129,7 @@ class AppProcess(Process):
         # Send a terminate signal, and force terminate after a timeout
         if self._terminate is None:
             return
-        self._terminate.set()
+        self.request_termination()
 
         def elapsed_ms(start: datetime) -> int:
             delta_in_s = (datetime.now() - start).total_seconds()
@@ -138,9 +138,18 @@ class AppProcess(Process):
 
         timestamp_start = datetime.now()
         while self.is_alive() and \
-                elapsed_ms(timestamp_start) < AppProcess.__DEFAULT_TERMINATE_TIMEOUT_MS:
+                elapsed_ms(timestamp_start) < AppProcess.TERMINATION_GRACE_SECONDS * 1000:
             time.sleep(AppProcess.__TERMINATE_WAIT_POLL_INTERVAL_S)
 
+        self.force_termination()
+
+    def request_termination(self) -> None:
+        """Request a graceful exit without waiting for it."""
+        if self._terminate is not None:
+            self._terminate.set()
+
+    def force_termination(self) -> None:
+        """Signal termination without waiting for the child to exit."""
         super().terminate()
 
     def close_queues(self):

@@ -9,7 +9,8 @@ import tempfile
 import unittest
 import shlex
 import time
-from unittest.mock import PropertyMock, patch
+from queue import Empty
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -236,6 +237,94 @@ class TestControllerMultiPath(unittest.TestCase):
                 "[\"tv\",\"dup\"]",
             }
         )
+
+    def test_completed_delete_result_does_not_hold_peer_queue_and_progress(self):
+        delete_name = self.duplicate_name
+        self._write_file(self.local_movies, delete_name, 16)
+        self._write_file(self.remote_tv, self.duplicate_name, 1024 * 1024)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self._start_controller()
+        self._wait_for_duplicate_roots()
+        self._process_until(
+            lambda: self.controller.is_path_pair_reconciled(self.movies_pair_id)
+            and self.controller.is_path_pair_reconciled(self.tv_pair_id),
+            "Both pairs must have authoritative scans before dispatch",
+        )
+        selected = self._get_model_file_by_pair(self.movies_pair_id)
+        stage = self.controller._Controller__get_staging_path(self.movies_pair_id)
+        self.assertIsNotNone(stage)
+        self._write_file(stage, delete_name, 16)
+        delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
+        callback = MagicMock()
+        delete.add_callback(callback)
+        self.controller.queue_command(delete)
+        self.controller.process()
+        wrapper, = self.controller._Controller__active_command_processes
+        wrapper.process.join(timeout=5)
+        self.assertEqual(0, wrapper.process.exitcode)
+        self.assertFalse(os.path.exists(os.path.join(stage, delete_name)))
+        self.assertFalse(os.path.exists(os.path.join(self.local_movies, delete_name)))
+        result = wrapper.delete_local_result_queue
+        self.assertIsNotNone(result)
+
+        class HeldResult:
+            released = False
+            attempts = 0
+
+            def get(self, block=True, timeout=None):
+                self.attempts += 1
+                if self.released:
+                    return result.get(block=block, timeout=timeout)
+                if block:
+                    time.sleep(timeout)
+                raise Empty
+
+            def close(self):
+                result.close()
+
+        held_result = HeldResult()
+        wrapper.delete_local_result_queue = held_result
+        overlapping = Controller.Command(Controller.Command.Action.QUEUE, selected.file_id)
+        overlapping_callback = MagicMock()
+        overlapping.add_callback(overlapping_callback)
+        self.controller.queue_command(overlapping)
+        peer = self._get_model_file_by_pair(self.tv_pair_id)
+        queue = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id)
+        peer_callback = MagicMock()
+        queue.add_callback(peer_callback)
+        self.controller.queue_command(queue)
+        duplicate = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
+        duplicate_callback = MagicMock()
+        duplicate.add_callback(duplicate_callback)
+        try:
+            self.controller.process()
+            self.assertGreater(held_result.attempts, 0)
+            self.assertIn(wrapper, self.controller._Controller__active_command_processes)
+            overlapping_callback.on_failure.assert_called_once_with(
+                "Local deletion is still pending; Queue was rejected", 409,
+            )
+            self._process_until(
+                lambda: peer_callback.on_success.called and
+                0 < (self._get_model_file_by_pair(self.tv_pair_id).local_size or 0) < peer.remote_size,
+                "The peer must Queue and publish positive progress",
+            )
+            self.assertIn(wrapper, self.controller._Controller__active_command_processes)
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+            self.controller.queue_command(duplicate)
+            duplicate_callback.on_success.assert_not_called()
+        finally:
+            held_result.released = True
+        self._process_until(
+            lambda: wrapper not in self.controller._Controller__active_command_processes,
+            "Completed Delete Local must retire after the result is released",
+        )
+        self.controller.process()
+        callback.on_success.assert_called_once_with()
+        callback.on_failure.assert_not_called()
+        duplicate_callback.on_success.assert_called_once_with()
+        duplicate_callback.on_failure.assert_not_called()
+        peer_callback.on_success.assert_called_once_with()
 
     def test_queue_and_delete_commands_use_matching_path_pair_roots(self):
         self._start_controller()
