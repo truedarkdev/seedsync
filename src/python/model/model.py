@@ -112,6 +112,7 @@ class Model:
         self.__authoritative_replacement_depth = 0
         self.__authoritative_replacement_physical_base_fallbacks: Dict[str, int] = {}
         self.__authoritative_replacement_protected_progress: Set[str] = set()
+        self.__authoritative_replacement_continuing_mirrors: Dict[str, tuple[int, str]] = {}
         self.__suppress_active_progress_clear = 0
         self.__legacy_overlay_correction_file_ids: Set[str] = set()
         self.__legacy_overlay_correction_old_files: Dict[str, ModelFile] = {}
@@ -914,6 +915,7 @@ class Model:
             *,
             protected_overlays: Optional[Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]] = None,
             counterless_base_file_ids: AbstractSet[str] = frozenset(),
+            cached_mirror_owners: Optional[Dict[str, tuple[int, str]]] = None,
     ) -> object:
         """Apply reconciliation without letting a same-job root regress.
 
@@ -927,6 +929,7 @@ class Model:
             protected_overlays or {}, lifecycle_epoch_for, counterless_base_file_ids=counterless_base_file_ids,
         )
         retire: Set[str] = set()
+        continuing_mirrors: Dict[str, tuple[int, str]] = {}
         for file_id, identity in self.__active_progress_overlay_job_identities.items():
             status = statuses_by_file_id.get(file_id)
             status_id = getattr(status, "id", None)
@@ -934,13 +937,11 @@ class Model:
             status_identity = (status_id, status_type) if type(status_id) is int and \
                 isinstance(status_type, str) else None
             transfer = getattr(status, "total_transfer_state", None)
-            reset = (
-                type(getattr(transfer, "size_local", None)) is int and
-                getattr(transfer, "size_local") <= 0
-            ) or (
-                type(getattr(transfer, "percent_local", None)) is int and
-                getattr(transfer, "percent_local") <= 0
-            )
+            byte_count = getattr(transfer, "size_local", None)
+            percent = getattr(transfer, "percent_local", None)
+            # A large live transfer can publish positive bytes while its
+            # integer percentage still rounds to zero.
+            reset = byte_count <= 0 if type(byte_count) is int else type(percent) is int and percent <= 0
             state = getattr(status, "state", None)
             running = getattr(state, "name", None) == "RUNNING"
             if file_id in protected:
@@ -948,8 +949,7 @@ class Model:
                 # older counterless owner may fall back to the current overlay.
                 if status is None or (
                     running and type(status_id) is int and 0 <= status_id < identity[0]
-                    and status_type == identity[1] and getattr(transfer, "size_local", None) is None
-                    and getattr(transfer, "percent_local", None) is None
+                    and status_type == identity[1] and byte_count is None and percent is None
                 ):
                     continue
                 protected.discard(file_id)
@@ -958,14 +958,27 @@ class Model:
             except Exception:
                 epoch = None
             stored_epoch = self.__active_progress_overlay_lifecycle_epochs.get(file_id)
+            # A bounded cached row can confirm the existing overlay's owner
+            # while a poll is pending. It cannot establish a new projection.
+            if (status is None and cached_mirror_owners is not None and identity[1] == "mirror"
+                    and cached_mirror_owners.get(file_id) == identity
+                    and self.__published_file_job_identities.get(file_id) == identity
+                    and type(stored_epoch) is int and type(epoch) is int and stored_epoch == epoch):
+                continuing_mirrors[file_id] = identity
+                continue
             if status_identity != identity or not running or reset or \
                     (stored_epoch is not None and (
                         type(epoch) is not int or stored_epoch != epoch
                     )):
                 retire.add(file_id)
+            elif (status_type == "mirror" and type(stored_epoch) is int and epoch == stored_epoch
+                  and type(byte_count) is int and byte_count > 0):
+                continuing_mirrors[file_id] = identity
         roots_before_replacement = dict(self.__files_by_id)
         previous_protected = self.__authoritative_replacement_protected_progress
         self.__authoritative_replacement_protected_progress = protected
+        previous_continuing_mirrors = self.__authoritative_replacement_continuing_mirrors
+        self.__authoritative_replacement_continuing_mirrors = continuing_mirrors
         previous_physical_base_fallbacks = self.__authoritative_replacement_physical_base_fallbacks
         self.__authoritative_replacement_physical_base_fallbacks = {
             file_id: previous.transferred_size
@@ -983,6 +996,7 @@ class Model:
                 self.__authoritative_replacement_depth -= 1
         finally:
             self.__authoritative_replacement_protected_progress = previous_protected
+            self.__authoritative_replacement_continuing_mirrors = previous_continuing_mirrors
             self.__authoritative_replacement_physical_base_fallbacks = previous_physical_base_fallbacks
         replaced_file_ids = {
             file_id for file_id, file in self.__files_by_id.items()
@@ -998,8 +1012,10 @@ class Model:
             file = self.__files_by_id.get(file_id)
             if status is None or file is None:
                 continue
-            if file_id in replaced_file_ids and not self.__candidate_can_retain_active_projection(file):
-                identity = self.__active_progress_overlay_job_identities.get(file_id)
+            identity = self.__active_progress_overlay_job_identities.get(file_id)
+            continuing_mirror = identity is not None and identity == continuing_mirrors.get(file_id)
+            if file_id in replaced_file_ids and not self.__replacement_can_retain_active_projection(
+                    roots_before_replacement.get(file_id), file, continuing_mirror=continuing_mirror):
                 if isinstance(identity, tuple):
                     self.clear_active_progress_overlay_if_job_identity_matches(
                         file_id, identity,
@@ -1035,7 +1051,7 @@ class Model:
     @staticmethod
     def __candidate_can_retain_active_projection(
             file: ModelFile, *, allow_empty_local: bool = False, max_progress: int = 99,
-            bound_counters: Optional[ActiveProgressOverlay] = None,
+            bound_counters: Optional[ActiveProgressOverlay] = None, allow_zero_base_counters: bool = False,
     ) -> bool:
         """Require a replacement root to retain a live LFTP projection."""
         if file.state != ModelFile.State.DOWNLOADING or \
@@ -1047,9 +1063,11 @@ class Model:
 
         progress = file.download_progress
         transferred = file.transferred_size
-        if progress is None and transferred is None and bound_counters is not None:
-            # Ordinary Stop can prove the already-published peer projection
-            # even before the base model has received a transfer counter.
+        if bound_counters is not None and (
+                progress is None and transferred is None or
+                allow_zero_base_counters and progress in (0, None) and transferred in (0, None)):
+            # A proven live owner can have counters before the base model
+            # has reconciled the same transfer's folder data.
             progress = bound_counters.download_progress
             transferred = bound_counters.transferred_size
         local_size = file.local_size
@@ -1074,19 +1092,34 @@ class Model:
             return False
         return (progress_valid and progress > 0) or (transferred_valid and transferred > 0)
 
+    def __replacement_can_retain_active_projection(
+            self, previous: Optional[ModelFile], file: ModelFile, *,
+            protected: bool = False, continuing_mirror: bool = False,
+    ) -> bool:
+        if previous is not None and (protected or continuing_mirror) and (
+                previous.is_dir != file.is_dir or previous.remote_size != file.remote_size or
+                previous.remote_present and not file.remote_present):
+            return False
+        same_empty_local = previous is not None and previous.local_size == 0 and (
+            protected or continuing_mirror and previous.is_dir and file.is_dir
+        )
+        return self.__candidate_can_retain_active_projection(
+            file, allow_empty_local=same_empty_local, max_progress=100 if protected else 99,
+            bound_counters=self.__active_progress_overlays.get(file.file_id) if continuing_mirror else None,
+            allow_zero_base_counters=continuing_mirror,
+        )
+
     def __retire_active_projection_for_candidate(self, file: ModelFile) -> None:
         """Retire before an invalid candidate's normal mutation publishes."""
         if not self.__authoritative_replacement_depth or file.file_id not in self.__active_progress_overlays:
             return
         previous = self.__files_by_id.get(file.file_id)
         protected = file.file_id in self.__authoritative_replacement_protected_progress
-        same_empty_local = protected and previous is not None and previous.local_size == 0
-        replaced_source = protected and previous is not None and (
-            previous.is_dir != file.is_dir or previous.remote_size != file.remote_size
-            or previous.remote_present and not file.remote_present
-        )
-        if replaced_source or not self.__candidate_can_retain_active_projection(
-                file, allow_empty_local=same_empty_local, max_progress=100 if protected else 99,
+        confirmed_job = self.__authoritative_replacement_continuing_mirrors.get(file.file_id)
+        continuing_mirror = confirmed_job is not None and \
+            self.__active_progress_overlay_job_identities.get(file.file_id) == confirmed_job
+        if not self.__replacement_can_retain_active_projection(
+                previous, file, protected=protected, continuing_mirror=continuing_mirror,
         ):
             self.__active_progress_overlays.pop(file.file_id, None)
             self.__active_progress_overlay_job_identities.pop(file.file_id, None)

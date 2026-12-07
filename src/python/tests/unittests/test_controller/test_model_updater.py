@@ -19450,6 +19450,70 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([("same.bin", "pair-b", None)], controller._Controller__active_downloading_file_names)
         self.assertIs(cached_statuses, controller._Controller__last_lftp_statuses)
 
+    def test_inflight_status_preserves_owned_mirror_floor_during_full_replacement(self):
+        name, pair_id = "active-folder", "pair-a"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        remote_size = 100_000_000
+        older_bytes, latest_bytes = 377_000, 515_000
+        identity = (41, LftpJobStatus.Type.MIRROR.value)
+        remote = SystemFile(name, remote_size, True)
+        remote.path_pair_id = pair_id
+        remote.add_child(SystemFile("active.bin", remote_size, False))
+        staging = SystemFile(name, 0, True, is_staging=True, mtime_ns=1)
+        staging.path_pair_id = pair_id
+        builder = ModelBuilder()
+        builder.set_remote_files([remote])
+        builder.set_local_files([staging])
+        model = builder.build_model()
+        controller, _ = self._make_progressive_update_controller(
+            None, model_builder=builder, model=model,
+        )
+        controller._Controller__progress_publication_epoch = 1
+        controller._Controller__transfer_lifecycle_epochs = {file_id: 7}
+        status = LftpJobStatus(identity[0], LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+        status.path_pair_id = pair_id
+        status.total_transfer_state = LftpJobStatus.TransferState(older_bytes, remote_size, 0, 100, None)
+        controller._get_lftp_status_snapshot = MagicMock(side_effect=[([status], True), None])
+        updater = ModelUpdater(controller)
+        updater.update()
+
+        prior = model.get_file(file_id)
+        self.assertEqual((ModelFile.State.DOWNLOADING, 0), (prior.state, prior.local_size))
+        self.assertEqual([status], controller._Controller__last_lftp_statuses)
+        self.assertEqual(
+            ({file_id}, "accepted"),
+            model.publish_active_lftp_root_counters(
+                {file_id: ActiveProgressOverlay(0, latest_bytes, 100, None)},
+                {file_id: identity}, lambda _: True, lambda _: 7,
+            ),
+        )
+        self.assertEqual(latest_bytes, model.published_file(file_id).transferred_size)
+        witnessed = []
+        listener = MagicMock()
+
+        def capture(_scope_version, _global_version, _scope_id, published_file_id):
+            if published_file_id == file_id:
+                witnessed.append(model.published_file(file_id).transferred_size)
+
+        listener.model_version_published.side_effect = capture
+        model.add_listener(listener)
+        replacement = SystemFile(name, 0, True, time_modified=datetime(2026, 1, 1), is_staging=True, mtime_ns=2)
+        replacement.path_pair_id = pair_id
+        builder.set_local_files([replacement])
+        builder.request_rebuild()
+        controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        boundary = MagicMock(wraps=model.apply_authoritative_root_replacement)
+        model.apply_authoritative_root_replacement = boundary
+        updater.update()
+
+        self.assertEqual(2, controller._get_lftp_status_snapshot.call_count)
+        self.assertTrue(boundary.called)
+        self.assertTrue(all(not call.args[1] for call in boundary.call_args_list))
+        self.assertIsNot(prior, model.get_file(file_id))
+        self.assertEqual(older_bytes, model.get_file(file_id).transferred_size)
+        self.assertEqual([latest_bytes], witnessed)
+        self.assertEqual(latest_bytes, model.published_file(file_id).transferred_size)
+
     def test_identical_active_scan_does_not_repeat_idle_wakeup_after_empty_poll(self):
         builder = ModelBuilder()
         builder.set_remote_files([SystemFile("active.bin", 100, False)])

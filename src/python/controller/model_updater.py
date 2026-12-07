@@ -22,6 +22,7 @@ import stat
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from functools import cache
 from itertools import islice
 from types import SimpleNamespace
 from enum import Enum
@@ -1052,6 +1053,12 @@ def _fresh_unique_replacement_statuses(
     """Build one shared, fail-closed status adapter for Model replacements."""
     if not poll_healthy or not snapshot_fresh or source != "fresh_healthy":
         return {}
+    return _unique_root_statuses(raw_statuses, filtered_statuses)
+
+
+def _unique_root_statuses(
+        raw_statuses: Sequence[object], filtered_statuses: Sequence[object],
+) -> dict[str, object]:
     filtered_by_file_id: dict[str, list[object]] = {}
     for status in filtered_statuses:
         file_id = getattr(status, "file_id", None)
@@ -1066,6 +1073,34 @@ def _fresh_unique_replacement_statuses(
         file_id: statuses[0]
         for file_id, statuses in filtered_by_file_id.items()
         if len(statuses) == 1 and len(raw_by_file_id.get(file_id, [])) == 1
+    }
+
+
+def _cached_mirror_replacement_owners(
+        ownership_index: Callable[[], dict[str, tuple[int, str]]], *,
+        source: str, now: datetime, expires_at: Optional[datetime],
+        healthy_cache: Optional[tuple[datetime, int]], snapshot_epoch: int, current_epoch: object,
+) -> dict[str, tuple[int, str]]:
+    """Use a healthy cache only to confirm an already-owned running mirror."""
+    if source not in {"cached_inflight", "cached_retry"} or expires_at is None or now > expires_at or \
+            type(current_epoch) is not int or current_epoch != snapshot_epoch or \
+            healthy_cache != (expires_at, current_epoch):
+        return {}
+    return ownership_index()
+
+
+def _cached_mirror_ownership_index(
+        prior_statuses: Sequence[object], filtered_statuses: Sequence[object],
+) -> dict[str, tuple[int, str]]:
+    prior_rows = {id(status) for status in prior_statuses}
+    return {
+        file_id: (status.id, status.type.value)
+        for file_id, status in _unique_root_statuses(prior_statuses, filtered_statuses).items()
+        if isinstance(status, LftpJobStatus) and id(status) in prior_rows
+        and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
+        and type(status.id) is int and status.id >= 0
+        and type(status.total_transfer_state.size_local) is int
+        and status.total_transfer_state.size_local > 0
     }
 
 
@@ -10600,6 +10635,19 @@ class ModelUpdater(_ControllerCoreAccess):
                 ),
             )
 
+        @cache
+        def cached_mirror_ownership_index() -> dict[str, tuple[int, str]]:
+            return _cached_mirror_ownership_index(pre_poll_lftp_statuses, post_filter_lftp_statuses)
+
+        def cached_mirror_replacement_owners() -> dict[str, tuple[int, str]]:
+            return _cached_mirror_replacement_owners(
+                cached_mirror_ownership_index,
+                source=lftp_status_source, now=datetime.now(),
+                expires_at=controller._Controller__lftp_status_cache_expires_at,
+                healthy_cache=self.__healthy_status_retry_cache, snapshot_epoch=lftp_status_publication_epoch,
+                current_epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
+            )
+
         def publication_route_floor_context(
                 file: ModelFile, route: str, identity: object,
                 floor_disposition: str = "not_called",
@@ -12756,6 +12804,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     lambda file_id: getattr(
                         controller, "_Controller__transfer_lifecycle_epochs", {},
                     ).get(file_id, 0),
+                    cached_mirror_owners=cached_mirror_replacement_owners(),
                 )
                 if progressive_delta_applied:
                     model.set_tree_file_count(max(0, next_tree_count))
@@ -13360,6 +13409,7 @@ class ModelUpdater(_ControllerCoreAccess):
             return model.apply_authoritative_root_replacement(
                 operation, statuses, overlay_lifecycle_epoch,
                 protected_overlays=protected, counterless_base_file_ids=ordinary_peer_ids,
+                cached_mirror_owners=cached_mirror_replacement_owners(),
             )
 
         active_transfer_delta_applied = False
