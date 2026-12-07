@@ -104,6 +104,7 @@ from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
+from .delete.delete_plan import LocalDeleteMode, LocalDeleteTargets, locate_local_delete_targets, plan_local_delete
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
@@ -12639,62 +12640,14 @@ class Controller:
 
         return final_path, local_name
 
-    def __plan_delete_local_targets(
-            self, file: ModelFile,
-    ) -> tuple[tuple[str, str], tuple[tuple[str, str, bool], ...], int]:
-        """Plan exact existing locations for the selected item, never descendants."""
+    def __plan_delete_local_targets(self, file: ModelFile) -> LocalDeleteTargets:
         path_pair = self.__get_path_pair(file.path_pair_id)
-        final_root = path_pair.local_path if path_pair is not None else self.__legacy_local_path
-        staging_root = self.__get_staging_path(file.path_pair_id if path_pair is not None else None)
-        relative_name = self.__canonical_relative_transfer_path(file)
-        recursive = bool(file.is_dir)
-        roots = [final_root]
-        if isinstance(staging_root, str) and staging_root:
-            roots.append(staging_root)
-        suffix = Constants.LFTP_TEMP_FILE_SUFFIX
-        targets: list[tuple[str, str, bool]] = []
-        seen: set[str] = set()
-        for root in roots:
-            if not isinstance(root, str) or not root:
-                continue
-            names = [relative_name]
-            if not recursive and root == staging_root:
-                direct = Controller.__safe_final_move_candidate(root, relative_name)
-                if direct is None:
-                    raise LftpError("Delete Local target is unsafe")
-                if not os.path.lexists(direct):
-                    names.append(relative_name + suffix)
-            for name in names:
-                candidate = Controller.__safe_final_move_candidate(root, name)
-                if candidate is None:
-                    raise LftpError("Delete Local target is unsafe")
-                try:
-                    info = os.lstat(candidate)
-                except FileNotFoundError:
-                    continue
-                except OSError as error:
-                    raise LftpError("Delete Local target could not be verified") from error
-                try:
-                    root_info = os.lstat(root)
-                except OSError as error:
-                    raise LftpError("Delete Local root could not be verified") from error
-                if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode) or \
-                        stat.S_ISLNK(info.st_mode) or bool(stat.S_ISDIR(info.st_mode)) != recursive or \
-                        (not recursive and not stat.S_ISREG(info.st_mode)):
-                    raise LftpError("Delete Local target type or root is unsafe")
-                identity = os.path.normcase(os.path.realpath(candidate))
-                if identity in seen:
-                    continue
-                seen.add(identity)
-                targets.append((root, name, recursive))
-                # A staging direct file owns its artifact form. Do not also
-                # select its historical temporary sibling in the same root.
-                if not recursive:
-                    break
-        if targets:
-            primary = (targets[0][0], targets[0][1])
-            return primary, tuple((root, name, kind) for root, name, kind in targets[1:]), len(targets)
-        return self.__get_delete_local_target(file), (), 0
+        return locate_local_delete_targets(
+            path_pair.local_path if path_pair is not None else self.__legacy_local_path,
+            self.__get_staging_path(file.path_pair_id if path_pair is not None else None),
+            self.__canonical_relative_transfer_path(file), bool(file.is_dir), self.__safe_final_move_candidate,
+            lambda: self.__get_delete_local_target(file),
+        )
 
     def __absent_move_failure_repair_blocker(self, file: ModelFile) -> Optional[str]:
         """Return why an explicit metadata-only Delete Local repair is unsafe."""
@@ -13482,9 +13435,7 @@ class Controller:
         )
         command_wrapper.delete_local_result_queue = result_queue
         command_wrapper.delete_local_planned_location_count = planned_locations if result_queue is not None else None
-        with self.__command_state_lock():
-            self.__active_command_processes.append(command_wrapper)
-        command_wrapper.process.start()
+        self.__start_delete_worker(command_wrapper)
         return command_wrapper
 
     def __delete_local_artifact_plan(self, file: ModelFile) -> tuple[tuple[str, ...], Optional[str]]:
@@ -15880,6 +15831,165 @@ class Controller:
             self.__finish_immediate_stop(command, file)
 
 
+    def __admit_delete_worker(
+            self, command: Command, file: ModelFile, deferred_commands: list[Command],
+            fail: Callable[[Command, str, int, ModelFile], None],
+    ) -> bool:
+        active = len(self.__active_command_processes)
+        if active >= Controller._MAX_CONCURRENT_COMMAND_PROCESSES:
+            self.__defer_delete_command(command, deferred_commands)
+            self.logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename,
+                              active)
+            return False
+        if not self.__cancel_folder_resume_for(file):
+            fail(command, "Folder restart intent could not be revoked", 503, file)
+            return False
+        # Reject later commands using authority from before this Delete.
+        self.__advance_transfer_lifecycle(file.file_id)
+        return True
+
+    def __start_delete_worker(self, owner: CommandProcessWrapper) -> None:
+        with self.__command_state_lock():
+            self.__active_command_processes.append(owner)
+        owner.process.start()
+
+    def __process_delete_local(
+            self, command: Command, file: ModelFile, deferred_commands: list[Command],
+            fail: Callable[[Command, str, int, ModelFile], None],
+    ) -> None:
+        file_id = file.file_id
+        active_ids = {
+            ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names
+        }
+        active_ids.update(
+            status.file_id for status in (self.__last_lftp_statuses or ())
+            if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+        )
+        if (file_id in self.__queue_dispatch_pending() or file_id in self.__deferred_queue_intents_map()
+                or self.__has_queued_queue_command(file_id) or file_id in active_ids):
+            fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
+            return
+        if not self.__has_pending_completion_transaction(file_id) and file.state not in (
+                ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED,
+                ModelFile.State.EXTRACTED, ModelFile.State.MOVE_FAILED,
+        ):
+            fail(command, "Local file '{}' cannot be deleted in state {}".format(command.filename, file.state),
+                 409, file)
+            return
+
+        # A selected collision claim can own Stage under its private name.
+        # Settle it before observing the exact public paths for deletion.
+        try:
+            if (self._has_active_collision_comparison(file.full_path, file.path_pair_id)
+                    and not self.__cancel_and_settle_collision_claim_for_refresh()):
+                fail(command, "Local file is still being compared; Delete Local was rejected", 409, file)
+                return
+            targets = self.__plan_delete_local_targets(file)
+        except (LftpError, OSError) as error:
+            fail(command, str(error), 409, file)
+            return
+
+        try:
+            artifacts, artifact_root = ((), None) if file.is_dir else self.__delete_local_artifact_plan(file)
+        except LftpError as error:
+            fail(command, str(error), 409, file)
+            return
+        plan = plan_local_delete(*targets, artifacts, artifact_root,
+                                 modeled_local=file.local_size is not None, move_failed=file.state == ModelFile.State.MOVE_FAILED)
+
+        if plan.mode is LocalDeleteMode.MISSING:
+            fail(command, "File '{}' does not exist locally".format(command.filename), 404, file)
+            return
+        if plan.requires_absence_proof:
+            blocker = self.__absent_move_failure_repair_blocker(file)
+            if blocker is not None:
+                fail(command, blocker, 409, file)
+                return
+        if plan.mode is LocalDeleteMode.METADATA_REPAIR:
+            if not self.__cancel_folder_resume_for(file):
+                fail(command, "Folder restart intent could not be revoked", 503, file)
+                return
+            self.__persist.stopped_file_names.add(file_id)
+            self.__validate_process.clear(file_id)
+            self.__complete_delete_local_lifecycle(file_id, file.path_pair_id, file.name)
+            for callback in command.callbacks:
+                callback.on_success()
+            self.__record_command_breadcrumb(
+                command=command, message="command_finished",
+                details={"command": "DELETE_LOCAL", "mode": plan.mode.value, "lifecycle_phase": "dispatch",
+                         "completion": "completed", "invalidated_ancestor_count": 0},
+                file=file,
+            )
+            return
+
+        if not self.__admit_delete_worker(command, file, deferred_commands, fail):
+            return
+        owner = self.__queue_delete_local_process(
+            file,
+            lambda path_pair_id=file.path_pair_id: (
+                force_scan_with_caller(self.__local_scan_process, caller="delete_local")
+                if path_pair_id is None
+                else force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="delete_local")
+            ),
+            command=command, artifact_paths=plan.artifact_paths, artifact_root=plan.artifact_root,
+            delete_primary=plan.delete_primary, additional_targets=plan.additional_targets,
+            primary_target=plan.primary_target,
+        )
+        self.__persist.stopped_file_names.add(file_id)
+        self.__validate_process.clear(file_id)
+        details: dict[str, object] = {"command": "DELETE_LOCAL", "mode": plan.mode.value, "await_completion": True}
+        if owner.delete_local_planned_location_count is not None:
+            details.update(
+                delete_local_planned_location_count=owner.delete_local_planned_location_count,
+                delete_local_removed_location_count=None, delete_local_result_known=False,
+                delete_local_partial_failure=None,
+            )
+        self.__record_command_breadcrumb(command=command, message="command_dispatched", details=details, file=file)
+
+    def __process_delete_remote(
+            self, command: Command, file: ModelFile, deferred_commands: list[Command],
+            fail: Callable[[Command, str, int, ModelFile], None],
+    ) -> None:
+        if getattr(command, "origin", "manual") == "auto_queue" and (
+                getattr(command, "lifecycle_token", None) != self.remote_delete_lifecycle_token(file)
+                or not self.is_remote_delete_eligible(file)
+        ):
+            fail(command, "Auto-queue remote delete no longer has current lifecycle authority", 409, file)
+            return
+        if file.state not in (
+                ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED, ModelFile.State.DELETED,
+        ):
+            fail(command, "Remote file '{}' cannot be deleted in state {}".format(command.filename, file.state),
+                 409, file)
+            return
+        if file.remote_size is None:
+            fail(command, "File '{}' does not exist remotely".format(command.filename), 404, file)
+            return
+        if not self.__admit_delete_worker(command, file, deferred_commands, fail):
+            return
+
+        config = self.__context.config
+        process = DeleteRemoteProcess(
+            remote_address=Controller.__runtime_str_or_default(config.lftp.remote_address, ""),
+            remote_username=Controller.__runtime_str_or_default(config.lftp.remote_username, ""),
+            remote_password=self.__ssh_password,
+            remote_port=Controller.__runtime_int_or_default(config.lftp.remote_port, 22),
+            remote_path=pair.remote_path if (pair := self.__get_path_pair(file.path_pair_id)) else self.__legacy_remote_path,
+            file_name=self.__canonical_relative_transfer_path(file),
+        )
+        process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
+        self.__start_delete_worker(Controller.CommandProcessWrapper(
+            command=command, file_id=file.file_id, file_name=file.name, process=process,
+            post_callback=self.__remote_scan_process.force_scan, await_completion=False, event_file=file.detached_snapshot(),
+        ))
+        self.__validate_process.clear(file.file_id)
+        self.__record_command_breadcrumb(
+            command=command, message="command_dispatched",
+            details={"command": "DELETE_REMOTE", "mode": "delete_remote_process", "await_completion": False},
+            file=file,
+        )
+
+
     def __process_commands(self):
         """Fence every dequeued command until this drain has finished."""
         drain_file_ids: set[str] = set()
@@ -17125,164 +17235,8 @@ class Controller:
                     )
 
             elif command.action == Controller.Command.Action.DELETE_LOCAL:
-                active_lftp_file_ids = {
-                    ModelFile.build_file_id(name, path_pair_id)
-                    for name, path_pair_id, _ in self.__active_downloading_file_names
-                }
-                active_lftp_file_ids.update(
-                    status.file_id
-                    for status in (self.__last_lftp_statuses or [])
-                    if getattr(status, "state", None) in (
-                        LftpJobStatus.State.QUEUED,
-                        LftpJobStatus.State.RUNNING,
-                    )
-                )
-                if file.file_id in self.__queue_dispatch_pending() or \
-                        file.file_id in self.__deferred_queue_intents_map() or \
-                        self.__has_queued_queue_command(file.file_id) or \
-                        file.file_id in active_lftp_file_ids:
-                    _notify_failure(
-                        command,
-                        "Transfer is still pending or active; Delete Local was rejected",
-                        409,
-                        file,
-                    )
-                    continue
-                pending_completion_recovery = self.__has_pending_completion_transaction(file.file_id)
-                if not pending_completion_recovery and file.state not in (
-                    ModelFile.State.DEFAULT,
-                    ModelFile.State.DOWNLOADED,
-                    ModelFile.State.EXTRACTED,
-                    ModelFile.State.MOVE_FAILED,
-                ):
-                    _notify_failure(
-                        command,
-                        "Local file '{}' cannot be deleted in state {}".format(
-                            command.filename, str(file.state)
-                        ),
-                        409,
-                        file
-                    )
-                    continue
-                # A collision worker may temporarily own the selected staging
-                # path under a claimed name. Restore only this selected scope
-                # before resolving exact physical delete targets.
-                try:
-                    if self._has_active_collision_comparison(file.full_path, file.path_pair_id) and \
-                            not self.__cancel_and_settle_collision_claim_for_refresh():
-                        _notify_failure(command, "Local file is still being compared; Delete Local was rejected", 409, file)
-                        continue
-                    primary_target, additional_targets, physical_target_count = \
-                        self.__plan_delete_local_targets(file)
-                except (LftpError, OSError) as error:
-                    _notify_failure(command, str(error), 409, file)
-                    continue
-
-                if file.is_dir:
-                    artifact_paths, artifact_root = (), None
-                else:
-                    try:
-                        artifact_paths, artifact_root = self.__delete_local_artifact_plan(file)
-                    except LftpError as error:
-                        _notify_failure(command, str(error), 409, file)
-                        continue
-                    planned_physical_paths = {
-                        os.path.normcase(os.path.realpath(os.path.join(root, name)))
-                        for root, name, _recursive in (
-                            (primary_target[0], primary_target[1], False),
-                            *additional_targets,
-                        )
-                    } if physical_target_count else set()
-                    artifact_paths = tuple(
-                        artifact for artifact in artifact_paths
-                        if os.path.normcase(os.path.realpath(artifact)) not in planned_physical_paths
-                    )
-
-                # Filesystem presence is authoritative for the destructive
-                # choice. A stale local_size=None must not turn a restored
-                # physical target into a metadata-only repair.
-                delete_primary = physical_target_count > 0 or file.local_size is not None
-                if file.local_size is None and physical_target_count == 0:
-                    if file.state != ModelFile.State.MOVE_FAILED and not artifact_paths:
-                        _notify_failure(command, "File '{}' does not exist locally".format(command.filename), 404, file)
-                        continue
-                    if file.state == ModelFile.State.MOVE_FAILED:
-                        repair_blocker = self.__absent_move_failure_repair_blocker(file)
-                        if repair_blocker is not None:
-                            _notify_failure(command, repair_blocker, 409, file)
-                            continue
-                        if not artifact_paths:
-                            if not self.__cancel_folder_resume_for(file):
-                                _notify_failure(command, "Folder restart intent could not be revoked", 503, file)
-                                continue
-                            self.__persist.stopped_file_names.add(file.file_id)
-                            self.__validate_process.clear(file.file_id)
-                            self.__complete_delete_local_lifecycle(file.file_id, file.path_pair_id, file.name)
-                            for callback in command.callbacks:
-                                callback.on_success()
-                            self.__record_command_breadcrumb(
-                                command=command,
-                                message="command_finished",
-                                details={
-                                    "command": "DELETE_LOCAL",
-                                    "mode": "failed_move_metadata_repair",
-                                    "lifecycle_phase": "dispatch",
-                                    "completion": "completed",
-                                    "invalidated_ancestor_count": 0,
-                                },
-                                file=file,
-                            )
-                            continue
-                if len(self.__active_command_processes) >= Controller._MAX_CONCURRENT_COMMAND_PROCESSES:
-                    self.__defer_delete_command(command, deferred_commands)
-                    self.logger.debug(
-                        "Deferring %s for '%s': %d active processes at cap",
-                        command.action,
-                        command.filename,
-                        len(self.__active_command_processes)
-                    )
-                    continue
-                # Deletion changes the transfer lifecycle as soon as it
-                # is admitted. A later auto-delete in this same drain cannot
-                # retain authority captured before local deletion.
-                if not self.__cancel_folder_resume_for(file):
-                    _notify_failure(command, "Folder restart intent could not be revoked", 503, file)
-                    continue
-                self.__advance_transfer_lifecycle(file.file_id)
-                delete_wrapper = self.__queue_delete_local_process(
-                    file,
-                    lambda path_pair_id=file.path_pair_id: (
-                        force_scan_with_caller(self.__local_scan_process, caller="delete_local")
-                        if path_pair_id is None
-                        else force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="delete_local")
-                    ),
-                    command=command,
-                    artifact_paths=artifact_paths,
-                    artifact_root=artifact_root,
-                    delete_primary=delete_primary,
-                    additional_targets=additional_targets,
-                    primary_target=primary_target,
-                )
-                self.__persist.stopped_file_names.add(file.file_id)
-                self.__validate_process.clear(file.file_id)
-                dispatch_details: dict[str, object] = {
-                    "command": "DELETE_LOCAL",
-                    "mode": "delete_local_process",
-                    "await_completion": True,
-                }
-                if delete_wrapper.delete_local_planned_location_count is not None:
-                    dispatch_details.update({
-                        "delete_local_planned_location_count": delete_wrapper.delete_local_planned_location_count,
-                        "delete_local_removed_location_count": None,
-                        "delete_local_result_known": False,
-                        "delete_local_partial_failure": None,
-                    })
-                self.__record_command_breadcrumb(
-                    command=command,
-                    message="command_dispatched",
-                    details=dispatch_details,
-                    file=file,
-                )
+                self.__process_delete_local(command, file, deferred_commands, _notify_failure)
+                continue
 
             elif command.action == Controller.Command.Action.RETRY_MOVE:
                 def fail_retry(failure: RetryMoveFailure) -> None:
@@ -17293,91 +17247,8 @@ class Controller:
                     continue
 
             elif command.action == Controller.Command.Action.DELETE_REMOTE:
-                if getattr(command, "origin", "manual") == "auto_queue" and (
-                        getattr(command, "lifecycle_token", None) != self.remote_delete_lifecycle_token(file)
-                        or not self.is_remote_delete_eligible(file)
-                ):
-                    _notify_failure(
-                        command,
-                        "Auto-queue remote delete no longer has current lifecycle authority",
-                        409,
-                        file,
-                    )
-                    continue
-                if file.state not in (
-                    ModelFile.State.DEFAULT,
-                    ModelFile.State.DOWNLOADED,
-                    ModelFile.State.EXTRACTED,
-                    ModelFile.State.DELETED
-                ):
-                    _notify_failure(
-                        command,
-                        "Remote file '{}' cannot be deleted in state {}".format(
-                            command.filename, str(file.state)
-                        ),
-                        409,
-                        file
-                    )
-                    continue
-                elif file.remote_size is None:
-                    _notify_failure(command, "File '{}' does not exist remotely".format(command.filename), 404, file)
-                    continue
-                else:
-                    if len(self.__active_command_processes) >= Controller._MAX_CONCURRENT_COMMAND_PROCESSES:
-                        self.__defer_delete_command(command, deferred_commands)
-                        self.logger.debug(
-                            "Deferring %s for '%s': %d active processes at cap",
-                            command.action,
-                            command.filename,
-                            len(self.__active_command_processes)
-                        )
-                        continue
-                    # This consumes an auto-queue token that passed the
-                    # check above, invalidating subsequent stale commands
-                    # while remote deletion is active.
-                    if not self.__cancel_folder_resume_for(file):
-                        _notify_failure(command, "Folder restart intent could not be revoked", 503, file)
-                        continue
-                    self.__advance_transfer_lifecycle(file.file_id)
-                    config = self.__context.config
-                    process = DeleteRemoteProcess(
-                        remote_address=Controller.__runtime_str_or_default(
-                            config.lftp.remote_address, ""
-                        ),
-                        remote_username=Controller.__runtime_str_or_default(
-                            config.lftp.remote_username, ""
-                        ),
-                        remote_password=self.__ssh_password,
-                        remote_port=Controller.__runtime_int_or_default(config.lftp.remote_port, 22),
-                        remote_path=path_pair.remote_path if (path_pair := self.__get_path_pair(file.path_pair_id))
-                        else self.__legacy_remote_path,
-                        file_name=self.__canonical_relative_transfer_path(file)
-                    )
-                    process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-                    post_callback = self.__remote_scan_process.force_scan
-                    command_wrapper = Controller.CommandProcessWrapper(
-                        command=command,
-                        file_id=file.file_id,
-                        file_name=file.name,
-                        process=process,
-                        post_callback=post_callback,
-                        await_completion=False,
-                        event_file=file.detached_snapshot(),
-                    )
-                    with self.__command_state_lock():
-                        self.__active_command_processes.append(command_wrapper)
-                    command_wrapper.process.start()
-                    self.__validate_process.clear(file.file_id)
-                    self.__record_command_breadcrumb(
-                        command=command,
-                        message="command_dispatched",
-                        details={
-                            "command": "DELETE_REMOTE",
-                            "mode": "delete_remote_process",
-                            "await_completion": False,
-                        },
-                        file=file,
-                    )
+                self.__process_delete_remote(command, file, deferred_commands, _notify_failure)
+                continue
 
             # If we get here, it was a success
             if command.action == Controller.Command.Action.QUEUE:
