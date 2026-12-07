@@ -4,6 +4,7 @@ import os
 import logging
 from datetime import datetime
 from collections import OrderedDict, deque
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
@@ -267,6 +268,7 @@ class _AuthoritativePairBuild:
     complete_local_coverage_file_ids: set[str]
     invalidation_tokens: frozenset[int]
     downloaded_timestamp_overlay_generation: int
+    render: Optional[Callable[["_AuthoritativePairBuild"], None]] = None
 
 
 @dataclass(frozen=True)
@@ -6682,7 +6684,7 @@ class ModelBuilder:
     def build_authoritative_pair_roots(
             self, path_pair_id: Optional[str], local_files: List[SystemFile],
             remote_files: List[SystemFile], unknown_local_path_pair_ids: Set[Optional[str]],
-            diagnostic_target_root_ids: object = None,
+            diagnostic_target_root_ids: object = None, *, defer_render: bool = False,
     ) -> Optional[_AuthoritativePairBuild]:
         """Stage a complete pair replacement without mutating authoritative maps."""
         next_local = {
@@ -6753,6 +6755,12 @@ class ModelBuilder:
             file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
             if file_id in selected_root_ids or snapshot.root_file_id in selected_root_ids
         }
+        if defer_render:
+            # The partial builder can canonicalize a selected snapshot in place.
+            # Preserve aliases within the partial builder, isolated from the owner.
+            partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots = deepcopy((
+                partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots,
+            ))
         partial.__downloaded_files = None if self.__downloaded_files is None else set(self.__downloaded_files)
         partial.__downloaded_timestamps = dict(self.__downloaded_timestamps)
         partial.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
@@ -6766,25 +6774,45 @@ class ModelBuilder:
         partial.__local_root_paths = dict(self.__local_root_paths)
         partial.__local_staging_paths = dict(self.__local_staging_paths)
         self.__stage_checkpoint_invalidations(partial)
-        return _AuthoritativePairBuild(
+        pair_build = _AuthoritativePairBuild(
             path_pair_id,
             dict(self.__local_files_by_pair.get(path_pair_id, {})),
             dict(self.__remote_files_by_pair.get(path_pair_id, {})),
             next_local,
             next_remote,
-            partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids),
+            None,
             current_unknown_ids,
-            partial.get_unresolved_staging_collision_file_ids(),
-            partial.get_terminalizable_staging_collision_file_ids(),
-            dict(partial.__recent_live_transfer_snapshots),
-            dict(partial.__retained_stopped_transfer_snapshots),
-            {
-                file_id for file_id in selected_root_ids
-                if partial.has_complete_local_coverage(file_id)
-            },
+            set(),
+            set(),
+            {},
+            {},
+            set(),
             frozenset(self.__pending_invalidation_tokens),
             self.__downloaded_timestamp_overlay_generation,
         )
+
+        def render(staged: _AuthoritativePairBuild) -> None:
+            staged.model = partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids)
+            staged.unresolved_staging_collision_file_ids = partial.get_unresolved_staging_collision_file_ids()
+            staged.terminalizable_staging_collision_file_ids = partial.get_terminalizable_staging_collision_file_ids()
+            staged.recent_live_transfer_snapshots = dict(partial.__recent_live_transfer_snapshots)
+            staged.retained_stopped_transfer_snapshots = dict(partial.__retained_stopped_transfer_snapshots)
+            staged.complete_local_coverage_file_ids = {
+                file_id for file_id in selected_root_ids if partial.has_complete_local_coverage(file_id)
+            }
+
+        if defer_render:
+            pair_build.render = render
+        else:
+            render(pair_build)
+        return pair_build
+
+    def render_authoritative_pair_if_current(self, pair_build: _AuthoritativePairBuild) -> None:
+        """Skip a deferred render if input intake already invalidated its stage."""
+        render = pair_build.render
+        pair_build.render = None
+        if render is not None and pair_build.invalidation_tokens == frozenset(self.__pending_invalidation_tokens):
+            render(pair_build)
 
     def authorize_authoritative_pair_delta(
             self, root_exists: Callable[[str], bool], pair_build: _AuthoritativePairBuild,

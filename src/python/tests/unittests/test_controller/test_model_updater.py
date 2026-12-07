@@ -25,6 +25,7 @@ from controller import retirement_journal
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
+from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.persist_keys import KEY_SEP
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyOwnership
@@ -8166,6 +8167,83 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, model_builder.set_local_files.call_args.args[0][0].size)
         self.assertEqual(2, model_builder.set_remote_files.call_args.args[0][0].size)
 
+    def test_completed_pair_with_new_active_scan_invalidation_renders_only_full_model(self):
+        def scoped_file(name, size, pair="pair-a", *, staging=False):
+            file = SystemFile(name, size, False, is_staging=staging)
+            file.path_pair_id = pair
+            return file
+
+        def final_scan(files):
+            return ScannerResult(
+                datetime.now(), files, scanned_path_pair_ids={"pair-a"}, is_progress=True,
+                completed_path_pair_ids={"pair-a"}, is_scan_final=True, is_full_snapshot=True,
+                full_snapshot_path_pair_ids={"pair-a"},
+            )
+
+        for active_changed in (True, False):
+            with self.subTest(active_changed=active_changed):
+                builder = ModelBuilder()
+                idle = scoped_file("idle.bin", 20, "pair-b")
+                old = scoped_file("old.bin", 10)
+                source = scoped_file("active.bin", 100)
+                builder.set_local_files([old, idle])
+                builder.set_remote_files([old, source, idle])
+                builder.set_active_files([scoped_file("active.bin", 1, staging=True)])
+                builder.set_unknown_local_path_pair_ids({"pair-b"})
+                live_model = builder.build_model()
+                active_id = ModelFile.build_file_id("active.bin", "pair-a")
+                snapshot = _RecentLiveTransferSnapshot("active.bin", 1, 1, 1, 1)
+                recent = builder._ModelBuilder__recent_live_transfer_snapshots
+                stopped = builder._ModelBuilder__retained_stopped_transfer_snapshots
+                recent[active_id] = stopped[active_id] = snapshot
+                replacement = scoped_file("new.bin", 30)
+                controller, _ = self._make_progressive_update_controller(
+                    final_scan([replacement, source]), local_scan=final_scan([replacement]),
+                    model_builder=builder, model=live_model,
+                )
+                controller._Controller__path_pairs_by_id = {"pair-a": MagicMock(), "pair-b": MagicMock()}
+                current = scoped_file("active.bin", 2 if active_changed else 1, staging=True)
+                controller._Controller__active_scan_process.pop_latest_result.return_value = ScannerResult(
+                    datetime.now(), [current],
+                )
+                original_commit = builder.commit_authoritative_pair_sources_for_full_rebuild
+                fallback_snapshots = []
+
+                def commit(pair_build, **kwargs):
+                    fallback_snapshots.append((recent.get(active_id), stopped.get(active_id), snapshot.root_file_id))
+                    return original_commit(pair_build, **kwargs)
+
+                builder.commit_authoritative_pair_sources_for_full_rebuild = MagicMock(side_effect=commit)
+                builder.adopt_authoritative_pair_delta = MagicMock(wraps=builder.adopt_authoritative_pair_delta)
+                rendered_by = []
+                original_build = ModelBuilder.build_model
+
+                def record_build(owner, *args, **kwargs):
+                    rendered_by.append("full" if owner is builder else "pair")
+                    return original_build(owner, *args, **kwargs)
+
+                with patch.object(ModelBuilder, "build_model", record_build):
+                    ModelUpdater(controller).update()
+
+                self.assertEqual(
+                    {ModelFile.build_file_id("new.bin", "pair-a"),
+                     active_id,
+                     ModelFile.build_file_id("idle.bin", "pair-b")},
+                    live_model.get_file_ids(),
+                )
+                if active_changed:
+                    builder.commit_authoritative_pair_sources_for_full_rebuild.assert_called_once()
+                    builder.adopt_authoritative_pair_delta.assert_not_called()
+                    self.assertEqual(["full"], rendered_by)
+                    recent_at_fallback, stopped_at_fallback, alias_at_fallback = fallback_snapshots[0]
+                    self.assertIs(snapshot, recent_at_fallback)
+                    self.assertIs(snapshot, stopped_at_fallback)
+                    self.assertEqual("active.bin", alias_at_fallback)
+                else:
+                    builder.commit_authoritative_pair_sources_for_full_rebuild.assert_not_called()
+                    builder.adopt_authoritative_pair_delta.assert_called_once()
+                    self.assertEqual(["pair"], rendered_by)
+
     def test_completed_pair_final_replaces_only_that_pair_without_global_build(self):
         old = SystemFile("old.bin", 10, False)
         old.path_pair_id = "pair-a"
@@ -13848,6 +13926,12 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__progress_publication_epoch = 0
         builder.has_only_live_progress_with_active_scan = MagicMock(return_value=True)
         builder.authorize_authoritative_pair_delta = MagicMock(return_value=True)
+        # This test forces a candidate to examine overlay retention after adoption.
+        original_build = builder.build_authoritative_pair_roots
+        def build_candidate(*args, **kwargs):
+            kwargs.pop("defer_render", None)
+            return original_build(*args, **kwargs)
+        builder.build_authoritative_pair_roots = build_candidate
         running = LftpJobStatus(
             2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "active.bin", "",
         )
@@ -14533,6 +14617,8 @@ class TestModelUpdater(unittest.TestCase):
             original_build = builder.build_authoritative_pair_roots
 
             def build_candidate(*args, **kwargs):
+                # Inject the synthetic replacement beside the forced authorizer.
+                kwargs.pop("defer_render", None)
                 candidate = original_build(*args, **kwargs)
                 mutate(candidate.model.get_file(file_id))
                 return candidate
