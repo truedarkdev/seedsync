@@ -783,6 +783,31 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller.has_active_runtime_work())
         self.assertEqual(Controller._ACTIVE_PROCESS_INTERVAL_SECONDS, self.controller.next_process_delay_seconds())
 
+    def test_active_process_waits_until_an_upcoming_healthy_lftp_poll(self):
+        controller = self.controller
+        controller._Controller__active_downloading_file_names = [("active.bin", None, None)]
+        anchor = datetime(2026, 1, 1)
+        default = Controller._ACTIVE_PROCESS_INTERVAL_SECONDS
+        cases = (
+            ("healthy LFTP", 12, "lftp", None, False, False, .012),
+            ("far deadline", 2100, "lftp", None, False, False, default),
+            ("overdue", -1, "lftp", None, False, False, default),
+            ("in flight", 12, "lftp", Future(), False, False, default),
+            ("retry", 12, "lftp", None, True, False, default),
+            ("other backend", 12, "rclone", None, False, False, default),
+            ("reconfigure", 12, "lftp", None, False, True, default),
+        )
+        with patch("controller.controller.datetime") as wall_clock:
+            wall_clock.now.return_value = anchor
+            for name, remaining_ms, backend, future, retry, reconfigure, expected in cases:
+                with self.subTest(case=name):
+                    controller._Controller__next_lftp_status_poll_at = anchor + timedelta(milliseconds=remaining_ms)
+                    controller._Controller__lftp.backend_name = backend
+                    controller._Controller__lftp_status_future = future
+                    controller._Controller__lftp_status_poll_retry_active = retry
+                    controller._Controller__lftp_reconfigure_requested = reconfigure
+                    self.assertEqual(expected, controller.next_process_delay_seconds())
+
     def test_pending_scan_results_keep_active_cadence_until_bounded_drain_finishes(self):
         process = ScannerProcess(scanner=SimpleNamespace(), interval_in_ms=0, verbose=False)
         self.addCleanup(process.close_queues)

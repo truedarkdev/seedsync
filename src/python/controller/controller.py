@@ -5517,14 +5517,25 @@ class Controller:
     def next_process_delay_seconds(self) -> float:
         """Return the nearest real runtime or bounded health deadline."""
         if self.has_active_runtime_work():
+            delay = self._ACTIVE_PROCESS_INTERVAL_SECONDS
             deadline = min(
                 (owner.result_deadline for owner in self.__active_command_processes
                  if isinstance(owner, CommandProcess) and owner.result_deadline is not None),
                 default=None,
             )
             if deadline is not None:
-                return min(self._ACTIVE_PROCESS_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic()))
-            return self._ACTIVE_PROCESS_INTERVAL_SECONDS
+                delay = min(delay, max(0.0, deadline - time.monotonic()))
+            next_lftp_poll = self.__next_lftp_status_poll_at
+            if next_lftp_poll is not None and not self.__lftp_idle_status_authoritative and \
+                    not self.__lftp_status_poll_retry_active and not self.__lftp_reconfigure_requested and \
+                    getattr(self, "_Controller__lftp_status_future", None) is None and self.__uses_async_lftp_owner():
+                # Another active wake can arrive just before a healthy poll is
+                # due. Wait only for the remaining time without spinning on
+                # an overdue poll that the current turn could not service.
+                remaining = (next_lftp_poll - datetime.now()).total_seconds()
+                if 0 < remaining < delay:
+                    delay = remaining
+            return delay
         now = datetime.now()
         now_monotonic = time.monotonic()
         delays = [self._IDLE_HEALTH_INTERVAL_SECONDS]
