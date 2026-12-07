@@ -11779,100 +11779,104 @@ class Controller:
         retry_due = self.__child_final_move_retry_due.get(child_file_id)
         if retry_due is not None and datetime.now() < retry_due:
             return Controller.MoveFromStagingResult.DEFERRED
+
+        def prepare_child(parents: ExitStack) -> Controller.MoveFromStagingResult | tuple[
+                tuple[str, str, str, str], _ChildPublicationBoundary]:
+            if (self.__is_explicitly_stopped(root_name, path_pair_id) and not resume_authorized) or \
+                    self.__is_explicitly_stopped(child_name, path_pair_id):
+                return Controller.MoveFromStagingResult.DEFERRED
+            resolved = self.__resolve_safe_final_move_paths(child_name, path_pair_id)
+            if resolved is None:
+                return Controller.MoveFromStagingResult.FAILED
+
+            staging_root, final_root, source_path, destination_path = resolved
+            *components, leaf_name = child_name.split("/")
+            source_parent_fd = self.__open_contained_finalization_parent(staging_root, components, False)
+            if source_parent_fd is not None:
+                parents.callback(os.close, source_parent_fd)
+            destination_parent_fd = self.__open_contained_finalization_parent(final_root, components, True)
+            if destination_parent_fd is not None:
+                parents.callback(os.close, destination_parent_fd)
+            if source_parent_fd is None or destination_parent_fd is None:
+                return Controller.MoveFromStagingResult.FAILED
+
+            anchored_source = os.path.join("/proc/self/fd", str(source_parent_fd), leaf_name)
+            anchored_destination = os.path.join("/proc/self/fd", str(destination_parent_fd), leaf_name)
+            try:
+                source_stat = os.lstat(anchored_source)
+            except FileNotFoundError:
+                if expected_stage_source is not None or resume_authorized:
+                    return Controller.MoveFromStagingResult.DEFERRED
+                return (Controller.MoveFromStagingResult.ALREADY_COMPLETED
+                        if stat.S_ISREG(os.lstat(anchored_destination).st_mode)
+                        else Controller.MoveFromStagingResult.FAILED)
+
+            source_identity = self.__child_copy_source_identity(source_stat)
+            if expected_stage_source is not None:
+                if expected_stage_source.filesystem_identity is None and stat.S_ISREG(source_stat.st_mode) and \
+                        (source_stat.st_size, source_stat.st_mtime_ns // 1_000_000_000) == expected_stage_source.remote_identity:
+                    # Reuse the native probe even while the copy slot is busy.
+                    expected_stage_source.filesystem_identity = source_identity
+                if source_identity != expected_stage_source.filesystem_identity:
+                    return Controller.MoveFromStagingResult.DEFERRED
+            if not stat.S_ISREG(source_stat.st_mode):
+                return Controller.MoveFromStagingResult.FAILED
+
+            def resume_still_authorized() -> bool:
+                if not resume_authorized or child_resume is None or resume_receipt is None:
+                    return False
+                try:
+                    current = os.lstat(anchored_source)
+                    for suffix in (Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
+                                   Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status"):
+                        try:
+                            os.lstat(anchored_source + suffix)
+                        except FileNotFoundError:
+                            continue
+                        return False
+                    return (self.__child_copy_source_identity(current) == source_identity and
+                            (current.st_size, current.st_mtime_ns // 1_000_000_000) == child_resume.child_resume_source_identity and
+                            self.__child_resume_receipt_current(root_name, child_name, path_pair_id,
+                                                                child_resume, resume_receipt))
+                except Exception:
+                    return False
+
+            return (
+                (staging_root, final_root, anchored_source, anchored_destination),
+                _ChildPublicationBoundary(
+                    self, root_name, child_name, path_pair_id,
+                    stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
+                    copy_preparation=self.__copy_ownership.child_attempt(
+                        path_pair_id, root_name, child_file_id,
+                    ) if self.__copy_ownership is not None else None,
+                    copy_paths=(source_path, destination_path),
+                    copy_parents=(source_parent_fd, destination_parent_fd),
+                    defer_completed_scan=defer_completed_scan,
+                    expected_stage_source=expected_stage_source,
+                    batch_authority_current=batch_authority_current,
+                ),
+            )
+
         move_token = self._reserve_move_attempt(child_file_id)
         if move_token is None:
             return Controller.MoveFromStagingResult.DEFERRED
-        result = Controller.MoveFromStagingResult.FAILED
         try:
-            if (self.__is_explicitly_stopped(root_name, path_pair_id) and not resume_authorized) or \
-                    self.__is_explicitly_stopped(child_name, path_pair_id):
-                result = Controller.MoveFromStagingResult.DEFERRED
-                resolved = None
-            else:
-                resolved = self.__resolve_safe_final_move_paths(child_name, path_pair_id)
-            if resolved is not None:
-                staging_root, final_root, source_path, destination_path = resolved
-                components = child_name.split("/")[:-1]
-                source_parent_fd = self.__open_contained_finalization_parent(staging_root, components, False)
-                destination_parent_fd = self.__open_contained_finalization_parent(final_root, components, True)
-                if source_parent_fd is not None and destination_parent_fd is not None:
-                    try:
-                        leaf_name = child_name.split("/")[-1]
-                        anchored_source = os.path.join("/proc/self/fd", str(source_parent_fd), leaf_name)
-                        anchored_destination = os.path.join("/proc/self/fd", str(destination_parent_fd), leaf_name)
-                        try:
-                            source_stat = os.lstat(anchored_source)
-                        except FileNotFoundError:
-                            if expected_stage_source is None and not resume_authorized:
-                                destination_stat = os.lstat(anchored_destination)
-                                if stat.S_ISREG(destination_stat.st_mode):
-                                    result = Controller.MoveFromStagingResult.ALREADY_COMPLETED
-                            else:
-                                result = Controller.MoveFromStagingResult.DEFERRED
-                        else:
-                            source_identity = self.__child_copy_source_identity(source_stat)
-                            if expected_stage_source is not None and expected_stage_source.filesystem_identity is None and \
-                                    stat.S_ISREG(source_stat.st_mode) and \
-                                    (source_stat.st_size, source_stat.st_mtime_ns // 1_000_000_000) == \
-                                    expected_stage_source.remote_identity:
-                                # Reuse the native probe this normal move
-                                # already needs, even while the copy slot is busy.
-                                expected_stage_source.filesystem_identity = source_identity
-                            if expected_stage_source is not None and \
-                                    source_identity != expected_stage_source.filesystem_identity:
-                                result = Controller.MoveFromStagingResult.DEFERRED
-                            elif stat.S_ISREG(source_stat.st_mode):
-                                def resume_still_authorized() -> bool:
-                                    if not resume_authorized or child_resume is None or resume_receipt is None:
-                                        return False
-                                    try:
-                                        current = os.lstat(anchored_source)
-                                        actual = (current.st_dev, current.st_ino, current.st_mode,
-                                                  current.st_size, current.st_mtime_ns, current.st_ctime_ns)
-                                        for suffix in (Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
-                                                       Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status"):
-                                            try:
-                                                os.lstat(anchored_source + suffix)
-                                            except FileNotFoundError:
-                                                continue
-                                            return False
-                                        return (actual == source_identity and
-                                                (current.st_size, current.st_mtime_ns // 1_000_000_000) == child_resume.child_resume_source_identity and
-                                                self.__child_resume_receipt_current(root_name, child_name, path_pair_id,
-                                                                                    child_resume, resume_receipt))
-                                    except Exception:
-                                        return False
-                                result = self.__move_from_staging(
-                                    child_name, path_pair_id,
-                                    anchored_paths=(staging_root, final_root, anchored_source, anchored_destination),
-                                    retirement_journal_enabled=False,
-                                    automatic_move_boundary=_ChildPublicationBoundary(
-                                        self, root_name, child_name, path_pair_id,
-                                        stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
-                                        copy_preparation=self.__copy_ownership.child_attempt(
-                                            path_pair_id, root_name, child_file_id,
-                                        ) if self.__copy_ownership is not None else None,
-                                        copy_paths=(source_path, destination_path),
-                                        copy_parents=(source_parent_fd, destination_parent_fd),
-                                        defer_completed_scan=defer_completed_scan,
-                                        expected_stage_source=expected_stage_source,
-                                        batch_authority_current=batch_authority_current,
-                                    ),
-                                )
-                                if (resume_authorized and result == Controller.MoveFromStagingResult.COMPLETED and
-                                        child_resumes.get(child_file_id) is child_resume):
-                                    child_resumes.pop(child_file_id, None)
-                    finally:
-                        os.close(source_parent_fd)
-                        os.close(destination_parent_fd)
-                else:
-                    if source_parent_fd is not None:
-                        os.close(source_parent_fd)
-                    if destination_parent_fd is not None:
-                        os.close(destination_parent_fd)
-        except Exception:
-            result = Controller.MoveFromStagingResult.FAILED
-        try:
+            try:
+                with ExitStack() as parents:
+                    preparation = prepare_child(parents)
+                    if isinstance(preparation, Controller.MoveFromStagingResult):
+                        result = preparation
+                    else:
+                        anchored_paths, boundary = preparation
+                        result = self.__move_from_staging(
+                            child_name, path_pair_id, anchored_paths=anchored_paths,
+                            automatic_move_boundary=boundary, retirement_journal_enabled=False,
+                        )
+                        if (resume_authorized and result == Controller.MoveFromStagingResult.COMPLETED and
+                                child_resumes.get(child_file_id) is child_resume):
+                            child_resumes.pop(child_file_id, None)
+            except Exception:
+                result = Controller.MoveFromStagingResult.FAILED
             if result in (Controller.MoveFromStagingResult.COMPLETED,
                           Controller.MoveFromStagingResult.ALREADY_COMPLETED):
                 self.__child_final_move_failure_counts.pop(child_file_id, None)
@@ -11907,35 +11911,21 @@ class Controller:
                     hook_callable,
                     effective_gate,
                 )
-                if hook_callable:
-                    try:
+                try:
+                    if hook_callable:
                         record_completion_arbitration(
                             child_file_id,
                             "completed" if result == Controller.MoveFromStagingResult.COMPLETED
                             else "already_completed",
                             self.has_current_process_final_publication(child_file),
                         )
-                    except Exception:
-                        self.__record_child_completion_hook_breadcrumb(
-                            child_file_id,
-                            "error",
-                            hook_callable,
-                            effective_gate,
-                            "hook_exception",
-                        )
-                    else:
-                        self.__record_child_completion_hook_breadcrumb(
-                            child_file_id,
-                            "returned",
-                            hook_callable,
-                            effective_gate,
-                        )
+                except Exception:
+                    self.__record_child_completion_hook_breadcrumb(
+                        child_file_id, "error", hook_callable, effective_gate, "hook_exception",
+                    )
                 else:
                     self.__record_child_completion_hook_breadcrumb(
-                        child_file_id,
-                        "returned",
-                        hook_callable,
-                        effective_gate,
+                        child_file_id, "returned", hook_callable, effective_gate,
                     )
             elif result in (Controller.MoveFromStagingResult.FAILED,
                             Controller.MoveFromStagingResult.CONFLICT):

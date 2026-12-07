@@ -14359,6 +14359,87 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
         self.controller._Controller__move_from_staging.assert_not_called()
 
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
+    def test_child_finalization_consumes_exact_resume_while_parent_remains_stopped(self):
+        for disappears in (False, True):
+            controller = self.controller
+            pair_id, parent = "fixture-pair", "release"
+            leaf = "missing.bin" if disappears else "complete.bin"
+            child = f"{parent}/{leaf}"
+            parent_id, child_id = (ModelFile.build_file_id(name, pair_id) for name in (parent, child))
+            with self.subTest(disappears=disappears), tempfile.TemporaryDirectory() as root:
+                staging, final, remote = (Path(root, name) for name in ("stage", "final", "remote"))
+                source = staging / child
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"complete fixture")
+                final.mkdir()
+                remote.mkdir()
+                controller._Controller__path_pairs_by_id = {pair_id: PathPair(str(remote), str(final), id=pair_id)}
+                controller._Controller__path_pair_staging_paths = {pair_id: str(staging)}
+                controller._Controller__persist.stopped_file_names.add(parent_id)
+                info = source.stat()
+                source_identity = (info.st_size, info.st_mtime_ns // 1_000_000_000)
+                now = datetime.now()
+                local = controller._Controller__local_scan_process
+                local.generation = 2
+                local_token, remote_token = (local.session_token, local.generation), ("remote-session", 2)
+                dispatch = PendingQueueDispatch(
+                    time.monotonic(), name=child, path_pair_id=pair_id, operation_sequence=1,
+                    child_resume_parent=parent, child_resume_parent_epoch=0, child_resume_refresh_generation=0,
+                    child_resume_source_identity=source_identity,
+                    child_resume_scan_tokens=((local.session_token, 1), remote_token),
+                    child_resume_phase="retired", child_resume_retired_at=now - timedelta(seconds=2),
+                )
+                controller._Controller__accepted_child_resumes = {child_id: dispatch}
+                controller._Controller__lftp_operation_sequences = {child_id: dispatch.operation_sequence}
+                controller._Controller__pending_queue_dispatches = {}
+                controller._Controller__deferred_queue_intents = {}
+                controller._Controller__reconciled_local_path_pair_ids = {pair_id}
+                controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+                controller._Controller__scan_authority_tokens = {"local": {pair_id: local_token}, "remote": {pair_id: remote_token}}
+                controller._Controller__lftp.last_status_poll_healthy = True
+                controller._Controller__progress_publication_epoch = 0
+                controller._Controller__private_status_census_snapshot = ((), True, True, 0, None)
+                controller._Controller__lftp_status_cache_expires_at = now + timedelta(seconds=10)
+                controller._Controller__progressive_local_scan_state = SimpleNamespace(
+                    current_root_scan_source_with_started_at=lambda *_: ("local-proof", now - timedelta(seconds=1)),
+                )
+                builder = controller._Controller__model_builder
+                builder.get_remote_resume_source_identity.return_value = source_identity
+                builder.get_finalizable_staging_leaf_candidate_reason.return_value = "match"
+                builder.has_current_local_root_scan_proof.return_value = True
+                retained = source.with_name("retained.bin")
+                open_parent = Controller._Controller__open_contained_finalization_parent
+
+                def open_after_admission(path, components, create):
+                    if disappears and not create:
+                        source.rename(retained)
+                    return open_parent(path, components, create)
+
+                with patch.object(Controller, "_Controller__open_contained_finalization_parent",
+                                  side_effect=open_after_admission), \
+                        patch("controller.controller._private_terminal_target", return_value=(child_id, pair_id, child)), \
+                        patch("controller.controller._private_terminal_emit") as terminal:
+                    result = controller._finalize_staging_child(parent, leaf, pair_id)
+                if disappears:
+                    self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
+                    self.assertEqual(b"complete fixture", retained.read_bytes())
+                    self.assertFalse((final / child).exists())
+                    self.assertIs(dispatch, controller._Controller__accepted_child_resumes[child_id])
+                    self.assertNotIn(child_id, controller._Controller__persist.downloaded_file_names)
+                    self.assertEqual({parent_id}, controller._Controller__persist.stopped_file_names)
+                    terminal.assert_not_called()
+                    continue
+                self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+                move_begin = next(call.args[3] for call in terminal.call_args_list if call.args[2] == "move_begin")
+                self.assertEqual("_finalize_staging_child", move_begin["owner"])
+                self.assertFalse(source.exists())
+                self.assertEqual(b"complete fixture", (final / child).read_bytes())
+                self.assertNotIn(child_id, controller._Controller__accepted_child_resumes)
+                self.assertIn(child_id, controller._Controller__persist.downloaded_file_names)
+                self.assertNotIn(parent_id, controller._Controller__persist.downloaded_file_names)
+                self.assertEqual({parent_id}, controller._Controller__persist.stopped_file_names)
+
     def test_directory_child_finalization_honors_exact_child_stop_before_move(self):
         self.controller._Controller__is_explicitly_stopped = MagicMock(
             side_effect=lambda name, _pair: name == "release/complete.bin",
@@ -14926,6 +15007,67 @@ class TestController(unittest.TestCase):
                 ModelFile.build_file_id("release/complete.bin", None)
             ])
 
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
+    def test_child_finalization_releases_descriptors_and_reservation_after_interruption(self):
+        class PlacementInterrupted(BaseException):
+            pass
+
+        original_open = Controller._Controller__open_contained_finalization_parent
+        for phase in ("open-final", "publish"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
+                staging, final = Path(root, "staging"), Path(root, "final")
+                leaf_name = f"{phase}.bin"
+                source = staging / "release" / leaf_name
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"complete fixture")
+                final.mkdir()
+                self.controller._Controller__staging_path = str(staging)
+                self.controller._Controller__legacy_local_path = str(final)
+                child_id = ModelFile.build_file_id(f"release/{leaf_name}", None)
+                descriptors = {}
+                interrupted = PlacementInterrupted()
+
+                def open_parent(path, components, create):
+                    if phase == "open-final" and create:
+                        raise RuntimeError("could not open Final parent")
+                    descriptor = original_open(path, components, create)
+                    self.assertIsNotNone(descriptor)
+                    descriptors[descriptor] = os.fstat(descriptor)
+                    return descriptor
+
+                try:
+                    with patch.object(Controller, "_Controller__open_contained_finalization_parent", side_effect=open_parent), \
+                            patch.object(self.controller, "_Controller__move_from_staging", side_effect=interrupted) as move:
+                        if phase == "open-final":
+                            self.assertEqual(Controller.MoveFromStagingResult.FAILED,
+                                             self.controller._finalize_staging_child("release", leaf_name))
+                            move.assert_not_called()
+                        else:
+                            with self.assertRaises(PlacementInterrupted) as caught:
+                                self.controller._finalize_staging_child("release", leaf_name)
+                            self.assertIs(interrupted, caught.exception)
+                            move.assert_called_once()
+                    self.assertEqual(1 if phase == "open-final" else 2, len(descriptors))
+                    for descriptor in descriptors:
+                        with self.assertRaises(OSError) as caught:
+                            os.fstat(descriptor)
+                        self.assertEqual(errno.EBADF, caught.exception.errno)
+                    self.assertNotIn(child_id, self.controller._Controller__move_attempt_reservations)
+                    self.assertEqual(b"complete fixture", source.read_bytes())
+                    self.assertFalse((final / "release" / leaf_name).exists())
+                    self.assertNotIn(child_id, self.controller._Controller__persist.downloaded_file_names)
+                finally:
+                    for descriptor, expected in descriptors.items():
+                        try:
+                            still_open = os.fstat(descriptor)
+                        except OSError:
+                            continue
+                        if os.path.samestat(still_open, expected):
+                            os.close(descriptor)
+                    reservation = self.controller._Controller__move_attempt_reservations.get(child_id)
+                    if reservation is not None:
+                        self.controller._release_move_attempt(child_id, reservation)
+
     @unittest.skipUnless(os.name == "posix" and os.path.isdir("/proc/self/fd"),
                          "descriptor-anchored child source check requires POSIX procfs")
     def test_child_finalization_missing_source_with_regular_destination_is_idempotent(self):
@@ -14941,6 +15083,37 @@ class TestController(unittest.TestCase):
             result = self.controller._finalize_staging_child("release", "complete.bin")
 
             self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED, result)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
+    def test_child_finalization_missing_stage_distinguishes_collision_failure_and_proof_deferral(self):
+        for final_kind in ("directory", "symlink", "absent", "expected-source"):
+            with self.subTest(final_kind=final_kind), tempfile.TemporaryDirectory() as root:
+                staging, final = (Path(root, name) for name in ("staging", "final"))
+                (staging / "release").mkdir(parents=True)
+                (final / "release").mkdir(parents=True)
+                leaf = f"{final_kind}.bin"
+                destination = final / "release" / leaf
+                if final_kind == "directory":
+                    destination.mkdir()
+                elif final_kind == "symlink":
+                    destination.symlink_to("missing.bin")
+                controller = self.controller
+                controller._Controller__staging_path = str(staging)
+                controller._Controller__legacy_local_path = str(final)
+                expected_source = None
+                outcome = Controller.MoveFromStagingResult.FAILED
+                if final_kind == "expected-source":
+                    controller._Controller__model_builder.get_remote_resume_source_identity.return_value = (1, 0)
+                    expected_source = controller._child_placement_source_proof("release", leaf, None)
+                    self.assertIsNotNone(expected_source)
+                    outcome = Controller.MoveFromStagingResult.DEFERRED
+                result = controller._finalize_staging_child("release", leaf, expected_stage_source=expected_source)
+                self.assertEqual(outcome, result)
+                self.assertNotIn(f"release/{leaf}", controller._Controller__persist.downloaded_file_names)
+                if final_kind == "directory":
+                    self.assertTrue(destination.is_dir())
+                elif final_kind == "symlink":
+                    self.assertEqual("missing.bin", os.readlink(destination))
 
     def test_child_finalization_lifecycle_reset_removes_orphan_due_entry(self):
         child_id = ModelFile.build_file_id("release/complete.bin", None)
