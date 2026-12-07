@@ -10243,143 +10243,23 @@ class Controller:
             self.logger.debug("Ignoring retirement cleanup breadcrumb failure", exc_info=True)
 
     def __cleanup_empty_retired_source_claims(self, source_parent: str) -> None:
-        """Remove only empty legacy publication claims left after final publish.
-
-        ``__remove_published_source`` predates collision sidecars and can
-        leave a private directory after a late ``rmtree`` ENOTEMPTY race.
-        This recovery never traverses or removes content: a matching claim is
-        eligible only when it has no sidecar and its entire tree is made of
-        ordinary, same-device empty directories.
-        """
-        excluded_claims = retirement_journal.cleanup_exclusions(
-            self.__retirement_config_path(), source_parent, _EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT,
-        )
-        if excluded_claims is None:
-            return
-        try:
-            retired: list[str] = []
-            with os.scandir(source_parent) as entries:
-                for entry in entries:
-                    if re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", entry.name):
-                        retired.append(entry.path)
-                        if len(retired) > _EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT:
-                            self.__record_retirement_cleanup_breadcrumb(
-                                source_parent, "bounded", "scan_bound", candidate_count=len(retired),
-                            )
-                            self.logger.warning(
-                                "Skipping empty retired-source cleanup in '%s': bounded scan limit reached", source_parent,
-                            )
-                            return
-        except OSError:
+        for result in retirement_journal.cleanup_empty_legacy_claims(
+                self.__retirement_config_path(), source_parent,
+                scan_limit=_EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT, tree_limit=_EMPTY_RETIRED_DIRECTORY_TREE_LIMIT,
+                contains_mount=self.__has_linux_mountpoint_at_or_below, sync_parent=self.__sync_directory_if_supported,
+        ):
             self.__record_retirement_cleanup_breadcrumb(
-                source_parent, "skipped", "scan_error", candidate_count=0,
+                result.path, result.outcome, result.reason, result.directory_count, result.candidate_count,
+                result.sidecar_present,
             )
-            return
-        for claim in retired:
-            if os.path.normcase(os.path.abspath(claim)) in excluded_claims:
-                continue
-            sidecar_path = self.__collision_claim_sidecar_path(claim)
-            if os.path.lexists(sidecar_path):
-                self.__record_retirement_cleanup_breadcrumb(
-                    claim, "skipped", "sidecar", sidecar_present=True,
+            if result.reason == "scan_bound":
+                self.logger.warning(
+                    "Skipping empty retired-source cleanup in '%s': bounded scan limit reached", source_parent,
                 )
-                continue
-            directories: list[str] = []
-            try:
-                claim_stat = os.lstat(claim)
-                reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-                if not stat.S_ISDIR(claim_stat.st_mode):
-                    self.__record_retirement_cleanup_breadcrumb(claim, "skipped", "not_directory")
-                    continue
-                if stat.S_ISLNK(claim_stat.st_mode) or \
-                        (reparse_point and getattr(claim_stat, "st_file_attributes", 0) & reparse_point):
-                    self.__record_retirement_cleanup_breadcrumb(claim, "skipped", "symlink_reparse")
-                    continue
-                if os.path.ismount(claim) or self.__has_linux_mountpoint_at_or_below(claim):
-                    self.__record_retirement_cleanup_breadcrumb(claim, "skipped", "mount")
-                    continue
-                pending_directories = [claim]
-                tree_is_empty = True
-                tree_failure_reason = "nonempty"
-                while pending_directories:
-                    if len(directories) >= _EMPTY_RETIRED_DIRECTORY_TREE_LIMIT:
-                        tree_is_empty = False
-                        tree_failure_reason = "tree_bound"
-                        break
-                    directory = pending_directories.pop()
-                    directory_stat = os.lstat(directory)
-                    if not stat.S_ISDIR(directory_stat.st_mode):
-                        tree_is_empty = False
-                        tree_failure_reason = "not_directory"
-                        break
-                    if stat.S_ISLNK(directory_stat.st_mode) or \
-                            (reparse_point and getattr(directory_stat, "st_file_attributes", 0) & reparse_point):
-                        tree_is_empty = False
-                        tree_failure_reason = "symlink_reparse"
-                        break
-                    if directory_stat.st_dev != claim_stat.st_dev:
-                        tree_is_empty = False
-                        tree_failure_reason = "cross_device"
-                        break
-                    if os.path.ismount(directory):
-                        tree_is_empty = False
-                        tree_failure_reason = "mount"
-                        break
-                    if self.__has_linux_mountpoint_at_or_below(directory):
-                        tree_is_empty = False
-                        tree_failure_reason = "mount"
-                        break
-                    directories.append(directory)
-                    for child in os.scandir(directory):
-                        child_stat = os.lstat(child.path)
-                        if not stat.S_ISDIR(child_stat.st_mode):
-                            tree_is_empty = False
-                            tree_failure_reason = "nonempty"
-                            break
-                        if stat.S_ISLNK(child_stat.st_mode) or \
-                                (reparse_point and getattr(child_stat, "st_file_attributes", 0) & reparse_point):
-                            tree_is_empty = False
-                            tree_failure_reason = "symlink_reparse"
-                            break
-                        if len(directories) + len(pending_directories) >= _EMPTY_RETIRED_DIRECTORY_TREE_LIMIT:
-                            tree_is_empty = False
-                            tree_failure_reason = "tree_bound"
-                            break
-                        pending_directories.append(child.path)
-                    if not tree_is_empty:
-                        break
-                if not tree_is_empty:
-                    self.__record_retirement_cleanup_breadcrumb(
-                        claim,
-                        "bounded" if tree_failure_reason == "tree_bound" else "retained",
-                        tree_failure_reason,
-                        directory_count=len(directories),
-                    )
-                    continue
-                for directory in reversed(directories):
-                    if self.__has_linux_mountpoint_at_or_below(claim):
-                        raise OSError(errno.EXDEV, "Linux mount appeared during retired-source cleanup", claim)
-                    os.rmdir(directory)
-                self.__sync_directory_if_supported(source_parent)
-                self.__record_retirement_cleanup_breadcrumb(
-                    claim, "removed", "empty_tree", directory_count=len(directories),
-                )
-                self.logger.info("Removed empty retired staging claim '%s' after completed publication", claim)
-            except OSError as error:
-                # A concurrent writer turns the candidate into retained
-                # residue; never retry recursively or remove its content.
-                if error.errno == errno.EXDEV:
-                    reason = "cross_device"
-                elif error.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                    reason = "nonempty"
-                elif error.errno in (errno.ENOENT, getattr(errno, "ESTALE", errno.ENOENT), errno.EAGAIN):
-                    reason = "race"
-                else:
-                    reason = "rmdir_error"
-                self.__record_retirement_cleanup_breadcrumb(
-                    claim, "retained", reason, directory_count=len(directories),
-                )
-                self.logger.warning("Retained private source cleanup claim '%s': %s", claim, error)
+            elif result.outcome == "removed":
+                self.logger.info("Removed empty retired staging claim '%s' after completed publication", result.path)
+            elif result.error is not None:
+                self.logger.warning("Retained private source cleanup claim '%s': %s", result.path, result.error)
 
     def __recover_collision_claims(
             self, source_directory: str, path_pair_id: Optional[str],

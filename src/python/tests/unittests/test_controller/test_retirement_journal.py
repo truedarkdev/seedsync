@@ -52,6 +52,88 @@ def test_source_witness_matches_exact_and_rename_safe_snapshots(tmp_path, kind):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires durable directory entries")
+def test_legacy_cleanup_inventories_stage_once_and_reads_config_only_for_candidates(tmp_path, monkeypatch):
+    staging, final, config = (tmp_path / name for name in ("stage", "final", "config"))
+    for root in (staging, final, config):
+        root.mkdir()
+    scandir = os.scandir
+    scanned = []
+
+    def observe_scan(path):
+        scanned.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(journal.os, "scandir", observe_scan)
+    settings = str(config / "settings.cfg")
+    synced = []
+
+    def cleanup():
+        return list(journal.cleanup_empty_legacy_claims(
+            settings, str(staging), scan_limit=128, tree_limit=1024, contains_mount=lambda _: False,
+            sync_parent=synced.append,
+        ))
+
+    assert cleanup() == []
+    assert scanned == [staging]
+    legacy, foreign, nonempty, sidecar = (staging / (".seedsync-retire-" + token) for token in
+                                          ("a" * 48, "foreign", "b" * 48, "c" * 48))
+    for root in (legacy, foreign, nonempty, sidecar):
+        root.mkdir()
+    (legacy / "empty").mkdir()
+    (nonempty / "payload").write_bytes(b"complete")
+    sidecar.with_suffix(".json").write_bytes(b"reserved sidecar")
+
+    owners = []
+    roots = (str(staging), str(final))
+    for name, token in (("keyed", "d"), ("source-local", "e")):
+        source, destination = staging / name, final / name
+        source.mkdir()
+        destination.mkdir()
+        owner = staging / (".seedsync-retire-" + token * 48)
+        marker = journal.marker_path(settings, name, str(source)) if name == "keyed" else None
+        journal.plan_copy_claim(
+            str(source), str(destination), str(owner), source.stat().st_mode, None,
+            marker, None, roots, journal.roots_proof(str(source), str(destination), roots),
+        )
+        source.rename(owner)
+        owners.append(owner)
+
+    scanned.clear()
+    results = {Path(result.path): result.reason for result in cleanup()}
+    assert results == {legacy: "empty_tree", nonempty: "nonempty", sidecar: "sidecar"}
+    assert scanned.count(staging) == scanned.count(config) == 1
+    assert synced == [str(staging)]
+    assert not legacy.exists() and all(path.is_dir() for path in (foreign, nonempty, sidecar, *owners))
+    assert (nonempty / "payload").read_bytes() == b"complete"
+
+
+def test_legacy_cleanup_retains_replaced_empty_directory(tmp_path):
+    claim = tmp_path / (".seedsync-retire-" + "a" * 48)
+    member = claim / "member"
+    member.mkdir(parents=True)
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    original = tmp_path / "original"
+    checks = 0
+
+    def change_after_inventory(path):
+        nonlocal checks
+        if Path(path) == claim:
+            checks += 1
+            if checks == 2:
+                member.rename(original)
+                replacement.rename(member)
+        return False
+
+    result, = journal.cleanup_empty_legacy_claims(
+        None, str(tmp_path), scan_limit=128, tree_limit=1024, contains_mount=change_after_inventory,
+        sync_parent=lambda _: pytest.fail("a substituted tree must be retained"),
+    )
+    assert (result.outcome, result.reason) == ("retained", "race")
+    assert member.is_dir() and original.is_dir()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires durable directory entries")
 def test_directory_recovery_keeps_payload_until_only_owned_directories_remain(tmp_path):
     staging, final = tmp_path / "stage", tmp_path / "final"
     source, destination = staging / "item", final / "item"

@@ -52,6 +52,7 @@ def _settle_request(request, turn):
     "held-native-payload-final-tree-rewritten", "held-native-payload-final-tree-error",
     "held-native-payload-final-tree-shutdown", "held-native-payload-final-tree-after-proof",
     "held-native-payload-final-tree-stage-witnesses",
+    "held-native-payload-final-tree-no-legacy-claims",
     "held-native-payload-manifest-late-final", "held-native-payload-manifest-replaced-scratch",
     "held-native-payload-manifest-fallback", "held-native-payload-manifest-fallback-mismatched-receipt",
     "held-native-payload-manifest-fallback-foreign-final", "held-native-payload-manifest-atomic-mismatched-receipt",
@@ -85,6 +86,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         held_final_sync = case.startswith("held-native-payload-final-sync")
         held_final_tree = case.startswith("held-native-payload-final-tree")
         check_stage_witnesses = case == "held-native-payload-final-tree-stage-witnesses"
+        no_legacy_claims = case == "held-native-payload-final-tree-no-legacy-claims"
         final_published = held_final_sync or held_final_tree
         held_manifest = case.startswith("held-native-payload-manifest")
         check_stage_retry = case == "held-native-payload-manifest-stage-retry"
@@ -94,7 +96,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         aliased_payload = case == "held-native-payload-path-alias"
         long_payload = case == "held-native-payload-admitted-long"
         renewing_remote = long_payload or case == "held-native-payload-remote-changed"
-        peer_progress = check_stage_retry or check_stage_witnesses or case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest",
+        peer_progress = check_stage_retry or check_stage_witnesses or no_legacy_claims or case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest",
                                  "held-native-payload-final-sync", "held-native-payload-final-tree")
         held_operation = (held_payload and not aliased_payload) or case == "held-native-proof"
         if held_payload:
@@ -399,6 +401,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 controller._Controller__started = True
                 controller._Controller__mp_logger = Mock()
                 entered, release = Event(), Event()
+                cleanup_entered = Event()
                 nested_stage = (stage / "volume").stat()
                 scandir = os.scandir
                 copyfile = shutil.copyfile
@@ -429,6 +432,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 def held_scandir(path):
                     if held_final_tree:
                         resolved = None if isinstance(path, int) else Path(os.path.realpath(path))
+                        if no_legacy_claims and resolved == config and not entered.is_set():
+                            frame = sys._getframe(1)
+                            while frame is not None and frame.f_code.co_filename != controller_module.__file__:
+                                frame = frame.f_back
+                            if frame is not None and frame.f_code.co_name == "__cleanup_empty_retired_source_claims":
+                                cleanup_entered.set()
+                                entered.set()
+                                assert release.wait(5), "native legacy cleanup config scandir barrier expired"
                         if check_stage_witnesses and resolved in (stage, stage / "volume") and admission_witness_walk():
                             lock = controller._Controller__work_state_lock._hold
                             witness_reads.append((resolved.relative_to(stage).as_posix(),
@@ -512,6 +523,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             started_at = time.monotonic()
                             queue = requests.submit(app.post, peer_url, expect_errors=True)
                             assert dequeued.wait(1), "peer Queue did not reach command admission during the manifest"
+                        if cleanup_entered.is_set():
+                            assert stage.is_dir() and not final.exists()
+                            with pytest.raises(TimeoutError):
+                                work.result(timeout=0.5)
+                            assert not queue.done()
+                            pytest.fail("ordinary placement held peer Queue during unnecessary legacy marker scandir")
                         if final_published:
                             assert final.is_dir() and stage.is_dir()
                             assert file_id not in persist.final_move_succeeded_file_names
@@ -763,6 +780,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",
+            "held-native-payload-final-tree-no-legacy-claims",
         )
         if force_fallback:
             assert fallback_attempts == [str(final)]

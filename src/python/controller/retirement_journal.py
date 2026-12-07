@@ -11,7 +11,7 @@ import secrets
 import stat
 import tempfile
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional, Protocol, TypedDict, cast
+from typing import Callable, Iterator, Literal, Optional, Protocol, TypedDict, cast
 
 from common import Constants
 
@@ -117,16 +117,22 @@ def directory_stamp(config_path: str | None) -> DirectoryStamp | None:
     return config_path, stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns
 
 
-def cleanup_exclusions(config_path: str | None, source_parent: str, limit: int) -> set[str] | None:
-    """Protect journal-owned claims from independent legacy cleanup."""
-    roots = {source_parent}
-    directory = _config_directory(config_path)
-    if directory is not None:
-        roots.add(directory)
+@dataclass(frozen=True)
+class LegacyCleanupResult:
+    path: str
+    outcome: str
+    reason: str
+    directory_count: int = 0
+    candidate_count: int = 1
+    sidecar_present: bool = False
+    error: OSError | None = None
+
+
+def _journal_claims(markers: list[str], config_directory: str | None, limit: int) -> set[str] | None:
+    """Refuse legacy cleanup when either journal namespace has an unknown owner."""
     try:
-        markers = []
-        for root in roots:
-            with os.scandir(root) as entries:
+        if config_directory is not None:
+            with os.scandir(config_directory) as entries:
                 for entry in entries:
                     if _MARKER_NAME.fullmatch(entry.name):
                         markers.append(entry.path)
@@ -141,6 +147,111 @@ def cleanup_exclusions(config_path: str | None, source_parent: str, limit: int) 
         return excluded
     except (OSError, ValueError, TypeError, KeyError):
         return None
+
+
+def cleanup_empty_legacy_claims(
+        config_path: str | None, source_parent: str, *, scan_limit: int, tree_limit: int,
+        contains_mount: Callable[[str], bool], sync_parent: Callable[[str], None],
+) -> Iterator[LegacyCleanupResult]:
+    """Remove empty pre-journal residue with no collision sidecar or durable owner."""
+    claims: list[str] = []
+    markers: list[str] = []
+    try:
+        with os.scandir(source_parent) as entries:
+            for entry in entries:
+                if _MARKER_NAME.fullmatch(entry.name):
+                    markers.append(entry.path)
+                    if len(markers) > scan_limit:
+                        return
+                elif _CLAIM_NAME.fullmatch(entry.name):
+                    claims.append(entry.path)
+                    if len(claims) > scan_limit:
+                        break
+    except OSError:
+        yield LegacyCleanupResult(source_parent, "skipped", "scan_error", candidate_count=0)
+        return
+    if not claims:
+        return
+    if len(claims) > scan_limit:
+        yield LegacyCleanupResult(source_parent, "bounded", "scan_bound", candidate_count=len(claims))
+        return
+    config_directory = _config_directory(config_path)
+    owned = _journal_claims(markers, None if config_directory == source_parent else config_directory, scan_limit)
+    if owned is None:
+        return
+    for claim in claims:
+        if os.path.normcase(os.path.abspath(claim)) not in owned:
+            yield _cleanup_legacy_claim(claim, source_parent, tree_limit, contains_mount, sync_parent)
+
+
+def _cleanup_legacy_claim(
+        claim: str, source_parent: str, limit: int,
+        contains_mount: Callable[[str], bool], sync_parent: Callable[[str], None],
+) -> LegacyCleanupResult:
+    sidecar = claim + ".json"
+    directories: list[tuple[str, os.stat_result]] = []
+    try:
+        if path_exists(sidecar):
+            return LegacyCleanupResult(claim, "skipped", "sidecar", sidecar_present=True)
+        root = os.lstat(claim)
+        reason = _legacy_directory_refusal(root, root.st_dev, "not_directory")
+        if reason is not None:
+            return LegacyCleanupResult(claim, "skipped", reason)
+        if os.path.ismount(claim) or contains_mount(claim):
+            return LegacyCleanupResult(claim, "skipped", "mount")
+        reason = _inspect_empty_legacy_tree(claim, root, limit, contains_mount, directories)
+        if reason is not None:
+            outcome = "bounded" if reason == "tree_bound" else "retained"
+            return LegacyCleanupResult(claim, outcome, reason, directory_count=len(directories))
+        for directory, expected in reversed(directories):
+            if contains_mount(claim):
+                raise OSError(errno.EXDEV, "Linux mount appeared during retired-source cleanup", claim)
+            if (not os.path.samestat(os.lstat(directory), expected) or path_exists(sidecar) or
+                    (directory != claim and not os.path.samestat(os.lstat(claim), root))):
+                raise OSError(errno.EAGAIN, "retired-source cleanup identity changed", claim)
+            os.rmdir(directory)
+        sync_parent(source_parent)
+        return LegacyCleanupResult(claim, "removed", "empty_tree", directory_count=len(directories))
+    except OSError as error:
+        reasons = {errno.EXDEV: "cross_device", errno.ENOTEMPTY: "nonempty", errno.EEXIST: "nonempty",
+                   errno.ENOENT: "race", getattr(errno, "ESTALE", errno.ENOENT): "race", errno.EAGAIN: "race"}
+        return LegacyCleanupResult(claim, "retained", reasons.get(error.errno, "rmdir_error"),
+                                   directory_count=len(directories), error=error)
+
+
+def _legacy_directory_refusal(info: os.stat_result, device: int, wrong_type: str) -> str | None:
+    if not stat.S_ISDIR(info.st_mode):
+        return wrong_type
+    if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        return "symlink_reparse"
+    return "cross_device" if info.st_dev != device else None
+
+
+def _inspect_empty_legacy_tree(
+        claim: str, root: os.stat_result, limit: int, contains_mount: Callable[[str], bool],
+        directories: list[tuple[str, os.stat_result]],
+) -> str | None:
+    pending = [(claim, root)]
+    while pending:
+        if len(directories) >= limit:
+            return "tree_bound"
+        directory, expected = pending.pop()
+        if directory != claim:
+            if not os.path.samestat(os.lstat(directory), expected):
+                return "race"
+            if os.path.ismount(directory) or contains_mount(directory):
+                return "mount"
+        directories.append((directory, expected))
+        with os.scandir(directory) as children:
+            for child in children:
+                info = os.lstat(child.path)
+                reason = _legacy_directory_refusal(info, root.st_dev, "nonempty")
+                if reason is not None:
+                    return reason
+                if len(directories) + len(pending) >= limit:
+                    return "tree_bound"
+                pending.append((child.path, info))
+    return None
 
 
 def _owned_claim(source: object, claim: object) -> bool:
