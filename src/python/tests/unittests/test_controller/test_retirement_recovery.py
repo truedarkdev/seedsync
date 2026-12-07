@@ -132,6 +132,26 @@ class TestRetirementRecovery(unittest.TestCase):
             self.assertFalse(journal.exists())
             self.assertEqual(b"new operation", (source / "new").read_bytes())
 
+    def test_lifecycle_reset_keeps_a_settled_record_with_no_valid_claim(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, destination = self.configure(root)
+            journal, record, claim = self.interrupt(source, destination)
+            (claim / ".busy").unlink()
+            self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
+                             self.controller._Controller__move_from_staging("item"))
+            record = json.loads(journal.read_text(encoding="utf-8"))
+            self.assertEqual("settled", record["phase"])
+            record["claim"] = None
+            journal.write_text(json.dumps(record), encoding="utf-8")
+            source.mkdir()
+            payload = source / "new"
+            payload.write_bytes(b"new operation")
+
+            self.controller._Controller__reset_settled_retirement("item", None)
+
+            self.assertEqual(record, json.loads(journal.read_text(encoding="utf-8")))
+            self.assertEqual(b"new operation", payload.read_bytes())
+
     def test_recovery_sync_failure_cannot_complete(self):
         with tempfile.TemporaryDirectory() as root:
             source, destination = self.configure(root)

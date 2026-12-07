@@ -251,6 +251,7 @@ def read(path: str) -> RetirementRecord | None:
 def reset_settled(path: str, context: list | None, sync: Callable[[str], None]) -> None:
     record = read(path)
     if record is not None and record["context"] == context and record["phase"] == "settled" and \
+            _owned_claim(record["source"], record["claim"]) and \
             not path_exists(record["claim"]):
         os.unlink(path)
         sync(os.path.dirname(path))
