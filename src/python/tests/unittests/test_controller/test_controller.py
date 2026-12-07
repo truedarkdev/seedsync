@@ -35,10 +35,11 @@ from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
 )
+from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
     _FINAL_MOVE_REMOVE_SOURCE_METRICS, _LftpOperation, _LftpQueueResult,
-    _MoveMutationOutcome, _MoveMutationTracker, _selected_scan_failure_origin,
+    _MoveMutationOutcome, _MoveMutationTracker,
     _lftp_executor_exception_family, _lftp_executor_trace_enabled,
 )
 from controller.persist_keys import KEY_SEP, persist_key
@@ -16316,7 +16317,7 @@ class TestController(unittest.TestCase):
                     "scan_final": True,
                     "result_failed": True,
                     "selected_failed": True,
-                    "failed_root_is_selected": _selected_scan_failure_origin(
+                    "failed_root_is_selected": selected_scan_failure_origin(
                         SimpleNamespace(
                             failure_origin={
                                 "failure_site": "scan_had_errors",
@@ -21624,12 +21625,12 @@ class TestController(unittest.TestCase):
             **raw_result.failure_origin,
             "failure_root_ref": opaque_trace_correlation("scan-root|" + file_id),
         }
-        matching_facts = _selected_scan_failure_origin(raw_result, pair_id, file_id)
+        matching_facts = selected_scan_failure_origin(raw_result, pair_id, file_id)
         raw_result.failure_origin = {
             **raw_result.failure_origin,
             "failure_root_ref": "0123456789abcdef",
         }
-        mismatching_facts = _selected_scan_failure_origin(raw_result, pair_id, file_id)
+        mismatching_facts = selected_scan_failure_origin(raw_result, pair_id, file_id)
         self.assertIsNone(matching_facts["failed_root_is_selected"])
         self.assertIsNone(mismatching_facts["failed_root_is_selected"])
         self.assertEqual("scan_had_errors", mismatching_facts["failure_site"])
@@ -27099,6 +27100,53 @@ class TestController(unittest.TestCase):
             self.controller._Controller__scan_authority_tokens["local"]["pair-private"],
         )
         self.assertEqual([], trace.query_events(category="queue.authority")["events"])
+
+    def test_authority_handoff_missing_exact_token_keeps_retained_receipt_and_peer_side(self):
+        pair_id = "pair-a"
+        file_id = ModelFile.build_file_id("selected", pair_id)
+        for sink_fails in (False, True):
+            with self.subTest(sink_fails=sink_fails):
+                intent = DeferredQueueIntent(
+                    Controller.Command(Controller.Command.Action.QUEUE, file_id),
+                    file_id, pair_id, phase="initial_rescan",
+                    rescan_generations=(("local-session", 3), ("remote-session", 7)),
+                )
+                self.controller._Controller__deferred_queue_intents = {file_id: intent}
+                self.controller._Controller__scan_authority_tokens = {
+                    "local": {pair_id: ("local-session", 4)}, "remote": {},
+                }
+                local = ScannerResult(
+                    datetime.now(), [], scanned_path_pair_ids={pair_id}, session_token="local-session", generation=5,
+                )
+                local._scan_authority_tokens_by_pair = {}
+                remote = ScannerResult(
+                    datetime.now(), [], scanned_path_pair_ids={pair_id}, session_token="remote-session", generation=8,
+                )
+
+                def handoff(_file_id, *, event, side, **_facts):
+                    if sink_fails and side == "local":
+                        raise RuntimeError("optional handoff sink unavailable")
+                    return True
+
+                with patch("controller.controller._authority_handoff_trace_enabled", return_value=True), patch.object(
+                        self.controller, "_record_authority_handoff_breadcrumb", side_effect=handoff,
+                ) as recorder:
+                    self.controller._record_path_pair_scan_tokens(local, remote)
+
+                events = [entry.kwargs for entry in recorder.call_args_list]
+                self.assertEqual(
+                    [("local", "scan_intake"), ("local", "token_receipt"),
+                     ("remote", "scan_intake"), ("remote", "token_receipt")],
+                    [(event["side"], event["event"]) for event in events],
+                )
+                self.assertEqual("pair_token_invalid", events[0]["scan_facts"]["record_disposition"])
+                self.assertEqual("invalid", events[0]["scan_facts"]["pair_marker_state"])
+                self.assertTrue(events[1]["fresh"])
+                self.assertEqual("initial_local_scan_token_missing", intent.rescan_failure_reason)
+                self.assertEqual(
+                    {"local": {pair_id: ("local-session", 4)}, "remote": {pair_id: ("remote-session", 8)}},
+                    self.controller._Controller__scan_authority_tokens,
+                )
 
     def test_authority_handoff_publication_requires_exact_pair_coverage(self):
         trace = BreadcrumbTraceCollector(

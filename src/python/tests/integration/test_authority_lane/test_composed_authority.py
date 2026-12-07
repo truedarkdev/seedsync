@@ -143,6 +143,12 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
             local_root.mkdir()
             pair_id = "pair-a"
             pair_name = "Pair A"
+            # An absent folder can use its own filesystem receipt before the
+            # pair-wide local scan. Existing staging exercises the scan fence.
+            (local_root / "incomplete" / "queue-root").mkdir(parents=True)
+            staged_root = SystemFile("queue-root", 0, is_dir=True, is_staging=True, has_staging_origin=True)
+            staged_root.path_pair_id = pair_id
+            staged_root.path_pair_name = pair_name
 
             config = Config.from_dict({
                 "General": {"debug": "False", "verbose": "False"},
@@ -217,7 +223,7 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
             backend = _RecordingTransferBackend()
             controller: Controller | None = None
             release_local = threading.Event()
-            local_scanner = _SequencedScanner([], first_scan_gate=release_local, path_pair_id=pair_id)
+            local_scanner = _SequencedScanner([staged_root], first_scan_gate=release_local, path_pair_id=pair_id)
             remote_scanner = _SequencedScanner(
                 _directory_fixture(path_pair_id=pair_id, path_pair_name=pair_name),
                 path_pair_id=pair_id,

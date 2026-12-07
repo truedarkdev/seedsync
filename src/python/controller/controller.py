@@ -33,6 +33,8 @@ import pexpect
 
 # my libs
 from .scan.scanner_process import force_scan_with_caller
+from .scan.authority import ScanAuthorityIntake, external_scan_failure_reason
+from .scan.authority_trace import record_scan_handoff, record_scan_readiness
 from .scan import (
     ScannerProcess,
     ActiveScanner,
@@ -89,7 +91,7 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE,
 )
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns
-from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
+from common.breadcrumb_trace import opaque_trace_correlation
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
@@ -310,71 +312,6 @@ def _breadcrumb_effectively_enabled(trace: object, category: str, level: str = "
             return False
     # Keep compatibility with the small record-only fakes used by callers.
     return True
-
-
-_LOCAL_SCAN_FAILURE_SITES = frozenset({
-    "missing_final_root", "missing_staging_root", "scan_had_errors",
-    "system_scanner_error", "filesystem_error", "invalid_scan_path",
-})
-_LOCAL_SCAN_FAILURE_CLASSES = frozenset({
-    "permission_error", "system_scanner_error", "os_error", "scanner_error", "unknown",
-})
-
-
-def _selected_scan_failure_origin(
-        result: object, path_pair_id: object, selected_root_file_id: object = None,
-) -> dict[str, object]:
-    """Project LocalScanner origin only onto the exact same selected pair."""
-    try:
-        if type(path_pair_id) is not str or not path_pair_id:
-            return {}
-        origin = getattr(result, "failure_origin", None)
-        if not isinstance(origin, dict):
-            return {}
-        pair_ref = origin.get("failure_pair_ref")
-        if type(pair_ref) is not str or len(pair_ref) != 16 or any(
-                character not in "0123456789abcdef" for character in pair_ref):
-            return {}
-        failed_pair_ids: set[str] = set()
-        for attribute in ("recoverable_failure_path_pair_ids", "terminal_failure_path_pair_ids"):
-            values = getattr(result, attribute, None)
-            if isinstance(values, (set, frozenset, list, tuple)):
-                failed_pair_ids.update(value for value in values if type(value) is str)
-        # The result's native failed-scope IDs establish ownership here. Never
-        # recompute a worker-local opaque token in the controller process.
-        if failed_pair_ids != {path_pair_id}:
-            return {}
-
-        def digest(value: object) -> Optional[str]:
-            if type(value) is str and len(value) == 16 and all(
-                    character in "0123456789abcdef" for character in value):
-                return value
-            return None
-
-        site = origin.get("failure_site")
-        exception_class = origin.get("failure_exception")
-        root_ref = origin.get("failure_root_ref")
-        error_number = origin.get("failure_errno")
-        recoverable = origin.get("failure_recoverable")
-        facts = {
-            "failure_site": site if type(site) is str and site in _LOCAL_SCAN_FAILURE_SITES else "unknown",
-            "failure_recoverable": recoverable if type(recoverable) is bool else None,
-            "failure_errno": error_number if type(error_number) is int and 0 <= error_number <= 65535 else None,
-            "failure_exception": exception_class if type(exception_class) is str and
-            exception_class in _LOCAL_SCAN_FAILURE_CLASSES else None,
-            "failure_root_ref": digest(root_ref),
-            "failure_pair_ref": pair_ref,
-        }
-        if type(selected_root_file_id) is str and selected_root_file_id:
-            # ``failure_root_ref`` is produced inside the scanner worker, while
-            # this selected-root projection runs in the controller process.
-            # Opaque correlations use a process-local key, so equality here
-            # cannot establish whether the failed root was selected.
-            facts["failed_root_is_selected"] = None
-        return facts
-    except Exception:
-        # Diagnostic projection cannot change failed-result or Queue handling.
-        return {}
 
 
 _MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY = "model_page_snapshot"
@@ -5326,677 +5263,73 @@ class Controller:
     def _record_path_pair_scan_tokens(
             self, local_result: Optional[object], remote_result: Optional[object],
     ) -> None:
-        """Retain the latest authoritative result token for each scan side."""
+        """Apply per-pair scan authority to the existing tokens and Queue intents."""
         tokens = getattr(self, "_Controller__scan_authority_tokens", None)
         if not isinstance(tokens, dict):
             tokens = {"local": {}, "remote": {}}
             self.__scan_authority_tokens = tokens
 
-        def record(side: str, result: Optional[object]) -> None:
+        for side, result in (("local", local_result), ("remote", remote_result)):
             if result is None:
-                return
+                continue
+            intake = ScanAuthorityIntake(side, result)
+            current = tokens.get(side, {})
+            if not isinstance(current, dict):
+                current = {}
+            if intake.updates is not None:
+                current.update(intake.updates)
+                tokens[side] = current
 
-            # Snapshot the bounded set before any result-shape early return.
-            # This is observation-only: the original authority branches below
-            # continue to enumerate and mutate the same controller state.
-            selected_intents: list[DeferredQueueIntent] = []
-            handoff_recorder = None
+            handoff = None
+            selected = {}
             try:
                 if _authority_handoff_trace_enabled(self):
-                    handoff_recorder = getattr(self, "_record_authority_handoff_breadcrumb", None)
-                    deferred = getattr(self, "_Controller__deferred_queue_intents", None)
-                    values = deferred.values() if isinstance(deferred, dict) else ()
-                    for index, intent in enumerate(values):
+                    handoff = getattr(self, "_record_authority_handoff_breadcrumb", None)
+                    intents = getattr(self, "_Controller__deferred_queue_intents", None)
+                    for index, intent in enumerate(intents.values() if isinstance(intents, dict) else ()):
                         if index >= _AUTHORITY_HANDOFF_MAX_INTENTS:
                             break
-                        if isinstance(intent, DeferredQueueIntent) and \
-                                type(intent.phase) is str and intent.phase in ("initial_rescan", "rescan") and \
-                                type(intent.file_id) is str:
-                            selected_intents.append(intent)
+                        if (isinstance(intent, DeferredQueueIntent) and type(intent.phase) is str and
+                                intent.phase in ("initial_rescan", "rescan") and type(intent.file_id) is str):
+                            selected[id(intent)] = intent
             except Exception:
-                # Optional selection cannot alter scan-token processing.
-                selected_intents = []
-                handoff_recorder = None
+                selected.clear()
 
-            emitted_intent_ids: set[int] = set()
-
-            def emit_scan_intake(
-                    intent: DeferredQueueIntent, disposition: str,
-                    pair_token: Optional[tuple[object, object]] = None,
-                    marker_state: Optional[str] = None,
-                    selected_failure_scope: Optional[bool] = None,
-            ) -> None:
-                if not any(intent is selected for selected in selected_intents) or id(intent) in emitted_intent_ids or \
-                        not callable(handoff_recorder):
-                    return
+            read_trace = None
+            warning = None
+            if intake.may_fail_intents:
                 try:
-                    attrs = vars(result)
-                    failed = getattr(result, "failed", None)
-                    aggregate_session = getattr(result, "session_token", None)
-                    aggregate_generation = getattr(result, "generation", None)
-                    baseline = None
-                    generations = intent.rescan_generations
-                    side_index = 0 if side == "local" else 1
-                    if isinstance(generations, tuple) and len(generations) == 2 and \
-                            isinstance(generations[side_index], tuple) and len(generations[side_index]) == 2:
-                        baseline = generations[side_index]
-                    baseline_session = baseline[0] if baseline is not None else None
-                    baseline_generation = baseline[1] if baseline is not None else None
-
-                    token_map_name = "_scan_failure_tokens_by_pair" if bool(failed) else \
-                        "_scan_authority_tokens_by_pair"
-                    token_map_present = token_map_name in attrs
-                    token_map = attrs.get(token_map_name)
-                    effective_token = pair_token
-                    if marker_state is None:
-                        marker_state = "unknown"
-                        if not token_map_present:
-                            marker_state = "absent"
-                            effective_token = (aggregate_session, aggregate_generation)
-                        elif isinstance(token_map, dict):
-                            if intent.path_pair_id not in token_map:
-                                marker_state = "absent"
-                            else:
-                                candidate = token_map.get(intent.path_pair_id)
-                                if isinstance(candidate, tuple) and len(candidate) == 2 and \
-                                        type(candidate[0]) is str and bool(candidate[0]) and \
-                                        type(candidate[1]) is int and 0 <= candidate[1] <= 2**63 - 1:
-                                    marker_state = "valid"
-                                    effective_token = candidate
-                                else:
-                                    marker_state = "invalid"
-                        else:
-                            marker_state = "invalid"
-                            # The successful legacy path uses aggregate fields
-                            # when no per-pair map is available; failure paths
-                            # deliberately do not fall back when the map exists.
-                            if not bool(failed):
-                                effective_token = (aggregate_session, aggregate_generation)
-                    elif marker_state == "absent" and not token_map_present:
-                        effective_token = (aggregate_session, aggregate_generation)
-
-                    token_session = effective_token[0] if isinstance(effective_token, tuple) and \
-                        len(effective_token) == 2 else None
-                    token_generation = effective_token[1] if isinstance(effective_token, tuple) and \
-                        len(effective_token) == 2 else None
-                    run_match = token_session == baseline_session if \
-                        type(token_session) is str and token_session and \
-                        type(baseline_session) is str and baseline_session else None
-                    generation_relation = "unknown"
-                    if run_match is True and type(token_generation) is int and \
-                            0 <= token_generation <= 2**63 - 1 and \
-                            type(baseline_generation) is int and 0 <= baseline_generation <= 2**63 - 1:
-                        generation_relation = "newer" if token_generation > baseline_generation else \
-                            "equal" if token_generation == baseline_generation else "older"
-
-                    def member(attribute: str) -> Optional[bool]:
-                        try:
-                            values = getattr(result, attribute, None)
-                            if not isinstance(values, (set, frozenset, list, tuple)):
-                                return None
-                            return intent.path_pair_id in values
-                        except Exception:
-                            return None
-
-                    failed_root_is_selected = None
-                    if side == "local":
-                        failure_facts = _selected_scan_failure_origin(
-                            result, intent.path_pair_id, intent.file_id,
-                        )
-                        candidate = failure_facts.get("failed_root_is_selected")
-                        failed_root_is_selected = candidate if type(candidate) is bool else None
-                    failed_membership = selected_failure_scope \
-                        if type(selected_failure_scope) is bool else None
-                    final_value = getattr(result, "is_scan_final", None)
-                    facts = {
-                        "schema": "queue_authority_scan_intake.v1",
-                        "scan_final": final_value if type(final_value) is bool else None,
-                        "result_failed": failed if type(failed) is bool else None,
-                        "selected_scanned": member("scanned_path_pair_ids"),
-                        "selected_completed": member("completed_path_pair_ids"),
-                        "selected_unknown": member("unknown_path_pair_ids"),
-                        "selected_failed": failed_membership,
-                        "failed_root_is_selected": failed_root_is_selected,
-                        "selected_recoverable": member("recoverable_failure_path_pair_ids"),
-                        "selected_terminal": member("terminal_failure_path_pair_ids"),
-                        "pair_marker_state": marker_state if marker_state in ("absent", "invalid", "valid", "unknown") else "unknown",
-                        "run_match": run_match if type(run_match) is bool else None,
-                        "generation_relation": generation_relation,
-                        "record_disposition": disposition if disposition in _AUTHORITY_HANDOFF_INTAKE_DISPOSITIONS else "unknown",
-                    }
-                    signature = (
-                        side, intent.phase, disposition, tuple(facts.values()),
-                        trace_session_digest(token_session) if type(token_session) is str and token_session else None,
-                        token_generation,
-                    )
-                    now = time.monotonic()
-                    last_record = intent.diagnostic_last_scan_record
-                    if type(now) not in (int, float) or not math.isfinite(float(now)):
-                        return
-                    if isinstance(last_record, tuple) and len(last_record) == 2 and \
-                            last_record[1] == signature and type(last_record[0]) in (int, float) and \
-                            math.isfinite(float(last_record[0])) and now >= last_record[0] and \
-                            now - last_record[0] < 10.0:
-                        emitted_intent_ids.add(id(intent))
-                        return
-                    recorded = handoff_recorder(
-                        intent.file_id, event="scan_intake", side=side,
-                        outcome="failed" if failed is True else "unknown" if failed is None else "observed",
-                        fresh=False if run_match is False else
-                        generation_relation == "newer" if run_match is True and generation_relation != "unknown" else None,
-                        scan_facts=facts,
-                    )
-                    if recorded is True:
-                        intent.diagnostic_last_scan_record = (float(now), signature)
-                        emitted_intent_ids.add(id(intent))
-                except Exception:
-                    # Optional fact preparation/throttling/emission is fail-isolated.
-                    return
-
-            def emit_all_scan_intake(
-                    disposition: str, selected_failure_scope: Optional[bool] = None,
-            ) -> None:
-                for selected_intent in selected_intents:
-                    emit_scan_intake(
-                        selected_intent, disposition,
-                        selected_failure_scope=selected_failure_scope,
-                    )
-
-            recoverable_local_reasons = {
-                "initial_local_scan_recoverable_failed",
-                "initial_local_scan_recoverable_unknown",
-            }
-
-            def record_failure(
-                    intent: DeferredQueueIntent, reason: str, outcome: str,
-                    failure_token: Optional[tuple[object, object]] = None,
-                    failure_generation_source: str = "unknown",
-                    ignored_reason: Optional[str] = None,
-                    baseline_generation_for_diagnostics: Optional[int] = None,
-            ) -> None:
-                if ignored_reason is None:
-                    previous = intent.rescan_failure_reason
-                    if previous is not None and (
-                            previous not in recoverable_local_reasons or reason in recoverable_local_reasons
-                    ):
-                        return
-                    intent.rescan_failure_reason = reason
-                readiness_diagnostics_enabled = False
-                try:
-                    readiness_diagnostics_enabled = self.queue_http_wait_trace_enabled()
+                    if self.queue_http_wait_trace_enabled():
+                        read_trace = self.__record_queue_readiness_trace
+                        warning = self.logger.warning
                 except Exception:
                     pass
-                failure_origin = _selected_scan_failure_origin(result, intent.path_pair_id) \
-                    if side == "local" and readiness_diagnostics_enabled else {}
-                scan_correlation = "unknown"
-                result_generation: object = None
-                details: dict[str, object] = {
-                    "schema": "queue_readiness.v1",
-                    "phase": "rescan_unknown",
-                    "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                    "outcome": "unknown" if ignored_reason is not None else outcome,
-                    "reason": "initial_{}_scan_unknown".format(side) if ignored_reason is not None else
-                    self.__external_initial_rescan_failure_reason(reason),
-                    "ready": False,
-                }
-                try:
-                    if readiness_diagnostics_enabled:
-                        failure_kind = outcome if outcome in ("failed", "unknown") else "unknown"
-                        result_session = getattr(result, "session_token", None)
-                        result_generation = getattr(result, "generation", None)
-                        if side == "local" and type(result_session) is str and result_session and \
-                                type(result_generation) is int and 0 <= result_generation <= 2**63 - 1:
-                            scan_correlation = "local:{}:{}".format(
-                                trace_session_digest(result_session), result_generation,
-                            )
-                        baseline = None
-                        generations = intent.rescan_generations
-                        side_index = 0 if side == "local" else 1
-                        if isinstance(generations, tuple) and len(generations) == 2 and \
-                                isinstance(generations[side_index], tuple) and \
-                                len(generations[side_index]) == 2:
-                            baseline = generations[side_index]
-                        baseline_session = baseline[0] if baseline is not None else None
-                        baseline_generation = baseline[1] if baseline is not None else None
-                        run_matches = (
-                            result_session == baseline_session
-                            if type(result_session) is str and result_session and
-                            type(baseline_session) is str and baseline_session else None
-                        )
-                        generation_relation = "unknown"
-                        if run_matches is True and type(result_generation) is int and \
-                                0 <= result_generation <= 2**63 - 1 and \
-                                type(baseline_generation) is int and 0 <= baseline_generation <= 2**63 - 1:
-                            generation_relation = (
-                                "newer" if result_generation > baseline_generation else
-                                "equal" if result_generation == baseline_generation else "older"
-                            )
+                for intent in Controller.__deferred_queue_intents_map(self).values():
+                    decision = intake.decide(
+                        intent.path_pair_id, intent.phase, intent.rescan_generations,
+                        intent.rescan_failure_reason,
+                        current.get(intent.path_pair_id) if intake.missing and
+                        (intent.path_pair_id is None or type(intent.path_pair_id) is str) else None,
+                    )
+                    if decision.failure_reason is not None:
+                        intent.rescan_failure_reason = decision.failure_reason
+                    target = selected.pop(id(intent), None)
+                    if callable(read_trace) and (decision.failure_reason or decision.ignored_failure):
+                        record_scan_readiness(intake, intent, decision, read_trace, warning)
+                    if target is not None and callable(handoff):
+                        record_scan_handoff(intake, target, decision, handoff)
 
-                        failure_session = failure_token[0] if isinstance(failure_token, tuple) and \
-                            len(failure_token) == 2 else None
-                        failure_generation = failure_token[1] if isinstance(failure_token, tuple) and \
-                            len(failure_token) == 2 else None
-                        failure_run_session = (
-                            failure_session if type(failure_session) is str and failure_session else None
-                        )
-                        if failure_run_session is None and ignored_reason is None and failure_token is None:
-                            failure_run_session = result_session if type(result_session) is str and result_session else None
-                        failure_run_ref = trace_session_digest(failure_run_session) \
-                            if failure_run_session is not None else None
-                        failure_run_matches = (
-                            failure_session == baseline_session
-                            if type(failure_session) is str and failure_session and
-                            type(baseline_session) is str and baseline_session else None
-                        )
-                        failure_generation_relation = "unknown"
-                        if failure_run_matches is True and type(failure_generation) is int and \
-                                0 <= failure_generation <= 2**63 - 1 and \
-                                type(baseline_generation) is int and 0 <= baseline_generation <= 2**63 - 1:
-                            failure_generation_relation = (
-                                "newer" if failure_generation > baseline_generation else
-                                "equal" if failure_generation == baseline_generation else "older"
-                            )
-                        if ignored_reason in ("missing", "invalid"):
-                            # The aggregate session may not own this exact
-                            # failed pair, so leave the failure/run join unknown.
-                            run_matches = None
-                            generation_relation = "unknown"
-                            failure_run_ref = None
-
-                        def membership(values: object) -> Optional[bool]:
-                            if not isinstance(values, (set, frozenset, list, tuple)):
-                                return None
-                            try:
-                                return intent.path_pair_id in values
-                            except Exception:
-                                return None
-
-                        targeted = getattr(result, "is_targeted_scan", None)
-                        scan_failure: dict[str, object] = {
-                            "side": side if side in ("local", "remote") else "unknown",
-                            "kind": "unknown" if ignored_reason is not None else failure_kind,
-                            "scope": "targeted" if targeted is True else
-                            "non_targeted" if targeted is False else "unknown",
-                            "target_covered": True,
-                            "terminal": membership(getattr(result, "terminal_failure_path_pair_ids", None)),
-                            "recoverable": membership(getattr(result, "recoverable_failure_path_pair_ids", None)),
-                            "result_generation": result_generation if type(result_generation) is int and
-                            0 <= result_generation <= 2**63 - 1 else None,
-                            "run_matches_baseline": run_matches,
-                            "generation_vs_baseline": generation_relation,
-                            "failure_generation_source": (
-                                failure_generation_source if failure_generation_source in
-                                ("pair", "aggregate_compatibility", "unknown") else "unknown"
-                            ),
-                            "failure_generation": failure_generation if type(failure_generation) is int and
-                            0 <= failure_generation <= 2**63 - 1 else None,
-                            "failure_generation_vs_baseline": failure_generation_relation,
-                            "failure_run_ref": failure_run_ref,
-                        }
-                        if ignored_reason is not None:
-                            scan_failure["failure_ignored_reason"] = ignored_reason
-                            scan_failure["baseline_generation"] = baseline_generation if \
-                                type(baseline_generation) is int and 0 <= baseline_generation <= 2**63 - 1 else None
-                        scan_failure.update(failure_origin)
-                        details["scan_failure"] = scan_failure
-                except Exception:
-                    # Optional facts must not alter failure classification or notification.
-                    pass
-                if failure_origin and ignored_reason is None:
+            if callable(handoff):
+                for intent in selected.values():
                     try:
-                        warning_correlation = scan_correlation
-                        warning_generation: object = result_generation
-                        if failure_generation_source == "pair":
-                            failure_session = failure_token[0] if isinstance(failure_token, tuple) and \
-                                len(failure_token) == 2 else None
-                            failure_generation = failure_token[1] if isinstance(failure_token, tuple) and \
-                                len(failure_token) == 2 else None
-                            if type(failure_session) is str and failure_session and \
-                                    type(failure_generation) is int and 0 <= failure_generation <= 2**63 - 1:
-                                warning_correlation = "local:{}:{}".format(
-                                    trace_session_digest(failure_session), failure_generation,
-                                )
-                                warning_generation = failure_generation
-                            else:
-                                warning_correlation = "unknown"
-                                warning_generation = "unknown"
-                        self.logger.warning(
-                            "Deferred Queue selected scan failure corr=%s generation=%s site=%s "
-                            "recoverable=%s errno=%s class=%s pair=%s root=%s",
-                            warning_correlation,
-                            warning_generation if type(warning_generation) is int and
-                            0 <= warning_generation <= 2**63 - 1 else "unknown",
-                            failure_origin["failure_site"],
-                            failure_origin["failure_recoverable"],
-                            failure_origin["failure_errno"],
-                            failure_origin["failure_exception"],
-                            failure_origin["failure_pair_ref"],
-                            failure_origin["failure_root_ref"],
+                        decision = intake.decide(
+                            intent.path_pair_id, intent.phase, intent.rescan_generations,
+                            intent.rescan_failure_reason, current.get(intent.path_pair_id),
                         )
+                        record_scan_handoff(intake, intent, decision, handoff)
                     except Exception:
-                        # The selected-scan failure mirror is diagnostic-only.
+                        # Optional handoff evidence cannot affect token admission.
                         pass
-                self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", details)
-
-            def record_ignored_failure_token(
-                    intent: DeferredQueueIntent, baseline: tuple[object, object],
-                    failure_token: Optional[tuple[object, object]],
-                    failure_generation_source: str, ignored_reason: str,
-            ) -> None:
-                """Record why an aggregate failure token did not qualify this intent."""
-                try:
-                    if not self.queue_http_wait_trace_enabled():
-                        return
-                    record_failure(
-                        intent,
-                        "initial_{}_scan_unknown".format(side),
-                        "unknown",
-                        failure_token,
-                        failure_generation_source,
-                        ignored_reason,
-                        baseline[1] if type(baseline[1]) is int else None,
-                    )
-                except Exception:
-                    # Optional rejection facts never change Queue classification.
-                    pass
-
-            def mark_initial_rescan_failure(
-                    affected_pair_ids: set[object], reason: str,
-                    require_fresh_token: bool = True,
-            ) -> None:
-                """Terminalize only intents covered by this scan result."""
-                side_index = 0 if side == "local" else 1
-                result_session = getattr(result, "session_token", None)
-                result_generation = getattr(result, "generation", None)
-                has_result_token = type(result_session) is str and bool(result_session) and \
-                    type(result_generation) is int
-                for intent in self.__deferred_queue_intents_map().values():
-                    if intent.phase != "initial_rescan":
-                        emit_scan_intake(intent, "out_of_scope")
-                        continue
-                    if type(intent.path_pair_id) is str:
-                        if intent.path_pair_id not in affected_pair_ids:
-                            emit_scan_intake(intent, "out_of_scope")
-                            continue
-                    elif intent.path_pair_id is None:
-                        if None not in affected_pair_ids:
-                            emit_scan_intake(intent, "out_of_scope")
-                            continue
-                    else:
-                        emit_scan_intake(intent, "invalid_result")
-                        continue
-                    generations = intent.rescan_generations
-                    baseline = generations[side_index] if isinstance(generations, tuple) and \
-                        len(generations) == 2 and isinstance(generations[side_index], tuple) and \
-                        len(generations[side_index]) == 2 else None
-                    if not isinstance(baseline, tuple) or type(baseline[0]) is not str or \
-                            type(baseline[1]) is not int:
-                        emit_scan_intake(intent, "invalid_result")
-                        continue
-                    if require_fresh_token:
-                        if not has_result_token or result_session != baseline[0] or \
-                                result_generation <= baseline[1]:
-                            emit_scan_intake(intent, "token_not_fresh")
-                            continue
-                    failure_reason = reason
-                    recoverable_ids = getattr(result, "recoverable_failure_path_pair_ids", None)
-                    if side == "local" and reason == "initial_local_scan_unknown":
-                        terminal_ids = getattr(result, "terminal_failure_path_pair_ids", None)
-                        terminal = isinstance(terminal_ids, (set, frozenset, list, tuple)) and \
-                            intent.path_pair_id in terminal_ids
-                        if not terminal and isinstance(recoverable_ids, (set, frozenset, list, tuple)) and \
-                                intent.path_pair_id in recoverable_ids:
-                            failure_reason = "initial_local_scan_recoverable_unknown"
-                    previous_reason = intent.rescan_failure_reason
-                    record_failure(intent, failure_reason, "unknown")
-                    failure_recorded = previous_reason is None or (
-                        previous_reason in recoverable_local_reasons and
-                        failure_reason not in recoverable_local_reasons
-                    )
-                    emit_scan_intake(intent, "unknown_recorded" if failure_recorded else "unknown_ignored")
-
-            if bool(getattr(result, "failed", False)):
-                failure_scope: set[object] = set()
-                for attribute in (
-                        "scanned_path_pair_ids",
-                        "completed_path_pair_ids",
-                        "unknown_path_pair_ids",
-                        "recoverable_failure_path_pair_ids",
-                        "terminal_failure_path_pair_ids",
-                ):
-                    values = getattr(result, attribute, set())
-                    if isinstance(values, (set, frozenset, list, tuple)):
-                        failure_scope.update(values)
-                failed_pair_ids = {
-                    value for value in failure_scope
-                    if isinstance(value, str)
-                }
-                unscoped_full_failure = failure_scope == {None} and not bool(
-                    getattr(result, "is_targeted_scan", False)
-                )
-                if not failed_pair_ids and not unscoped_full_failure:
-                    emit_all_scan_intake("failed_scope_empty", selected_failure_scope=False)
-                if failed_pair_ids or unscoped_full_failure:
-                    result_session = getattr(result, "session_token", None)
-                    result_generation = getattr(result, "generation", None)
-                    side_index = 0 if side == "local" else 1
-                    failure_reason = "initial_{}_scan_failed".format(side)
-                    recoverable_ids = getattr(result, "recoverable_failure_path_pair_ids", None)
-                    terminal_ids = getattr(result, "terminal_failure_path_pair_ids", None)
-                    try:
-                        result_attributes = vars(result)
-                        has_failure_tokens = "_scan_failure_tokens_by_pair" in result_attributes
-                        failure_tokens = result_attributes.get("_scan_failure_tokens_by_pair")
-                    except TypeError:
-                        has_failure_tokens = False
-                        failure_tokens = None
-                    except Exception:
-                        # An unreadable optional authority map cannot safely
-                        # fall back to the aggregate compatibility token.
-                        has_failure_tokens = True
-                        failure_tokens = None
-                    for intent in self.__deferred_queue_intents_map().values():
-                        selected_failure_scope = intent.path_pair_id in failed_pair_ids \
-                            if type(intent.path_pair_id) is str else \
-                            unscoped_full_failure if intent.path_pair_id is None else False
-                        if intent.phase != "initial_rescan":
-                            emit_scan_intake(intent, "out_of_scope", selected_failure_scope=selected_failure_scope)
-                            continue
-                        if type(intent.path_pair_id) is str:
-                            if intent.path_pair_id not in failed_pair_ids:
-                                emit_scan_intake(intent, "out_of_scope", selected_failure_scope=selected_failure_scope)
-                                continue
-                        elif intent.path_pair_id is None:
-                            if not unscoped_full_failure:
-                                emit_scan_intake(intent, "out_of_scope", selected_failure_scope=selected_failure_scope)
-                                continue
-                        else:
-                            emit_scan_intake(intent, "invalid_result", selected_failure_scope=selected_failure_scope)
-                            continue
-                        generations = intent.rescan_generations
-                        if not isinstance(generations, tuple) or len(generations) != 2 or \
-                                not isinstance(generations[side_index], tuple) or \
-                                len(generations[side_index]) != 2:
-                            emit_scan_intake(intent, "invalid_result", selected_failure_scope=selected_failure_scope)
-                            continue
-                        baseline = generations[side_index]
-                        if type(baseline[0]) is not str or type(baseline[1]) is not int:
-                            emit_scan_intake(intent, "invalid_result", selected_failure_scope=selected_failure_scope)
-                            continue
-                        if has_failure_tokens:
-                            failure_generation_source = "pair" if isinstance(failure_tokens, dict) else "unknown"
-                            if not isinstance(failure_tokens, dict):
-                                failure_token = None
-                                ignored_reason = "invalid"
-                            elif intent.path_pair_id not in failure_tokens:
-                                # An accumulator-produced map is authoritative even
-                                # when it has no entry for this pair. Never replace
-                                # missing exact failure evidence with the drain's
-                                # maximum display generation.
-                                failure_token = None
-                                ignored_reason = "missing"
-                            else:
-                                failure_token = failure_tokens[intent.path_pair_id]
-                                if not isinstance(failure_token, tuple) or len(failure_token) != 2 or \
-                                        type(failure_token[1]) is not int or not \
-                                        0 <= failure_token[1] <= 2**63 - 1:
-                                    ignored_reason = "invalid"
-                                elif type(failure_token[0]) is not str or not failure_token[0]:
-                                    ignored_reason = "invalid"
-                                elif failure_token[0] != baseline[0]:
-                                    ignored_reason = "session_mismatch"
-                                elif failure_token[1] < baseline[1]:
-                                    ignored_reason = "older"
-                                elif failure_token[1] == baseline[1]:
-                                    ignored_reason = "equal"
-                                else:
-                                    ignored_reason = None
-                        else:
-                            # Raw/legacy ScannerResult producers predate the
-                            # per-pair accumulator metadata; keep their existing
-                            # aggregate freshness behavior for compatibility.
-                            failure_session, failure_generation = result_session, result_generation
-                            failure_generation_source = "aggregate_compatibility"
-                            failure_token = (failure_session, failure_generation)
-                            if type(failure_session) is not str or not failure_session or \
-                                    type(failure_generation) is not int:
-                                ignored_reason = "invalid"
-                            elif failure_session != baseline[0]:
-                                ignored_reason = "session_mismatch"
-                            elif failure_generation < baseline[1]:
-                                ignored_reason = "older"
-                            elif failure_generation == baseline[1]:
-                                ignored_reason = "equal"
-                            else:
-                                ignored_reason = None
-                        if ignored_reason is not None:
-                            emit_scan_intake(intent, "failed_ignored", selected_failure_scope=selected_failure_scope)
-                            record_ignored_failure_token(
-                                intent, baseline, failure_token, failure_generation_source, ignored_reason,
-                            )
-                            continue
-                        failure_session, failure_generation = failure_token
-                        intent_failure_reason = failure_reason
-                        if side == "local":
-                            terminal = isinstance(terminal_ids, (set, frozenset, list, tuple)) and \
-                                intent.path_pair_id in terminal_ids
-                            if not terminal and isinstance(recoverable_ids, (set, frozenset, list, tuple)) and \
-                                    intent.path_pair_id in recoverable_ids:
-                                intent_failure_reason = "initial_local_scan_recoverable_failed"
-                        previous_reason = intent.rescan_failure_reason
-                        record_failure(
-                            intent, intent_failure_reason, "failed",
-                            (failure_session, failure_generation), failure_generation_source,
-                        )
-                        failure_recorded = previous_reason is None or (
-                            previous_reason in recoverable_local_reasons and
-                            intent_failure_reason not in recoverable_local_reasons
-                        )
-                        emit_scan_intake(
-                            intent, "failed_recorded" if failure_recorded else "failed_ignored",
-                            selected_failure_scope=selected_failure_scope,
-                        )
-                return
-            result_unknown_ids = getattr(result, "unknown_path_pair_ids", set())
-            unknown_pair_ids = result_unknown_ids if isinstance(result_unknown_ids, (set, frozenset, list, tuple)) \
-                else set()
-            per_pair_tokens = getattr(result, "_scan_authority_tokens_by_pair", None)
-            has_per_pair_tokens = isinstance(per_pair_tokens, dict)
-            is_scan_final = bool(getattr(result, "is_scan_final", True))
-            # A progressive multi-pair drain can carry a lossless, completed
-            # snapshot for the selected pair while another pair remains
-            # incomplete.  ScannerProcess attaches an exact token for that
-            # completed pair; discarding the whole aggregate here stranded a
-            # deferred Queue behind unrelated local work.
-            if not is_scan_final and not has_per_pair_tokens:
-                emit_all_scan_intake("aggregate_incomplete")
-                return
-            # A final aggregate can truthfully terminalize the affected
-            # unknown pair.  A partial aggregate also carries unrelated
-            # incomplete pairs and a drain-wide generation, so it must not
-            # attribute that generation to another deferred Queue intent.
-            if unknown_pair_ids and is_scan_final:
-                mark_initial_rescan_failure(
-                    set(unknown_pair_ids),
-                    "initial_{}_scan_unknown".format(side),
-                    require_fresh_token=True,
-                )
-                return
-            session_token = getattr(result, "session_token", None)
-            generation = getattr(result, "generation", None)
-            if type(session_token) is not str or not session_token or type(generation) is not int:
-                raw_scanned = getattr(result, "scanned_path_pair_ids", set())
-                raw_completed = getattr(result, "completed_path_pair_ids", set())
-                affected_pair_ids = set()
-                if isinstance(raw_scanned, (set, frozenset, list, tuple)):
-                    affected_pair_ids.update(raw_scanned)
-                if isinstance(raw_completed, (set, frozenset, list, tuple)):
-                    affected_pair_ids.update(raw_completed)
-                emit_all_scan_intake("invalid_result")
-                return
-            raw_completed = getattr(result, "completed_path_pair_ids", set())
-            completed = raw_completed if isinstance(raw_completed, set) else set()
-            raw_scanned = getattr(result, "scanned_path_pair_ids", set())
-            scanned = raw_scanned if isinstance(raw_scanned, set) else set()
-            covered_pair_ids = completed if not is_scan_final else scanned | completed
-            side_tokens = tokens.get(side)
-            if not isinstance(side_tokens, dict):
-                side_tokens = {}
-                tokens[side] = side_tokens
-
-            for pair_id in covered_pair_ids:
-                if pair_id in unknown_pair_ids:
-                    continue
-                if pair_id is None or isinstance(pair_id, str):
-                    if has_per_pair_tokens:
-                        pair_token = per_pair_tokens.get(pair_id)
-                        if not isinstance(pair_token, tuple) or len(pair_token) != 2 or \
-                                type(pair_token[0]) is not str or type(pair_token[1]) is not int:
-                            for intent in selected_intents:
-                                if intent.path_pair_id == pair_id:
-                                    emit_scan_intake(intent, "pair_token_invalid", marker_state="invalid")
-                            # An aggregate with explicit per-pair evidence
-                            # must not fall back to its newest drain-wide
-                            # generation for an untouched pair.
-                            mark_initial_rescan_failure(
-                                {pair_id},
-                                "initial_{}_scan_token_missing".format(side),
-                                require_fresh_token=True,
-                            )
-                            continue
-                        side_tokens[pair_id] = pair_token
-                    else:
-                        side_tokens[pair_id] = (session_token, generation)
-            if callable(handoff_recorder):
-                side_index = 0 if side == "local" else 1
-                for intent in selected_intents:
-                    pair_id = intent.path_pair_id
-                    if pair_id in unknown_pair_ids:
-                        emit_scan_intake(intent, "pair_unknown")
-                        continue
-                    if pair_id not in covered_pair_ids:
-                        emit_scan_intake(intent, "out_of_scope")
-                        continue
-                    token = side_tokens.get(pair_id)
-                    baselines = intent.rescan_generations
-                    baseline = baselines[side_index] if \
-                        isinstance(baselines, tuple) and len(baselines) == 2 else None
-                    if not isinstance(token, tuple) or len(token) != 2 or \
-                            not isinstance(baseline, tuple) or len(baseline) != 2 or \
-                            token[0] != baseline[0] or token[1] <= baseline[1]:
-                        emit_scan_intake(intent, "token_not_fresh")
-                        continue
-                    emit_scan_intake(intent, "token_recorded", token, "valid" if has_per_pair_tokens else "absent")
-                    handoff_recorder(
-                        intent.file_id,
-                        event="token_receipt",
-                        side=side,
-                        outcome="fresh",
-                        fresh=True,
-                    )
-
-        record("local", local_result)
-        record("remote", remote_result)
 
     def validate_path_pair_relocation(self, existing: PathPair, updated: PathPair) -> None:
         """Preflight an enabled-pair alias switch without moving user data."""
@@ -16326,13 +15659,7 @@ class Controller:
                 return "initial_{}_scan_generation_reset".format(side)
         return failure_reason
 
-    @staticmethod
-    def __external_initial_rescan_failure_reason(reason: str) -> str:
-        if reason == "initial_local_scan_recoverable_failed":
-            return "initial_local_scan_failed"
-        if reason == "initial_local_scan_recoverable_unknown":
-            return "initial_local_scan_unknown"
-        return reason
+    __external_initial_rescan_failure_reason = staticmethod(external_scan_failure_reason)
 
     def __prepare_deferred_queue_retries(self) -> dict[Command, tuple[DeferredQueueIntent, bool]]:
         """Put only ready intents back into the normal command flow."""
