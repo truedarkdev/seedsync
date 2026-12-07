@@ -2,7 +2,7 @@
 
 import unittest
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta, tzinfo
 import multiprocessing
 import pickle
 import sys
@@ -38,6 +38,49 @@ class TestModelFile(unittest.TestCase):
         snapshot.parent.parent.download_progress = 80
         self.assertEqual([2, 4], leaf.corrupt_chunks)
         self.assertEqual(60, root.download_progress)
+
+    def test_detached_snapshot_preserves_timestamp_aliases_and_mutable_subclasses(self):
+        class FileName(str):
+            pass
+
+        class FileWithMetadata(ModelFile):
+            pass
+
+        class MutableZone(tzinfo):
+            def utcoffset(self, dt):
+                return timedelta(0)
+
+        name = FileName("folder")
+        name.labels = ["original"]
+        zone = MutableZone()
+        zone.labels = ["original"]
+        stamp = datetime(2026, 1, 1, fold=1)
+        aware = stamp.replace(tzinfo=zone)
+        root = ModelFile(name, True)
+        root.local_modified_timestamp = stamp
+        root.remote_modified_timestamp = aware
+        child = FileWithMetadata("leaf", False)
+        child.local_modified_timestamp = stamp
+        child.remote_modified_timestamp = aware
+        child.metadata = {"stamp": stamp, "names": [name]}
+        root.add_child(child)
+
+        snapshot = root.detached_snapshot()
+        copied_child = snapshot.get_children()[0]
+
+        self.assertIsInstance(copied_child, FileWithMetadata)
+        self.assertIs(snapshot, copied_child.parent)
+        self.assertIsNot(stamp, snapshot.local_modified_timestamp)
+        self.assertEqual(1, snapshot.local_modified_timestamp.fold)
+        self.assertIs(snapshot.local_modified_timestamp, copied_child.local_modified_timestamp)
+        self.assertIs(snapshot.local_modified_timestamp, copied_child.metadata["stamp"])
+        self.assertIs(snapshot.remote_modified_timestamp, copied_child.remote_modified_timestamp)
+        self.assertIsNot(zone, snapshot.remote_modified_timestamp.tzinfo)
+        self.assertIs(snapshot.name, copied_child.metadata["names"][0])
+        snapshot.name.labels.append("snapshot")
+        snapshot.remote_modified_timestamp.tzinfo.labels.append("snapshot")
+        self.assertEqual(["original"], name.labels)
+        self.assertEqual(["original"], zone.labels)
 
     def test_default_instance_is_compacted_and_runtime_sidecar_is_lazy(self):
         file = ModelFile("test", False)

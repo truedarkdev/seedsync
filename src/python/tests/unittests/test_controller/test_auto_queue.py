@@ -13,7 +13,7 @@ from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_corre
 from controller import AutoQueue, AutoQueuePersist, IAutoQueuePersistListener, AutoQueuePattern
 from controller.auto_queue import AutoQueuePersistListener
 from controller import Controller
-from model import IModelListener, ModelFile
+from model import IModelListener, Model, ModelFile
 
 
 class TestAutoQueuePattern(unittest.TestCase):
@@ -1210,7 +1210,17 @@ class TestAutoQueue(unittest.TestCase):
         new_branch.add_child(new_leaf)
         new_root.add_child(new_branch)
 
-        self.model_listener.file_updated(old_root, new_root)
+        model = Model()
+        model.add_file(old_root)
+        model.add_listener(self.model_listener)
+        model.update_file(new_root)
+        old_snapshot, new_snapshot = self.model_listener.modified_files[0]
+        self.assertIsNot(old_root, old_snapshot)
+        self.assertIsNot(new_root, new_snapshot)
+        self.assertEqual([], old_snapshot.get_children())
+        copied_leaf = new_snapshot.get_children()[0].get_children()[0]
+        self.assertIsNot(new_leaf, copied_leaf)
+        self.assertEqual(40, copied_leaf.remote_size)
         # Buffered delivery may include a later same-root update whose old
         # tree already contains the branch. The strongest proof must survive.
         later_root = ModelFile("sample", True)
@@ -1228,7 +1238,7 @@ class TestAutoQueue(unittest.TestCase):
         later_leaf.remote_has_transferable_content = True
         later_branch.add_child(later_leaf)
         later_root.add_child(later_branch)
-        self.model_listener.file_updated(new_root, later_root)
+        model.update_file(later_root)
         auto_queue.process()
         self.controller.queue_command.assert_called_once_with(unittest.mock.ANY)
         self.assertEqual(new_root.file_id, self.controller.queue_command.call_args[0][0].filename)

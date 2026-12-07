@@ -10,6 +10,9 @@ import os
 import time
 
 
+_SNAPSHOT_ATOMIC_TYPES = frozenset((type(None), bool, int, float, str))
+
+
 class ModelFile:
     """
     Represents a file or directory
@@ -125,10 +128,12 @@ class ModelFile:
 
     def detached_snapshot(self) -> "ModelFile":
         """Copy the file graph for a listener without sharing live model state."""
-        return self.__copy_snapshot(self, {})
+        return self.__copy_snapshot(self, {}, [])
 
     @staticmethod
-    def __copy_snapshot(file: "ModelFile", memo: dict[int, object]) -> "ModelFile":
+    def __copy_snapshot(
+            file: "ModelFile", memo: dict[int, object], retained_dates: list[datetime],
+    ) -> "ModelFile":
         previous = memo.get(id(file))
         if previous is not None:
             return cast(ModelFile, previous)
@@ -141,12 +146,24 @@ class ModelFile:
         state.pop("_ModelFile__parent")
         state.pop("_ModelFile__children")
         for field, value in state.items():
-            setattr(snapshot, field, copy.deepcopy(value, memo))
+            if type(value) in _SNAPSHOT_ATOMIC_TYPES:
+                # These exact types need no generic deepcopy dispatch.
+                value = memo.get(id(value), value)
+            elif type(value) is datetime and value.tzinfo is None:
+                key = id(value)
+                if key not in memo:
+                    memo[key] = value.replace()
+                    # Keep originals alive for the lifetime of their memo keys.
+                    retained_dates.append(value)
+                value = memo[key]
+            else:
+                value = copy.deepcopy(value, memo)
+            setattr(snapshot, field, value)
         parent = file.__parent
-        snapshot.__parent = None if parent is None else ModelFile.__copy_snapshot(parent, memo)
+        snapshot.__parent = None if parent is None else ModelFile.__copy_snapshot(parent, memo, retained_dates)
         children = file.__children
         snapshot.__children = None if children is None else [
-            ModelFile.__copy_snapshot(child, memo) for child in children
+            ModelFile.__copy_snapshot(child, memo, retained_dates) for child in children
         ]
         return snapshot
 
