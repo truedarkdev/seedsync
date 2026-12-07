@@ -32,6 +32,7 @@ from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
+from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -39,7 +40,7 @@ from controller.scan import (
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
-    _FINAL_MOVE_REMOVE_SOURCE_METRICS, _LftpOperation, _LftpQueueResult,
+    _LftpOperation, _LftpQueueResult,
     _MoveMutationOutcome, _MoveMutationTracker,
     _lftp_executor_exception_family, _lftp_executor_trace_enabled,
 )
@@ -26675,6 +26676,36 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"payload", Path(destination).read_bytes())
             callback.assert_called_once()
             callback_trace.close()
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-backed source paths")
+    def test_descriptor_copy_preserves_payload_and_custody_with_publication_diagnostics(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "source.bin")
+            source.write_bytes(b"complete fixture")
+            with source.open("rb") as source_file:
+                anchored_source = f"/proc/self/fd/{source_file.fileno()}"
+                for enabled in (False, True):
+                    with self.subTest(enabled=enabled):
+                        trace = BreadcrumbTraceCollector(
+                            lambda: True, max_entries=8,
+                            policy={"default": "info", "rules": {"final_move.publication": "info" if enabled else "off"}},
+                        )
+                        self.addCleanup(trace.close)
+                        destination = Path(root, "observed.bin" if enabled else "ordinary.bin")
+                        metrics = MagicMock()
+                        self.assertEqual(str(destination), Controller._Controller__copy_regular_file_to_temporary(
+                            anchored_source, str(destination), mutation_tracker=_MoveMutationTracker("fixture", trace),
+                            metrics_callback=metrics, follow_source_descriptor=True,
+                        ))
+                        self.assertTrue(stat.S_ISREG(destination.lstat().st_mode))
+                        self.assertEqual(b"complete fixture", destination.read_bytes())
+                        self.assertEqual(b"complete fixture", source.read_bytes())
+                        if enabled:
+                            metrics.assert_called_once()
+                            self.assertEqual({"copy_bytes_ns", "temporary_fsync_ns", "metadata_copy_ns"},
+                                             set(metrics.call_args.args[0]))
+                        else:
+                            metrics.assert_not_called()
 
     @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_portable_publish_preserves_nested_symlink_without_leaving_private_temporary(self, _directory_alternate):

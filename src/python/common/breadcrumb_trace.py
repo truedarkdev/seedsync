@@ -1587,6 +1587,26 @@ class _EffectiveBreadcrumbPolicy:
         return selected
 
 
+def breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
+    """Check the cheap breadcrumb gate before constructing trace evidence."""
+    if trace is None:
+        return False
+    gate = getattr(trace, "is_effectively_enabled", None)
+    if callable(gate):
+        try:
+            return bool(gate(category, level))
+        except Exception:
+            return False
+    enabled = getattr(trace, "is_enabled", None)
+    if callable(enabled):
+        try:
+            return bool(enabled())
+        except Exception:
+            return False
+    # Keep compatibility with the small record-only fakes used by callers.
+    return True
+
+
 def opaque_trace_correlation(identity: object) -> str:
     """Return a short process-local opaque correlation for a canonical identity."""
     if not isinstance(identity, str):

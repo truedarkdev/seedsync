@@ -49,6 +49,10 @@ from .scan import (
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
+from .placement_observation import (
+    _MoveMutationOutcome, _MoveMutationTracker,
+    publication_clock, publication_elapsed, publication_timing,
+)
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
 from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
@@ -104,7 +108,10 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE,
 )
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns
-from common.breadcrumb_trace import opaque_trace_correlation
+from common.breadcrumb_trace import (
+    breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
+    opaque_trace_correlation,
+)
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
@@ -305,26 +312,6 @@ def _queue_lifecycle_project(event: object, fields: object) -> Optional[dict[str
 ActiveScannerRuntime = ActiveScanner | MultiPathActiveScanner
 LocalScannerRuntime = LocalScanner | MultiPathLocalScanner
 RemoteScannerRuntime = RemoteScanner | MultiPathRemoteScanner
-
-
-def _breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
-    """Check the cheap breadcrumb gate before constructing trace evidence."""
-    if trace is None:
-        return False
-    gate = getattr(trace, "is_effectively_enabled", None)
-    if callable(gate):
-        try:
-            return bool(gate(category, level))
-        except Exception:
-            return False
-    enabled = getattr(trace, "is_enabled", None)
-    if callable(enabled):
-        try:
-            return bool(enabled())
-        except Exception:
-            return False
-    # Keep compatibility with the small record-only fakes used by callers.
-    return True
 
 
 _MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY = "model_page_snapshot"
@@ -563,295 +550,8 @@ def _incoming_recovery_debug_enabled(controller: object) -> bool:
         return False
 
 
-def _final_move_errno_class(error: Optional[BaseException]) -> str:
-    """Normalize publication failures without retaining platform text."""
-    if error is None:
-        return "none"
-    error_number = getattr(error, "errno", None)
-    classes = {
-        errno.ENOENT: "enoent",
-        errno.EEXIST: "eexist",
-        errno.EACCES: "permission",
-        errno.EPERM: "permission",
-        errno.ENOSPC: "enospc",
-        errno.EXDEV: "exdev",
-        errno.EINVAL: "einval",
-        errno.ENOSYS: "enosys",
-        errno.EIO: "eio",
-        errno.EAGAIN: "eagain",
-        errno.ELOOP: "eloop",
-        errno.EISDIR: "eisdir",
-        errno.ENOTEMPTY: "enotempty",
-    }
-    ecanceled = getattr(errno, "ECANCELED", None)
-    if ecanceled is not None:
-        classes[ecanceled] = "ecanceled"
-    eopnotsupp = getattr(errno, "EOPNOTSUPP", None)
-    if eopnotsupp is not None:
-        classes[eopnotsupp] = "enotsup"
-    classes[errno.ENOTSUP] = "enotsup"
-    return classes.get(error_number, "unknown")
-
-
-class _MoveMutationOutcome(Enum):
-    """Physical-move evidence used only until its local scan fence is finished."""
-
-    NO_MUTATION = "no_mutation"
-    MUTATED = "mutated"
-    UNCERTAIN = "uncertain"
-
-
 class _MovePublicationDeferred(Exception):
     """A fresh lifecycle or command gate rejected publication before commit."""
-
-
-_FINAL_MOVE_REMOVE_SOURCE_METRICS = (
-    "outer_source_recheck_ns",
-    "source_identity_check_ns",
-    "claim_rename_ns",
-    "claim_parent_sync_ns",
-    "claimed_identity_tree_validation_ns",
-    "claim_delete_ns",
-    "claim_final_sync_ns",
-    "caller_parent_sync_ns",
-)
-
-
-class _MoveMutationTracker:
-    """Fail closed: only an observed no-mutation path may cancel a fence."""
-
-    def __init__(self, file_id: Optional[str] = None, breadcrumb_trace: object = None) -> None:
-        self.outcome = _MoveMutationOutcome.NO_MUTATION
-        self.file_id = file_id
-        self.breadcrumb_trace = breadcrumb_trace
-        self.published_regular_stat: Optional[os.stat_result] = None
-        self.published_directory: Optional[tuple[str, os.stat_result, TreeManifest]] = None
-
-    def capture_regular_destination(self, path: str, expected: object) -> None:
-        """Retain optional metadata only for the exact verified final identity."""
-        try:
-            value = os.lstat(path)
-            identity = (value.st_dev, value.st_ino, value.st_mode)
-            if isinstance(expected, os.stat_result):
-                expected_identity = (expected.st_dev, expected.st_ino, expected.st_mode)
-                same_content_metadata = (value.st_size, value.st_mtime_ns) == (expected.st_size, expected.st_mtime_ns)
-            else:
-                expected_identity = tuple(expected)
-                same_content_metadata = True
-            if stat.S_ISREG(value.st_mode) and not getattr(value, "st_file_attributes", 0) & \
-                    getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0) and identity == expected_identity and same_content_metadata:
-                self.published_regular_stat = value
-        except Exception:
-            pass
-
-    def mutated(self) -> None:
-        if self.outcome == _MoveMutationOutcome.NO_MUTATION:
-            self.outcome = _MoveMutationOutcome.MUTATED
-
-    def uncertain(self) -> None:
-        if self.outcome == _MoveMutationOutcome.NO_MUTATION:
-            self.outcome = _MoveMutationOutcome.UNCERTAIN
-
-    @staticmethod
-    @contextmanager
-    def retirement_phase(facts: Optional[dict[str, object]], phase: str,
-                         claimed_path: Optional[str] = None):
-        """Observe failures independently of optional clocks, without changing them."""
-        try:
-            yield
-        except BaseException as error:
-            if facts is not None:
-                try:
-                    facts["retirement_failure_phase"] = phase
-                    if phase == "claim_delete" and isinstance(error, OSError) and error.errno == errno.ENOTEMPTY:
-                        facts["retirement_residue"] = {
-                            "retirement_residue_unknown": True,
-                            "retirement_residue_truncated": False,
-                            "retirement_fuse_hidden_present": None,
-                        }
-                        facts["retirement_residue"] = _MoveMutationTracker.retirement_residue(claimed_path)
-                except Exception:
-                    # Even unavailable diagnostic I/O must preserve the original failure.
-                    pass
-            raise
-
-    @staticmethod
-    def retirement_residue(path: Optional[str]) -> dict[str, object]:
-        """Bounded changing-residue observation; never a deletion or identity oracle.
-
-        Descriptor-relative opens prohibit following a replaced child symlink.
-        No names, paths, sizes or contents leave this census. Unsupported hosts
-        and raced/unreadable entries explicitly leave coverage unknown.
-        """
-        facts: dict[str, object] = {
-            "retirement_residue_entries": 0, "retirement_residue_directories": 0,
-            "retirement_residue_files": 0, "retirement_residue_symlinks": 0,
-            "retirement_residue_other": 0, "retirement_residue_unknown": True,
-            "retirement_residue_truncated": False, "retirement_fuse_hidden_present": None,
-        }
-        if path is None or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY") or \
-                os.open not in os.supports_dir_fd or os.scandir not in os.supports_fd:
-            return facts
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-        unknown = False
-        hidden = False
-
-        def visit(fd: int, depth: int) -> None:
-            nonlocal unknown, hidden
-            with os.scandir(fd) as entries:
-                for entry in entries:
-                    if facts["retirement_residue_entries"] >= 32:
-                        facts["retirement_residue_truncated"] = True
-                        return
-                    facts["retirement_residue_entries"] += 1
-                    hidden = hidden or entry.name.startswith(".fuse_hidden")
-                    try:
-                        mode = entry.stat(follow_symlinks=False).st_mode
-                        kind = ("directories" if stat.S_ISDIR(mode) else "files" if stat.S_ISREG(mode)
-                                else "symlinks" if stat.S_ISLNK(mode) else "other")
-                        facts["retirement_residue_" + kind] += 1
-                        if kind == "directories":
-                            if depth >= 4:
-                                facts["retirement_residue_truncated"] = True
-                            else:
-                                child = os.open(entry.name, flags, dir_fd=fd)
-                                try:
-                                    visit(child, depth + 1)
-                                finally:
-                                    os.close(child)
-                    except (OSError, ValueError):
-                        unknown = True
-        try:
-            root_fd = os.open(path, flags)
-            try:
-                visit(root_fd, 1)
-            finally:
-                os.close(root_fd)
-        except (OSError, ValueError):
-            unknown = True
-        facts["retirement_residue_unknown"] = unknown
-        facts["retirement_fuse_hidden_present"] = (
-            True if hidden else None if unknown or facts["retirement_residue_truncated"] else False
-        )
-        return facts
-
-    def publication_diagnostics_enabled(self) -> bool:
-        """Check the publication gate before optional copy timing work."""
-        breadcrumb_trace = self.breadcrumb_trace
-        if breadcrumb_trace is None or not isinstance(self.file_id, str):
-            return False
-        try:
-            return _breadcrumb_effectively_enabled(
-                breadcrumb_trace, "final_move.publication", "info",
-            ) is True
-        except Exception:
-            return False
-
-    @staticmethod
-    def start_publication_phase(enabled: bool) -> Optional[int]:
-        """Read a clock only for explicitly enabled publication diagnostics."""
-        if not enabled:
-            return None
-        try:
-            value = time.perf_counter_ns()
-            return value if type(value) is int and 0 <= value <= 9_223_372_036_854_775_807 else None
-        except Exception:
-            return None
-
-    @staticmethod
-    def finish_publication_phase(
-            metrics: Optional[dict[str, Optional[int]]], key: str, started_ns: Optional[int]) -> None:
-        """Store only a bounded duration; timer failures never affect publication."""
-        if metrics is None or started_ns is None or key not in _FINAL_MOVE_REMOVE_SOURCE_METRICS:
-            return
-        try:
-            finished_ns = time.perf_counter_ns()
-            if type(finished_ns) is not int or not 0 <= finished_ns <= 9_223_372_036_854_775_807:
-                return
-            duration_ns = finished_ns - started_ns
-            if 0 <= duration_ns <= 9_223_372_036_854_775_807:
-                metrics[key] = duration_ns
-        except Exception:
-            return
-
-    def record_publication(
-            self,
-            phase: str,
-            operation: str,
-            side: str,
-            error: Optional[BaseException] = None,
-            source_path: Optional[str] = None,
-            temporary_path: Optional[str] = None,
-            destination_parent_path: Optional[str] = None,
-            destination_path: Optional[str] = None,
-            temporary_created: Optional[bool] = None,
-            residue_path: Optional[str] = None,
-            copy_metrics: Optional[dict[str, int]] = None,
-            publication_metrics: Optional[dict[str, Optional[int]]] = None,
-            retirement_diagnostics: Optional[dict[str, object]] = None,
-            rename_diagnostics: Optional[dict[str, object]] = None,
-    ) -> None:
-        """Emit fixed-schema, identity-free final publication evidence."""
-        breadcrumb_trace = self.breadcrumb_trace
-        if breadcrumb_trace is None or not isinstance(self.file_id, str):
-            return
-        try:
-            if not _breadcrumb_effectively_enabled(breadcrumb_trace, "final_move.publication", "info"):
-                return
-
-            def probe(path: Optional[str]) -> Optional[bool]:
-                if path is None:
-                    return None
-                try:
-                    return bool(os.path.lexists(path))
-                except (OSError, ValueError, TypeError):
-                    return None
-
-            details: dict[str, object] = {
-                "phase": phase,
-                "operation": operation,
-                "side": side,
-                "errno_class": _final_move_errno_class(error),
-                "mutation_state": self.outcome.value,
-            }
-            known_bools = {
-                "temporary_created": temporary_created,
-                "residue_present": probe(residue_path if residue_path is not None else temporary_path),
-                "source_exists": probe(source_path),
-                "destination_parent_exists": probe(destination_parent_path),
-                "destination_exists": probe(destination_path),
-            }
-            details.update({key: value for key, value in known_bools.items() if type(value) is bool})
-            if phase == "rename_attempt" and rename_diagnostics is not None:
-                details.update(rename_diagnostics)
-            if phase == "remove_source" and retirement_diagnostics is not None:
-                details.update(retirement_diagnostics)
-            if phase == "copy_complete" and isinstance(copy_metrics, dict):
-                for key in ("copy_bytes_ns", "temporary_fsync_ns", "metadata_copy_ns"):
-                    value = copy_metrics.get(key)
-                    if type(value) is int and 0 <= value <= 9_223_372_036_854_775_807:
-                        details[key] = value
-            if phase == "remove_source" and isinstance(publication_metrics, dict):
-                for key in _FINAL_MOVE_REMOVE_SOURCE_METRICS:
-                    value = publication_metrics.get(key)
-                    details[key] = (
-                        value if type(value) is int and 0 <= value <= 9_223_372_036_854_775_807
-                        else None
-                    )
-            breadcrumb_trace.record(
-                "controller",
-                "final_move_publication",
-                details,
-                category="final_move.publication",
-                stage="final_move_publication",
-                level="info",
-                event_type="diagnostic",
-                corr_id=opaque_trace_correlation(self.file_id),
-                trace_scope="flow",
-            )
-        except Exception:
-            # Diagnostic evidence must never affect finalization or source safety.
-            return
 
 
 # A single-path configuration still has no persisted path-pair id.  The web
@@ -9823,15 +9523,9 @@ class Controller:
         the public source pathname is removed by cleanup.  If supplied,
         ``cleanup_private`` wraps only the validated claim deletion.
         """
-        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "source_identity_check"):
-            started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-            try:
-                if not Controller.__same_path_identity(src, expected_stat):
-                    raise OSError(errno.EAGAIN, "staging source changed before deletion", src)
-            finally:
-                _MoveMutationTracker.finish_publication_phase(
-                    publication_metrics, "source_identity_check_ns", started_ns,
-                )
+        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "source_identity_check", metrics=publication_metrics):
+            if not Controller.__same_path_identity(src, expected_stat):
+                raise OSError(errno.EAGAIN, "staging source changed before deletion", src)
         source_parent = os.path.dirname(src)
         with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_reserve"):
             for _ in range(16):
@@ -9848,44 +9542,28 @@ class Controller:
                 retirement_journal_path, retirement_context, retirement_roots, expected_root_authority,
                 expected_final_snapshot=expected_final_snapshot,
             )
-        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_rename"):
-            started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-            try:
-                os.rename(src, claimed_path)
-            finally:
-                _MoveMutationTracker.finish_publication_phase(
-                    publication_metrics, "claim_rename_ns", started_ns,
-                )
+        sync_parent = (retirement_journal.sync_directory if retirement_record is not None
+                       else Controller.__sync_directory_if_supported)
+        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_rename", metrics=publication_metrics):
+            os.rename(src, claimed_path)
         try:
             # The public source name is gone after the claim rename.  Persist
             # the parent before validating or deleting so a crash cannot lose
             # both the public name and an unpersisted retained claim.
-            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_parent_sync"):
-                started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                try:
-                    (retirement_journal.sync_directory if retirement_record is not None
-                     else Controller.__sync_directory_if_supported)(source_parent)
-                finally:
-                    _MoveMutationTracker.finish_publication_phase(
-                        publication_metrics, "claim_parent_sync_ns", started_ns,
-                    )
+            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_parent_sync", metrics=publication_metrics):
+                sync_parent(source_parent)
 
-            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claimed_identity_tree_validation"):
-                started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                try:
-                    if not Controller.__same_path_identity(claimed_path, expected_stat) or \
-                            (expected_snapshot is not None and
-                             retirement_journal.source_tree_snapshot(claimed_path, ignore_root_ctime=True) != expected_snapshot):
-                        raise OSError(errno.EAGAIN, "staging source changed during cleanup claim", src)
-                    if validate_before_delete is not None:
-                        validate_before_delete(claimed_path)
-                    claimed_is_directory = os.path.isdir(claimed_path) and not os.path.islink(claimed_path)
-                    if claimed_is_directory:
-                        Controller.__reject_nested_mounts_or_reparse_points(claimed_path)
-                finally:
-                    _MoveMutationTracker.finish_publication_phase(
-                        publication_metrics, "claimed_identity_tree_validation_ns", started_ns,
-                    )
+            with _MoveMutationTracker.retirement_phase(
+                    retirement_diagnostics, "claimed_identity_tree_validation", metrics=publication_metrics):
+                if not Controller.__same_path_identity(claimed_path, expected_stat) or \
+                        (expected_snapshot is not None and
+                         retirement_journal.source_tree_snapshot(claimed_path, ignore_root_ctime=True) != expected_snapshot):
+                    raise OSError(errno.EAGAIN, "staging source changed during cleanup claim", src)
+                if validate_before_delete is not None:
+                    validate_before_delete(claimed_path)
+                claimed_is_directory = os.path.isdir(claimed_path) and not os.path.islink(claimed_path)
+                if claimed_is_directory:
+                    Controller.__reject_nested_mounts_or_reparse_points(claimed_path)
 
             if retirement_record is not None:
                 retirement_journal.admit_copy_deletion(
@@ -9893,16 +9571,11 @@ class Controller:
                 )
 
             def delete_claim() -> None:
-                started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                try:
+                with publication_timing(publication_metrics, "claim_delete_ns"):
                     if claimed_is_directory:
                         shutil.rmtree(claimed_path)
                     else:
                         os.unlink(claimed_path)
-                finally:
-                    _MoveMutationTracker.finish_publication_phase(
-                        publication_metrics, "claim_delete_ns", started_ns,
-                    )
 
             with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_delete", claimed_path):
                 if cleanup_private is not None:
@@ -9913,15 +9586,8 @@ class Controller:
             # Also persist both retained mismatch claims and successful
             # deletions.  Capability-limited platforms keep their documented
             # best-effort behavior in __sync_directory_if_supported.
-            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_final_sync"):
-                started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                try:
-                    (retirement_journal.sync_directory if retirement_record is not None
-                     else Controller.__sync_directory_if_supported)(source_parent)
-                finally:
-                    _MoveMutationTracker.finish_publication_phase(
-                        publication_metrics, "claim_final_sync_ns", started_ns,
-                    )
+            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_final_sync", metrics=publication_metrics):
+                sync_parent(source_parent)
 
     @staticmethod
     def __claimed_regular_file_matches_destination(
@@ -11119,64 +10785,39 @@ class Controller:
             follow_source_descriptor: bool = False,
     ) -> str:
         """Copy and flush private content before source permissions are copied."""
-        if not callable(metrics_callback) or mutation_tracker is None or \
-                not mutation_tracker.publication_diagnostics_enabled():
-            shutil.copyfile(src, dst, follow_symlinks=follow_source_descriptor)
-            cls.__sync_publish_temporary(dst)
-            shutil.copystat(src, dst, follow_symlinks=follow_source_descriptor)
-            return dst
-
+        observe_copy = (callable(metrics_callback) and mutation_tracker is not None and
+                        mutation_tracker.publication_diagnostics_enabled())
         operations = (
-            ("copy", "copy_bytes_ns", lambda: shutil.copyfile(src, dst, follow_symlinks=False)),
+            ("copy", "copy_bytes_ns", lambda: shutil.copyfile(src, dst, follow_symlinks=follow_source_descriptor)),
             ("sync", "temporary_fsync_ns", lambda: cls.__sync_publish_temporary(dst)),
-            ("metadata", "metadata_copy_ns", lambda: shutil.copystat(src, dst, follow_symlinks=False)),
+            ("metadata", "metadata_copy_ns", lambda: shutil.copystat(src, dst, follow_symlinks=follow_source_descriptor)),
         )
-        metrics: dict[str, int] = {}
-        timing_enabled = True
-
-        def record_failure(operation: str, error: BaseException) -> None:
-            if mutation_tracker is None:
-                return
-            try:
-                mutation_tracker.record_publication(
-                    "copy_failure", operation, "temporary", error,
-                    source_path=src, temporary_path=dst,
-                    destination_parent_path=os.path.dirname(dst),
-                    destination_path=destination_path, temporary_created=True,
-                )
-            except Exception:
-                pass
-
+        metrics: dict[str, int] | None = {} if observe_copy else None
         for operation, metric_name, action in operations:
-            started_ns = None
-            if timing_enabled:
-                try:
-                    started_ns = time.perf_counter_ns()
-                except Exception:
-                    timing_enabled = False
-                    metrics.clear()
+            started_ns = publication_clock(metrics is not None)
             try:
                 action()
             except BaseException as error:
-                record_failure(operation, error)
+                if observe_copy and mutation_tracker is not None:
+                    try:
+                        mutation_tracker.record_publication(
+                            "copy_failure", operation, "temporary", error,
+                            source_path=src, temporary_path=dst,
+                            destination_parent_path=os.path.dirname(dst),
+                            destination_path=destination_path, temporary_created=True,
+                        )
+                    except Exception:
+                        pass
                 raise
-            if started_ns is None:
-                continue
+            if metrics is not None:
+                elapsed_ns = publication_elapsed(started_ns)
+                if elapsed_ns is None:
+                    metrics = None
+                else:
+                    metrics[metric_name] = elapsed_ns
+        if observe_copy:
             try:
-                elapsed_ns = time.perf_counter_ns() - started_ns
-            except Exception:
-                timing_enabled = False
-                metrics.clear()
-                started_ns = None
-            if started_ns is not None and type(elapsed_ns) is int and \
-                    0 <= elapsed_ns <= 9_223_372_036_854_775_807:
-                metrics[metric_name] = elapsed_ns
-            elif started_ns is not None:
-                timing_enabled = False
-                metrics.clear()
-        if callable(metrics_callback):
-            try:
-                metrics_callback(metrics if timing_enabled and len(metrics) == 3 else None)
+                metrics_callback(metrics)
             except Exception:
                 pass
         return dst
@@ -11312,7 +10953,7 @@ class Controller:
                 raise OSError(errno.EAGAIN, "final directory tree changed during publication", dst)
             os.rmdir(temporary_path)
             if mutation_tracker is not None and automatic_move_boundary is not None:
-                mutation_tracker.published_directory = (dst, published_stat, expected_manifest)
+                mutation_tracker.capture_destination(dst, published_stat, expected_manifest)
         finally:
             if directory_fd is not None:
                 os.close(directory_fd)
@@ -11542,22 +11183,14 @@ class Controller:
                    outcome: str, copy_fallback: bool) -> None:
             if not enabled or mutation_tracker is None:
                 return
-            duration = None
-            if started is not None:
-                try:
-                    elapsed = time.perf_counter_ns() - started
-                    if type(elapsed) is int and 0 <= elapsed < 2**63:
-                        duration = elapsed
-                except Exception:
-                    pass
             mutation_tracker.record_publication(
                 "rename_attempt", "publish", "destination", error,
                 rename_diagnostics={"rename_method": method, "rename_attempt": attempt,
-                                    "rename_outcome": outcome, "rename_duration_ns": duration,
+                                    "rename_outcome": outcome, "rename_duration_ns": publication_elapsed(started),
                                     "copy_fallback": copy_fallback},
             )
 
-        started = _MoveMutationTracker.start_publication_phase(enabled)
+        started = publication_clock(enabled)
         try:
             unavailable = cls.__strict_placement_rename(src, dst)
         except OSError as error:
@@ -11571,7 +11204,7 @@ class Controller:
         record("native_no_replace", 1, started, unavailable, "unsupported", not eligible)
         if not eligible:
             return unavailable
-        started = _MoveMutationTracker.start_publication_phase(enabled)
+        started = publication_clock(enabled)
         try:
             unavailable = cls.__rename_owned_directory(src, dst, mutation_tracker)
         except BaseException as error:
@@ -11680,9 +11313,9 @@ class Controller:
                         raise
                     record_destination("verify")
                     if mutation_tracker is not None:
-                        mutation_tracker.capture_regular_destination(dst, published_stat)
-                        if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
-                            mutation_tracker.published_directory = (dst, published_stat, source_manifest)
+                        mutation_tracker.capture_destination(
+                            dst, published_stat, source_manifest if automatic_move_boundary is not None else None,
+                        )
                     return
             except OSError as error:
                 record_destination("publish", error)
@@ -11726,30 +11359,24 @@ class Controller:
         publication_metrics: Optional[dict[str, Optional[int]]] = None
         retirement_diagnostics: Optional[dict[str, object]] = None
         if mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled():
-            publication_metrics = {key: None for key in _FINAL_MOVE_REMOVE_SOURCE_METRICS}
+            publication_metrics = {}
             retirement_diagnostics = {"retirement_failure_phase": "none"}
         verification_deferred = False
 
         def record_verified_final(published_stat: os.stat_result, manifest: TreeManifest) -> None:
             if mutation_tracker is not None:
-                mutation_tracker.capture_regular_destination(
-                    dst, published_stat)
-                if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
-                    mutation_tracker.published_directory = (dst, published_stat, manifest)
+                mutation_tracker.capture_destination(
+                    dst, published_stat, manifest if automatic_move_boundary is not None else None,
+                )
                 record_destination("verify")
 
         def retire_copied_source(revalidate: Optional[Callable[[], None]] = None,
                                  expected_final_snapshot: bytes | None = None) -> None:
+            failure = None
             try:
-                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck"):
-                    started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                    try:
-                        if retirement_journal.source_tree_snapshot(src) != source_snapshot:
-                            raise OSError(errno.EAGAIN, "staging source changed during publication", src)
-                    finally:
-                        _MoveMutationTracker.finish_publication_phase(
-                            publication_metrics, "outer_source_recheck_ns", started_ns,
-                        )
+                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck", metrics=publication_metrics):
+                    if retirement_journal.source_tree_snapshot(src) != source_snapshot:
+                        raise OSError(errno.EAGAIN, "staging source changed during publication", src)
                 if revalidate is not None:
                     revalidate()
                 cleanup_private = getattr(automatic_move_boundary, "cleanup_private", None) \
@@ -11771,18 +11398,15 @@ class Controller:
                 if journal_eligible and cls.__settle_retirement_journal(
                         src, dst, journal_path, retirement_context, retirement_roots) is not True:
                     raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "caller_parent_sync"):
-                    started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
-                    try:
-                        cls.__sync_directory_if_supported(os.path.dirname(src))
-                    finally:
-                        _MoveMutationTracker.finish_publication_phase(
-                            publication_metrics, "caller_parent_sync_ns", started_ns,
-                        )
+                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "caller_parent_sync", metrics=publication_metrics):
+                    cls.__sync_directory_if_supported(os.path.dirname(src))
             except BaseException as error:
+                failure = error
+                raise
+            finally:
                 if mutation_tracker is not None:
                     mutation_tracker.record_publication(
-                        "remove_source", "remove_source", "source", error,
+                        "remove_source", "remove_source", "source", failure,
                         source_path=src,
                         destination_parent_path=destination_parent,
                         destination_path=dst,
@@ -11790,17 +11414,6 @@ class Controller:
                         publication_metrics=publication_metrics,
                         retirement_diagnostics=retirement_diagnostics,
                     )
-                raise
-            if mutation_tracker is not None:
-                mutation_tracker.record_publication(
-                    "remove_source", "remove_source", "source",
-                    source_path=src,
-                    destination_parent_path=destination_parent,
-                    destination_path=dst,
-                    temporary_created=temporary_created,
-                    publication_metrics=publication_metrics,
-                    retirement_diagnostics=retirement_diagnostics,
-                )
 
         try:
             try:
