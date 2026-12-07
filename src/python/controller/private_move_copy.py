@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, Thread
@@ -17,7 +18,7 @@ import shutil
 import stat
 import tempfile
 
-from .placement_manifest import TreeManifest, publication_tree_manifest
+from .placement_manifest import TreeManifest, publication_tree_identity, publication_tree_manifest
 
 try:
     import fcntl
@@ -80,6 +81,7 @@ class _Copy:
     notified: bool = False
     error: Optional[Exception] = None
     prepared: Optional[PreparedMoveCopy] = None
+    final_sync: Future[None] | None = None
     leaves: frozenset[PhysicalLeaf] = frozenset()
     paths: Optional[tuple[str, str]] = None
 
@@ -98,6 +100,7 @@ class PreparedMoveCopy:
     path: str
     identity: os.stat_result
     manifest: TreeManifest
+    tree_identity: bytes | None = None
 
     def is_current(self, path: Optional[str] = None) -> bool:
         info = os.lstat(self.path if path is None else path)
@@ -386,7 +389,7 @@ class PrivateMoveCopy:
                 raise OSError(errno.EAGAIN, "private move copy cleanup is unresolved")
             job = self._copy
             if job is not None:
-                if job.target != target or job.discard:
+                if job.target != target or job.discard or job.final_sync is not None:
                     return None
                 if job.key != key:
                     self._discard_locked(job)
@@ -516,8 +519,11 @@ class PrivateMoveCopy:
                     if job.discard:
                         return
                 identity = os.lstat(payload)
+                manifest, tree_identity = publication_tree_identity(payload) if is_directory else (
+                    publication_tree_manifest(payload), None,
+                )
                 prepared = PreparedMoveCopy(
-                    os.path.join(parent, name, "payload"), identity, publication_tree_manifest(payload),
+                    os.path.join(parent, name, "payload"), identity, manifest, tree_identity,
                 )
                 if not prepared.is_current(payload):
                     raise OSError(errno.EAGAIN, "private copy payload changed during preparation")
@@ -574,12 +580,58 @@ class PrivateMoveCopy:
     def verify_ready_directory(self, target: str) -> bool:
         with self._lock:
             job = self._copy
-            if job is None or job.target != target or not job.ready or job.discard or job.ticket is None:
+            if (job is None or job.target != target or not job.ready or job.discard or
+                    job.ticket is None or job.final_sync is not None):
                 return False
             parent, child = self._open_owned(job.ticket)
             os.close(child)
             os.close(parent)
             return True
+
+    def sync_published_parent(self, target: str, sync: Callable[[int], None]) -> Future[None] | None:
+        """Keep the prepared copy lease while its atomically published parent is flushed."""
+        with self._lock:
+            job = self._copy
+            if (self._closing or job is None or job.target != target or not job.ready or job.discard or
+                    job.ticket is None or job.final_sync is not None):
+                return None
+            future: Future[None] = Future()
+            thread = Thread(target=self._sync_published_parent, args=(job, sync),
+                            daemon=True, name="SeedSyncFinalParentSync")
+            job.final_sync = future
+            job.ready = False
+            try:
+                thread.start()
+            except BaseException:
+                job.final_sync = None
+                job.ready = True
+                raise
+            job.thread = thread
+            return future
+
+    def _sync_published_parent(self, job: _Copy, sync: Callable[[int], None]) -> None:
+        assert job.final_sync is not None and job.ticket is not None
+        error = None
+        try:
+            parent, child = self._open_owned(job.ticket)
+            try:
+                sync(parent)
+            finally:
+                os.close(child)
+                os.close(parent)
+        except BaseException as failure:
+            error = failure.with_traceback(None)
+        with self._lock:
+            discard = job.discard
+            job.ready = not discard
+        if error is None:
+            job.final_sync.set_result(None)
+        else:
+            job.final_sync.set_exception(error)
+        if discard:
+            self._cleanup(job)
+        else:
+            self._wake()
 
     def take_ready_signal(self, target: str) -> bool:
         with self._lock:
@@ -588,7 +640,8 @@ class PrivateMoveCopy:
                 failure.notified = True
                 return True
             job = self._copy
-            if job is None or job.target != target or not job.ready or job.notified or job.discard:
+            if (job is None or job.target != target or not job.ready or job.notified or job.discard or
+                    job.final_sync is not None):
                 return False
             job.notified = True
             return True
@@ -604,6 +657,7 @@ class PrivateMoveCopy:
         with self._lock:
             job = self._copy
             return (not self._closing and job is not None and job.ticket is not None and not job.discard and job.error is None
+                    and job.final_sync is None
                     and job.target == target and job.key[:len(binding)] == binding
                     and job.publication_source == publication_source)
 

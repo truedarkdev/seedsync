@@ -1,5 +1,7 @@
 """Metadata witnesses for native placement."""
 
+from collections.abc import Callable
+import hashlib
 import os
 import stat
 
@@ -9,6 +11,17 @@ TreeManifest = tuple[tuple[object, ...], ...]
 
 def publication_tree_manifest(path: str) -> TreeManifest:
     """Describe a published tree without following links or using inode ids."""
+    return _publication_tree(path)
+
+
+def publication_tree_identity(path: str) -> tuple[TreeManifest, bytes]:
+    """Bind the manifest to the same walked nodes through an atomic root rename."""
+    digest = hashlib.sha256()
+    manifest = _publication_tree(path, digest.update)
+    return manifest, digest.digest()
+
+
+def _publication_tree(path: str, record_identity: Callable[[bytes], None] | None = None) -> TreeManifest:
     entries = []
 
     def visit(candidate: str, relative: str) -> None:
@@ -22,6 +35,9 @@ def publication_tree_manifest(path: str) -> TreeManifest:
         mtime = -1 if link or os.name == "nt" else info.st_mtime_ns
         entries.append((relative, stat.S_IFMT(info.st_mode), mode, size, mtime,
                         os.readlink(candidate) if link else None))
+        if record_identity is not None:
+            record_identity(repr((relative, info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns,
+                                  info.st_ctime_ns if relative != "." else None)).encode("utf-8", "surrogateescape"))
         if directory:
             with os.scandir(candidate) as children:
                 for child in sorted(children, key=lambda item: item.name):

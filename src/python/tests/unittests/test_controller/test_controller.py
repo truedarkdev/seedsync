@@ -3894,16 +3894,28 @@ class TestController(unittest.TestCase):
                                     SimpleNamespace(failed=False, session_token="active",
                                                     generation=3, files=[active[0], replaced]))
         controller._Controller__persist.stopped_file_names.add(stopped)
+        before_stop_version = model.scope_version("first")
         with controller._Controller__model_lock:
             controller._Controller__advance_transfer_lifecycle(stopped, explicit_stop=True)
             self.assertIsNone(model.active_progress_overlay(stopped))
+            self.assertIsNone(model.published_file_job_identity(stopped))
+            self.assertEqual(before_stop_version, model.scope_version("first"))
             self.assertEqual(0, controller._Controller__transfer_lifecycle_epochs.get(peer, 0))
+            page = controller.get_model_page("first", 10)
+            reconnect = controller.get_model_page_and_add_listener(MagicMock(), "first", 10)
+            self.assertEqual(page, reconnect)
+            self.assertEqual([(stopped, "downloading", 70)], [
+                (record["file_id"], record["state"], record["transferred_size"]) for record in page["records"]
+            ])
+            summary = {item["path_pair_id"]: item for item in controller.get_model_summary()["path_pairs"]}
+            self.assertEqual((1, 70), (summary["first"]["active_count"], summary["first"]["transferred_size"]))
             retained = read_progress()
             if replaced_inode or peer_base_counter == 0:
                 self.assertEqual({}, retained)
                 self.assertIsNone(model.active_progress_overlay(peer))
                 return
             self.assertEqual({peer: (overlays[peer], identities[peer])}, retained)
+            self.assertEqual(70, controller.get_model_page("second", 10)["records"][0]["transferred_size"])
             published = copy.copy(model.get_file(peer))
             published.transferred_size = published.download_progress = 50
             model.apply_authoritative_root_replacement(

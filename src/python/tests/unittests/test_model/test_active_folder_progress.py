@@ -47,6 +47,52 @@ def status_for(root: ModelFile, job_id: int = JOB_ID) -> LftpJobStatus:
     return status
 
 
+def test_stop_publishes_next_authoritative_folder_state_without_older_downloading_row():
+    model, root = model_with_active_overlay(0)
+    listener = Mock()
+    witnessed = []
+
+    def observe(_scope_version, _global_version, _scope_id, file_id):
+        published = model.published_file(file_id)
+        witnessed.append((published.state, published.explicitly_stopped, published.transferred_size))
+
+    listener.model_version_published.side_effect = observe
+    model.add_listener(listener)
+    before = model.published_file(root.file_id)
+    scope_version = model.scope_version(root.path_pair_id)
+    model.withdraw_folder_progress_for_stop(root.file_id, EPOCH)
+    model.clear_active_progress_overlays()
+
+    assert model.published_file_with_job_identity(root.file_id) == (before, None)
+    assert model.active_progress_overlay(root.file_id) is None
+    assert model.scope_version(root.path_pair_id) == scope_version
+    assert not witnessed
+
+    stopped = active_folder(500_000, 500_000)
+    stopped.state = ModelFile.State.DEFAULT
+    stopped.is_stoppable = False
+    stopped.explicitly_stopped = True
+    model.update_file(stopped)
+
+    assert witnessed == [(ModelFile.State.DEFAULT, True, 500_000)]
+    assert not model.published_file(root.file_id).complete_local_coverage
+
+    new_job = active_folder(0, 0)
+    new_owner = (JOB_ID + 1, LftpJobStatus.Type.MIRROR.value)
+    model.update_file(new_job, structural_job_identity=new_owner)
+    assert witnessed[-1] == (ModelFile.State.DOWNLOADING, False, 0)
+    assert model.published_file_job_identity(root.file_id) == new_owner
+
+
+def test_stop_with_stale_lifecycle_does_not_withdraw_the_current_owner():
+    model, root = model_with_active_overlay(0)
+
+    model.withdraw_folder_progress_for_stop(root.file_id, EPOCH - 1)
+
+    assert model.active_progress_overlay(root.file_id).transferred_size == LATEST_BYTES
+    assert model.published_file_job_identity(root.file_id) == (JOB_ID, LftpJobStatus.Type.MIRROR.value)
+
+
 @pytest.mark.parametrize("local_bytes", [0, 100])
 @pytest.mark.parametrize("base_bytes", [0, OLDER_BYTES])
 @pytest.mark.parametrize("source", ["fresh_healthy", "cached_inflight", "cached_retry"])

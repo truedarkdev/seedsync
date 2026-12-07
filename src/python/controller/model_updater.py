@@ -11235,6 +11235,7 @@ class ModelUpdater(_ControllerCoreAccess):
             )}
 
         authoritative_pair_delta_builds: list[object] = []
+        defer_pair_render = False
         authoritative_pair_delta_staged_count = 0
         authoritative_pair_fallback_required = False
         authoritative_pair_fallback_reason: Optional[str] = None
@@ -11520,6 +11521,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     pair_delta_capable = callable(getattr(
                         type(model_builder), "build_authoritative_pair_roots", None
                     ))
+                    defer_pair_render = latest_active_scan is not None and callable(getattr(
+                        type(model_builder), "render_authoritative_pair_if_current", None
+                    ))
                     if scoped_final_pair_ids and pair_delta_capable and callable(pair_delta_builder):
                         for pair_id in scoped_final_pair_ids:
                             try:
@@ -11539,14 +11543,16 @@ class ModelUpdater(_ControllerCoreAccess):
                                     for file in pair_local_sources + pair_remote_sources
                                 )
                                 pair_diagnostic_ids = diagnostic_target_root_ids(pair_target_ids)
-                                pair_diagnostic_kwargs = {"diagnostic_target_root_ids": pair_diagnostic_ids} \
+                                pair_build_kwargs = {"diagnostic_target_root_ids": pair_diagnostic_ids} \
                                     if pair_diagnostic_ids else {}
+                                if defer_pair_render:
+                                    pair_build_kwargs["defer_render"] = True
                                 pair_build = pair_delta_builder(
                                     pair_id,
                                     pair_local_sources,
                                     pair_remote_sources,
                                     joint_unknown_local_ids,
-                                    **pair_diagnostic_kwargs,
+                                    **pair_build_kwargs,
                                 )
                             except Exception:
                                 pair_build = None
@@ -12907,6 +12913,8 @@ class ModelUpdater(_ControllerCoreAccess):
 
             if pair_safe:
                 try:
+                    if defer_pair_render:
+                        model_builder.render_authoritative_pair_if_current(pair_build)
                     with _ModelUpdateTimedModelLock(
                             controller._Controller__model_lock, diagnostics,
                             controller, lftp_status_poll_correlation,
