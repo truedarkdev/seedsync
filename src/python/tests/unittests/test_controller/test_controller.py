@@ -13357,7 +13357,7 @@ class TestController(unittest.TestCase):
 
             self.assertEqual(_MoveMutationOutcome.UNCERTAIN, tracker.outcome)
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_automatic_directory_merge_boundary_yields_and_revalidates_per_child(self, _directory_alternate):
         source_root = Path(__file__).resolve().parents[3]
         controller_module = sys.modules[Controller.__module__]
@@ -13506,7 +13506,7 @@ class TestController(unittest.TestCase):
                                  for root, dirs, files in os.walk(destination_tree)
                                  for entry in dirs + files))
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_automatic_move_boundary_defers_regular_and_directory_fallback_before_publish(self, _directory_alternate):
         class Boundary:
             def __init__(self):
@@ -19804,7 +19804,7 @@ class TestController(unittest.TestCase):
         tracker.record_publication("destination", "replace", "destination")
         self.assertEqual(1, len(enabled.snapshot()["entries"]))
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_fallback_publication_lifecycle_is_ordered_and_path_free_for_file_and_directory(self, _directory_alternate):
         variants = (
             ("sample-file.bin", False),
@@ -25763,6 +25763,36 @@ class TestController(unittest.TestCase):
             self.assertTrue(destination.is_dir())
             self.assertEqual([], list(destination.iterdir()))
 
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"),
+                         "descriptor-based directory rename")
+    def test_directory_alternate_source_read_error_is_not_a_rename_rejection(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, destination = Path(root, "source"), Path(root, "destination")
+            source.mkdir()
+            (source / "payload").write_bytes(b"fixture")
+            failure = OSError(errno.ENOTSUP, "cannot inspect scoped source metadata")
+            original_snapshot = retirement_journal.source_tree_snapshot
+            snapshots = 0
+
+            def read_snapshot(path, *, ignore_root_ctime=False):
+                nonlocal snapshots
+                snapshots += 1
+                if snapshots == 1:
+                    raise failure
+                return original_snapshot(path, ignore_root_ctime=ignore_root_ctime)
+
+            with patch.object(Controller, "_Controller__rename_no_replace",
+                              side_effect=OSError(errno.EINVAL, "unsupported")), \
+                    patch.object(retirement_journal, "source_tree_snapshot", side_effect=read_snapshot), \
+                    patch.object(Controller, "_Controller__copy_to_publish_temporary",
+                                 wraps=Controller._Controller__copy_to_publish_temporary) as copy:
+                with self.assertRaises(OSError) as caught:
+                    Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+            self.assertIs(failure, caught.exception)
+            copy.assert_not_called()
+            self.assertEqual(b"fixture", (source / "payload").read_bytes())
+            self.assertFalse(destination.exists())
+
     def test_directory_alternate_kernel_rejects_payload_races_and_exposes_accepted_empty_race(self):
         for race in ("file", "nonempty_directory", "empty_directory"):
             with self.subTest(race=race), tempfile.TemporaryDirectory() as root:
@@ -26064,7 +26094,7 @@ class TestController(unittest.TestCase):
                 with open(custody_artifact_path, "wb") as handle:
                     handle.write(Path(os.path.join(spool, "breadcrumbs.jsonl")).read_bytes())
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_remove_source_phase_failure_records_partial_timings_and_retains_claim(self, _directory_alternate):
         name = "retained-claim.bin"
         with tempfile.TemporaryDirectory() as root:
@@ -26201,6 +26231,37 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"fixture", (source / "payload").read_bytes())
             self.assertFalse(destination.exists())
 
+    def test_native_publication_gate_error_cannot_authorize_copy(self):
+        for gate_failure_index in (1, 2):
+            with self.subTest(gate_failure_index=gate_failure_index), tempfile.TemporaryDirectory() as root:
+                source, destination = Path(root, "source"), Path(root, "destination")
+                source.write_bytes(b"fixture")
+                failure = OSError(errno.ENOTSUP, "cannot inspect publication authority")
+                attempts = 0
+
+                def publish(operation):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == gate_failure_index:
+                        raise failure
+                    operation()
+                    return True
+
+                copy_private = MagicMock(side_effect=lambda operation: operation())
+                boundary = SimpleNamespace(publish_no_replace=publish, copy_private=copy_private)
+                with patch.object(Controller, "_Controller__rename_no_replace",
+                                  side_effect=OSError(errno.EXDEV, "different device")) as rename:
+                    with self.assertRaises(OSError) as caught:
+                        Controller._Controller__publish_staging_no_replace(
+                            str(source), str(destination), automatic_move_boundary=boundary,
+                        )
+                self.assertIs(failure, caught.exception)
+                self.assertEqual(gate_failure_index, attempts)
+                self.assertEqual(gate_failure_index - 1, rename.call_count)
+                self.assertEqual(gate_failure_index - 1, copy_private.call_count)
+                self.assertEqual(b"fixture", source.read_bytes())
+                self.assertFalse(destination.exists())
+
     def test_retirement_residue_is_bounded_and_never_follows_symlinks(self):
         with tempfile.TemporaryDirectory() as root:
             claim = Path(root, "claim")
@@ -26234,7 +26295,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(facts["retirement_residue_unknown"])
             self.assertIsNone(facts["retirement_fuse_hidden_present"])
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_retirement_failure_diagnostics_preserve_outcomes_when_disabled_or_failing(self, _directory_alternate):
         for mode in ("off", "on", "throwing", "clock", "probe"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
@@ -26463,7 +26524,7 @@ class TestController(unittest.TestCase):
             callback.assert_called_once()
             callback_trace.close()
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_portable_publish_preserves_nested_symlink_without_leaving_private_temporary(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -26484,7 +26545,7 @@ class TestController(unittest.TestCase):
             self.assertEqual("movie.mkv", os.readlink(os.path.join(destination, "movie.link")))
             self.assertEqual([], [p for p in os.listdir(destination_parent) if p.startswith(".seedsync-publish-")])
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_unsupported_directory_publish_uses_exclusive_directory_reservation(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -26557,7 +26618,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"racer", Path(destination).read_bytes())
             self.assertEqual([], [p for p in os.listdir(destination_parent) if p.startswith(".seedsync-publish-")])
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_temporary_directory_copy_failure_cleans_private_root_and_preserves_source(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -26712,7 +26773,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(1, len(claims))
             self.assertEqual(b"source", Path(os.path.join(source_parent, claims[0])).read_bytes())
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_same_target_symlink_replacement_fails_identity_proof_and_preserves_source(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -26757,7 +26818,7 @@ class TestController(unittest.TestCase):
 
             self.assertTrue(open_file.call_args[0][1] & os.O_RDWR)
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", side_effect=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_nested_directory_portable_publish_does_not_recursively_recopy_temporary_children(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")

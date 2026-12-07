@@ -11407,7 +11407,7 @@ class Controller:
     def __rename_owned_directory(
             cls, src: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
-    ) -> None:
+    ) -> Optional[OSError]:
         """Move a real directory over our empty, exclusively created directory.
 
         POSIX rename prevents replacing a file or a nonempty directory. A
@@ -11438,6 +11438,7 @@ class Controller:
         reservation_fd: Optional[int] = None
         reservation_stat: Optional[os.stat_result] = None
         reservation_created = False
+        rename_error = None
 
         def check_reservation() -> None:
             if destination_parent_fd is None or reservation_fd is None or reservation_stat is None:
@@ -11473,8 +11474,13 @@ class Controller:
             if not stat.S_ISDIR(current_source.st_mode) or not os.path.samestat(current_source, source_stat) or \
                     not cls.__same_path_identity(source_parent, os.fstat(source_parent_fd)):
                 raise OSError(errno.EAGAIN, "directory move source or confinement changed")
-            os.rename(source_name, destination_name,
-                      src_dir_fd=source_parent_fd, dst_dir_fd=destination_parent_fd)
+            try:
+                os.rename(source_name, destination_name,
+                          src_dir_fd=source_parent_fd, dst_dir_fd=destination_parent_fd)
+            except OSError as error:
+                if cls.__is_no_replace_capability_error(error):
+                    rename_error = error
+                raise
             published = os.stat(destination_name, dir_fd=destination_parent_fd, follow_symlinks=False)
             if not os.path.samestat(published, source_stat) or \
                     not cls.__same_path_identity(source_parent, os.fstat(source_parent_fd)) or \
@@ -11490,6 +11496,8 @@ class Controller:
                     # a capability error cannot fall through to copy over it.
                     if isinstance(error, OSError) and cls.__is_no_replace_capability_error(error):
                         raise OSError(errno.EAGAIN, "directory reservation could not be released") from error
+            if error is rename_error:
+                return rename_error
             raise
         finally:
             if reservation_fd is not None:
@@ -11497,12 +11505,49 @@ class Controller:
             if destination_parent_fd is not None:
                 os.close(destination_parent_fd)
             os.close(source_parent_fd)
+        return None
+
+    @classmethod
+    def __strict_placement_rename(cls, src: str, dst: str) -> Optional[OSError]:
+        try:
+            cls.__rename_no_replace(src, dst)
+        except OSError as error:
+            if not cls.__is_no_replace_capability_error(error):
+                raise
+            return error
+        return None
+
+    @staticmethod
+    def __placement_rename(
+            rename: Callable[[], Optional[OSError]], boundary: Optional[object],
+    ) -> Optional[OSError]:
+        """Return a rename capability rejection, or raise the actual fence/rename failure."""
+        if boundary is None:
+            return rename()
+
+        unavailable = None
+
+        def guarded_rename() -> None:
+            nonlocal unavailable
+            unavailable = rename()
+            if unavailable is not None:
+                # The boundary must also record the exact failed publication.
+                raise unavailable
+
+        try:
+            if boundary.publish_no_replace(guarded_rename) is not True:
+                raise _MovePublicationDeferred()
+        except OSError as error:
+            if error is unavailable:
+                return unavailable
+            raise
+        return None
 
     @classmethod
     def __rename_staging_no_replace(
             cls, src: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
-    ) -> None:
+    ) -> Optional[OSError]:
         """Try strict native rename, then the explicitly bounded directory move."""
         enabled = mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled()
 
@@ -11527,30 +11572,29 @@ class Controller:
 
         started = _MoveMutationTracker.start_publication_phase(enabled)
         try:
-            cls.__rename_no_replace(src, dst)
+            unavailable = cls.__strict_placement_rename(src, dst)
         except OSError as error:
-            capability = cls.__is_no_replace_capability_error(error)
-            eligible = False
-            if capability and os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
-                source_stat = os.lstat(src)
-                eligible = stat.S_ISDIR(source_stat.st_mode) and not stat.S_ISLNK(source_stat.st_mode)
-            record("native_no_replace", 1, started, error,
-                   "unsupported" if capability else "failed", capability and not eligible)
-            if not eligible:
-                raise
-        else:
+            record("native_no_replace", 1, started, error, "failed", False)
+            raise
+        if unavailable is None:
             record("native_no_replace", 1, started, None, "succeeded", False)
-            return
+            return None
+        eligible = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and
+                    stat.S_ISDIR(os.lstat(src).st_mode))
+        record("native_no_replace", 1, started, unavailable, "unsupported", not eligible)
+        if not eligible:
+            return unavailable
         started = _MoveMutationTracker.start_publication_phase(enabled)
         try:
-            cls.__rename_owned_directory(src, dst, mutation_tracker)
+            unavailable = cls.__rename_owned_directory(src, dst, mutation_tracker)
         except BaseException as error:
-            capability = isinstance(error, OSError) and cls.__is_no_replace_capability_error(error)
-            record("owned_directory_reservation", 2, started, error,
-                   "unsupported" if capability else "failed", capability)
+            record("owned_directory_reservation", 2, started, error, "failed", False)
             raise
-        else:
+        if unavailable is None:
             record("owned_directory_reservation", 2, started, None, "succeeded", False)
+        else:
+            record("owned_directory_reservation", 2, started, unavailable, "unsupported", True)
+        return unavailable
 
     @classmethod
     def __publish_staging_no_replace(
@@ -11604,104 +11648,67 @@ class Controller:
                 if recovered:
                     return
                 raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-        native_renamed = False
-        reading_native_source = False
-        native_error = None
-        try:
-            if prepare_copy and (automatic_move_boundary.owns_prepared_copy(src, dst) is True or
-                                 source_stat.st_dev != os.stat(os.path.dirname(dst)).st_dev):
-                # A cross-device directory cannot reach Final by rename. The
-                # capability fallback would briefly create a public reservation.
-                raise OSError(errno.EXDEV, "staging source requires private copy")
-            reading_native_source = True
-            source_manifest = publication_tree_manifest(src)
-            reading_native_source = False
-            rename_source = lambda: cls.__rename_staging_no_replace(src, dst, mutation_tracker)
-            if automatic_move_boundary is None:
-                rename_source()
-            elif automatic_move_boundary.publish_no_replace(rename_source) is not True:
-                raise _MovePublicationDeferred()
-            native_renamed = True
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
+        destination_parent = os.path.dirname(dst)
+        temporary_path: Optional[str] = None
+        temporary_created = False
+
+        def record_destination(phase: str, error: BaseException | None = None) -> None:
             if mutation_tracker is not None:
                 mutation_tracker.record_publication(
-                    "publish", "publish", "destination",
-                    source_path=src,
-                    destination_parent_path=os.path.dirname(dst),
-                    destination_path=dst,
-                    temporary_created=False,
-                )
-            try:
-                if os.path.lexists(src) or not os.path.lexists(dst):
-                    raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
-                published_stat = os.lstat(dst)
-                cls.__sync_directory_if_supported(os.path.dirname(dst))
-                cls.__sync_directory_if_supported(os.path.dirname(src))
-                # A process which replaces dst after this check is outside this
-                # pathname-only publication contract; it cannot be prevented once
-                # this call has returned to an uncooperative external writer.
-                if not cls.__same_path_identity(dst, published_stat):
-                    raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                if publication_tree_manifest(dst) != source_manifest:
-                    raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-            except BaseException as error:
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "verify", "verify", "destination", error,
-                        source_path=src,
-                        destination_parent_path=os.path.dirname(dst),
-                        destination_path=dst,
-                        temporary_created=False,
-                    )
-                raise
-            if mutation_tracker is not None:
-                mutation_tracker.record_publication(
-                    "verify", "verify", "destination",
-                    source_path=src,
-                    destination_parent_path=os.path.dirname(dst),
-                    destination_path=dst,
-                    temporary_created=False,
-                )
-                mutation_tracker.capture_regular_destination(
-                    dst, published_stat)
-                if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
-                    mutation_tracker.published_directory = (dst, published_stat, source_manifest)
-            return
-        except OSError as error:
-            if reading_native_source:
-                # Stage verification is required only for a native rename. Its
-                # failure still cannot authorize a capability fallback.
-                raise
-            native_error = error
-            if native_renamed or not cls.__is_no_replace_capability_error(error):
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "publish", "publish", "destination", error,
-                        source_path=src,
-                        destination_parent_path=os.path.dirname(dst),
-                        destination_path=dst,
-                        temporary_created=False,
-                    )
-                raise
-            if getattr(automatic_move_boundary, "native_only", False) is True:
-                # Scoped completion cannot copy payloads on the controller owner
-                # while a peer still needs progress publication.
-                raise _MovePublicationDeferred() from error
-            if mutation_tracker is not None:
-                # Capability fallback has begun destination-side private work.
-                # A later failure cannot prove the move was untouched.
-                if not prepare_copy:
-                    mutation_tracker.uncertain()
-                mutation_tracker.record_publication(
-                    "fallback", "fallback", "destination", error,
-                    source_path=src,
-                    destination_parent_path=os.path.dirname(dst),
-                    destination_path=dst,
-                    temporary_created=False,
+                    phase, phase, "destination", error,
+                    source_path=src, temporary_path=temporary_path,
+                    destination_parent_path=destination_parent, destination_path=dst,
+                    temporary_created=temporary_created,
                 )
 
-        if journal_eligible and source_kind is not None and stat.S_ISREG(source_kind) and native_error is not None and native_error.errno != errno.EXDEV:
+        try:
+            use_private_route = prepare_copy and (automatic_move_boundary.owns_prepared_copy(src, dst) is True or
+                                                  source_stat.st_dev != os.stat(destination_parent).st_dev)
+        except OSError as error:
+            record_destination("publish", error)
+            raise
+        if use_private_route:
+            # Avoid a public reservation on a known cross-device copy route.
+            native_error = OSError(errno.EXDEV, "staging source requires private copy")
+        else:
+            source_manifest = publication_tree_manifest(src)
+            try:
+                native_error = cls.__placement_rename(
+                    lambda: cls.__rename_staging_no_replace(src, dst, mutation_tracker), automatic_move_boundary,
+                )
+                if native_error is None:
+                    if mutation_tracker is not None:
+                        mutation_tracker.mutated()
+                    record_destination("publish")
+                    try:
+                        if os.path.lexists(src) or not os.path.lexists(dst):
+                            raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
+                        published_stat = os.lstat(dst)
+                        cls.__sync_directory_if_supported(destination_parent)
+                        cls.__sync_directory_if_supported(os.path.dirname(src))
+                        if not cls.__same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != source_manifest:
+                            raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
+                    except BaseException as error:
+                        record_destination("verify", error)
+                        raise
+                    record_destination("verify")
+                    if mutation_tracker is not None:
+                        mutation_tracker.capture_regular_destination(dst, published_stat)
+                        if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
+                            mutation_tracker.published_directory = (dst, published_stat, source_manifest)
+                    return
+            except OSError as error:
+                record_destination("publish", error)
+                raise
+
+        if getattr(automatic_move_boundary, "native_only", False) is True:
+            # Scoped completion leaves copy work to the private lane.
+            raise _MovePublicationDeferred() from native_error
+        if mutation_tracker is not None and not prepare_copy:
+            mutation_tracker.uncertain()
+        record_destination("fallback", native_error)
+
+        if journal_eligible and source_kind is not None and stat.S_ISREG(source_kind) and native_error.errno != errno.EXDEV:
             def publish_link() -> None:
                 retirement_journal.publish_regular_link(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
             try:
@@ -11715,7 +11722,6 @@ class Controller:
                         journal_path or retirement_journal.source_marker_path(src)):
                     raise
 
-        destination_parent = os.path.dirname(dst)
         if mutation_tracker is not None:
             mutation_tracker.record_publication(
                 "reserve_start", "reserve", "destination_parent",
@@ -11726,11 +11732,9 @@ class Controller:
             )
         stage_witness = retirement_journal.source_tree_witness(src)
         source_stat, source_snapshot = stage_witness.root_stat, stage_witness.snapshot
-        temporary_path: Optional[str] = None
         temporary_root: Optional[str] = None
         prepared_copy: Optional[PreparedMoveCopy] = None
         prepared_directory_fallback = False
-        temporary_created = False
         publication_error = False
         publication_metrics: Optional[dict[str, Optional[int]]] = None
         retirement_diagnostics: Optional[dict[str, object]] = None
@@ -11745,14 +11749,7 @@ class Controller:
                     dst, published_stat)
                 if automatic_move_boundary is not None and stat.S_ISDIR(published_stat.st_mode):
                     mutation_tracker.published_directory = (dst, published_stat, manifest)
-                mutation_tracker.record_publication(
-                    "verify", "verify", "destination",
-                    source_path=src,
-                    temporary_path=temporary_path,
-                    destination_parent_path=destination_parent,
-                    destination_path=dst,
-                    temporary_created=temporary_created,
-                )
+                record_destination("verify")
 
         def retire_copied_source(revalidate: Optional[Callable[[], None]] = None,
                                  expected_final_snapshot: bytes | None = None) -> None:
@@ -11908,79 +11905,63 @@ class Controller:
             temporary_manifest = (
                 prepared_copy.manifest if prepared_copy is not None else publication_tree_manifest(temporary_path)
             )
-            temporary_rename_completed = False
             try:
-                rename_temporary = lambda: cls.__rename_no_replace(temporary_path, dst)
-                if automatic_move_boundary is None:
-                    rename_temporary()
-                elif automatic_move_boundary.publish_no_replace(rename_temporary) is not True:
-                    raise _MovePublicationDeferred()
-                temporary_rename_completed = True
+                unavailable = cls.__placement_rename(
+                    lambda: cls.__strict_placement_rename(temporary_path, dst), automatic_move_boundary,
+                )
+            except OSError as error:
+                record_destination("publish", error)
+                raise
+            if unavailable is None:
                 if mutation_tracker is not None:
                     mutation_tracker.mutated()
-                    mutation_tracker.record_publication(
-                        "publish", "publish", "destination",
-                        source_path=src,
-                        temporary_path=temporary_path,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=temporary_created,
-                    )
-                if not os.path.lexists(dst) or os.path.lexists(temporary_path):
-                    raise OSError(errno.EIO, "temporary publication did not reach the expected final state", dst)
-                published_stat = os.lstat(dst)
-                tree_identity = prepared_copy.tree_identity if prepared_copy is not None else None
-                if (journal_eligible and isinstance(automatic_move_boundary, _ManualRetryMove) and prepared_copy is not None and
-                        tree_identity is not None and mutation_tracker is not None):
-                    if not os.path.samestat(prepared_copy.identity, published_stat):
-                        raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
+                record_destination("publish")
+                try:
+                    if not os.path.lexists(dst) or os.path.lexists(temporary_path):
+                        raise OSError(errno.EIO, "temporary publication did not reach the expected final state", dst)
+                    published_stat = os.lstat(dst)
+                    tree_identity = prepared_copy.tree_identity if prepared_copy is not None else None
+                    if (journal_eligible and isinstance(automatic_move_boundary, _ManualRetryMove) and prepared_copy is not None and
+                            tree_identity is not None and mutation_tracker is not None):
+                        if not os.path.samestat(prepared_copy.identity, published_stat):
+                            raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
 
-                    def revalidate() -> None:
-                        if not automatic_move_boundary.run_if_scope_current():
+                        def revalidate() -> None:
+                            if not automatic_move_boundary.run_if_scope_current():
+                                raise _MovePublicationDeferred()
+
+                        def settle_verified_copy(future: Future[bytes]) -> None:
+                            try:
+                                final_snapshot = future.result()
+                            except BaseException as error:
+                                mutation_tracker.record_publication(
+                                    "verify", "verify", "destination", error,
+                                    source_path=src, temporary_path=temporary_path,
+                                    destination_parent_path=destination_parent, destination_path=dst,
+                                    temporary_created=True,
+                                )
+                                raise
+                            record_verified_final(published_stat, temporary_manifest)
+                            retire_copied_source(revalidate, final_snapshot)
+
+                        def verify_from_bound_parent(descriptor: int) -> bytes:
+                            parent = f"/proc/self/fd/{descriptor}"
+                            cls.__sync_directory_if_supported(parent)
+                            return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published_stat,
+                                                         temporary_manifest, tree_identity)
+
+                        if automatic_move_boundary.defer_final_verification(
+                                dst, published_stat, mutation_tracker, verify_from_bound_parent, settle_verified_copy):
+                            verification_deferred = True
                             raise _MovePublicationDeferred()
-
-                    def settle_verified_copy(future: Future[bytes]) -> None:
-                        try:
-                            final_snapshot = future.result()
-                        except BaseException as error:
-                            mutation_tracker.record_publication(
-                                "verify", "verify", "destination", error,
-                                source_path=src, temporary_path=temporary_path,
-                                destination_parent_path=destination_parent, destination_path=dst,
-                                temporary_created=True,
-                            )
-                            raise
-                        record_verified_final(published_stat, temporary_manifest)
-                        retire_copied_source(revalidate, final_snapshot)
-
-                    def verify_from_bound_parent(descriptor: int) -> bytes:
-                        parent = f"/proc/self/fd/{descriptor}"
-                        cls.__sync_directory_if_supported(parent)
-                        return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published_stat,
-                                                     temporary_manifest, tree_identity)
-
-                    if automatic_move_boundary.defer_final_verification(
-                            dst, published_stat, mutation_tracker, verify_from_bound_parent, settle_verified_copy):
-                        verification_deferred = True
-                        raise _MovePublicationDeferred()
-                cls.__sync_directory_if_supported(os.path.dirname(dst))
-                if not cls.__same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != temporary_manifest:
-                    raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                record_verified_final(published_stat, temporary_manifest)
-            except OSError as error:
-                if temporary_rename_completed or not cls.__is_no_replace_capability_error(error):
-                    if mutation_tracker is not None:
-                        mutation_tracker.record_publication(
-                            "verify" if temporary_rename_completed else "publish",
-                            "verify" if temporary_rename_completed else "publish",
-                            "destination", error,
-                            source_path=src,
-                            temporary_path=temporary_path,
-                            destination_parent_path=destination_parent,
-                            destination_path=dst,
-                            temporary_created=temporary_created,
-                        )
+                    cls.__sync_directory_if_supported(os.path.dirname(dst))
+                    if not cls.__same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != temporary_manifest:
+                        raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
+                    record_verified_final(published_stat, temporary_manifest)
+                except OSError as error:
+                    record_destination("verify", error)
                     raise
+            else:
                 try:
                     if prepared_copy is not None and stat.S_ISDIR(prepared_copy.identity.st_mode):
                         if not prepared_copy.is_current():
@@ -11994,33 +11975,10 @@ class Controller:
                         expected_manifest=temporary_manifest,
                     )
                 except BaseException as fallback_error:
-                    if mutation_tracker is not None:
-                        mutation_tracker.record_publication(
-                            "publish", "publish", "destination", fallback_error,
-                            source_path=src,
-                            temporary_path=temporary_path,
-                            destination_parent_path=destination_parent,
-                            destination_path=dst,
-                            temporary_created=temporary_created,
-                        )
+                    record_destination("publish", fallback_error)
                     raise
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "publish", "publish", "destination",
-                        source_path=src,
-                        temporary_path=temporary_path,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=temporary_created,
-                    )
-                    mutation_tracker.record_publication(
-                        "verify", "verify", "destination",
-                        source_path=src,
-                        temporary_path=temporary_path,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=temporary_created,
-                    )
+                record_destination("publish")
+                record_destination("verify")
             temporary_path = None
             retire_copied_source()
         except BaseException:
