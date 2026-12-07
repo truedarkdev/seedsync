@@ -50,6 +50,7 @@ from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, Extrac
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .private_move_copy import PreparedMoveCopy
+from .queue_admission import QueueRoute, plan_queue
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .retry_move import (
@@ -1325,6 +1326,27 @@ class DeferredQueueIntent:
     # Diagnostic-only deduplication/throttle for scan-result intake. These
     # values never participate in Queue authority or survive persistence.
     diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class _QueueTransportAdmission:
+    resuming_saved_folder: bool
+    pending_completion: bool
+    stop_boundary: bool
+    local_root_proven: bool
+    collision_observation: str
+    collision_observed: bool
+    collision_terminalizable: bool
+    deferred_intent: DeferredQueueIntent | None
+
+
+@dataclass(frozen=True)
+class _QueueAdmission:
+    file: ModelFile
+    # Without transport, the idempotent Queue has reached the common success tail.
+    transport: _QueueTransportAdmission | None = None
+
+
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
 _PERFORMANCE_DIAGNOSTIC_STATUS_SCAN_LIMIT = 10000
 
@@ -15888,6 +15910,459 @@ class Controller:
                 )
             self.__command_dispatch_drain_file_ids = None
 
+    def __queue_stop_state(
+            self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
+            fail: Callable[[Command, str, int, ModelFile | None], None], *, final: bool = False,
+    ) -> bool | None:
+        try:
+            return self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
+        except Exception:
+            self.logger.warning(
+                "Queue final stop-state lookup failed; rejecting admission safely" if final else
+                "Queue stop-state lookup failed; rejecting admission safely",
+                exc_info=True,
+            )
+        # A terminal intent owns restoration of any exact collision claim.
+        if deferred_queue_intent is None:
+            deferred_queue_intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
+            self.__deferred_queue_intents_map()[file.file_id] = deferred_queue_intent
+        elif command is not deferred_queue_intent.command:
+            deferred_queue_intent.command.callbacks.extend(command.callbacks)
+            command = deferred_queue_intent.command
+        deferred_queue_intent.stop_requested = True
+        if self.__retire_deferred_queue_intent(file.file_id, "stop_state_unknown"):
+            self.__notify_deferred_queue_failure(deferred_queue_intent, "stop_state_unknown")
+        else:
+            fail(command, "Queue stop state is unavailable; Queue was rejected", 409, file)
+        return None
+
+    def __trace_queue_admission(
+            self, file: ModelFile, origin: str, outcome: str, reason: str, **details: object,
+    ) -> None:
+        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
+            "schema": "queue_readiness.v1",
+            "phase": "final_decision",
+            "origin": origin,
+            "outcome": outcome,
+            "reason": reason,
+            "dispatch_attempted": False,
+            **details,
+        })
+
+    def __trace_queue_without_transport(
+            self, file: ModelFile, result: str, acknowledgement: str, *, reason: str | None = None,
+    ) -> None:
+        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
+            "schema": "fractional_mtime_redownload.queue_dispatch.v2",
+            "dispatch_mode": "idempotent_noop" if result == "accepted" else "not_dispatched",
+            "future_outcome": "not_applicable",
+            "status_acknowledgement": acknowledgement,
+            "result": result,
+            **({"reason": reason} if reason is not None else {}),
+        })
+
+    def __settle_idempotent_queue(
+            self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
+            *, stopped_marked: bool, already_active: bool, already_dispatched: bool, trace_origin: str,
+            fail: Callable[[Command, str, int, ModelFile | None], None],
+    ) -> bool:
+        if deferred_queue_intent is None and (
+                getattr(self, "_Controller__collision_compare_claim", None) is not None or
+                getattr(self, "_Controller__collision_compare_future", None) is not None
+        ):
+            candidate_intent = DeferredQueueIntent(
+                command,
+                file.file_id,
+                file.path_pair_id,
+                stop_marker_at_defer=stopped_marked,
+            )
+            claim_match = self.__deferred_collision_claim_match(candidate_intent)
+            if claim_match is not False:
+                # Preserve an exact or ambiguous owner claim as a
+                # terminal intent; only a known different owner
+                # may pass through this idempotent no-op branch.
+                self.__deferred_queue_intents_map()[file.file_id] = candidate_intent
+        retired = self.__retire_deferred_queue_intent(file.file_id, "idempotent_queue")
+        if not retired:
+            # An idempotent Queue must not clear Stop or report
+            # success while its exact collision claim remains
+            # private.  The retained terminal intent owns any
+            # later settlement retry; this boundary owns the
+            # single immediate failure notification.
+            self.__trace_queue_admission(
+                file, trace_origin, "rejected", "idempotent_claim_settlement_pending",
+            )
+            fail(
+                command,
+                "Queue collision cleanup is still pending; Queue was rejected",
+                409,
+                file,
+            )
+            return False
+        Controller.__clear_persist_key(
+            self.__persist.stopped_file_names,
+            file.name,
+            file.path_pair_id
+        )
+        self.__record_transfer_stop_breadcrumb(
+            file.file_id,
+            source="queue",
+            marker_before=stopped_marked,
+            marker_after=self.__has_persist_key(
+                self.__persist.stopped_file_names,
+                file.name,
+                file.path_pair_id,
+            ),
+            backend_outcome="success",
+            marker_observed=False,
+            rejection_reason="none",
+            message="transfer_stop_queue_marker_clear",
+        )
+        self.__trace_queue_without_transport(file, "accepted", "already_active" if already_active else "pending")
+        self.__record_command_breadcrumb(
+            command=command,
+            message="command_dispatched",
+            details={
+                "command": "QUEUE",
+                "mode": "idempotent_noop",
+                "already_active": already_active,
+                "already_dispatched": already_dispatched,
+                "stopped_marked": stopped_marked,
+            },
+            file=file,
+        )
+        return True
+
+    def __queue_scan_defer_details(self, file: ModelFile, local_root_proven: bool) -> dict[str, object]:
+        """Return bounded, identity-free scan readiness evidence."""
+        local_reconciled = file.path_pair_id in getattr(
+            self, "_Controller__reconciled_local_path_pair_ids", set(),
+        )
+        remote_reconciled = file.path_pair_id in getattr(
+            self, "_Controller__reconciled_remote_path_pair_ids", set(),
+        )
+        unknown_local_overlay: Optional[bool] = False
+        unknown_snapshotter = getattr(
+            getattr(self, "_Controller__model_builder", None),
+            "unknown_local_path_pair_ids_snapshot", None,
+        )
+        if callable(unknown_snapshotter):
+            try:
+                unknown_snapshot = unknown_snapshotter()
+                if isinstance(unknown_snapshot, (set, frozenset, list, tuple)):
+                    unknown_local_overlay = file.path_pair_id in unknown_snapshot
+                else:
+                    unknown_local_overlay = None
+            except Exception:
+                unknown_local_overlay = None
+        authority_snapshot = getattr(
+            self, "_Controller__scan_authority_snapshot", {},
+        )
+        if not isinstance(authority_snapshot, dict):
+            authority_snapshot = {}
+
+        def bounded_version(value: object) -> Optional[int]:
+            return value if type(value) is int and 0 <= value <= 2_147_483_647 else None
+
+        model_version = bounded_version(authority_snapshot.get("model_version"))
+        if model_version is None:
+            model_version = bounded_version(
+                getattr(getattr(self, "_Controller__model", None), "version", None),
+            )
+        return {
+            "schema": "queue_readiness.v2",
+            "phase": "final_decision",
+            "decision_boundary": "scan_authority",
+            "origin": "manual",
+            "outcome": "deferred",
+            "decision": "defer",
+            "reason": "initial_scan_authority_pending",
+            "dispatch_attempted": False,
+            "local_reconciled": local_reconciled,
+            "remote_reconciled": remote_reconciled,
+            "local_root_scan_proof_current": local_root_proven,
+            "unknown_local_overlay": unknown_local_overlay,
+            "path_pair_scope_configured": file.path_pair_id in getattr(
+                self, "_Controller__path_pairs_by_id", {},
+            ),
+            "publication_id": bounded_version(
+                authority_snapshot.get("publication_id"),
+            ),
+            "model_version": model_version,
+        }
+
+    def __defer_queue_initial_scan(
+            self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
+            *, stopped_marked: bool, local_root_proven: bool,
+    ) -> None:
+        # Keep ownership of the callbacks while the targeted two-sided scan
+        # establishes a trustworthy local and remote model boundary.
+        # Capture the authority boundary before invalidating the
+        # standing reconciliation sets for the targeted scan.
+        self.__record_queue_readiness_trace(
+            file.file_id,
+            "queue_final_decision",
+            lambda: self.__queue_scan_defer_details(file, local_root_proven),
+        )
+        if deferred_queue_intent is None:
+            deferred_queue_intent = DeferredQueueIntent(
+                command,
+                file.file_id,
+                file.path_pair_id,
+                phase="initial_rescan",
+                stop_marker_at_defer=stopped_marked,
+            )
+            self.__deferred_queue_intents_map()[file.file_id] = deferred_queue_intent
+        if not deferred_queue_intent.rescan_requested and not self.__queue_scoped_rescan(
+                deferred_queue_intent, phase="initial_rescan",
+        ):
+            reason = "scoped_rescan_request_failed"
+            if self.__retire_deferred_queue_intent(file.file_id, reason):
+                self.__notify_deferred_queue_failure(deferred_queue_intent, reason)
+            return
+        self.__trace_queue_without_transport(file, "deferred", "pending", reason="initial_scan_authority_pending")
+
+    def __admit_queue_command(
+            self, command: Command, joined_handoff: tuple[DeferredQueueIntent, bool] | None,
+            pending_queue_dispatches: dict[str, PendingQueueDispatch], stopped_queue_lifecycle_ids: set[str],
+            fail: Callable[[Command, str, int, ModelFile | None], None],
+    ) -> _QueueAdmission | None:
+        """Resolve pre-transport Queue ownership or consume the command in this turn."""
+        # Re-resolve immediately before any transport side effect. A
+        # model refresh may have advanced this exact file since the
+        # command was dequeued (for example, to QUEUED or
+        # DOWNLOADING), and identity must remain file-id/path-pair
+        # aware rather than falling back to a name match.
+        try:
+            file = self.__get_command_model_file(command.filename)
+        except ModelError:
+            fail(command, "File '{}' not found".format(command.filename), 404, None)
+            return None
+        if joined_handoff is not None:
+            joined_intent, allow_local_root_proof = joined_handoff
+            # A scanner can admit newer scoped work while this
+            # command waits in the drain. Keep the original intent
+            # and deadline until its selected root still proves ready.
+            if not self.__queue_scoped_rescan_ready(
+                    joined_intent, file, allow_recoverable_local_root_proof=allow_local_root_proof,
+            ):
+                return None
+            self.__deferred_queue_intents_map().pop(file.file_id, None)
+        recovery_intent = None
+        if command.origin == "startup_recovery":
+            recovery_intent = self.__persist.folder_resume_intents.get(file.file_id)
+            source = self.__model_builder.get_remote_source_root(file.file_id)
+            stopped_paths = self.__startup_recovery_relative_paths(
+                self.__persist.stopped_file_names, file.path_pair_id,
+            )
+            busy_paths = self.__startup_recovery_owned_paths(file.path_pair_id, file.file_id)
+            try:
+                ready = recovery_intent is not None and source is not None and file.is_dir and \
+                    self.is_path_pair_reconciled(file.path_pair_id) and \
+                    not any(self.__pending_completion_overlaps_scope(other, file.full_path)
+                            for other in stopped_paths | busy_paths) and \
+                    not self.__has_pending_completion_transaction(file.file_id) and \
+                    not self.__model_builder.has_complete_local_coverage(file.file_id) and \
+                    not self.__model_builder.has_unresolved_staging_collision(file.file_id) and \
+                    self.__folder_resume_identity(file) == recovery_intent and \
+                    self.__folder_resume_staging_matches(file, source)
+            except OSError:
+                self.__startup_recovered_path_pair_ids.discard(file.path_pair_id)
+                self.__startup_recovery_done = False
+                return None
+            if not ready:
+                self.__retire_startup_folder_presentation(file.file_id)
+                self.logger.info("Saved folder resume is waiting for verified source and staging")
+                return None
+
+        startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
+        if any(
+                pair_id == file.path_pair_id and recovered_id != file.file_id
+                and self.__pending_completion_overlaps_scope(name, file.full_path)
+                for recovered_id, (name, pair_id) in self.__startup_recovery_owners.items()
+        ):
+            fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+            return None
+
+        # A Delete Local process owns the physical target until it
+        # settles.  Do not turn a retained completion publication
+        # into a new LFTP lifecycle while that delete can still
+        # succeed or fail for this exact canonical file identity.
+        if self.__has_pending_delete_local_command(file.file_id):
+            fail(
+                command,
+                "Local deletion is still pending; Queue was rejected",
+                409,
+                file,
+            )
+            return None
+
+        pending_completion_recovery = self.__has_pending_completion_transaction(file.file_id)
+        already_active = not pending_completion_recovery and file.state in (
+            ModelFile.State.QUEUED,
+            ModelFile.State.DOWNLOADING,
+        )
+        deferred_queue_intent = self.__deferred_queue_intents_map().get(file.file_id)
+        stopped_marked = self.__queue_stop_state(command, file, deferred_queue_intent, fail)
+        if stopped_marked is None:
+            return None
+        stop_boundary = file.file_id in stopped_queue_lifecycle_ids or stopped_marked
+        if stop_boundary:
+            pending_queue_dispatches.pop(file.file_id, None)
+        trace_origin = "auto_queue" if command.origin == "auto_queue" else "manual"
+        if deferred_queue_intent is not None and command is not deferred_queue_intent.command:
+            # A duplicate Queue waiter inherits the one bounded
+            # preflight intent; it must never start a second compare,
+            # rescan, or LFTP admission.
+            if deferred_queue_intent.failure_notified:
+                self.__notify_queue_failure_callbacks(
+                    command,
+                    "preflight was already rejected",
+                )
+            else:
+                deferred_queue_intent.command.callbacks.extend(command.callbacks)
+            if trace_origin != "auto_queue":
+                deferred_queue_intent.command.origin = command.origin
+            self.__trace_queue_admission(file, trace_origin, "deferred", "duplicate_waiter_coalesced")
+            return None
+        pending_dispatch = pending_queue_dispatches.get(file.file_id)
+        pending_timeout = max(
+            1, getattr(self, "_Controller__lftp_status_cache_max_age_seconds", 3)
+        )
+        retry_after_ambiguity = not startup_recovery_owns_request and pending_dispatch is not None and (
+            time.monotonic() - pending_dispatch.accepted_at_monotonic >= pending_timeout
+        )
+        already_dispatched = (startup_recovery_owns_request and not stop_boundary) or (
+            pending_dispatch is not None and not retry_after_ambiguity
+        )
+        collision_observed = False
+        collision_terminalizable = False
+        try:
+            collision_observed = bool(
+                self.__model_builder.has_unresolved_staging_collision(file.file_id)
+            )
+            terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
+            collision_terminalizable = file.file_id in terminalizable_ids
+            collision_observation = "present" if collision_observed else "absent"
+        except Exception:
+            collision_observation = "unknown"
+        local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
+        if command.origin == "manual" and not local_root_scan_proof_current and file.is_dir and \
+                not self.is_path_pair_reconciled(file.path_pair_id):
+            local_root_scan_proof_current = self.__queue_missing_root_token(file, probe=True) is not None
+        self.__record_queue_readiness_trace(file.file_id, "queue_model_boundary", {
+            "schema": "queue_readiness.v1",
+            "phase": "model_boundary",
+            "origin": trace_origin,
+            "is_dir": file.is_dir,
+            "explicit_stop": stopped_marked,
+            "stop_boundary": stop_boundary,
+            "already_active": already_active,
+            "already_dispatched": already_dispatched,
+            "retry_after_ambiguity": retry_after_ambiguity,
+            "collision_observation": collision_observation,
+            "collision_unresolved": collision_observed,
+            "collision_terminalizable": collision_terminalizable,
+            "local_root_scan_proof_current": local_root_scan_proof_current,
+            "remote_available": file.remote_size is not None,
+            "transferable_remote_content": file.remote_has_transferable_content,
+        })
+        route = plan_queue(
+            file,
+            already_active=already_active,
+            already_dispatched=already_dispatched,
+            stop_boundary=stop_boundary,
+            retry_after_ambiguity=retry_after_ambiguity,
+            auto_queue=trace_origin == "auto_queue",
+            local_root_proven=local_root_scan_proof_current,
+            path_pair_reconciled=self.is_path_pair_reconciled,
+        )
+        if route is QueueRoute.ALREADY_ACCEPTED:
+            settled = self.__settle_idempotent_queue(
+                command, file, deferred_queue_intent, stopped_marked=stopped_marked,
+                already_active=already_active, already_dispatched=already_dispatched,
+                trace_origin=trace_origin, fail=fail,
+            )
+            return _QueueAdmission(file) if settled else None
+        if route in (QueueRoute.REMOTE_MISSING, QueueRoute.REMOTE_EMPTY):
+            if route is QueueRoute.REMOTE_MISSING:
+                reason, trace_reason = "remote_unavailable", "remote_unavailable"
+                message, status = "File '{}' does not exist remotely", 404
+            else:
+                reason, trace_reason = "remote_content_unavailable", "remote_has_no_transferable_content"
+                message, status = "File '{}' has no transferable remote content", 409
+            self.__retire_deferred_queue_intent(file.file_id, reason)
+            self.__trace_queue_without_transport(file, "rejected", "not_applicable", reason=trace_reason)
+            fail(command, message.format(command.filename), status, file)
+            return None
+        if route is QueueRoute.NEEDS_SCAN:
+            self.__defer_queue_initial_scan(
+                command, file, deferred_queue_intent, stopped_marked=stopped_marked,
+                local_root_proven=local_root_scan_proof_current,
+            )
+            return None
+        if route is QueueRoute.NESTED_DIRECTORY:
+            self.__retire_deferred_queue_intent(file.file_id, "directory_root_invalid")
+            fail(
+                command,
+                "Queue supports directory roots only; queue the containing directory",
+                409,
+                file,
+            )
+            return None
+        preflight_outcome, preflight_reason, deferred_queue_intent = self.__queue_collision_preflight(
+            file, command, deferred_queue_intent,
+        )
+        if preflight_outcome == "deferred":
+            self.__deferred_queue_intents_map()[file.file_id] = cast(
+                DeferredQueueIntent, deferred_queue_intent,
+            )
+            self.__trace_queue_admission(file, trace_origin, "deferred", preflight_reason)
+            return None
+        if preflight_outcome == "reject":
+            intent_map = self.__deferred_queue_intents_map()
+            intent_was_present = file.file_id in intent_map
+            intent_phase = deferred_queue_intent.phase if deferred_queue_intent is not None and \
+                deferred_queue_intent.phase in ("initial_rescan", "rescan", "collision") else "none"
+            intent_attempts = deferred_queue_intent.scoped_rescan_attempts \
+                if deferred_queue_intent is not None and \
+                type(deferred_queue_intent.scoped_rescan_attempts) is int and \
+                0 <= deferred_queue_intent.scoped_rescan_attempts <= 1_000_000 else None
+            collision_claim_present = (
+                self._Controller__collision_compare_claim is not None
+                if hasattr(self, "_Controller__collision_compare_claim") else None
+            )
+            collision_future_present = (
+                self._Controller__collision_compare_future is not None
+                if hasattr(self, "_Controller__collision_compare_future") else None
+            )
+            intent_settlement_succeeded = self.__retire_deferred_queue_intent(
+                file.file_id, preflight_reason,
+            )
+            intent_retired = intent_was_present and intent_settlement_succeeded
+            self.__trace_queue_admission(
+                file, trace_origin, "rejected", preflight_reason,
+                intent_was_present=intent_was_present, intent_retired=intent_retired,
+                intent_settlement_succeeded=intent_settlement_succeeded,
+                intent_phase=intent_phase, intent_scoped_rescan_attempts=intent_attempts,
+                collision_claim_present=collision_claim_present, collision_future_present=collision_future_present,
+                collision_observation=collision_observation,
+                collision_unresolved=collision_observed if collision_observation != "unknown" else None,
+                collision_terminalizable=collision_terminalizable if collision_observation != "unknown" else None,
+            )
+            fail(command, "Queue preflight is not safe", 409, file)
+            return None
+        return _QueueAdmission(file, _QueueTransportAdmission(
+            resuming_saved_folder=recovery_intent is not None,
+            pending_completion=pending_completion_recovery,
+            stop_boundary=stop_boundary,
+            local_root_proven=local_root_scan_proof_current,
+            collision_observation=collision_observation,
+            collision_observed=collision_observed,
+            collision_terminalizable=collision_terminalizable,
+            deferred_intent=deferred_queue_intent,
+        ))
+
     def __process_commands_impl(
             self, work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
@@ -16039,469 +16514,15 @@ class Controller:
             )
 
             if command.action == Controller.Command.Action.QUEUE:
-                # Re-resolve immediately before any transport side effect. A
-                # model refresh may have advanced this exact file since the
-                # command was dequeued (for example, to QUEUED or
-                # DOWNLOADING), and identity must remain file-id/path-pair
-                # aware rather than falling back to a name match.
-                try:
-                    file = self.__get_command_model_file(command.filename)
-                except ModelError:
-                    _notify_failure(command, "File '{}' not found".format(command.filename), 404)
-                    continue
-                if joined_handoff is not None:
-                    # A scanner can admit newer scoped work while this
-                    # command waits in the drain. Keep the original intent
-                    # and deadline until its selected root still proves ready.
-                    if not self.__queue_scoped_rescan_ready(
-                            joined_intent, file, allow_recoverable_local_root_proof=allow_local_root_proof,
-                    ):
-                        continue
-                    self.__deferred_queue_intents_map().pop(file.file_id, None)
-                recovery_intent = None
-                if command.origin == "startup_recovery":
-                    recovery_intent = self.__persist.folder_resume_intents.get(file.file_id)
-                    source = self.__model_builder.get_remote_source_root(file.file_id)
-                    stopped_paths = self.__startup_recovery_relative_paths(
-                        self.__persist.stopped_file_names, file.path_pair_id,
-                    )
-                    busy_paths = self.__startup_recovery_owned_paths(file.path_pair_id, file.file_id)
-                    try:
-                        ready = recovery_intent is not None and source is not None and file.is_dir and \
-                            self.is_path_pair_reconciled(file.path_pair_id) and \
-                            not any(self.__pending_completion_overlaps_scope(other, file.full_path)
-                                    for other in stopped_paths | busy_paths) and \
-                            not self.__has_pending_completion_transaction(file.file_id) and \
-                            not self.__model_builder.has_complete_local_coverage(file.file_id) and \
-                            not self.__model_builder.has_unresolved_staging_collision(file.file_id) and \
-                            self.__folder_resume_identity(file) == recovery_intent and \
-                            self.__folder_resume_staging_matches(file, source)
-                    except OSError:
-                        self.__startup_recovered_path_pair_ids.discard(file.path_pair_id)
-                        self.__startup_recovery_done = False
-                        continue
-                    if not ready:
-                        self.__retire_startup_folder_presentation(file.file_id)
-                        self.logger.info("Saved folder resume is waiting for verified source and staging")
-                        continue
-
-                startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
-                if any(
-                        pair_id == file.path_pair_id and recovered_id != file.file_id
-                        and self.__pending_completion_overlaps_scope(name, file.full_path)
-                        for recovered_id, (name, pair_id) in self.__startup_recovery_owners.items()
-                ):
-                    _notify_failure(command, "Transfer is still pending or active; Queue was rejected", 409, file)
-                    continue
-
-                # A Delete Local process owns the physical target until it
-                # settles.  Do not turn a retained completion publication
-                # into a new LFTP lifecycle while that delete can still
-                # succeed or fail for this exact canonical file identity.
-                if self.__has_pending_delete_local_command(file.file_id):
-                    _notify_failure(
-                        command,
-                        "Local deletion is still pending; Queue was rejected",
-                        409,
-                        file,
-                    )
-                    continue
-
-                pending_completion_recovery = self.__has_pending_completion_transaction(file.file_id)
-                already_active = not pending_completion_recovery and file.state in (
-                    ModelFile.State.QUEUED,
-                    ModelFile.State.DOWNLOADING,
+                admission = self.__admit_queue_command(
+                    command, joined_handoff, pending_queue_dispatches, stopped_queue_lifecycle_ids,
+                    _notify_failure,
                 )
-                deferred_queue_intent = self.__deferred_queue_intents_map().get(file.file_id)
-                try:
-                    stopped_marked = self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
-                except Exception:
-                    # A stop marker lookup is part of Queue admission
-                    # authority.  If it is unavailable, create a bounded
-                    # terminal intent when needed so an exact active claim
-                    # can be restored before this command is rejected.
-                    self.logger.warning(
-                        "Queue stop-state lookup failed; rejecting admission safely",
-                        exc_info=True,
-                    )
-                    if deferred_queue_intent is None:
-                        deferred_queue_intent = DeferredQueueIntent(
-                            command, file.file_id, file.path_pair_id,
-                        )
-                        self.__deferred_queue_intents_map()[file.file_id] = deferred_queue_intent
-                    elif command is not deferred_queue_intent.command:
-                        deferred_queue_intent.command.callbacks.extend(command.callbacks)
-                        command = deferred_queue_intent.command
-                    deferred_queue_intent.stop_requested = True
-                    retired = self.__retire_deferred_queue_intent(
-                        file.file_id, "stop_state_unknown",
-                    )
-                    if retired:
-                        self.__notify_deferred_queue_failure(
-                            deferred_queue_intent, "stop_state_unknown",
-                        )
-                    else:
-                        _notify_failure(
-                            command,
-                            "Queue stop state is unavailable; Queue was rejected",
-                            409,
-                            file,
-                        )
+                if admission is None:
                     continue
-                stop_boundary = file.file_id in stopped_queue_lifecycle_ids or stopped_marked
-                if stop_boundary:
-                    pending_queue_dispatches.pop(file.file_id, None)
-                if deferred_queue_intent is not None and command is not deferred_queue_intent.command:
-                    # A duplicate Queue waiter inherits the one bounded
-                    # preflight intent; it must never start a second compare,
-                    # rescan, or LFTP admission.
-                    if deferred_queue_intent.failure_notified:
-                        self.__notify_queue_failure_callbacks(
-                            command,
-                            "preflight was already rejected",
-                        )
-                    else:
-                        deferred_queue_intent.command.callbacks.extend(command.callbacks)
-                    if getattr(command, "origin", "manual") != "auto_queue":
-                        deferred_queue_intent.command.origin = command.origin
-                    self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                        "schema": "queue_readiness.v1",
-                        "phase": "final_decision",
-                        "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                        "outcome": "deferred",
-                        "reason": "duplicate_waiter_coalesced",
-                        "dispatch_attempted": False,
-                    })
-                    continue
-                pending_dispatch = pending_queue_dispatches.get(file.file_id)
-                pending_timeout = max(
-                    1, getattr(self, "_Controller__lftp_status_cache_max_age_seconds", 3)
-                )
-                retry_after_ambiguity = not startup_recovery_owns_request and pending_dispatch is not None and (
-                    time.monotonic() - pending_dispatch.accepted_at_monotonic >= pending_timeout
-                )
-                already_dispatched = (startup_recovery_owns_request and not stop_boundary) or (
-                    pending_dispatch is not None and not retry_after_ambiguity
-                )
-                collision_observed = False
-                collision_terminalizable = False
-                collision_observation = "not_applicable"
-                try:
-                    collision_observed = bool(
-                        self.__model_builder.has_unresolved_staging_collision(file.file_id)
-                    )
-                    terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-                    collision_terminalizable = file.file_id in terminalizable_ids
-                    collision_observation = "present" if collision_observed else "absent"
-                except Exception:
-                    collision_observation = "unknown"
-                local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
-                if command.origin == "manual" and not local_root_scan_proof_current and file.is_dir and \
-                        not self.is_path_pair_reconciled(file.path_pair_id):
-                    local_root_scan_proof_current = self.__queue_missing_root_token(file, probe=True) is not None
-                self.__record_queue_readiness_trace(file.file_id, "queue_model_boundary", {
-                    "schema": "queue_readiness.v1",
-                    "phase": "model_boundary",
-                    "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                    "is_dir": file.is_dir,
-                    "explicit_stop": stopped_marked,
-                    "stop_boundary": stop_boundary,
-                    "already_active": already_active,
-                    "already_dispatched": already_dispatched,
-                    "retry_after_ambiguity": retry_after_ambiguity,
-                    "collision_observation": collision_observation,
-                    "collision_unresolved": collision_observed,
-                    "collision_terminalizable": collision_terminalizable,
-                    "local_root_scan_proof_current": local_root_scan_proof_current,
-                    "remote_available": file.remote_size is not None,
-                    "transferable_remote_content": file.remote_has_transferable_content,
-                })
-                if (already_active and not stop_boundary and not retry_after_ambiguity) or already_dispatched:
-                    if deferred_queue_intent is None and (
-                            getattr(self, "_Controller__collision_compare_claim", None) is not None or
-                            getattr(self, "_Controller__collision_compare_future", None) is not None
-                    ):
-                        candidate_intent = DeferredQueueIntent(
-                            command,
-                            file.file_id,
-                            file.path_pair_id,
-                            stop_marker_at_defer=stopped_marked,
-                        )
-                        claim_match = self.__deferred_collision_claim_match(candidate_intent)
-                        if claim_match is not False:
-                            # Preserve an exact or ambiguous owner claim as a
-                            # terminal intent; only a known different owner
-                            # may pass through this idempotent no-op branch.
-                            deferred_queue_intent = candidate_intent
-                            self.__deferred_queue_intents_map()[file.file_id] = candidate_intent
-                    retired = self.__retire_deferred_queue_intent(file.file_id, "idempotent_queue")
-                    if not retired:
-                        # An idempotent Queue must not clear Stop or report
-                        # success while its exact collision claim remains
-                        # private.  The retained terminal intent owns any
-                        # later settlement retry; this boundary owns the
-                        # single immediate failure notification.
-                        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                            "schema": "queue_readiness.v1",
-                            "phase": "final_decision",
-                            "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                            "outcome": "rejected",
-                            "reason": "idempotent_claim_settlement_pending",
-                            "dispatch_attempted": False,
-                        })
-                        _notify_failure(
-                            command,
-                            "Queue collision cleanup is still pending; Queue was rejected",
-                            409,
-                            file,
-                        )
-                        continue
-                    Controller.__clear_persist_key(
-                        self.__persist.stopped_file_names,
-                        file.name,
-                        file.path_pair_id
-                    )
-                    self.__record_transfer_stop_breadcrumb(
-                        file.file_id,
-                        source="queue",
-                        marker_before=stopped_marked,
-                        marker_after=self.__has_persist_key(
-                            self.__persist.stopped_file_names,
-                            file.name,
-                            file.path_pair_id,
-                        ),
-                        backend_outcome="success",
-                        marker_observed=False,
-                        rejection_reason="none",
-                        message="transfer_stop_queue_marker_clear",
-                    )
-                    _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                        "dispatch_mode": "idempotent_noop",
-                        "future_outcome": "not_applicable",
-                        "status_acknowledgement": "already_active" if already_active else "pending",
-                        "result": "accepted",
-                    })
-                    self.__record_command_breadcrumb(
-                        command=command,
-                        message="command_dispatched",
-                        details={
-                            "command": "QUEUE",
-                            "mode": "idempotent_noop",
-                            "already_active": already_active,
-                            "already_dispatched": already_dispatched,
-                            "stopped_marked": stopped_marked,
-                        },
-                        file=file,
-                    )
-                elif file.remote_size is None:
-                    self.__retire_deferred_queue_intent(file.file_id, "remote_unavailable")
-                    _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                        "dispatch_mode": "not_dispatched",
-                        "future_outcome": "not_applicable",
-                        "status_acknowledgement": "not_applicable",
-                        "result": "rejected",
-                        "reason": "remote_unavailable",
-                    })
-                    _notify_failure(command, "File '{}' does not exist remotely".format(command.filename), 404, file)
-                    continue
-                elif not file.remote_has_transferable_content:
-                    self.__retire_deferred_queue_intent(file.file_id, "remote_content_unavailable")
-                    _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                        "dispatch_mode": "not_dispatched",
-                        "future_outcome": "not_applicable",
-                        "status_acknowledgement": "not_applicable",
-                        "result": "rejected",
-                        "reason": "remote_has_no_transferable_content",
-                    })
-                    _notify_failure(
-                        command,
-                        "File '{}' has no transferable remote content".format(command.filename),
-                        409,
-                        file,
-                    )
-                    continue
-                # AutoQueue selects through the same effective predicate, and
-                # controller-owned builder authority cannot change between
-                # selection and this drain; rejecting its callback-free
-                # command would lose the retained candidate.
-                elif file.is_dir and command.origin != "auto_queue" and not self.is_path_pair_reconciled(
-                        file.path_pair_id
-                ) and not local_root_scan_proof_current:
-                    # Manual directory Queue must wait for a trustworthy
-                    # local+remote model boundary. Keep the caller's command
-                    # and callbacks in the controller-owned intent map while
-                    # the targeted two-sided scan establishes that boundary.
-                    def scan_authority_deferred_details() -> dict[str, object]:
-                        """Return bounded, identity-free scan readiness evidence."""
-                        local_reconciled = file.path_pair_id in getattr(
-                            self, "_Controller__reconciled_local_path_pair_ids", set(),
-                        )
-                        remote_reconciled = file.path_pair_id in getattr(
-                            self, "_Controller__reconciled_remote_path_pair_ids", set(),
-                        )
-                        unknown_local_overlay: Optional[bool] = False
-                        unknown_snapshotter = getattr(
-                            getattr(self, "_Controller__model_builder", None),
-                            "unknown_local_path_pair_ids_snapshot", None,
-                        )
-                        if callable(unknown_snapshotter):
-                            try:
-                                unknown_snapshot = unknown_snapshotter()
-                                if isinstance(unknown_snapshot, (set, frozenset, list, tuple)):
-                                    unknown_local_overlay = file.path_pair_id in unknown_snapshot
-                                else:
-                                    unknown_local_overlay = None
-                            except Exception:
-                                unknown_local_overlay = None
-                        authority_snapshot = getattr(
-                            self, "_Controller__scan_authority_snapshot", {},
-                        )
-                        if not isinstance(authority_snapshot, dict):
-                            authority_snapshot = {}
-
-                        def bounded_version(value: object) -> Optional[int]:
-                            return value if type(value) is int and 0 <= value <= 2_147_483_647 else None
-
-                        model_version = bounded_version(authority_snapshot.get("model_version"))
-                        if model_version is None:
-                            model_version = bounded_version(
-                                getattr(getattr(self, "_Controller__model", None), "version", None),
-                            )
-                        return {
-                            "schema": "queue_readiness.v2",
-                            "phase": "final_decision",
-                            "decision_boundary": "scan_authority",
-                            "origin": "manual",
-                            "outcome": "deferred",
-                            "decision": "defer",
-                            "reason": "initial_scan_authority_pending",
-                            "dispatch_attempted": False,
-                            "local_reconciled": local_reconciled,
-                            "remote_reconciled": remote_reconciled,
-                            "local_root_scan_proof_current": local_root_scan_proof_current,
-                            "unknown_local_overlay": unknown_local_overlay,
-                            "path_pair_scope_configured": file.path_pair_id in getattr(
-                                self, "_Controller__path_pairs_by_id", {},
-                            ),
-                            "publication_id": bounded_version(
-                                authority_snapshot.get("publication_id"),
-                            ),
-                            "model_version": model_version,
-                        }
-
-                    # Capture the authority boundary before invalidating the
-                    # standing reconciliation sets for the targeted scan.
-                    self.__record_queue_readiness_trace(
-                        file.file_id,
-                        "queue_final_decision",
-                        scan_authority_deferred_details,
-                    )
-                    if deferred_queue_intent is None:
-                        deferred_queue_intent = DeferredQueueIntent(
-                            command,
-                            file.file_id,
-                            file.path_pair_id,
-                            phase="initial_rescan",
-                            stop_marker_at_defer=stopped_marked,
-                        )
-                        self.__deferred_queue_intents_map()[file.file_id] = deferred_queue_intent
-                    if not deferred_queue_intent.rescan_requested:
-                        if not self.__queue_scoped_rescan(
-                                deferred_queue_intent, phase="initial_rescan",
-                        ):
-                            retired = self.__retire_deferred_queue_intent(
-                                file.file_id, "scoped_rescan_request_failed",
-                            )
-                            if retired:
-                                self.__notify_deferred_queue_failure(
-                                    deferred_queue_intent,
-                                    "scoped_rescan_request_failed",
-                                )
-                            continue
-                    _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                        "dispatch_mode": "not_dispatched",
-                        "future_outcome": "not_applicable",
-                        "status_acknowledgement": "pending",
-                        "result": "deferred",
-                        "reason": "initial_scan_authority_pending",
-                    })
-                    continue
-
-                elif file.is_dir and file.full_path != file.name:
-                    self.__retire_deferred_queue_intent(file.file_id, "directory_root_invalid")
-                    _notify_failure(
-                        command,
-                        "Queue supports directory roots only; queue the containing directory",
-                        409,
-                        file,
-                    )
-                    continue
-                else:
-                    preflight_outcome, preflight_reason, deferred_queue_intent = self.__queue_collision_preflight(
-                        file, command, deferred_queue_intent,
-                    )
-                    if preflight_outcome == "deferred":
-                        self.__deferred_queue_intents_map()[file.file_id] = cast(
-                            DeferredQueueIntent, deferred_queue_intent,
-                        )
-                        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                            "schema": "queue_readiness.v1",
-                            "phase": "final_decision",
-                            "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                            "outcome": "deferred",
-                            "reason": preflight_reason,
-                            "dispatch_attempted": False,
-                        })
-                        continue
-                    if preflight_outcome == "reject":
-                        intent_map = self.__deferred_queue_intents_map()
-                        intent_was_present = file.file_id in intent_map
-                        intent_phase = deferred_queue_intent.phase if deferred_queue_intent is not None and \
-                            deferred_queue_intent.phase in ("initial_rescan", "rescan", "collision") else "none"
-                        intent_attempts = deferred_queue_intent.scoped_rescan_attempts \
-                            if deferred_queue_intent is not None and \
-                            type(deferred_queue_intent.scoped_rescan_attempts) is int and \
-                            0 <= deferred_queue_intent.scoped_rescan_attempts <= 1_000_000 else None
-                        collision_claim_present = (
-                            self._Controller__collision_compare_claim is not None
-                            if hasattr(self, "_Controller__collision_compare_claim") else None
-                        )
-                        collision_future_present = (
-                            self._Controller__collision_compare_future is not None
-                            if hasattr(self, "_Controller__collision_compare_future") else None
-                        )
-                        intent_settlement_succeeded = self.__retire_deferred_queue_intent(
-                            file.file_id, preflight_reason,
-                        )
-                        intent_retired = intent_was_present and intent_settlement_succeeded
-                        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                            "schema": "queue_readiness.v1",
-                            "phase": "final_decision",
-                            "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                            "outcome": "rejected",
-                            "reason": preflight_reason,
-                            "dispatch_attempted": False,
-                            "intent_was_present": intent_was_present,
-                            "intent_retired": intent_retired,
-                            "intent_settlement_succeeded": intent_settlement_succeeded,
-                            "intent_phase": intent_phase,
-                            "intent_scoped_rescan_attempts": intent_attempts,
-                            "collision_claim_present": collision_claim_present,
-                            "collision_future_present": collision_future_present,
-                            "collision_observation": collision_observation
-                            if collision_observation in ("absent", "not_applicable", "present", "unknown")
-                            else "unknown",
-                            "collision_unresolved": collision_observed
-                            if collision_observation != "unknown" else None,
-                            "collision_terminalizable": collision_terminalizable
-                            if collision_observation != "unknown" else None,
-                        })
-                        _notify_failure(command, "Queue preflight is not safe", 409, file)
-                        continue
+                file = admission.file
+                transport = admission.transport
+                if transport is not None:
                     operation_sequence = None
                     lifecycle_before_queue = None
                     sync_backend_rejected = False
@@ -16510,41 +16531,11 @@ class Controller:
                         path_pair = self.__get_path_pair(file.path_pair_id)
                         local_base_dir_path = self.__get_staging_path(file.path_pair_id if path_pair else None)
                         relative_path = self.__canonical_relative_transfer_path(file)
-                        try:
-                            stopped_marked = self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
-                        except Exception:
-                            # Recheck the stop boundary immediately before
-                            # exclusion/LFTP admission.  An unavailable
-                            # result is terminal for this Queue attempt; use
-                            # the same exact-claim settlement path as the
-                            # initial admission check.
-                            self.logger.warning(
-                                "Queue final stop-state lookup failed; rejecting admission safely",
-                                exc_info=True,
-                            )
-                            if deferred_queue_intent is None:
-                                deferred_queue_intent = DeferredQueueIntent(
-                                    command, file.file_id, file.path_pair_id,
-                                )
-                                self.__deferred_queue_intents_map()[file.file_id] = deferred_queue_intent
-                            elif command is not deferred_queue_intent.command:
-                                deferred_queue_intent.command.callbacks.extend(command.callbacks)
-                                command = deferred_queue_intent.command
-                            deferred_queue_intent.stop_requested = True
-                            retired = self.__retire_deferred_queue_intent(
-                                file.file_id, "stop_state_unknown",
-                            )
-                            if retired:
-                                self.__notify_deferred_queue_failure(
-                                    deferred_queue_intent, "stop_state_unknown",
-                                )
-                            else:
-                                _notify_failure(
-                                    command,
-                                    "Queue stop state is unavailable; Queue was rejected",
-                                    409,
-                                    file,
-                                )
+                        # Recheck Stop immediately before exclusion and LFTP admission.
+                        stopped_marked = self.__queue_stop_state(
+                            command, file, transport.deferred_intent, _notify_failure, final=True,
+                        )
+                        if stopped_marked is None:
                             continue
                         self.__log_stop_resume_trace(
                             "queue_after_stop" if stopped_marked else "queue_fresh",
@@ -16596,7 +16587,7 @@ class Controller:
                                 # Diagnostic transport must not reject Queue
                                 # admission for callbacks with fixed slots.
                                 pass
-                        local_root_proof = self.__current_local_root_scan_proof(file) if local_root_scan_proof_current else None
+                        local_root_proof = self.__current_local_root_scan_proof(file) if transport.local_root_proven else None
                         exclude_patterns = self.__transfer_exclude_patterns(
                             file.file_id,
                             file.is_dir,
@@ -16673,8 +16664,8 @@ class Controller:
                             except Exception:
                                 # Optional child authority must never change Queue admission.
                                 dispatch.child_resume_parent = None
-                        is_new_transfer_lifecycle = recovery_intent is None and (
-                            pending_completion_recovery or stop_boundary or file.state not in (
+                        is_new_transfer_lifecycle = not transport.resuming_saved_folder and (
+                            transport.pending_completion or transport.stop_boundary or file.state not in (
                                 ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING,
                             )
                         )
@@ -16771,9 +16762,9 @@ class Controller:
                             "dispatch_mode": "async" if self.__uses_async_lftp_owner() else "sync",
                             "operation_sequence_present": type(operation_sequence) is int,
                             "explicit_stop": stopped_marked,
-                            "collision_observation": collision_observation,
-                            "collision_unresolved": collision_observed,
-                            "collision_terminalizable": collision_terminalizable,
+                            "collision_observation": transport.collision_observation,
+                            "collision_unresolved": transport.collision_observed,
+                            "collision_terminalizable": transport.collision_terminalizable,
                             "exclusions_present": exclusions_present,
                         })
                         def queue_lftp(
@@ -16896,7 +16887,7 @@ class Controller:
                             self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
                             continue
                         stopped_queue_lifecycle_ids.discard(file.file_id)
-                        if recovery_intent is not None:
+                        if transport.resuming_saved_folder:
                             self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
                         self.__publish_accepted_queue(
                             file, command, operation_sequence, stopped_marked, is_new_transfer_lifecycle,

@@ -16714,6 +16714,68 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
         self.controller._Controller__remote_scan_process.force_scan.assert_not_called()
 
+    def test_manual_directory_queue_waits_for_scan_while_disjoint_commands_dispatch(self):
+        waiting = self._seed_manual_directory_scan_readiness_fixture()
+        same_pair = ModelFile("same-pair.bin", False)
+        same_pair.path_pair_id = waiting.path_pair_id
+        other_pair = ModelFile(waiting.name, True)
+        other_pair.path_pair_id = "pair-b"
+        for peer in (same_pair, other_pair):
+            peer.remote_size = 100
+            peer.remote_has_transferable_content = True
+
+        controller = self.controller
+        controller._Controller__model.get_file.side_effect = {
+            file.file_id: file for file in (waiting, same_pair, other_pair)
+        }.__getitem__
+        controller._Controller__path_pairs_by_id["pair-b"] = SimpleNamespace(
+            remote_path="/remote/b", local_path="/local/b",
+        )
+        controller._Controller__path_pair_staging_paths["pair-b"] = "/local/b/incomplete"
+        controller._Controller__reconciled_local_path_pair_ids.add("pair-b")
+        controller._Controller__reconciled_remote_path_pair_ids.add("pair-b")
+        controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ()
+
+        def enqueue(file):
+            callback = MagicMock()
+            command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+            command.add_callback(callback)
+            controller.queue_command(command)
+            return callback
+
+        waiting_callback = enqueue(waiting)
+        controller._Controller__process_commands()
+        intent = controller._Controller__deferred_queue_intents[waiting.file_id]
+        self.assertEqual("initial_rescan", intent.phase)
+
+        duplicate_callback = enqueue(waiting)
+        peer_callbacks = [enqueue(same_pair), enqueue(other_pair)]
+        controller._Controller__process_commands()
+        self.assertIs(intent, controller._Controller__deferred_queue_intents[waiting.file_id])
+        self.assertNotIn(waiting.file_id, controller._Controller__pending_queue_dispatches)
+        self.assertEqual(
+            [(same_pair.name, "/remote"), (other_pair.name, "/remote/b")],
+            [(call.args[0], call.kwargs["remote_base_dir_path"])
+             for call in controller._Controller__lftp.queue.call_args_list],
+        )
+        for callback in peer_callbacks:
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+        for callback in (waiting_callback, duplicate_callback):
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_not_called()
+
+        self._release_manual_directory_scan_readiness_fixture(waiting)
+        controller._Controller__process_commands()
+        controller._Controller__process_commands()
+        self.assertNotIn(waiting.file_id, controller._Controller__deferred_queue_intents)
+        self.assertEqual(3, controller._Controller__lftp.queue.call_count)
+        self.assertEqual(waiting.name, controller._Controller__lftp.queue.call_args.args[0])
+        self.assertEqual("/remote", controller._Controller__lftp.queue.call_args.kwargs["remote_base_dir_path"])
+        for callback in (waiting_callback, duplicate_callback):
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+
     def test_manual_directory_queue_initial_fence_requires_later_tokens_on_both_sides(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         callback = MagicMock()
