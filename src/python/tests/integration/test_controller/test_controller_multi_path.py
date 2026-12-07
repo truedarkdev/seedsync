@@ -10,6 +10,7 @@ import unittest
 import shlex
 import time
 from queue import Empty
+from concurrent.futures import Future
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -17,6 +18,8 @@ import pytest
 from common import Args, Config, Context, Status, overrides
 from common.path_pair import PathPair, PathPairManager
 from controller import Controller, ControllerPersist
+from controller.controller import _LftpOperation
+from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
 
 
@@ -325,6 +328,63 @@ class TestControllerMultiPath(unittest.TestCase):
         duplicate_callback.on_success.assert_called_once_with()
         duplicate_callback.on_failure.assert_not_called()
         peer_callback.on_success.assert_called_once_with()
+
+    def test_pending_future_does_not_hold_same_and_other_pair_folder_settlement(self):
+        root_name = "peer-folder"
+        total_size = 1024 * 1024
+        for remote in (self.remote_movies, self.remote_tv):
+            path = os.path.join(remote, root_name)
+            os.mkdir(path)
+            self._write_file(path, "payload.bin", total_size)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self._start_controller()
+        pairs = self.movies_pair_id, self.tv_pair_id
+        self._process_until(
+            lambda: all(self.controller.is_path_pair_reconciled(pair) for pair in pairs),
+            "Both paths must have current source and local scans",
+        )
+
+        held = Future()
+        self.assertTrue(held.set_running_or_notify_cancel())
+        held_file = ModelFile.build_file_id(self.duplicate_name, self.movies_pair_id)
+        operation = _LftpOperation("queue", held, held_file, operation_sequence=1)
+        self.controller._Controller__lftp_operation_sequences[held_file] = 1
+        self.controller._Controller__lftp_operations.append(operation)
+
+        def find(file_id):
+            return next(file for file in self.controller.get_model_files() if file.file_id == file_id)
+
+        def queue_command(action, file_id):
+            command = Controller.Command(action, file_id)
+            callback = MagicMock()
+            command.add_callback(callback)
+            self.controller.queue_command(command)
+            return callback
+
+        try:
+            for pair in pairs:
+                file_id = ModelFile.build_file_id(root_name, pair)
+                self.assertEqual(total_size, find(file_id).remote_size)
+                queue = queue_command(Controller.Command.Action.QUEUE, file_id)
+                self._process_until(
+                    lambda: queue.on_success.called and 0 < (find(file_id).local_size or 0) < total_size,
+                    f"The folder in {pair} must Queue and publish positive bytes before the held Future completes",
+                )
+                stop = queue_command(Controller.Command.Action.STOP, file_id)
+                self._process_until(
+                    lambda: stop.on_success.called and find(file_id).explicitly_stopped and
+                    find(file_id).state == ModelFile.State.DEFAULT,
+                    f"The folder in {pair} must Stop with authoritative membership",
+                )
+                for callback in (queue, stop):
+                    callback.on_success.assert_called_once_with()
+                    callback.on_failure.assert_not_called()
+                self.assertFalse(held.done())
+                self.assertIn(operation, self.controller._Controller__lftp_operations)
+        finally:
+            held.set_result(True)
+        self.controller.process()
+        self.assertNotIn(operation, self.controller._Controller__lftp_operations)
 
     def test_queue_and_delete_commands_use_matching_path_pair_roots(self):
         self._start_controller()

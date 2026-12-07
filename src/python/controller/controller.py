@@ -61,6 +61,10 @@ from .retry_root_proof import (
 from .storage_geometry import backing_directory, path_contains, retry_root_logical_scopes
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
 from .command_cleanup import CommandProcess, CommandProcessCleanup, delete_local_timing_correlation
+from .lftp_operation_settlement import (
+    LftpCompletion, LftpOperation as _LftpOperation, LftpQueueResult as _LftpQueueResult,
+    LftpSettlementActions, QueueStagingAuthority as _QueueStagingAuthority, drain_lftp_operations,
+)
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import (
@@ -1272,40 +1276,6 @@ class DeferredQueueIntent:
     # Diagnostic-only deduplication/throttle for scan-result intake. These
     # values never participate in Queue authority or survive persistence.
     diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
-@dataclass
-class _LftpOperation:
-    action: str
-    future: Future[object]
-    file_id: Optional[str] = None
-    operation_sequence: int = 0
-    pending_dispatch: Optional[PendingQueueDispatch] = None
-    download_start_lifecycle_before: Optional[DownloadStartLifecycleEntry] = None
-    # Executor observations are deliberately independent from Queue/file/model
-    # lineages.  These fields are populated only after the explicit diagnostic
-    # category gate has passed.
-    executor_correlation: Optional[str] = None
-    stop: Optional[StopSettlement] = None
-    retry_staged_queue: Optional[Callable[[], Future[object]]] = None
-
-
-class _QueueStagingAuthority(Enum):
-    CURRENT = "current"
-    CHANGED = "changed"
-    WORK_LOCK_BUSY = "work_lock_busy"
-    EXPIRED = "expired"
-
-
-@dataclass(frozen=True)
-class _LftpQueueResult:
-    """Backend result paired with the prompt outcome from the same PTY command."""
-
-    result: object
-    command_prompt_timed_out: bool
-    child_pre_census_clear: bool = False
-    refusal: Optional[str] = None
-    staging_authority: Optional[_QueueStagingAuthority] = None
-
-
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
 _PERFORMANCE_DIAGNOSTIC_STATUS_SCAN_LIMIT = 10000
 
@@ -3673,337 +3643,159 @@ class Controller:
                 self.__settle_stop_callbacks(operation, True)
 
     def __drain_lftp_operations(self) -> None:
-        record_fractional_queue_trace = _record_fractional_queue_trace
-        fractional_queue_flow_id = _fractional_queue_flow_id
-        operations = getattr(self, "_Controller__lftp_operations", [])
-        failed_operation_sequences = getattr(
-            self, "_Controller__lftp_failed_operation_sequences", None
+        failed_sequences = getattr(self, "_Controller__lftp_failed_operation_sequences", None)
+        if not isinstance(failed_sequences, set):
+            failed_sequences = self.__lftp_failed_operation_sequences = set()
+        actions = LftpSettlementActions(
+            is_current=self.__lftp_operation_is_current,
+            read_pending=lambda file_id: self.__pending_queue_dispatches.get(file_id),
+            read_dispatch=Controller.__lftp_completion_dispatch,
+            executor_closing=lambda: self.__lftp_executor_closing,
+            invalidate_queue_status=lambda: self.__invalidate_lftp_status_for_queue(),
+            report=partial(Controller.__report_lftp_completion, self),
+            publish_guarded=partial(Controller.__publish_lftp_guarded_queue, self),
+            reject_guarded=partial(Controller.__reject_lftp_guarded_queue, self),
+            accept_child=partial(Controller.__retain_lftp_child_resume, self),
+            schedule_stop_poll=partial(Controller.__schedule_lftp_stop_poll, self),
+            begin_stop_poll=partial(Controller.__begin_lftp_stop_poll, self),
+            expire_stop=lambda operation: self.__expire_stop_observation(operation),
+            settle_stop=lambda operation, success, message, status: self.__settle_stop_callbacks(
+                operation, success, message, status,
+            ),
+            rollback=partial(Controller.__rollback_lftp_operation, self),
         )
-        if not isinstance(failed_operation_sequences, set):
-            failed_operation_sequences = set()
-            self.__lftp_failed_operation_sequences = failed_operation_sequences
-        remaining: list[_LftpOperation] = []
-        retired_queue_operations: list[tuple[_LftpOperation, bool, bool, str]] = []
-        for operation in operations:
-            stop = getattr(operation, "stop", None)
-            if stop is not None and stop.waiting:
-                if stop.callbacks is None:
-                    continue
-                if not self.__lftp_operation_is_current(operation):
-                    self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
-                    continue
-                if stop.expired(time.monotonic()):
-                    self.__expire_stop_observation(operation)
-                    continue
-                remaining.append(operation)
-                self.__next_lftp_status_poll_at = stop.observation_retry_at(
-                    self.__next_lftp_status_poll_at,
-                    getattr(self, "_Controller__lftp_status_future", None) is not None,
-                    getattr(self, "_Controller__lftp_status_poll_retry_seconds", 1), datetime.now(),
-                )
-                continue
-            if not operation.future.done():
-                remaining.append(operation)
-                continue
-            future_outcome = "accepted"
-            completed_result: object = None
-            command_prompt_timed_out = False
-            harvest_error: Optional[BaseException] = None
+        self.__lftp_operations, retired = drain_lftp_operations(
+            getattr(self, "_Controller__lftp_operations", []), failed_sequences, actions,
+        )
+        for operation, completion in retired:
+            recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence, create=False)
+            if recorder is not None:
+                recorder("operation_retired", completion.retirement_trace())
+
+    @staticmethod
+    def __lftp_completion_dispatch(operation: _LftpOperation) -> Optional[PendingQueueDispatch]:
+        dispatch = getattr(operation, "pending_dispatch", None)
+        return dispatch if isinstance(dispatch, PendingQueueDispatch) else None
+
+    def __report_lftp_completion(self, operation: _LftpOperation, completion: LftpCompletion,
+                                 authority: Optional[_QueueStagingAuthority]) -> None:
+        action, file_id = operation.action, getattr(operation, "file_id", None)
+        if completion.error is not None:
+            self.logger.warning("Asynchronous lftp %s failed: %s", action, completion.error)
+        if authority is not None:
+            self.logger.info("Folder Queue declined before download: %s", authority.value)
+        flow_id = _fractional_queue_flow_id(self, file_id, operation.operation_sequence) \
+            if action == "queue" and isinstance(file_id, str) else None
+        self.__record_lftp_executor_observation(
+            getattr(operation, "executor_correlation", None), action, "harvest", completion.outcome,
+            error=completion.error, exception_family=None, flow_id=flow_id,
+        )
+        if file_id is None or action not in ("queue", "stop"):
+            return
+        marked = file_id in self.__persist.stopped_file_names
+        if action == "stop" or marked:
+            self.__record_transfer_stop_breadcrumb(
+                file_id, source=action, marker_before=marked, marker_after=marked, marker_observed=marked,
+                backend_outcome=completion.outcome if completion.failed else "success",
+                operation_sequence=getattr(operation, "operation_sequence", None),
+                rejection_reason=completion.rejection_reason,
+                message="transfer_stop_backend_outcome" if action == "stop" else "transfer_stop_queue_backend_outcome",
+            )
+        if action == "queue":
+            _record_fractional_queue_trace(self, file_id, "queue_future_outcome", completion.queue_trace, flow_id=flow_id)
+
+    def __publish_lftp_guarded_queue(self, operation: _LftpOperation, dispatch: PendingQueueDispatch,
+                                     guarded: _GuardedChildQueue | _GuardedStagingQueue, staged_folder: bool) -> None:
+        file_id = operation.file_id
+        assert file_id is not None
+        if staged_folder and dispatch.folder_resume_intent is not None and \
+                not self.__write_folder_resume_intent(file_id, dispatch.folder_resume_intent):
+            dispatch.folder_resume_intent = None
+        self.__publish_accepted_queue(
+            guarded.file, guarded.command, operation.operation_sequence, guarded.stopped_marked, guarded.new_lifecycle,
+        )
+        if not staged_folder:
+            Controller.__retain_lftp_child_resume(self, file_id, dispatch)
+        self.__validate_process.clear(file_id)
+        self.__record_command_breadcrumb(
+            command=guarded.command, message="command_finished", file=guarded.file,
+            details={"command": "QUEUE", "lifecycle_phase": "dispatch", "completion": "accepted"},
+        )
+        for index, callback in enumerate(guarded.command.callbacks):
+            self.__record_queue_callback_trace(guarded.command, index, "success")
             try:
-                completed_result = operation.future.result()
-                if isinstance(completed_result, _LftpQueueResult):
-                    result = completed_result.result
-                    command_prompt_timed_out = completed_result.command_prompt_timed_out
-                else:
-                    result = completed_result
-                failed = operation.action in ("queue", "stop") and result is False
-                if failed:
-                    future_outcome = "rejected"
-            except Exception as exc:
-                result = None
-                failed = True
-                future_outcome = "error"
-                harvest_error = exc
-                self.logger.warning("Asynchronous lftp %s failed: %s", operation.action, exc)
-            dispatch = getattr(operation, "pending_dispatch", None)
-            staged = dispatch.guarded_staging if isinstance(dispatch, PendingQueueDispatch) else None
-            retry = getattr(operation, "retry_staged_queue", None)
-            authority = completed_result.staging_authority if isinstance(completed_result, _LftpQueueResult) else None
-            if staged is not None and retry is not None and authority is _QueueStagingAuthority.WORK_LOCK_BUSY and \
-                    self.__lftp_operation_is_current(operation) and \
-                    self.__pending_queue_dispatches.get(operation.file_id) is dispatch and \
-                    not self.__lftp_executor_closing:
-                deadline = staged.command.queue_deadline_monotonic
-                if deadline is not None and time.monotonic() < deadline:
-                    # The prior worker returned before touching the PTY. Keep this reservation
-                    # and check fresh custody again behind any already-scheduled peer operations.
-                    try:
-                        operation.future = retry()
-                    except RuntimeError:
-                        pass
-                    else:
-                        self.__invalidate_lftp_status_for_queue()
-                        remaining.append(operation)
-                        continue
-            if staged is not None and authority is not None:
-                self.logger.info("Folder Queue declined before download: %s", authority.value)
-            executor_harvest_outcome = (
-                "rejected" if future_outcome == "rejected" else
-                "error" if future_outcome == "error" else "accepted"
+                callback.on_success()
+            except Exception:
+                self.logger.warning("Guarded Queue callback failed", exc_info=True)
+
+    def __reject_lftp_guarded_queue(self, operation: _LftpOperation, dispatch: PendingQueueDispatch,
+                                    guarded: _GuardedChildQueue | _GuardedStagingQueue,
+                                    completion: LftpCompletion, message: str, status: int) -> None:
+        if completion.failed and self.__pending_queue_dispatches.get(operation.file_id) is dispatch:
+            self.__pending_queue_dispatches.pop(operation.file_id, None)
+        self.__notify_queue_failure_callbacks(guarded.command, message, status)
+
+    def __retain_lftp_child_resume(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
+        try:
+            self.__accept_child_resume(file_id, dispatch)
+        except Exception:
+            self.logger.warning("Unable to retain child resume authority", exc_info=True)
+
+    def __schedule_lftp_stop_poll(self, stop: StopSettlement) -> None:
+        self.__next_lftp_status_poll_at = stop.observation_retry_at(
+            self.__next_lftp_status_poll_at, getattr(self, "_Controller__lftp_status_future", None) is not None,
+            getattr(self, "_Controller__lftp_status_poll_retry_seconds", 1), datetime.now(),
+        )
+
+    def __begin_lftp_stop_poll(self, stop: StopSettlement) -> None:
+        now = time.monotonic()
+        with self.__model_lock:
+            self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
+            self.__retire_lftp_status_future_locked()
+            stop.begin_observing(self.__progress_publication_epoch, now)
+        self.__next_lftp_status_poll_at = None
+        self.__lftp_idle_status_authoritative = False
+
+    def __rollback_lftp_operation(self, operation: _LftpOperation, completion: LftpCompletion,
+                                  predecessor_failed: bool) -> None:
+        file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
+        previous_lifecycle = getattr(operation, "download_start_lifecycle_before", None)
+        if operation.action == "queue" and file_id is not None:
+            pending = self.__queue_dispatch_pending()
+            dispatch = pending.get(file_id)
+            if dispatch is not None and dispatch.operation_sequence == operation.operation_sequence:
+                pending.pop(file_id, None)
+                if completion.outcome == "rejected" and dispatch.folder_resume_intent is not None:
+                    self.__write_folder_resume_intent(file_id, None)
+            self.__restore_failed_queue_lifecycle(file_id, previous_lifecycle)
+            if file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
+                self.__retire_startup_folder_presentation(file_id)
+        elif operation.action == "stop" and file_id is not None:
+            stopped = self.__persist.stopped_file_names
+            marker_before = file_id in stopped
+            if stop is None or not stop.marker_before:
+                stopped.discard(file_id)
+            folder = stop.folder_resume if stop is not None else None
+            if completion.outcome == "rejected" and folder is not None and not predecessor_failed:
+                folder_id, identity = folder
+                if folder_id not in self.__persist.folder_resume_intents:
+                    self.__write_folder_resume_intent(folder_id, identity)
+            if operation.pending_dispatch is not None and not predecessor_failed:
+                self.__queue_dispatch_pending().setdefault(file_id, operation.pending_dispatch)
+            self.__restore_failed_stop_lifecycle(file_id, previous_lifecycle)
+            self.__record_transfer_stop_breadcrumb(
+                file_id, source="rollback", marker_before=marker_before, marker_after=file_id in stopped,
+                backend_outcome=completion.outcome, marker_observed=file_id in stopped,
+                operation_sequence=getattr(operation, "operation_sequence", None),
+                rejection_reason=completion.rejection_reason, message="transfer_stop_marker_rollback",
             )
-            self.__record_lftp_executor_observation(
-                getattr(operation, "executor_correlation", None),
-                getattr(operation, "action", "unknown"),
-                "harvest",
-                executor_harvest_outcome,
-                error=harvest_error,
-                exception_family=None,
-                flow_id=(
-                    _fractional_queue_flow_id(
-                        self, operation.file_id, operation.operation_sequence,
-                    )
-                    if operation.action == "queue" and isinstance(getattr(operation, "file_id", None), str)
-                    else None
-                ),
-            )
-            operation_file_id = getattr(operation, "file_id", None)
-            if operation.action == "queue" and isinstance(operation_file_id, str) and \
-                    type(getattr(operation, "operation_sequence", None)) is int and \
-                    operation.operation_sequence > 0:
-                retired_queue_operations.append((
-                    operation, command_prompt_timed_out, failed, future_outcome,
-                ))
-            if operation.action in ("queue", "stop") and operation_file_id is not None:
-                marker_observed = operation_file_id in self.__persist.stopped_file_names
-                if operation.action == "stop":
-                    self.__record_transfer_stop_breadcrumb(
-                        operation_file_id,
-                        source="stop",
-                        marker_before=marker_observed,
-                        marker_after=marker_observed,
-                        backend_outcome=(
-                            "success" if future_outcome == "accepted" else future_outcome
-                        ),
-                        marker_observed=marker_observed,
-                        operation_sequence=getattr(operation, "operation_sequence", None),
-                        rejection_reason=(
-                            "none" if future_outcome == "accepted" else
-                            ("backend_rejected" if future_outcome == "rejected" else "backend_error")
-                        ),
-                        message="transfer_stop_backend_outcome",
-                    )
-                elif marker_observed:
-                    self.__record_transfer_stop_breadcrumb(
-                        operation_file_id,
-                        source="queue",
-                        marker_before=True,
-                        marker_after=True,
-                        backend_outcome=(
-                            "success" if future_outcome == "accepted" else future_outcome
-                        ),
-                        marker_observed=True,
-                        operation_sequence=getattr(operation, "operation_sequence", None),
-                        rejection_reason=(
-                            "none" if future_outcome == "accepted" else
-                            ("backend_rejected" if future_outcome == "rejected" else "backend_error")
-                        ),
-                        message="transfer_stop_queue_backend_outcome",
-                    )
-            if operation.action == "queue" and operation_file_id is not None:
-                queue_outcome = (
-                    "prompt_timeout" if command_prompt_timed_out else
-                    "backend_rejection" if future_outcome == "rejected" else
-                    "exception" if future_outcome == "error" else "accepted"
-                )
-                record_fractional_queue_trace(self, operation_file_id, "queue_future_outcome", lambda: {
-                    "schema": "fractional_mtime_redownload.queue_future.v2",
-                    "dispatch_mode": "async_future",
-                    "outcome": queue_outcome,
-                    "future_outcome": "success" if future_outcome == "accepted" else (
-                        "backend_rejection" if future_outcome == "rejected" else future_outcome
-                    ),
-                    "command_prompt_timed_out": command_prompt_timed_out,
-                    "status_acknowledgement": "not_observed" if not failed else "not_applicable",
-                    "result": "accepted" if not failed else "rejected",
-                }, flow_id=fractional_queue_flow_id(
-                    self, operation_file_id, operation.operation_sequence,
-                ))
-            if (
-                failed
-                and operation.action == "queue"
-                and operation.file_id is not None
-            ):
-                failed_operation_sequences.difference_update({
-                    entry for entry in failed_operation_sequences
-                    if entry[0] == operation.file_id
-                })
-                failed_operation_sequences.add(
-                    (operation.file_id, operation.operation_sequence)
-                )
-            guarded = ((dispatch.guarded_child or dispatch.guarded_staging) if isinstance(dispatch, PendingQueueDispatch) and
-                       operation.action == "queue" else None)
-            if guarded is not None:
-                assert dispatch is not None and operation_file_id is not None
-                staged_folder = dispatch.guarded_staging is not None
-                dispatch.guarded_child = None
-                dispatch.guarded_staging = None
-                current = (self.__lftp_operation_is_current(operation)
-                           and self.__pending_queue_dispatches.get(operation_file_id) is dispatch
-                           and (staged_folder or dispatch.child_resume_parent is not None))
-                if current and not failed and not command_prompt_timed_out:
-                    if staged_folder and dispatch.folder_resume_intent is not None and \
-                            not self.__write_folder_resume_intent(operation_file_id, dispatch.folder_resume_intent):
-                        dispatch.folder_resume_intent = None
-                    self.__publish_accepted_queue(
-                        guarded.file, guarded.command, operation.operation_sequence,
-                        guarded.stopped_marked, guarded.new_lifecycle,
-                    )
-                    if not staged_folder:
-                        try:
-                            self.__accept_child_resume(operation_file_id, dispatch)
-                        except Exception:
-                            self.logger.warning("Unable to retain child resume authority", exc_info=True)
-                    self.__validate_process.clear(operation_file_id)
-                    self.__record_command_breadcrumb(
-                        command=guarded.command, message="command_finished", file=guarded.file,
-                        details={"command": "QUEUE", "lifecycle_phase": "dispatch", "completion": "accepted"},
-                    )
-                    for index, callback in enumerate(guarded.command.callbacks):
-                        self.__record_queue_callback_trace(guarded.command, index, "success")
-                        try:
-                            callback.on_success()
-                        except Exception:
-                            self.logger.warning("Guarded Queue callback failed", exc_info=True)
-                else:
-                    if failed and self.__pending_queue_dispatches.get(operation_file_id) is dispatch:
-                        self.__pending_queue_dispatches.pop(operation_file_id, None)
-                    refusal = completed_result.refusal if isinstance(completed_result, _LftpQueueResult) else None
-                    target = "folder" if staged_folder else "child"
-                    self.__notify_queue_failure_callbacks(
-                        guarded.command,
-                        refusal or ("the transfer backend outcome is unknown" if command_prompt_timed_out else
-                                    f"the {target} Queue was superseded" if not current else
-                                    f"the transfer backend rejected the {target} Queue"),
-                        504 if command_prompt_timed_out else 409 if refusal or not current else 500,
-                    )
-                continue
-            stop_predecessor_key = None
-            stop_predecessor_failed = False
-            if (
-                operation.action == "stop"
-                and getattr(operation, "file_id", None) is not None
-                and getattr(operation, "pending_dispatch", None) is not None
-            ):
-                stop_predecessor_key = (
-                    operation.file_id,
-                    operation.pending_dispatch.operation_sequence,
-                )
-                stop_predecessor_failed = stop_predecessor_key in failed_operation_sequences
-                failed_operation_sequences.discard(stop_predecessor_key)
-            if stop is not None and stop.callbacks is not None:
-                if not self.__lftp_operation_is_current(operation):
-                    self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
-                elif not failed:
-                    now = time.monotonic()
-                    with self.__model_lock:
-                        self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
-                        self.__retire_lftp_status_future_locked()
-                        stop.begin_observing(self.__progress_publication_epoch, now)
-                    remaining.append(operation)
-                    self.__next_lftp_status_poll_at = None
-                    self.__lftp_idle_status_authoritative = False
-            if (operation.action == "queue" and not failed and not command_prompt_timed_out and
-                    isinstance(completed_result, _LftpQueueResult) and completed_result.child_pre_census_clear and
-                    operation.file_id is not None and isinstance(operation.pending_dispatch, PendingQueueDispatch) and
-                    operation.pending_dispatch.child_resume_parent is not None and
-                    self.__lftp_operation_is_current(operation)):
-                try:
-                    self.__accept_child_resume(operation.file_id, operation.pending_dispatch)
-                except Exception:
-                    self.logger.warning("Unable to retain child resume authority", exc_info=True)
-            if not failed or not self.__lftp_operation_is_current(operation):
-                continue
-            if operation.action == "queue" and operation.file_id is not None:
-                pending = self.__queue_dispatch_pending()
-                dispatch = pending.get(operation.file_id)
-                if dispatch is not None and dispatch.operation_sequence == operation.operation_sequence:
-                    pending.pop(operation.file_id, None)
-                    if future_outcome == "rejected" and dispatch.folder_resume_intent is not None:
-                        self.__write_folder_resume_intent(operation.file_id, None)
-                self.__restore_failed_queue_lifecycle(
-                    operation.file_id,
-                    getattr(operation, "download_start_lifecycle_before", None),
-                )
-                if operation.file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
-                    self.__retire_startup_folder_presentation(operation.file_id)
-            elif operation.action == "stop" and operation.file_id is not None:
-                marker_before_rollback = operation.file_id in self.__persist.stopped_file_names
-                if stop is None or not stop.marker_before:
-                    self.__persist.stopped_file_names.discard(operation.file_id)
-                stopped_folder = stop.folder_resume if stop is not None else None
-                if future_outcome == "rejected" and stopped_folder is not None and not stop_predecessor_failed:
-                    folder_id, identity = stopped_folder
-                    if folder_id not in self.__persist.folder_resume_intents:
-                        self.__write_folder_resume_intent(folder_id, identity)
-                predecessor_failed = (
-                    operation.pending_dispatch is not None
-                    and stop_predecessor_failed
-                )
-                if operation.pending_dispatch is not None and not predecessor_failed:
-                    pending = self.__queue_dispatch_pending()
-                    if operation.file_id not in pending:
-                        pending[operation.file_id] = operation.pending_dispatch
-                self.__restore_failed_stop_lifecycle(
-                    operation.file_id,
-                    getattr(operation, "download_start_lifecycle_before", None),
-                )
-                self.__record_transfer_stop_breadcrumb(
-                    operation.file_id,
-                    source="rollback",
-                    marker_before=marker_before_rollback,
-                    marker_after=operation.file_id in self.__persist.stopped_file_names,
-                    backend_outcome=future_outcome,
-                    marker_observed=operation.file_id in self.__persist.stopped_file_names,
-                    operation_sequence=getattr(operation, "operation_sequence", None),
-                    rejection_reason=(
-                        "backend_rejected" if future_outcome == "rejected" else "backend_error"
-                    ),
-                    message="transfer_stop_marker_rollback",
-                )
-            elif operation.action == "reconfigure":
-                self.__restore_lftp_reconfigure_request()
-            if stop is not None and stop.callbacks is not None:
-                cancelled = operation.future.cancelled()
-                self.__settle_stop_callbacks(operation, False,
-                    "Stop was cancelled" if cancelled else
-                    "File could not be stopped" if future_outcome == "rejected" else "Transfer backend error",
-                    503 if cancelled else 409 if future_outcome == "rejected" else 500)
-            self.__next_lftp_status_poll_at = None
-            self.__lftp_status_poll_correlation = None
-            self.__lftp_idle_status_authoritative = False
-        self.__lftp_operations = remaining
-        # The assignment above is the registry retirement boundary. Emit the
-        # terminal Queue projection only after the completed operation is no
-        # longer retained, while keeping all payloads fixed and identity-free.
-        for operation, command_prompt_timed_out, failed, future_outcome in retired_queue_operations:
-            recorder = self.__incoming_recovery_flow_recorder(
-                operation.file_id, operation.operation_sequence, create=False,
-            )
-            if recorder is None:
-                continue
-            if command_prompt_timed_out:
-                classification = "timeout"
-                command_outcome = "prompt_timeout"
-            else:
-                failed_outcome = failed or future_outcome in {"rejected", "error"}
-                classification = "command_error" if failed_outcome else "none"
-                command_outcome = "error" if failed_outcome else "success"
-            recorder("operation_retired", {
-                "phase": "retirement",
-                "classification": classification,
-                "command_outcome": command_outcome,
-                "future_state": "finalized",
-            })
+        elif operation.action == "reconfigure":
+            self.__restore_lftp_reconfigure_request()
+        if stop is not None and stop.callbacks is not None:
+            self.__settle_stop_callbacks(operation, False, *completion.stop_failure(operation.future.cancelled()))
+        self.__next_lftp_status_poll_at = None
+        self.__lftp_status_poll_correlation = None
+        self.__lftp_idle_status_authoritative = False
 
     def __lftp_status_lineage_enabled(self) -> bool:
         """Check diagnostic policy before creating a poll correlation."""
@@ -14248,8 +14040,14 @@ class Controller:
         already-consumed opaque correlation for this exact status poll; it is
         projected only alongside one exact, retained target row.
         """
-        record_fractional_queue_trace = _record_fractional_queue_trace
-        fractional_queue_flow_id = _fractional_queue_flow_id
+        def record_ack(file_id: str, dispatch: PendingQueueDispatch, acknowledgement: str,
+                       future_outcome: str, result: str, **evidence: str) -> None:
+            _record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
+                "schema": "fractional_mtime_redownload.queue_status_ack.v2",
+                "status_acknowledgement": acknowledgement, "future_outcome": future_outcome,
+                "result": result, **evidence,
+            }, flow_id=_fractional_queue_flow_id(self, file_id, dispatch.operation_sequence))
+
         pending = self.__queue_dispatch_pending()
         status_counts: dict[str, int] = {}
         membership_is_exact = diagnostic_statuses is not None
@@ -14350,14 +14148,7 @@ class Controller:
             if file_id in active_file_ids:
                 dispatch = pending[file_id]
                 if status is not None and status.state == LftpJobStatus.State.QUEUED:
-                    record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                        "status_acknowledgement": "queued",
-                        "future_outcome": "not_observed",
-                        "result": "pending",
-                    }, flow_id=fractional_queue_flow_id(
-                        self, file_id, dispatch.operation_sequence,
-                    ))
+                    record_ack(file_id, dispatch, "queued", "not_observed", "pending")
                     # A raw QUEUED row is only acknowledgement that the
                     # backend accepted the operation.  Keep the accepted
                     # dispatch until RUNNING is authoritative or a fresh
@@ -14368,15 +14159,8 @@ class Controller:
                     if status is None or status.state != LftpJobStatus.State.RUNNING or status.type not in (
                             LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET,
                     ):
-                        record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                            "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                            "status_acknowledgement": "ambiguous",
-                            "future_outcome": "not_observed",
-                            "result": "pending",
-                            "reason": "running_identity_unproven",
-                        }, flow_id=fractional_queue_flow_id(
-                            self, file_id, dispatch.operation_sequence,
-                        ))
+                        record_ack(file_id, dispatch, "ambiguous", "not_observed", "pending",
+                                   reason="running_identity_unproven")
                         # A queued status has not reset an old map yet. Keep
                         # this existing dispatch until a running GET/PGET is
                         # authoritative; otherwise a restart could trust the
@@ -14390,15 +14174,8 @@ class Controller:
                 # A fresh healthy transport snapshot has made the accepted
                 # lifecycle authoritative. The model's active-state guard now
                 # owns duplicate suppression.
-                record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                    "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                    "status_acknowledgement": "running",
-                    "future_outcome": "not_observed",
-                    "result": "accepted",
-                    "retirement_reason": "running_status_observed",
-                }, flow_id=fractional_queue_flow_id(
-                    self, file_id, dispatch.operation_sequence,
-                ))
+                record_ack(file_id, dispatch, "running", "not_observed", "accepted",
+                           retirement_reason="running_status_observed")
                 del pending[file_id]
                 continue
 
@@ -14406,15 +14183,8 @@ class Controller:
                 # The snapshot is not idle, so an absent job remains
                 # ambiguous until its next authoritative reconciliation.
                 dispatch = pending[file_id]
-                record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                    "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                    "status_acknowledgement": "ambiguous",
-                    "future_outcome": "not_observed",
-                    "result": "pending",
-                    "reason": "other_active_work",
-                }, flow_id=fractional_queue_flow_id(
-                    self, file_id, dispatch.operation_sequence,
-                ))
+                record_ack(file_id, dispatch, "ambiguous", "not_observed", "pending",
+                           reason="other_active_work")
                 continue
             dispatch = pending[file_id]
             matching_queue_operations = [
@@ -14422,71 +14192,32 @@ class Controller:
                 if operation.action == "queue" and operation.file_id == file_id and
                 operation.operation_sequence == dispatch.operation_sequence
             ]
+            future_outcome = "not_observed"
             if matching_queue_operations:
                 operation = matching_queue_operations[-1]
                 if not operation.future.done():
-                    record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                        "status_acknowledgement": "future_pending",
-                        "future_outcome": "pending",
-                        "result": "pending",
-                    }, flow_id=fractional_queue_flow_id(
-                        self, file_id, dispatch.operation_sequence,
-                    ))
+                    record_ack(file_id, dispatch, "future_pending", "pending", "pending")
                     continue
-                future_outcome = "success"
-                try:
-                    completed_result = operation.future.result()
-                    result = (
-                        completed_result.result
-                        if isinstance(completed_result, _LftpQueueResult)
-                        else completed_result
-                    )
-                    accepted = result is not False
-                except Exception:
-                    accepted = False
-                    future_outcome = "error"
-                if not accepted and future_outcome != "error":
-                    future_outcome = "backend_rejection"
-                if not accepted:
-                    record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                        "status_acknowledgement": "rejected",
-                        "future_outcome": future_outcome,
-                        "result": "rejected",
-                        "retirement_reason": "queue_future_rejected",
-                    }, flow_id=fractional_queue_flow_id(
-                        self, file_id, dispatch.operation_sequence,
-                    ))
+                completion = LftpCompletion.harvest(operation)
+                future_outcome = completion.queue_future_outcome
+                if completion.failed:
+                    record_ack(file_id, dispatch, "rejected", future_outcome, "rejected",
+                               retirement_reason="queue_future_rejected")
                     # Let the ordinary queue failure path restore its command
                     # lifecycle, but never let its stale intent become a
                     # completion candidate in the interim.
                     del pending[file_id]
                     continue
             if idle_completion_proven_file_ids is not None and file_id not in idle_completion_proven_file_ids:
-                record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                    "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                    "status_acknowledgement": "ambiguous",
-                    "future_outcome": future_outcome if matching_queue_operations else "not_observed",
-                    "result": "pending",
-                    "reason": "physical_completion_unproven",
-                }, flow_id=fractional_queue_flow_id(
-                    self, file_id, dispatch.operation_sequence,
-                ))
+                record_ack(file_id, dispatch, "ambiguous", future_outcome, "pending",
+                           reason="physical_completion_unproven")
                 # An empty status alone cannot distinguish an accepted Queue
                 # that never started from a fast completed GET. ModelUpdater
                 # supplies exact reconciled staging proof for the latter.
                 continue
             del pending[file_id]
-            record_fractional_queue_trace(self, file_id, "queue_status_ack", lambda: {
-                "schema": "fractional_mtime_redownload.queue_status_ack.v2",
-                "status_acknowledgement": "idle_completion",
-                "future_outcome": future_outcome if matching_queue_operations else "not_observed",
-                "result": "accepted",
-                "retirement_reason": "fresh_idle_without_active_status",
-            }, flow_id=fractional_queue_flow_id(
-                self, file_id, dispatch.operation_sequence,
-            ))
+            record_ack(file_id, dispatch, "idle_completion", future_outcome, "accepted",
+                       retirement_reason="fresh_idle_without_active_status")
             if not self.__is_explicitly_stopped(dispatch.name, dispatch.path_pair_id):
                 retired_without_running.add((
                     dispatch.name,
