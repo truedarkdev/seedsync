@@ -11395,6 +11395,61 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(self.model_builder.has_changes())
         self.assertEqual(ModelFile.State.DELETED, self.model_builder.build_model().get_file(file_id).state)
 
+    def test_remote_unknown_addition_preserves_only_the_same_live_mirror_delta(self):
+        pair_id = "pair-a"
+        remote = SystemFile("sample-directory", 40, True)
+        remote.path_pair_id = pair_id
+        remote.add_child(SystemFile("transfer.bin", 39, False, mtime_ns=1))
+        remote.add_child(SystemFile("already.bin", 1, False, mtime_ns=1))
+        staged = SystemFile("sample-directory", 0, True, is_staging=True)
+        staged.path_pair_id = pair_id
+        file_id = ModelFile.build_file_id(remote.name, pair_id)
+
+        for case in ("same mirror", "new owner", "revoked owner", "Deleted root", "local source", "local unknown"):
+            with self.subTest(case=case):
+                builder = ModelBuilder()
+                waiting = SystemFile("previous.bin", 10, False)
+                waiting.path_pair_id = pair_id
+                waiting_id = ModelFile.build_file_id(waiting.name, pair_id)
+                builder.set_remote_files([remote, waiting])
+                builder.set_active_files([staged])
+                if case == "Deleted root":
+                    builder.set_downloaded_files({waiting_id})
+                if case == "local source":
+                    local = SystemFile(remote.name, 1, True)
+                    local.path_pair_id = pair_id
+                    local.add_child(SystemFile("already.bin", 1, False, mtime_ns=1))
+                    builder.set_local_files([local])
+                running = self.__mixed_directory_status()
+                running.path_pair_id = pair_id
+                builder.set_lftp_statuses([running])
+                published = builder.build_model()
+                _, result = published.publish_active_lftp_root_counters(
+                    {file_id: ActiveProgressOverlay(30, 12, 1, 25)},
+                    {file_id: (running.id, running.type.value)}, lambda _: True,
+                )
+                self.assertEqual("accepted", result)
+                next_stage = SystemFile(remote.name, 2, True, is_staging=True)
+                next_stage.path_pair_id = pair_id
+                next_stage.add_child(SystemFile("transfer.bin", 2, False, is_staging=True))
+                builder.set_active_files([next_stage])
+                next_status = self.__mixed_directory_status(13, job_id=2 if case == "new owner" else 1)
+                next_status.path_pair_id = pair_id
+                builder.set_lftp_statuses([next_status])
+                if case == "revoked owner":
+                    builder.evict_transfer_progress_for_lifecycle({file_id})
+                self.assertTrue(builder.has_only_pending_active_transfer_delta())
+
+                if case == "local unknown":
+                    builder.set_unknown_local_path_pair_ids({pair_id})
+                else:
+                    builder.set_unknown_local_path_pair_ids({pair_id}, standing_local_progress_model=published)
+
+                self.assertEqual(frozenset({pair_id}), builder.unknown_local_path_pair_ids_snapshot())
+                self.assertEqual(case == "same mirror", builder.has_only_pending_active_transfer_delta())
+                if case == "Deleted root":
+                    self.assertNotEqual(ModelFile.State.DELETED, builder.build_model().get_file(waiting_id).state)
+
     def test_cache_invalidation_counters_are_fixed_and_count_changed_inputs(self):
         enabled = [True]
         diagnostics = PerformanceDiagnosticsCollector(lambda: enabled[0])

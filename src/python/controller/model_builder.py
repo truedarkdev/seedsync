@@ -8340,7 +8340,9 @@ class ModelBuilder:
             )
         return None
 
-    def set_unknown_local_path_pair_ids(self, path_pair_ids: Set[Optional[str]]) -> None:
+    def set_unknown_local_path_pair_ids(
+            self, path_pair_ids: Set[Optional[str]], *, standing_local_progress_model: Optional[Model] = None,
+    ) -> None:
         """Keep persisted markers from becoming Deleted while local evidence is incomplete."""
         normalized = set(path_pair_ids)
         previous = self.__unknown_local_path_pair_ids
@@ -8350,6 +8352,13 @@ class ModelBuilder:
         removed = previous.difference(normalized)
         self.__unknown_local_path_pair_ids = normalized
         cached_model = self.__cached_model
+        if cached_model is None and not removed and len(added) == 1 and standing_local_progress_model is not None:
+            # A Remote refresh can invalidate Queue authority while leaving
+            # the running mirror's current presentation eligible for the
+            # normal active delta. ModelUpdater supplies the published view
+            # under the model lock only when Local authority is still current.
+            if self.__has_same_running_mirror_delta(next(iter(added)), standing_local_progress_model):
+                cached_model = standing_local_progress_model
         # Queue safety and model summaries read this overlay directly.  An
         # added pair requires a rebuild when it hides a Deleted root or when
         # local and active roots exist for it and trusted-final merging can change.
@@ -8365,6 +8374,31 @@ class ModelBuilder:
         )
         if cached_model is None or removed or added_hides_deleted or added_has_local_active_root:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS)
+
+    def __has_same_running_mirror_delta(self, path_pair_id: Optional[str], model: Model) -> bool:
+        if not self.__invalidation_reasons or not self.__invalidation_reasons <= {
+                MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
+        }:
+            return False
+        touched = self.__active_touched_root_file_ids | self.__lftp_touched_root_file_ids
+        if len(touched) != 1:
+            return False
+        file_id = next(iter(touched))
+        status = self.__lftp_statuses.get(file_id)
+        staged = self.__active_files.get(file_id)
+        if status is None or status.path_pair_id != path_pair_id or staged is None or not staged.is_dir or \
+                status.type != LftpJobStatus.Type.MIRROR or status.state != LftpJobStatus.State.RUNNING or \
+                self.__is_lifecycle_revoked_status_identity(file_id, status.id, status.type.value):
+            return False
+        size = status.total_transfer_state.size_local if status.total_transfer_state is not None else None
+        if type(size) is not int or size <= 0:
+            return False
+        published, owner = model.published_file_with_job_identity(file_id)
+        return published is not None and owner == (status.id, status.type.value) and \
+            published.path_pair_id == path_pair_id and published.is_dir and \
+            published.state == ModelFile.State.DOWNLOADING and published.is_stoppable and \
+            bool(published.transferred_size) and \
+            not (published.explicitly_stopped or published.final_move_pending or published.final_move_succeeded)
 
     def set_downloaded_timestamps(self, downloaded_timestamps: Dict[str, float]) -> None:
         previous = self.__downloaded_timestamps
