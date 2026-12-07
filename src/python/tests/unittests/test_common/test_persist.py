@@ -4,6 +4,7 @@ import unittest
 import tempfile
 import shutil
 import os
+from datetime import datetime
 from unittest.mock import patch
 
 from common import overrides, Persist, AppError, Localization
@@ -120,6 +121,42 @@ class TestPersist(unittest.TestCase):
 
         with open(file_path, "r") as f:
             self.assertEqual("write out some new content", f.read())
+
+    def test_fdopen_and_close_failure_retains_original_error_and_unlinks_temp_file(self):
+        persist = DummyPersist()
+        persist.my_content = "new content"
+        file_path = os.path.join(self.temp_dir, "persist")
+        real_close = os.close
+
+        def close_then_fail(fd):
+            real_close(fd)
+            raise OSError("close failed")
+
+        with patch("common.persist.os.fdopen", side_effect=ValueError("fdopen failed")), \
+                patch("common.persist.os.close", side_effect=close_then_fail):
+            with self.assertRaisesRegex(ValueError, "fdopen failed"):
+                persist.to_file(file_path)
+        self.assertEqual([], os.listdir(self.temp_dir))
+
+    def test_backups_receive_distinct_names_at_same_clock_tick(self):
+        persist = DummyPersist()
+        file_path = os.path.join(self.temp_dir, "persist")
+        persist.my_content = "first version"
+        persist.to_file(file_path)
+        now = datetime(2026, 1, 1)
+
+        with patch("common.persist.datetime") as clock, patch("common.persist._last_backup_timestamp", None):
+            clock.now.return_value = now
+            for content in ("second version", "third version"):
+                persist.my_content = content
+                persist.to_file(file_path)
+
+        backup_dir = os.path.join(self.temp_dir, "backups")
+        files = sorted(os.listdir(backup_dir))
+        self.assertEqual(2, len(files))
+        for name, previous in zip(files, ("first version", "second version")):
+            with open(os.path.join(backup_dir, name), "r") as backup:
+                self.assertEqual(previous, backup.read())
 
     @unittest.skipUnless(os.name == "posix", "permission mode checks require POSIX semantics")
     def test_to_file_sets_0600_permissions(self):

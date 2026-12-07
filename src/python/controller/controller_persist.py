@@ -2,10 +2,12 @@
 
 import json
 import math
+import os
 import re
 import uuid
 from contextlib import contextmanager
-from threading import RLock
+from itertools import count
+from threading import Lock, RLock
 from typing import Iterator, cast
 
 from common import Constants, Persist, PersistError, overrides
@@ -32,6 +34,9 @@ class ControllerPersist(Persist):
 
     def __init__(self):
         self.__lock = RLock()
+        self.__write_order = count(1)
+        self.__replace_lock = Lock()
+        self.__replaced_orders: dict[str, int] = {}
         self.downloaded_file_names: set[str] = set()
         self.downloaded_timestamps: dict[str, float] = {}
         self.extracted_file_names: set[str] = set()
@@ -68,10 +73,29 @@ class ControllerPersist(Persist):
 
     @overrides(Persist)
     def to_file(self, file_path: str) -> None:
-        # The main-thread periodic writer must not replace a more recent
-        # ControllerJob admission or cancellation with an earlier snapshot.
+        file_path = os.path.abspath(file_path)
+        destination = os.path.normcase(file_path)
         with self.state_transaction():
-            super().to_file(file_path)
+            order = next(self.__write_order)
+            snapshot = self.__snapshot()
+        # A periodic writer owns no controller lock during physical
+        # preparation. A durable mutation can still write synchronously in
+        # its existing transaction and supersede an older periodic snapshot.
+        with self._prepare_file(file_path, lambda: self.__encode(snapshot)) as prepared:
+            while True:
+                with self.__replace_lock:
+                    previous = self.__replaced_orders.get(destination, 0)
+                    if order <= previous:
+                        return
+                self._backup_before_replace(file_path)
+                # Only rename and ordering share this lock. If the backup's
+                # predecessor moved, repeat it or let the newer save win.
+                with self.__replace_lock:
+                    if previous != self.__replaced_orders.get(destination, 0):
+                        continue
+                    os.replace(prepared, file_path)
+                    self.__replaced_orders[destination] = order
+                    return
 
     @staticmethod
     def _read_string_set(value: object, field_name: str) -> set[str]:
@@ -300,32 +324,40 @@ class ControllerPersist(Persist):
     @overrides(Persist)
     def to_str(self) -> str:
         with self.state_transaction():
-            dct: dict[str, object] = {
-                self.__KEY_DOWNLOADED_FILE_NAMES: list(self.downloaded_file_names),
-                self.__KEY_EXTRACTED_FILE_NAMES: list(self.extracted_file_names),
-                self.__KEY_STOPPED_FILE_NAMES: list(self.stopped_file_names),
-                self.__KEY_MOVE_FAILURE_COUNTS: dict(self.move_failure_counts),
-                self.__KEY_FINAL_MOVE_SUCCEEDED: list(self.final_move_succeeded_file_names),
-                self.__KEY_MARKER_IDENTITY_MIGRATION: self.__marker_identity_migration,
+            snapshot = self.__snapshot()
+        return self.__encode(snapshot)
+
+    @staticmethod
+    def __encode(snapshot: dict[str, object]) -> str:
+        return json.dumps(snapshot, indent=Constants.JSON_PRETTY_PRINT_INDENT)
+
+    def __snapshot(self) -> dict[str, object]:
+        snapshot: dict[str, object] = {
+            self.__KEY_DOWNLOADED_FILE_NAMES: list(self.downloaded_file_names),
+            self.__KEY_EXTRACTED_FILE_NAMES: list(self.extracted_file_names),
+            self.__KEY_STOPPED_FILE_NAMES: list(self.stopped_file_names),
+            self.__KEY_MOVE_FAILURE_COUNTS: dict(self.move_failure_counts),
+            self.__KEY_FINAL_MOVE_SUCCEEDED: list(self.final_move_succeeded_file_names),
+            self.__KEY_MARKER_IDENTITY_MIGRATION: self.__marker_identity_migration,
+        }
+        if self.resume_source_identities:
+            snapshot[self.__KEY_RESUME_SOURCES] = {
+                key: {"size": identity[0], "mtime": identity[1]}
+                for key, identity in self.resume_source_identities.items()
             }
-            if self.resume_source_identities:
-                dct[self.__KEY_RESUME_SOURCES] = {
-                    key: {"size": identity[0], "mtime": identity[1]}
-                    for key, identity in self.resume_source_identities.items()
-                }
-            if self.folder_resume_intents:
-                dct[self.__KEY_FOLDER_RESUME_INTENTS] = {
-                    key: {"source": identity[0], "scope": identity[1]}
-                    for key, identity in self.folder_resume_intents.items()
-                }
-            if self.display_progress_floors:
-                dct[self.__KEY_DISPLAY_PROGRESS_FLOORS] = {
-                    key: {"bytes": value[0], "percent": value[1], "size": value[2],
-                          "mtime": value[3], "subset": value[4]}
-                    for key, value in self.display_progress_floors.items()
-                }
-            # Keep old/v0.8.6 files byte-compatible when no completion times
-            # have ever been recorded; the field remains optional on disk.
-            if self.downloaded_timestamps:
-                dct[self.__KEY_DOWNLOADED_TIMESTAMPS] = dict(self.downloaded_timestamps)
-        return json.dumps(dct, indent=Constants.JSON_PRETTY_PRINT_INDENT)
+        if self.folder_resume_intents:
+            snapshot[self.__KEY_FOLDER_RESUME_INTENTS] = {
+                key: {"source": identity[0], "scope": identity[1]}
+                for key, identity in self.folder_resume_intents.items()
+            }
+        if self.display_progress_floors:
+            snapshot[self.__KEY_DISPLAY_PROGRESS_FLOORS] = {
+                key: {"bytes": value[0], "percent": value[1], "size": value[2],
+                      "mtime": value[3], "subset": value[4]}
+                for key, value in self.display_progress_floors.items()
+            }
+        # Keep old/v0.8.6 files byte-compatible when no completion times
+        # have ever been recorded; the field remains optional on disk.
+        if self.downloaded_timestamps:
+            snapshot[self.__KEY_DOWNLOADED_TIMESTAMPS] = dict(self.downloaded_timestamps)
+        return snapshot

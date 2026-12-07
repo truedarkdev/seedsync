@@ -4,7 +4,10 @@ import threading
 import unittest
 import json
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from common import PersistError
 from controller import ControllerPersist
@@ -12,6 +15,72 @@ from controller.persist_keys import KEY_SEP, persist_key, strip_persist_key
 
 
 class TestControllerPersist(unittest.TestCase):
+    def test_slow_save_cannot_block_or_overwrite_a_newer_durable_transaction(self):
+        persist = ControllerPersist()
+        target = '["pair-a","folder"]'
+        received, release = threading.Event(), threading.Event()
+        prepare = persist._prepare_file
+
+        @contextmanager
+        def held_prepare(path, serialize):
+            if threading.current_thread().name.startswith("periodic"):
+                # Capture before pausing and let the real writer create and
+                # close the older temp file only after the nested save wins.
+                older = serialize()
+                received.set()
+                if not release.wait(5):
+                    raise TimeoutError("periodic writer was not released")
+                with prepare(path, lambda: older) as pending:
+                    yield pending
+            else:
+                with prepare(path, serialize) as pending:
+                    yield pending
+
+        def stop_in_transaction(path):
+            with persist.state_transaction():
+                persist.folder_resume_intents.pop(target)
+                persist.stopped_file_names.add(target)
+                persist.to_file(path)
+
+        with tempfile.TemporaryDirectory() as directory:
+            file_path = Path(directory) / "controller.persist"
+            persist.folder_resume_intents[target] = ("a" * 64, "b" * 64)
+            persist.to_file(str(file_path))
+            with patch.object(persist, "_prepare_file", held_prepare), \
+                    ThreadPoolExecutor(1, thread_name_prefix="periodic") as periodic, \
+                    ThreadPoolExecutor(1, thread_name_prefix="controller") as controller:
+                older_save = periodic.submit(persist.to_file, str(file_path))
+                try:
+                    self.assertTrue(received.wait(3))
+                    controller.submit(stop_in_transaction, str(file_path)).result(timeout=3)
+                    before_release = ControllerPersist.from_file(str(file_path))
+                    self.assertEqual({target}, before_release.stopped_file_names)
+                    self.assertFalse(before_release.folder_resume_intents)
+                finally:
+                    release.set()
+                older_save.result(timeout=3)
+            reopened = ControllerPersist.from_file(str(file_path))
+            self.assertEqual({target}, reopened.stopped_file_names)
+            self.assertFalse(reopened.folder_resume_intents)
+            self.assertEqual([], list(file_path.parent.glob(".tmp_persist_*")))
+            backups = list((file_path.parent / "backups").iterdir())
+            self.assertEqual(1, len(backups))
+            self.assertIn(target, ControllerPersist.from_file(str(backups[0])).folder_resume_intents)
+
+    def test_replace_failure_preserves_previous_file_and_allows_retry(self):
+        persist = ControllerPersist()
+        with tempfile.TemporaryDirectory() as directory:
+            file_path = Path(directory) / "controller.persist"
+            persist.to_file(str(file_path))
+            persist.stopped_file_names.add("newer")
+            with patch("controller.controller_persist.os.replace", side_effect=OSError("unavailable")):
+                with self.assertRaisesRegex(OSError, "unavailable"):
+                    persist.to_file(str(file_path))
+            self.assertEqual(set(), ControllerPersist.from_file(str(file_path)).stopped_file_names)
+            self.assertEqual([], list(file_path.parent.glob(".tmp_persist_*")))
+            persist.to_file(str(file_path))
+            self.assertEqual({"newer"}, ControllerPersist.from_file(str(file_path)).stopped_file_names)
+
     def test_display_progress_floors_round_trip_and_reject_terminal_floor(self):
         file_id = '["pair-a","sample.bin"]'
         persist = ControllerPersist()

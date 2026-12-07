@@ -6,8 +6,10 @@ import os
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
-from datetime import datetime
-from typing import Type, TypeVar
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from threading import Lock
+from typing import Callable, Iterator, Type, TypeVar
 
 from .error import AppError
 from .localization import Localization
@@ -16,6 +18,8 @@ _logger = logging.getLogger(__name__)
 
 _BACKUP_DIR_NAME = "backups"
 _MAX_BACKUPS = 10
+_backup_timestamp_lock = Lock()
+_last_backup_timestamp: datetime | None = None
 
 
 # Source: https://stackoverflow.com/a/39205612/8571324
@@ -61,34 +65,47 @@ class Persist(Serializable):
             return cls.from_str(f.read())
 
     def to_file(self, file_path: str):
+        self._backup_before_replace(file_path)
+        with self._prepare_file(file_path, self.to_str) as tmp_path:
+            os.replace(tmp_path, file_path)
+        self.__chmod_best_effort(file_path)
+
+    @staticmethod
+    def _backup_before_replace(file_path: str) -> None:
         dir_name = os.path.dirname(file_path) or "."
         if os.path.isfile(file_path):
             try:
-                self.__backup_file(file_path, dir_name)
+                Persist.__backup_file(file_path, dir_name)
             except OSError as e:
                 _logger.error("Failed to back up %s in %s: %s", file_path, dir_name, e)
 
             if os.name == "posix":
-                self.__chmod_best_effort(file_path)
+                Persist.__chmod_best_effort(file_path)
 
+    @staticmethod
+    @contextmanager
+    def _prepare_file(file_path: str, serialize: Callable[[], str]) -> Iterator[str]:
+        """Prepare private bytes in the destination directory for atomic replacement."""
+        dir_name = os.path.dirname(file_path) or "."
         fd, tmp_path = tempfile.mkstemp(dir=dir_name, prefix=".tmp_persist_")
         try:
-            if os.name == "posix":
-                os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(self.to_str())
-            os.replace(tmp_path, file_path)
-            self.__chmod_best_effort(file_path)
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            stream = os.fdopen(fd, "w")
+            fd = None
+            with stream:
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o600)
+                stream.write(serialize())
+            yield tmp_path
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-            raise
 
     @classmethod
     @abstractmethod
@@ -113,13 +130,21 @@ class Persist(Serializable):
 
     @staticmethod
     def __backup_file(file_path: str, dir_name: str) -> None:
+        global _last_backup_timestamp
         backup_dir = os.path.join(dir_name, _BACKUP_DIR_NAME)
         os.makedirs(backup_dir, exist_ok=True)
         Persist.__chmod_best_effort(backup_dir, 0o700)
 
         base_name = os.path.basename(file_path)
         name, ext = os.path.splitext(base_name)
-        timestamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S-%f")
+        # Concurrent preparations may back up at the same clock tick. Reserve
+        # distinct names without holding a lock during the copy or pruning.
+        with _backup_timestamp_lock:
+            now = datetime.now()
+            if _last_backup_timestamp is not None and now <= _last_backup_timestamp:
+                now = _last_backup_timestamp + timedelta(microseconds=1)
+            _last_backup_timestamp = now
+        timestamp = now.strftime("%Y-%m-%dT%H-%M-%S-%f")
         backup_path = os.path.join(backup_dir, "{}-{}{}".format(name, timestamp, ext))
 
         shutil.copy2(file_path, backup_path)
