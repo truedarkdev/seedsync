@@ -17,6 +17,8 @@ import shutil
 import stat
 import tempfile
 
+from .placement_manifest import TreeManifest, publication_tree_manifest
+
 try:
     import fcntl
 except ImportError:
@@ -77,6 +79,7 @@ class _Copy:
     discard: bool = False
     notified: bool = False
     error: Optional[Exception] = None
+    prepared: Optional[PreparedMoveCopy] = None
     leaves: frozenset[PhysicalLeaf] = frozenset()
     paths: Optional[tuple[str, str]] = None
 
@@ -86,6 +89,22 @@ class _FailedCopy:
     key: tuple[object, ...]
     error: Exception
     notified: bool = False
+
+
+@dataclass(frozen=True)
+class PreparedMoveCopy:
+    """An owned payload and the manifest built before the worker reports ready."""
+
+    path: str
+    identity: os.stat_result
+    manifest: TreeManifest
+
+    def is_current(self, path: Optional[str] = None) -> bool:
+        info = os.lstat(self.path if path is None else path)
+        expected = self.identity
+        return (os.path.samestat(info, expected) and info.st_mode == expected.st_mode and
+                info.st_size == expected.st_size and info.st_mtime_ns == expected.st_mtime_ns and
+                info.st_ctime_ns == expected.st_ctime_ns)
 
 
 class PrivateMoveCopy:
@@ -353,7 +372,7 @@ class PrivateMoveCopy:
                 copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None = None,
                 *, publication_source: Optional[tuple[object, ...]] = None,
                 child_parents: Optional[tuple[int, int]] = None,
-                destination_parent: Optional[os.stat_result] = None) -> Optional[str]:
+                destination_parent: Optional[os.stat_result] = None) -> Optional[PreparedMoveCopy]:
         """Schedule preparation, lending the already anchored child parents when supplied."""
         with self._lock:
             if self._closing:
@@ -374,11 +393,11 @@ class PrivateMoveCopy:
                     return None
                 if not job.ready:
                     return None
-                assert job.ticket is not None
+                assert job.ticket is not None and job.prepared is not None
                 opened = self._open_owned(job.ticket)
                 for descriptor in opened:
                     os.close(descriptor)
-                return os.path.join(parent, job.ticket["name"], "payload")
+                return job.prepared
             descriptors: list[int] = []
             try:
                 anchors = None
@@ -492,6 +511,17 @@ class PrivateMoveCopy:
                 stale = stale or (source_is_current is not None and not source_is_current())
             except OSError:
                 stale = True
+            if not stale:
+                with self._lock:
+                    if job.discard:
+                        return
+                identity = os.lstat(payload)
+                prepared = PreparedMoveCopy(
+                    os.path.join(parent, name, "payload"), identity, publication_tree_manifest(payload),
+                )
+                if not prepared.is_current(payload):
+                    raise OSError(errno.EAGAIN, "private copy payload changed during preparation")
+                job.prepared = prepared
         except Exception as exc:
             error = exc
         finally:

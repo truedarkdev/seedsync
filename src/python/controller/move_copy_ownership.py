@@ -8,7 +8,7 @@ from typing import Callable, Optional
 import json
 import os
 
-from .private_move_copy import ChildCopyReservations, PrivateMoveCopy
+from .private_move_copy import ChildCopyReservations, PreparedMoveCopy, PrivateMoveCopy
 
 
 _PairPaths = tuple[str, Optional[str]]
@@ -37,7 +37,7 @@ class MoveCopyAttempt:
             copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool], *,
             publication_source: Optional[tuple[object, ...]] = None,
             child_parents: Optional[tuple[int, int]] = None,
-    ) -> Optional[str]:
+    ) -> Optional[PreparedMoveCopy]:
         if not self._current():
             return None
         key += (snapshot, source_stat.st_dev, source_stat.st_ino,

@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta
 import errno
 import os
@@ -19,6 +20,7 @@ import pytest
 from common.path_pair import PathPair
 from controller import Controller
 from controller import controller as controller_module
+from controller.move_copy_ownership import MoveCopyAttempt
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp, LftpJobStatus
 from model import Model, ModelFile
@@ -40,6 +42,10 @@ def _settle_request(request, turn):
     "pending-child", "owner-during-inspection", "unrelated-owner", "staged-payload", "staged-link", "unknown-dir", "sidecar",
     "verified-staged", "mismatched-staged", "expired-command", "inspection-bound",
     "missing-final", "stale-final", "unreconciled-source", "held-native-proof", "held-native-payload",
+    "held-native-payload-manifest", "held-native-payload-manifest-stop",
+    "held-native-payload-manifest-late-final", "held-native-payload-manifest-replaced-scratch",
+    "held-native-payload-manifest-fallback", "held-native-payload-manifest-fallback-mismatched-receipt",
+    "held-native-payload-manifest-fallback-foreign-final", "held-native-payload-manifest-atomic-mismatched-receipt",
     "held-native-payload-stop", "held-native-payload-replaced-source", "held-native-payload-late-final",
     "held-native-payload-copy-failure", "held-native-payload-shutdown", "held-native-payload-path-alias",
     "held-native-payload-admitted-long", "held-native-payload-remote-changed",
@@ -67,10 +73,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         remote_root = Path(fixture.temp_dir) / "source-root"
         stage_root = final_root / "incomplete" if case == "held-native-proof" else Path(fixture.temp_dir) / "stage-root"
         held_payload = case.startswith("held-native-payload")
+        held_manifest = case.startswith("held-native-payload-manifest")
+        force_fallback = case.startswith("held-native-payload-manifest-fallback")
+        mismatch_receipt = case in ("held-native-payload-manifest-fallback-mismatched-receipt",
+                                    "held-native-payload-manifest-atomic-mismatched-receipt")
         aliased_payload = case == "held-native-payload-path-alias"
         long_payload = case == "held-native-payload-admitted-long"
         renewing_remote = long_payload or case == "held-native-payload-remote-changed"
-        peer_progress = case in ("held-native-proof", "held-native-payload")
+        peer_progress = case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest")
         held_operation = (held_payload and not aliased_payload) or case == "held-native-proof"
         if held_payload:
             mounts = (Path("/test-stage"), Path("/test-final"))
@@ -103,6 +113,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 path = root / "volume" / leaf
                 path.write_bytes(leaf.encode())
                 os.utime(path, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            if case == "held-native-payload-manifest-fallback":
+                # Fallback moves more than one child out of its owned root.
+                top_level = root / "top-level.bin"
+                top_level.write_bytes(b"another root entry")
+                os.utime(top_level, ns=(1_700_000_000_000_000_000,) * 2)
         local_extra = final / "historical"
         if not held_payload:
             local_extra.mkdir()
@@ -180,7 +195,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         selected = controller._Controller__model.get_file(file_id)
         assert selected.state is ModelFile.State.MOVE_FAILED and selected.explicitly_stopped
         assert selected.complete_local_coverage and not builder.has_unresolved_staging_collision(file_id)
-        assert len(tuple(builder.get_remote_source_root(file_id).iter_children())) == 1
+        expected_children = {"volume", "top-level.bin"} if case == "held-native-payload-manifest-fallback" else {"volume"}
+        assert {child.name for child in builder.get_remote_source_root(file_id).iter_children()} == expected_children
         # A separate unreadable directory can leave pair-wide local authority
         # unavailable. The exact native final proof still has a complete roster.
         controller._Controller__reconciled_local_path_pair_ids.discard(pair)
@@ -278,8 +294,61 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 return proved
 
             inspect_hook = patch.object(controller_module, "inspect_completed_root", held_receipt)
+        if case == "held-native-payload-manifest-replaced-scratch":
+            prepare = MoveCopyAttempt.prepare
+            replaced_scratch = Event()
+            displaced = final_root / "outside-private-scratch"
 
-        with inspect_hook, patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload else 5), \
+            def replace_ready_payload(*args, **kwargs):
+                prepared = prepare(*args, **kwargs)
+                if prepared is not None and not replaced_scratch.is_set():
+                    payload_path = Path(prepared.path if hasattr(prepared, "path") else prepared)
+                    original = payload_path.stat()
+                    payload_path.rename(displaced)
+                    payload_path.mkdir()
+                    (payload_path / "foreign").write_bytes(b"replacement scratch data")
+                    assert not os.path.samestat(original, payload_path.stat())
+                    replaced_scratch.set()
+                return prepared
+
+            inspect_hook = patch.object(MoveCopyAttempt, "prepare", replace_ready_payload)
+        if mismatch_receipt:
+            prepare = MoveCopyAttempt.prepare
+            mismatched_receipt = Event()
+
+            def return_incomplete_receipt(*args, **kwargs):
+                prepared = prepare(*args, **kwargs)
+                if prepared is not None and not mismatched_receipt.is_set():
+                    nested_entry = Path("volume/one.bin")
+                    manifest = tuple(entry for entry in prepared.manifest if Path(entry[0]) != nested_entry)
+                    assert len(manifest) == len(prepared.manifest) - 1
+                    assert prepared.is_current()
+                    mismatched_receipt.set()
+                    return replace(prepared, manifest=manifest)
+                return prepared
+
+            inspect_hook = patch.object(MoveCopyAttempt, "prepare", return_incomplete_receipt)
+
+        rename_hook = nullcontext()
+        if force_fallback:
+            rename = Controller._Controller__rename_no_replace
+            fallback_attempts = []
+
+            def disable_temporary_root_rename(src, dst):
+                nonlocal before
+                if Path(src).name == "payload" and Path(dst) == final:
+                    fallback_attempts.append(dst)
+                    if case == "held-native-payload-manifest-fallback-foreign-final":
+                        final.mkdir()
+                        (final / "foreign").write_bytes(b"untouched external destination")
+                        before = tuple(map(topology, observed_roots))
+                    raise OSError(errno.ENOSYS, "native no-replace root rename unavailable in fixture", dst)
+                return rename(src, dst)
+
+            rename_hook = patch.object(Controller, "_Controller__rename_no_replace",
+                                       side_effect=disable_temporary_root_rename)
+
+        with inspect_hook, rename_hook, patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload else 5), \
                 patch.object(controller, "_Controller__move_from_staging",
                                        wraps=controller._Controller__move_from_staging) as move, \
                 ThreadPoolExecutor(max_workers=2) as requests:
@@ -295,7 +364,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 payload = (stage / "volume/one.bin").stat() if held_payload else None
 
                 def held_scandir(path):
-                    if isinstance(path, int) and os.path.samestat(nested_stage, os.fstat(path)):
+                    if held_manifest:
+                        if isinstance(path, int):
+                            return scandir(path)
+                        resolved = Path(os.path.realpath(path))
+                        if resolved.name == "payload" and resolved.parent.parent == final_root and \
+                                resolved.parent.name.startswith(".seedsync-publish-"):
+                            entered.set()
+                            assert release.wait(5), "native scratch manifest barrier expired"
+                    elif isinstance(path, int) and os.path.samestat(nested_stage, os.fstat(path)):
                         entered.set()
                         assert release.wait(5), "native descriptor barrier expired"
                     return scandir(path)
@@ -308,7 +385,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             raise OSError(errno.EIO, "synthetic payload read error")
                     return copyfile(src, dst, **kwargs)
 
-                hold_native = patch.object(shutil, "copyfile", held_copyfile) if held_payload else \
+                hold_native = patch.object(shutil, "copyfile", held_copyfile) if held_payload and not held_manifest else \
                     patch.object(os, "scandir", held_scandir)
                 with hold_native, \
                         patch.object(ControllerHandler, "_queue_action_timeout", return_value=3), \
@@ -324,6 +401,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             if work.done():
                                 work.result()
                             assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
+                        if held_manifest and peer_progress:
+                            peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({
+                                "file_id": ModelFile.build_file_id(peer.name, pair),
+                            })
+                            dequeued.clear()
+                            started_at = time.monotonic()
+                            queue = requests.submit(app.post, peer_url, expect_errors=True)
+                            assert dequeued.wait(1), "peer Queue did not reach command admission during the manifest"
                         work.result(timeout=0.5)
                         assert not retry.done(), "Retry Move replied before its physical proof"
                         if held_payload:
@@ -335,7 +420,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         if not held_payload:
                             for alias in ("incomplete", f"incomplete/{name}/volume/one.bin"):
                                 assert controller._reserve_move_attempt(ModelFile.build_file_id(alias, pair)) is None
-                        if case == "held-native-payload-stop":
+                        if case in ("held-native-payload-stop", "held-native-payload-manifest-stop"):
                             dequeued.clear()
                             stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
                             assert dequeued.wait(1)
@@ -350,7 +435,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             replacement.replace(leaf)
                             assert not os.path.samestat(payload, leaf.stat())
                             before = tuple(map(topology, observed_roots))
-                        elif case == "held-native-payload-late-final":
+                        elif case in ("held-native-payload-late-final", "held-native-payload-manifest-late-final"):
                             final.mkdir()
                             (final / "keep.bin").write_bytes(b"external destination")
                             before = tuple(map(topology, observed_roots))
@@ -385,11 +470,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             assert not payload_outcomes and not release.is_set()
                         if peer_progress:
                             peer_id = ModelFile.build_file_id(peer.name, pair)
-                            peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({"file_id": peer_id})
-                            dequeued.clear()
-                            started_at = time.monotonic()
-                            queue = requests.submit(app.post, peer_url, expect_errors=True)
-                            assert dequeued.wait(1), "same-pair folder Queue did not reach admission"
+                            if not held_manifest:
+                                peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({"file_id": peer_id})
+                                dequeued.clear()
+                                started_at = time.monotonic()
+                                queue = requests.submit(app.post, peer_url, expect_errors=True)
+                                assert dequeued.wait(1), "same-pair folder Queue did not reach admission"
                             assert _settle_request(queue, controller.process).status_code == 200
                             queue_ms = (time.monotonic() - started_at) * 1000
                             versions, progress_ms = [], []
@@ -431,6 +517,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         assert payload_outcomes == [200]
                     elif renewing_remote:
                         assert payload_outcomes == [409]
+                    if case == "held-native-payload-manifest-replaced-scratch":
+                        assert replaced_scratch.is_set()
+                        assert (displaced / "volume" / "one.bin").read_bytes() == b"one.bin"
             elif altered_after_proof:
                 turn = controller._Controller__process_commands
                 retry = requests.submit(app.post, url, expect_errors=True)
@@ -485,15 +574,25 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 move.assert_called_once_with(name, pair)
             else:
                 move.assert_not_called()
-        success = peer_alias or long_payload or case in ("empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner",
-                                         "verified-staged", "held-native-proof", "held-native-payload")
+        success = peer_alias or long_payload or case in (
+            "empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner", "verified-staged",
+            "held-native-proof", "held-native-payload", "held-native-payload-manifest",
+            "held-native-payload-manifest-fallback",
+        )
+        if force_fallback:
+            assert fallback_attempts == [str(final)]
+        if mismatch_receipt:
+            assert mismatched_receipt.is_set()
+            assert stage.is_dir(), f"Retry Move returned {response.status_code} and retired Stage"
         if peer_alias:
             assert fallback_observations == [True]
         if case in ("shutdown-while-held", "held-native-payload-shutdown"):
             assert (response.status_code, response.text) == (503, "Move retry outcome unavailable during shutdown")
         elif long_payload:
             assert (response.status_code, response.text) == (504, "Operation timed out")
-        elif aliased_payload or case == "held-native-payload-copy-failure":
+        elif (aliased_payload or mismatch_receipt or case in (
+                "held-native-payload-copy-failure", "held-native-payload-manifest-fallback-foreign-final",
+        )):
             assert (response.status_code, response.text) == (500, "Final move failed")
         elif held_payload and not success:
             assert response.status_code == 409
@@ -510,6 +609,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             assert not stage.exists()
             assert (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert (final / "volume/two.bin").read_bytes() == b"two.bin"
+            if force_fallback:
+                assert (final / "top-level.bin").read_bytes() == b"another root entry"
             assert file_id in persist.final_move_succeeded_file_names
         elif case == "verified-staged":
             assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
@@ -517,7 +618,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             assert (local_extra / "keep.bin").read_bytes() == b"historic local-only content"
             assert file_id in persist.final_move_succeeded_file_names
         else:
-            assert before == tuple(map(topology, observed_roots))
+            if case == "held-native-payload-manifest-atomic-mismatched-receipt":
+                # Atomic rename occurred. Final verification must still refuse
+                # completion and keep the original Stage tree in custody.
+                assert before[0] == topology(stage)
+                assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+            else:
+                assert before == tuple(map(topology, observed_roots))
             assert persist.downloaded_timestamps[file_id] == existing_time
             assert file_id not in persist.final_move_succeeded_file_names
         assert persist.stopped_file_names == {file_id, sibling_id}

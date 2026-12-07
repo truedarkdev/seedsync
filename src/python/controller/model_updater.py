@@ -100,6 +100,7 @@ from .scan import ScannerProcess, ScannerResult
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAttempt
+from .private_move_copy import PreparedMoveCopy
 
 
 # This private, opt-in stream is separate from the lossy breadcrumb queue.
@@ -3592,7 +3593,7 @@ class _AutomaticMoveBoundary:
 
     def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes, source_stat: os.stat_result,
                      destination_parent: os.stat_result,
-                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
+                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[PreparedMoveCopy]:
         assert self.__private_copy is not None
         return self.__private_copy.prepare(
             self.__publication_binding + (source, dest), source, parent, snapshot, source_stat, destination_parent,

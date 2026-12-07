@@ -45,6 +45,8 @@ from .scan import (
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
+from .placement_manifest import TreeManifest, publication_tree_manifest
+from .private_move_copy import PreparedMoveCopy
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .retry_move import (
     MoveFromStagingResult, RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
@@ -673,7 +675,7 @@ class _MoveMutationTracker:
         self.file_id = file_id
         self.breadcrumb_trace = breadcrumb_trace
         self.published_regular_stat: Optional[os.stat_result] = None
-        self.published_directory: Optional[tuple[str, os.stat_result, tuple[tuple[object, ...], ...]]] = None
+        self.published_directory: Optional[tuple[str, os.stat_result, TreeManifest]] = None
 
     def capture_regular_destination(self, path: str, expected: object) -> None:
         """Retain optional metadata only for the exact verified final identity."""
@@ -1028,7 +1030,7 @@ class _ChildPublicationBoundary:
 
     def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes,
                      source_stat: os.stat_result, destination_parent: os.stat_result,
-                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
+                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[PreparedMoveCopy]:
         assert self._copy is not None
         # Lend both anchored parents to the worker. Validate the leaf again
         # with fresh anchors before publishing a completed preparation.
@@ -1163,7 +1165,7 @@ class _ManualRetryMove(_ChildPublicationBoundary):
 
     def prepare_copy(self, source: str, dest: str, parent: str, snapshot: bytes,
                      source_stat: os.stat_result, destination_parent: os.stat_result,
-                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[str]:
+                     copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool]) -> Optional[PreparedMoveCopy]:
         if not self.admission_is_current():
             raise _MovePublicationDeferred()
         identity = (snapshot, source_stat.st_dev, source_stat.st_ino, destination_parent.st_dev, destination_parent.st_ino)
@@ -12331,38 +12333,6 @@ class Controller:
         return digest.digest()
 
     @staticmethod
-    def __publication_tree_manifest(path: str) -> Tuple[Tuple[object, ...], ...]:
-        """Describe a published tree without following links or using inode ids."""
-        entries: List[Tuple[object, ...]] = []
-
-        def visit(candidate: str, relative: str) -> None:
-            candidate_stat = os.lstat(candidate)
-            kind = stat.S_IFMT(candidate_stat.st_mode)
-            mode = stat.S_IMODE(candidate_stat.st_mode)
-            if os.name == "nt":
-                # Python 3.11 cannot apply file or directory metadata through
-                # an owned descriptor on Windows.  Keep restrictive creation
-                # modes instead of racing a public pathname, and exclude only
-                # those unsupported permission bits from the proof.
-                mode = -1
-            link_target = os.readlink(candidate) if stat.S_ISLNK(candidate_stat.st_mode) else None
-            size = -1 if stat.S_ISDIR(candidate_stat.st_mode) else candidate_stat.st_size
-            mtime = -1 if stat.S_ISLNK(candidate_stat.st_mode) else candidate_stat.st_mtime_ns
-            if os.name == "nt":
-                # Descriptor-based timestamp restoration is unavailable with
-                # the supported Python version for Windows as well.
-                mtime = -1
-            entries.append((relative, kind, mode, size,
-                            mtime, link_target))
-            if stat.S_ISDIR(candidate_stat.st_mode) and not stat.S_ISLNK(candidate_stat.st_mode):
-                with os.scandir(candidate) as children:
-                    for child in sorted(children, key=lambda item: item.name):
-                        visit(child.path, os.path.join(relative, child.name))
-
-        visit(path, ".")
-        return tuple(entries)
-
-    @staticmethod
     def __reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directory: Optional[str] = None) -> None:
         """Fail closed before recursively copying or deleting a directory."""
         root_stat = os.lstat(path)
@@ -12671,11 +12641,13 @@ class Controller:
             cls, temporary_path: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             automatic_move_boundary: Optional[object] = None,
+            *, expected_manifest: Optional[TreeManifest] = None,
     ) -> None:
         """Copy a temporary regular file with O_EXCL and verify its identity."""
         if getattr(automatic_move_boundary, "requires_atomic_publication", False) is True:
             raise _MovePublicationDeferred()
-        expected_manifest = cls.__publication_tree_manifest(temporary_path)
+        if expected_manifest is None:
+            expected_manifest = publication_tree_manifest(temporary_path)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_BINARY"):
             flags |= os.O_BINARY
@@ -12705,7 +12677,7 @@ class Controller:
             cls.__sync_directory_if_supported(os.path.dirname(dst))
             if not cls.__same_path_identity(dst, published_stat):
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            if cls.__publication_tree_manifest(dst) != expected_manifest:
+            if publication_tree_manifest(dst) != expected_manifest:
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
             if mutation_tracker is not None:
                 try:
@@ -12726,6 +12698,7 @@ class Controller:
             cls, temporary_path: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             automatic_move_boundary: Optional[object] = None,
+            *, expected_manifest: Optional[TreeManifest] = None,
     ) -> None:
         """Materialize a private directory through exclusive entries.
 
@@ -12735,7 +12708,8 @@ class Controller:
         The reserved partial directory is deliberately not removed because a
         concurrent writer could have added entries that do not belong to us.
         """
-        expected_manifest = cls.__publication_tree_manifest(temporary_path)
+        if expected_manifest is None:
+            expected_manifest = publication_tree_manifest(temporary_path)
         temporary_stat = os.lstat(temporary_path)
         reserve_directory = lambda: os.mkdir(dst, 0o700)
         if automatic_move_boundary is None:
@@ -12780,7 +12754,7 @@ class Controller:
             cls.__sync_directory_if_supported(os.path.dirname(dst))
             if not cls.__same_path_identity(dst, published_stat):
                 raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
-            if cls.__publication_tree_manifest(dst) != expected_manifest:
+            if publication_tree_manifest(dst) != expected_manifest:
                 raise OSError(errno.EAGAIN, "final directory tree changed during publication", dst)
             os.rmdir(temporary_path)
             if mutation_tracker is not None and automatic_move_boundary is not None:
@@ -12796,13 +12770,19 @@ class Controller:
             cls, temporary_path: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             automatic_move_boundary: Optional[object] = None,
+            *, expected_manifest: Optional[TreeManifest] = None,
     ) -> None:
         """Publish a destination-side temporary object without clobbering dst."""
         temporary_stat = os.lstat(temporary_path)
-        expected_manifest = cls.__publication_tree_manifest(temporary_path)
+        observed_manifest = publication_tree_manifest(temporary_path)
+        if expected_manifest is None:
+            expected_manifest = observed_manifest
+        elif observed_manifest != expected_manifest:
+            raise OSError(errno.EAGAIN, "temporary tree changed before fallback publication", temporary_path)
         if stat.S_ISDIR(temporary_stat.st_mode):
             cls.__publish_temporary_directory(
                 temporary_path, dst, mutation_tracker, automatic_move_boundary,
+                expected_manifest=expected_manifest,
             )
             return
         if stat.S_ISLNK(temporary_stat.st_mode):
@@ -12821,7 +12801,7 @@ class Controller:
                 cls.__sync_directory_if_supported(os.path.dirname(dst))
                 if not cls.__same_path_identity(dst, published_stat):
                     raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
-                if cls.__publication_tree_manifest(dst) != expected_manifest:
+                if publication_tree_manifest(dst) != expected_manifest:
                     raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
             except BaseException:
                 # Retain the destination on failure for the same reason as
@@ -12844,7 +12824,7 @@ class Controller:
             cls.__sync_directory_if_supported(os.path.dirname(dst))
             if not cls.__same_path_identity(dst, temporary_stat):
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            if cls.__publication_tree_manifest(dst) != expected_manifest:
+            if publication_tree_manifest(dst) != expected_manifest:
                 raise OSError(errno.EAGAIN, "final target changed during publication", dst)
             if mutation_tracker is not None:
                 mutation_tracker.capture_regular_destination(
@@ -12854,6 +12834,7 @@ class Controller:
                 raise
             cls.__publish_regular_file_exclusively(
                 temporary_path, dst, mutation_tracker, automatic_move_boundary,
+                expected_manifest=expected_manifest,
             )
         os.unlink(temporary_path)
 
@@ -13058,7 +13039,7 @@ class Controller:
                 if recovered:
                     return
                 raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-        source_manifest = cls.__publication_tree_manifest(src)
+        source_manifest = publication_tree_manifest(src)
         native_renamed = False
         native_error = None
         try:
@@ -13094,7 +13075,7 @@ class Controller:
                 # this call has returned to an uncooperative external writer.
                 if not cls.__same_path_identity(dst, published_stat):
                     raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                if cls.__publication_tree_manifest(dst) != source_manifest:
+                if publication_tree_manifest(dst) != source_manifest:
                     raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
             except BaseException as error:
                 if mutation_tracker is not None:
@@ -13176,7 +13157,8 @@ class Controller:
         source_claim_snapshot = cls.__source_tree_snapshot(src, ignore_root_ctime=True)
         temporary_path: Optional[str] = None
         temporary_root: Optional[str] = None
-        prepared = False
+        prepared_copy: Optional[PreparedMoveCopy] = None
+        prepared_directory_fallback = False
         temporary_created = False
         publication_error = False
         publication_metrics: Optional[dict[str, Optional[int]]] = None
@@ -13201,7 +13183,7 @@ class Controller:
                                 source, temporary, follow_source_descriptor=True,
                             )
                     try:
-                        temporary_path = automatic_move_boundary.prepare_copy(
+                        prepared_copy = automatic_move_boundary.prepare_copy(
                             src, dst, prepared_root, source_snapshot, source_stat, destination_parent_stat, copy_file,
                             source_is_current,
                         )
@@ -13211,16 +13193,15 @@ class Controller:
                         if error.errno == errno.EAGAIN:
                             raise _MovePublicationDeferred() from error
                         raise
-                    if temporary_path is None:
+                    if prepared_copy is None:
                         raise _MovePublicationDeferred()
-                    prepared = True
-                    prepared_path = temporary_path
-                    prepared_stat = os.lstat(prepared_path)
+                    temporary_path = prepared_copy.path
 
                     def prepared_source_current() -> bool:
                         try:
                             return (automatic_move_boundary.verify_prepared_copy() is True and
-                                    cls.__same_path_identity(prepared_path, prepared_stat) and
+                                    (cls.__same_path_identity(prepared_copy.path, prepared_copy.identity)
+                                     if prepared_directory_fallback else prepared_copy.is_current()) and
                                     cls.__same_path_identity(prepared_root, destination_parent_stat) and
                                     private_copy_root(src, dst, source_kind) == prepared_root and
                                     source_is_current() and
@@ -13272,7 +13253,9 @@ class Controller:
                     destination_path=dst,
                     temporary_created=True,
                 )
-            temporary_manifest = cls.__publication_tree_manifest(temporary_path)
+            temporary_manifest = (
+                prepared_copy.manifest if prepared_copy is not None else publication_tree_manifest(temporary_path)
+            )
             temporary_rename_completed = False
             try:
                 rename_temporary = lambda: cls.__rename_no_replace(temporary_path, dst)
@@ -13297,7 +13280,7 @@ class Controller:
                 cls.__sync_directory_if_supported(os.path.dirname(dst))
                 if not cls.__same_path_identity(dst, published_stat):
                     raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                if cls.__publication_tree_manifest(dst) != temporary_manifest:
+                if publication_tree_manifest(dst) != temporary_manifest:
                     raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
                 if mutation_tracker is not None:
                     mutation_tracker.capture_regular_destination(
@@ -13314,7 +13297,7 @@ class Controller:
                         temporary_created=temporary_created,
                     )
             except OSError as error:
-                if not cls.__is_no_replace_capability_error(error):
+                if temporary_rename_completed or not cls.__is_no_replace_capability_error(error):
                     if mutation_tracker is not None:
                         mutation_tracker.record_publication(
                             "verify" if temporary_rename_completed else "publish",
@@ -13328,8 +13311,16 @@ class Controller:
                         )
                     raise
                 try:
+                    if prepared_copy is not None and stat.S_ISDIR(prepared_copy.identity.st_mode):
+                        if not prepared_copy.is_current():
+                            raise _MovePublicationDeferred()
+                        # The fallback detaches children from this owned root.
+                        # Its metadata will change, so keep checking its inode
+                        # and verify the whole tree against the admitted manifest.
+                        prepared_directory_fallback = True
                     cls.__publish_temporary_no_replace(
                         temporary_path, dst, mutation_tracker, automatic_move_boundary,
+                        expected_manifest=temporary_manifest,
                     )
                 except BaseException as fallback_error:
                     if mutation_tracker is not None:
@@ -13423,7 +13414,7 @@ class Controller:
             raise
         finally:
             cleanup_paths = []
-            if prepared:
+            if prepared_copy is not None:
                 automatic_move_boundary.finish_prepared_copy()
             else:
                 if temporary_path is not None:
@@ -13478,7 +13469,7 @@ class Controller:
                             residue_path=cleanup_path,
                         )
                     cleanup_recorded = True
-            if mutation_tracker is not None and not cleanup_recorded and not prepared:
+            if mutation_tracker is not None and not cleanup_recorded and prepared_copy is None:
                 mutation_tracker.record_publication(
                     "cleanup", "cleanup", "temporary",
                     source_path=src,
