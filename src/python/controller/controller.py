@@ -11631,8 +11631,8 @@ class Controller:
                 if recovered:
                     return
                 raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-        source_manifest = publication_tree_manifest(src)
         native_renamed = False
+        reading_native_source = False
         native_error = None
         try:
             if prepare_copy and (automatic_move_boundary.owns_prepared_copy(src, dst) is True or
@@ -11640,6 +11640,9 @@ class Controller:
                 # A cross-device directory cannot reach Final by rename. The
                 # capability fallback would briefly create a public reservation.
                 raise OSError(errno.EXDEV, "staging source requires private copy")
+            reading_native_source = True
+            source_manifest = publication_tree_manifest(src)
+            reading_native_source = False
             rename_source = lambda: cls.__rename_staging_no_replace(src, dst, mutation_tracker)
             if automatic_move_boundary is None:
                 rename_source()
@@ -11693,6 +11696,10 @@ class Controller:
                     mutation_tracker.published_directory = (dst, published_stat, source_manifest)
             return
         except OSError as error:
+            if reading_native_source:
+                # Stage verification is required only for a native rename. Its
+                # failure still cannot authorize a capability fallback.
+                raise
             native_error = error
             if native_renamed or not cls.__is_no_replace_capability_error(error):
                 if mutation_tracker is not None:

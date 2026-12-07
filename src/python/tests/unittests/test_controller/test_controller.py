@@ -26110,6 +26110,23 @@ class TestController(unittest.TestCase):
                                 self.assertFalse(destination.exists())
                     trace.close()
 
+    def test_native_stage_manifest_error_cannot_authorize_private_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, destination = Path(root, "source"), Path(root, "destination")
+            source.mkdir()
+            (source / "payload").write_bytes(b"fixture")
+            failure = OSError(errno.ENOTSUP, "cannot inspect the Stage tree")
+            with patch("controller.controller.publication_tree_manifest", side_effect=failure), \
+                    patch.object(Controller, "_Controller__rename_no_replace") as rename, \
+                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                with self.assertRaises(OSError) as caught:
+                    Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+            self.assertIs(failure, caught.exception)
+            rename.assert_not_called()
+            copy.assert_not_called()
+            self.assertEqual(b"fixture", (source / "payload").read_bytes())
+            self.assertFalse(destination.exists())
+
     def test_retirement_residue_is_bounded_and_never_follows_symlinks(self):
         with tempfile.TemporaryDirectory() as root:
             claim = Path(root, "claim")
