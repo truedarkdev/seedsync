@@ -2763,7 +2763,7 @@ class TestModelBuilder(unittest.TestCase):
 
         assert_facts(remote_root, effective_local_root, built_root)
 
-    def test_build_local_subtree_memo_evaluates_each_source_node_once(self):
+    def test_build_local_subtree_memo_caches_directories_and_refreshes_replaced_coverage(self):
         remote_root = SystemFile("sample-directory", 30, True)
         remote_nested = SystemFile("nested", 20, True)
         remote_nested.add_child(SystemFile("first.bin", 10, False))
@@ -2781,22 +2781,36 @@ class TestModelBuilder(unittest.TestCase):
 
         with patch.object(
                 ModelBuilder,
-                "_ModelBuilder__directory_leaves_cover_remote_for_presentation",
-                wraps=ModelBuilder._ModelBuilder__directory_leaves_cover_remote_for_presentation,
-        ) as presentation_coverage, patch.object(
-                ModelBuilder,
-                "_ModelBuilder__has_remote_transferable_content",
-                wraps=ModelBuilder._ModelBuilder__has_remote_transferable_content,
-        ) as transferable_content:
-            self.model_builder.build_model()
-            self.model_builder.request_rebuild()
-            self.model_builder.build_model()
+                "_ModelBuilder__build_local_predicate_key",
+                wraps=ModelBuilder._ModelBuilder__build_local_predicate_key,
+        ) as memo_key:
+            initial = self.model_builder.build_model().get_file("sample-directory")
+            self.assertTrue(initial.complete_local_coverage)
 
-        # The source tree has five nodes. Root evaluation recursively fills the
-        # memo, and every child render then hits it instead of walking again.
-        # A rebuild gets a fresh memo rather than reusing facts across builds.
-        self.assertEqual(10, presentation_coverage.call_count)
-        self.assertEqual(10, transferable_content.call_count)
+            replacement = SystemFile("sample-directory", 29, True)
+            replacement.add_child(SystemFile("root.bin", 10, False))
+            incomplete_nested = SystemFile("nested", 19, True)
+            incomplete_nested.add_child(SystemFile("first.bin", 9, False))
+            colliding_leaf = SystemFile("second.bin", 10, False)
+            colliding_leaf.has_staging_collision = True
+            incomplete_nested.add_child(colliding_leaf)
+            replacement.add_child(incomplete_nested)
+            self.model_builder.set_local_files([replacement])
+            rebuilt = self.model_builder.build_model().get_file("sample-directory")
+            self.assertFalse(rebuilt.complete_local_coverage)
+            self.assertTrue(rebuilt.remote_has_transferable_content)
+            nested = next(child for child in rebuilt.iter_children() if child.name == "nested")
+            self.assertFalse(nested.complete_local_coverage)
+            self.assertTrue(all(not leaf.complete_local_coverage for leaf in nested.iter_children()))
+
+        # A directory walk can be reused by its child render. Leaf and missing
+        # source checks are constant-time and do not need memo keys.
+        self.assertTrue(memo_key.call_args_list)
+        for key_call in memo_key.call_args_list:
+            predicate, remote, local = key_call.args
+            self.assertTrue(remote.is_dir, predicate)
+            if predicate == "presentation_coverage":
+                self.assertTrue(local.is_dir)
 
     def test_active_transfer_delta_nested_lifecycle_overlay_matches_full_build(self):
         remote_root = SystemFile("selected", 400, True)

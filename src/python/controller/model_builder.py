@@ -4189,6 +4189,10 @@ class ModelBuilder:
             self, remote_file: Optional[SystemFile],
             cache: dict[tuple[object, ...], bool],
     ) -> bool:
+        if remote_file is None:
+            return False
+        if not remote_file.is_dir:
+            return True
         key = self.__build_local_predicate_key("remote_transferable", remote_file, None)
         if key in cache:
             return cache[key]
@@ -5816,6 +5820,8 @@ class ModelBuilder:
             self, remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
             cache: dict[tuple[object, ...], bool],
     ) -> bool:
+        if remote_file is None or local_file is None or not remote_file.is_dir or not local_file.is_dir:
+            return ModelBuilder.__directory_leaves_cover_remote_for_presentation(remote_file, local_file)
         key = self.__build_local_predicate_key("presentation_coverage", remote_file, local_file)
         if key in cache:
             return cache[key]
