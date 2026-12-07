@@ -9,6 +9,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+from controller import retirement_journal
 from controller import Controller, ControllerPersist
 from tests.unittests.test_controller import test_controller as controller_tests
 
@@ -382,11 +383,11 @@ class TestRetirementRecovery(unittest.TestCase):
                                       side_effect=OSError(errno.EXDEV, "forced child copy")), \
                             patch.object(Controller, "_has_retirement_journal",
                                          side_effect=AssertionError("progressive child journal lookup")), \
-                            patch.object(Controller, "_Controller__read_retirement_journal",
+                            patch.object(retirement_journal, "read",
                                          side_effect=AssertionError("progressive child journal read")), \
                             patch.object(Controller, "_Controller__settle_retirement_journal",
                                          side_effect=AssertionError("progressive child journal settlement")), \
-                            patch.object(Controller, "_Controller__write_retirement_journal",
+                            patch.object(retirement_journal, "write",
                                          side_effect=AssertionError("progressive child journal creation")), \
                             patch.object(self.controller, "wake_process", new=copy_ready.set):
                         self.controller._Controller__sync_private_move_copies()
@@ -427,9 +428,9 @@ class TestRetirementRecovery(unittest.TestCase):
             target = os.readlink(source)
             with patch.object(Controller, "_Controller__rename_no_replace",
                               side_effect=OSError(errno.EINVAL, "unsupported")), \
-                    patch.object(Controller, "_Controller__retirement_journal_path",
+                    patch.object(retirement_journal, "source_marker_path",
                                  side_effect=AssertionError("symlink journal lookup")), \
-                    patch.object(Controller, "_Controller__read_retirement_journal",
+                    patch.object(retirement_journal, "read",
                                  side_effect=AssertionError("symlink journal read")):
                 Controller._Controller__publish_staging_no_replace(
                     str(source), str(destination), retirement_journal_enabled=True,
@@ -478,7 +479,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     original_rename = os.rename
                     with patch.object(Controller, "_Controller__rename_no_replace",
                                       side_effect=OSError(errno.EINVAL, "unsupported")), \
-                            patch.object(Controller, "_Controller__publish_regular_link",
+                            patch.object(retirement_journal, "publish_regular_link",
                                          side_effect=OSError(errno.ENOTSUP, "exercise v2 copy")), \
                             patch("controller.controller.os.open", side_effect=native_open), \
                             patch("controller.controller.os.fsync", side_effect=native_fsync), \
@@ -552,7 +553,7 @@ class TestRetirementRecovery(unittest.TestCase):
                                   side_effect=OSError(errno.EXDEV, "forced copy")), \
                         patch.object(Controller, "_Controller__copy_to_publish_temporary", wraps=original_copy) as copy, \
                         patch.object(Controller, "_Controller__settle_retirement_journal", side_effect=root_only_settle) as settle, \
-                        patch.object(Controller, "_Controller__write_retirement_journal",
+                        patch.object(retirement_journal, "write",
                                      side_effect=AssertionError("merge child journal creation")):
                     if entrypoint == "controller_root":
                         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
@@ -588,7 +589,7 @@ class TestRetirementRecovery(unittest.TestCase):
             with patch.object(Controller, "_Controller__rename_no_replace",
                               side_effect=OSError(errno.EXDEV, "forced copy")), \
                     patch("controller.controller.shutil.rmtree", side_effect=retain_claim), \
-                    patch.object(Controller, "_Controller__write_retirement_journal",
+                    patch.object(retirement_journal, "write",
                                  side_effect=AssertionError("merge child journal creation")):
                 self.assertEqual(Controller.MoveFromStagingResult.FAILED,
                                  self.controller._Controller__move_from_staging("item"))
@@ -619,7 +620,7 @@ class TestRetirementRecovery(unittest.TestCase):
             for name in ("first", "second"):
                 (source / name).write_bytes(name.encode("ascii"))
             boundary = SimpleNamespace(publish_no_replace=MagicMock(return_value=False))
-            with patch.object(Controller, "_Controller__write_retirement_journal",
+            with patch.object(retirement_journal, "write",
                               side_effect=AssertionError("cancelled merge journal creation")):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging(
@@ -647,7 +648,7 @@ class TestRetirementRecovery(unittest.TestCase):
                                   side_effect=OSError(errno.EXDEV, "forced copy")), \
                         patch.object(Controller, "_Controller__settle_retirement_journal",
                                      side_effect=AssertionError("implicit journal lookup")), \
-                        patch.object(Controller, "_Controller__write_retirement_journal",
+                        patch.object(retirement_journal, "write",
                                      side_effect=AssertionError("implicit journal creation")):
                     Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
                 self.assertEqual(b"payload", destination.read_bytes())
@@ -666,14 +667,14 @@ class TestRetirementRecovery(unittest.TestCase):
             self.controller._Controller__staging_path = str(source.parent)
             self.controller._Controller__legacy_local_path = str(destination.parent)
             self.controller._Controller__context.config.file_path = str(Path(root, "settings.json"))
-            original_identity = Controller._Controller__retirement_identity
+            original_identity = retirement_journal.path_identity
             def bounded_identity(path):
                 absolute = os.path.abspath(path)
                 if not any(os.path.commonpath([absolute, str(bound)]) == str(bound)
                            for bound in (source.parent, destination.parent)):
                     raise OSError(errno.EACCES, "container ancestor identity is unavailable")
                 return original_identity(path)
-            with patch.object(Controller, "_Controller__retirement_identity", side_effect=bounded_identity), \
+            with patch.object(retirement_journal, "path_identity", side_effect=bounded_identity), \
                     patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
                 self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
                                  self.controller._Controller__move_from_staging("item"))
@@ -707,7 +708,7 @@ class TestRetirementRecovery(unittest.TestCase):
                              set(record["root_authority"]["staging"]["parents"]))
             source.parent.rename(source.parent.with_name("preserved"))
             source.parent.mkdir()
-            with patch.object(Controller, "_Controller__write_retirement_journal") as write:
+            with patch.object(retirement_journal, "write") as write:
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("nested/item"))
                 write.assert_not_called()
@@ -760,7 +761,7 @@ class TestRetirementRecovery(unittest.TestCase):
             record["version"] = 1
             record["ancestors"] = record.pop("root_authority")
             journal.write_text(json.dumps(record), encoding="utf-8")
-            with patch.object(Controller, "_Controller__write_retirement_journal") as write:
+            with patch.object(retirement_journal, "write") as write:
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("item"))
                 write.assert_not_called()
@@ -860,7 +861,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     leaf.rename(protected)
                     leaf.mkdir()
                     expected_identity = record["directories"][os.path.join("nested", "nested")]
-                    self.assertNotEqual(expected_identity, Controller._Controller__retirement_identity(str(leaf)))
+                    self.assertNotEqual(expected_identity, retirement_journal.path_identity(str(leaf)))
                 with patch.object(Controller, "_Controller__copy_to_publish_temporary",
                                   side_effect=AssertionError("recovery recopied Final")), \
                         patch("controller.controller.shutil.rmtree",
@@ -963,7 +964,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.assertTrue(self.run_recover())
 
     def test_restart_after_each_durable_phase(self):
-        original = Controller._Controller__write_retirement_journal
+        original = retirement_journal.write
         for phase in ("intent", "linked", "deleting", "settled"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
                 self.temp.cleanup()
@@ -980,7 +981,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
                     original(path, record)
                     if record["phase"] == phase:
                         raise KeyboardInterrupt()
-                with patch.object(Controller, "_Controller__write_retirement_journal", side_effect=interrupt):
+                with patch.object(retirement_journal, "write", side_effect=interrupt):
                     with self.assertRaises(KeyboardInterrupt):
                         self.run_publish()
                 if phase == "intent":
@@ -1006,12 +1007,12 @@ class TestRegularLinkRecovery(unittest.TestCase):
                 self.roots = (str(self.staging), str(self.final))
                 self.tracker.retirement_journal_path = str(self.journal)
                 phase = "deleting" if replaced == "claim" else "linked"
-                original = Controller._Controller__write_retirement_journal
+                original = retirement_journal.write
                 def interrupt(path, record):
                     original(path, record)
                     if record["phase"] == phase:
                         raise KeyboardInterrupt()
-                with patch.object(Controller, "_Controller__write_retirement_journal", side_effect=interrupt):
+                with patch.object(retirement_journal, "write", side_effect=interrupt):
                     with self.assertRaises(KeyboardInterrupt):
                         self.run_publish()
                 record = json.loads(self.journal.read_text())
@@ -1077,7 +1078,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
     def test_native_exdev_skips_link_and_copies(self):
         with patch.object(Controller, "_Controller__rename_staging_no_replace",
                           side_effect=OSError(errno.EXDEV, "cross-device")), \
-                patch.object(Controller, "_Controller__publish_regular_link") as link:
+                patch.object(retirement_journal, "publish_regular_link") as link:
             self.publish(str(self.source), str(self.destination), self.tracker,
                          retirement_journal_enabled=True, retirement_roots=self.roots)
             link.assert_not_called()
@@ -1143,12 +1144,12 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.assertFalse(self.run_recover())
 
     def test_root_replacement_blocks_recovery(self):
-        original = Controller._Controller__write_retirement_journal
+        original = retirement_journal.write
         def interrupt(path, record):
             original(path, record)
             if record["phase"] == "deleting":
                 raise KeyboardInterrupt()
-        with patch.object(Controller, "_Controller__write_retirement_journal", side_effect=interrupt):
+        with patch.object(retirement_journal, "write", side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.run_publish()
         claim = Path(json.loads(self.journal.read_text())["claim"])

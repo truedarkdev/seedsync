@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pexpect
 
+from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
 from controller.model_updater import (
@@ -25619,7 +25620,7 @@ class TestController(unittest.TestCase):
                 (source / "payload").write_bytes(b"source")
                 destination = Path(root, "final", "tree")
                 destination.parent.mkdir()
-                original_snapshot = Controller._Controller__source_tree_snapshot
+                original_snapshot = retirement_journal.source_tree_snapshot
                 calls = 0
 
                 def snapshot_then_race(path, *args, **kwargs):
@@ -25645,7 +25646,7 @@ class TestController(unittest.TestCase):
 
                 tracker = _MoveMutationTracker()
                 with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
-                        patch.object(Controller, "_Controller__source_tree_snapshot", side_effect=snapshot_then_race), \
+                        patch.object(retirement_journal, "source_tree_snapshot", side_effect=snapshot_then_race), \
                         patch.object(Controller, "_Controller__copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")):
                     with self.assertRaises((OSError, CancelledError)):
                         Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
@@ -26523,7 +26524,7 @@ class TestController(unittest.TestCase):
             os.makedirs(os.path.dirname(source)); os.mkdir(destination_parent)
             Path(source).write_bytes(b"source")
             Path(replacement).write_bytes(b"replacement")
-            original_snapshot = Controller._Controller__source_tree_snapshot
+            original_snapshot = retirement_journal.source_tree_snapshot
             snapshot_calls = 0
 
             def snapshot_then_replace(path, *args, **kwargs):
@@ -26538,7 +26539,7 @@ class TestController(unittest.TestCase):
                 Controller,
                 "_Controller__rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
-            ), patch.object(Controller, "_Controller__source_tree_snapshot", side_effect=snapshot_then_replace):
+            ), patch.object(retirement_journal, "source_tree_snapshot", side_effect=snapshot_then_replace):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -26588,7 +26589,7 @@ class TestController(unittest.TestCase):
             os.mkdir(source_parent)
             Path(source).write_bytes(b"source")
             source_stat = os.lstat(source)
-            source_snapshot = Controller._Controller__source_tree_snapshot(source, ignore_root_ctime=True)
+            source_snapshot = retirement_journal.source_tree_snapshot(source, ignore_root_ctime=True)
             events = []
 
             def sync_parent(path):
@@ -26604,7 +26605,7 @@ class TestController(unittest.TestCase):
 
             cleanup_private = MagicMock(side_effect=lambda operation: operation())
             with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=sync_parent), \
-                    patch.object(Controller, "_Controller__source_tree_snapshot", side_effect=mismatched_snapshot):
+                    patch.object(retirement_journal, "source_tree_snapshot", side_effect=mismatched_snapshot):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__remove_published_source(
                         source, source_stat, source_snapshot, cleanup_private=cleanup_private,

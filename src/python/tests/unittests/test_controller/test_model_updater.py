@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
+from controller import retirement_journal
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
@@ -17996,12 +17997,12 @@ class TestModelUpdater(unittest.TestCase):
                 if journal_state == "settled_legacy":
                     payload.write_bytes(data)
                     os.utime(payload, ns=(original_mtime_ns, original_mtime_ns))
-                    authority = durable._Controller__retirement_roots_proof(
+                    authority = retirement_journal.roots_proof(
                         str(source_path), str(payload), roots,
                     )
                     durable._Controller__remove_published_source(
                         str(source_path), source_path.stat(),
-                        durable._Controller__source_tree_snapshot(str(source_path), ignore_root_ctime=True),
+                        retirement_journal.source_tree_snapshot(str(source_path), ignore_root_ctime=True),
                         verified_destination=str(payload), retirement_journal_path=journal_file,
                         retirement_context=context, retirement_roots=roots, expected_root_authority=authority,
                     )
@@ -18009,7 +18010,7 @@ class TestModelUpdater(unittest.TestCase):
                         str(source_path), str(payload), journal_file, context, roots,
                     ))
                 else:
-                    durable._Controller__publish_regular_link(
+                    retirement_journal.publish_regular_link(
                         str(source_path), str(payload), journal_file, context, roots, None,
                     )
                 journal_path = Path(journal_file)
@@ -18033,7 +18034,7 @@ class TestModelUpdater(unittest.TestCase):
                     os.link(payload, claim_path)
                 elif journal_state == "contradictory":
                     journal["context"][1] = "/other-source"
-                durable._Controller__write_retirement_journal(journal_file, journal)
+                retirement_journal.write(journal_file, journal)
                 prior_journal = journal_path.read_bytes()
                 with self.assertRaises(OSError):
                     durable._Controller__settle_retirement_journal(

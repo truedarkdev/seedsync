@@ -35,6 +35,7 @@ import pexpect
 from .scan.scanner_process import force_scan_with_caller
 from .scan.authority import ScanAuthorityIntake, external_scan_failure_reason
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
+from . import retirement_journal
 from .scan import (
     ScannerProcess,
     ActiveScanner,
@@ -5002,7 +5003,7 @@ class Controller:
                 return None
             staging_root, final_root, staging, final = paths
             journal, _ = self.__retirement_binding(file.name, pair_id, staging, final, paths[:2])
-            if self.__retirement_path_exists(journal):
+            if retirement_journal.path_exists(journal):
                 return None
             names = (file.name, file.name + Constants.LFTP_TEMP_FILE_SUFFIX,
                      file.name + ".lftp-pget-status",
@@ -9509,7 +9510,7 @@ class Controller:
                     src, dst, journal_path, retirement_context, (staging_path, final_path), mutation_tracker,
                 )
                 result_holder = []
-                if automatic_move_boundary is not None and self.__retirement_path_exists(journal_path):
+                if automatic_move_boundary is not None and retirement_journal.path_exists(journal_path):
                     if native_only:
                         return Controller.MoveFromStagingResult.DEFERRED
                     if automatic_move_boundary.publish_no_replace(lambda: result_holder.append(operation())) is not True:
@@ -9844,12 +9845,14 @@ class Controller:
             fallback_errors.add(eopnotsupp)
         return error.errno in fallback_errors
 
+    def __retirement_config_path(self) -> Optional[str]:
+        return getattr(self.__context.config, "file_path", None)
+
     def __retirement_binding(
             self, name: str, path_pair_id: Optional[str], src: str, dst: str,
             retirement_roots: tuple[str, str]) -> tuple[str, list]:
-        config_path = getattr(self.__context.config, "file_path", None)
         file_id = ModelFile.build_file_id(name, path_pair_id)
-        path = self.__retirement_journal_marker(config_path, file_id, src)
+        path = retirement_journal.marker_path(self.__retirement_config_path(), file_id, src)
         pairs = getattr(self, "_Controller__path_pairs_by_id", {})
         pair = pairs.get(path_pair_id) if isinstance(pairs, dict) else None
         remote = getattr(pair, "remote_path", None) if pair is not None else getattr(self, "_Controller__legacy_remote_path", None)
@@ -9861,111 +9864,23 @@ class Controller:
         if resolved is None:
             return False
         path, _context = self.__retirement_binding(name, path_pair_id, resolved[2], resolved[3], resolved[:2])
-        return self.__retirement_path_exists(path)
+        return retirement_journal.path_exists(path)
 
     def _settled_regular_retirement_final_outcome(
             self, name: str, path_pair_id: Optional[str], size: int, scanned_final_mtime_ns: Optional[int],
     ) -> Optional[bool]:
-        """Return historical proof, current Final only, or unknown for a settled record.
-
-        True confirms the original publication. False confirms the independently
-        scanned Final and leaves the historical outcome unverified.
-        """
         try:
             resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
             if resolved is None:
                 return None
-            staging, final, src, dst = resolved
-            roots = (staging, final)
+            roots, (src, dst) = resolved[:2], resolved[2:]
             path, context = self.__retirement_binding(name, path_pair_id, src, dst, roots)
-            record = self.__read_retirement_journal(src, path)
-            if record is None or record["phase"] != "settled":
-                return None
-            regular_link = record["version"] == 3
-            claim = record["claim"]
-            original = record["source_identity"]
-            final_snapshot = record["final_snapshot"]
-            source_snapshot = record["source_snapshot"]
-            if (
-                record["context"] != context
-                or record["source"] != os.path.abspath(src)
-                or record["destination"] != os.path.abspath(dst)
-                or not isinstance(claim, str)
-                or os.path.dirname(claim) != os.path.dirname(record["source"])
-                or re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None
-                or record["directories"] != {}
-                or not isinstance(original, list)
-                or len(original) != 3
-                or not all(type(value) is int for value in original)
-                or not stat.S_ISREG(original[2])
-                or not isinstance(final_snapshot, str)
-                or re.fullmatch(r"[0-9a-f]{64}", final_snapshot) is None
-                or (source_snapshot is not None and (
-                    not isinstance(source_snapshot, str) or re.fullmatch(r"[0-9a-f]{64}", source_snapshot) is None
-                ))
-                or (regular_link and source_snapshot != final_snapshot)
-            ):
-                return None
-            current_roots = self.__retirement_roots_proof(src, dst, roots)
-            stored_roots = record["root_authority"]
-            # Mounts may report new directory identities after replacement.
-            # Match their paths here, with regular Final identity proven below.
-            for side, current in current_roots.items():
-                stored = stored_roots[side]
-                if (
-                    current["configured_path"] != stored["configured_path"]
-                    or current["canonical_path"] != stored["canonical_path"]
-                    or current["parents"].keys() != stored["parents"].keys()
-                ):
-                    return None
-            identity = self.__retirement_identity(dst)
-            final_stat = os.lstat(dst)
-            if (
-                not stat.S_ISREG(final_stat.st_mode)
-                or identity != [final_stat.st_dev, final_stat.st_ino, final_stat.st_mode]
-                or final_stat.st_size != size
-            ):
-                return None
-            historically_verified = (
-                (identity == original if regular_link else current_roots == stored_roots)
-                and self.__source_tree_snapshot(dst, ignore_root_ctime=regular_link).hex() == final_snapshot
-            )
-            if not historically_verified and (
-                type(scanned_final_mtime_ns) is not int or scanned_final_mtime_ns != final_stat.st_mtime_ns
-            ):
-                return None
-            temp = src + Constants.LFTP_TEMP_FILE_SUFFIX
-            if (
-                any(self.__retirement_path_exists(candidate) for candidate in (
-                    src, claim, temp, src + ".lftp-pget-status", temp + ".lftp-pget-status",
-                ))
-                or current_roots != self.__retirement_roots_proof(src, dst, roots)
-                or record != self.__read_retirement_journal(src, path)
-                or not self.__collision_claim_sidecar_identity_matches(final_stat, os.lstat(dst))
-            ):
-                return None
-            return historically_verified
+            return retirement_journal.settled_regular_final(src, dst, path, context, roots, size, scanned_final_mtime_ns)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
     def _retirement_journal_names(self, *, max_entries=None):
-        """Read the real keyed journal inventory, preserving unknown."""
-        config_path = getattr(self.__context.config, "file_path", None)
-        if not isinstance(config_path, str) or not config_path:
-            return set() if max_entries is None else None
-        try:
-            with os.scandir(os.path.dirname(os.path.abspath(config_path))) as entries:
-                keys = set()
-                for index, entry in enumerate(entries):
-                    if max_entries is not None and index >= max_entries:
-                        return None
-                    if re.fullmatch(r"\.seedsync-retirement-[0-9a-f]{64}\.json", entry.name):
-                        keys.add(entry.name)
-                return keys
-        except FileNotFoundError:
-            return set() if max_entries is None else None
-        except OSError:
-            return None
+        return retirement_journal.names(self.__retirement_config_path(), max_entries=max_entries)
 
     def _retirement_recovery_from_names(self, model, keys):
         """Classify a single inventory against the exact candidate model."""
@@ -9974,36 +9889,23 @@ class Controller:
         if not keys:
             return set()
         return {file_id for file_id in model.get_file_ids()
-                if ".seedsync-retirement-" + hashlib.sha256(file_id.encode("utf-8")).hexdigest() + ".json" in keys
+                if retirement_journal.marker_name(file_id) in keys
                 and file_id not in self.__persist.final_move_succeeded_file_names}
 
     def _retirement_recovery_file_ids(self, model: object) -> Optional[set[str]]:
         """Discover keyed journals independently of staging scan presence."""
         return self._retirement_recovery_from_names(model, self._retirement_journal_names())
 
-    def _retirement_directory_stamp(self):
-        config_path = getattr(self.__context.config, "file_path", None)
-        if not isinstance(config_path, str) or not config_path:
-            return None
-        directory = os.path.dirname(os.path.abspath(config_path))
-        try:
-            stamp = os.stat(directory, follow_symlinks=False)
-        except OSError:
-            return None
-        if not stat.S_ISDIR(stamp.st_mode):
-            return None
-        return (config_path, stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns)
-
     def _empty_retirement_journal_witness(self):
         """Supply bounded absence evidence only from a completed current scan."""
-        before = self._retirement_directory_stamp()
+        before = retirement_journal.directory_stamp(self.__retirement_config_path())
         if before is None:
             return None
         names = self._retirement_journal_names(max_entries=128)
-        return before if names == set() and before == self._retirement_directory_stamp() else None
+        return before if names == set() and before == retirement_journal.directory_stamp(self.__retirement_config_path()) else None
 
     def _retirement_journal_witness_current(self, witness):
-        return witness is not None and witness == self._retirement_directory_stamp()
+        return witness is not None and witness == retirement_journal.directory_stamp(self.__retirement_config_path())
 
     def __reset_settled_retirement(self, name: str, path_pair_id: Optional[str]) -> None:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -10011,167 +9913,7 @@ class Controller:
             return
         src, dst = resolved[2:]
         path, context = self.__retirement_binding(name, path_pair_id, src, dst, resolved[:2])
-        record = self.__read_retirement_journal(src, path)
-        if record is not None and record["context"] == context and record["phase"] == "settled" and \
-                not self.__retirement_path_exists(record["claim"]):
-            os.unlink(path)
-            self.__sync_directory_if_supported(os.path.dirname(path))
-
-    @staticmethod
-    def __retirement_path_exists(path: str) -> bool:
-        """Only a positive missing-path result establishes absence."""
-        try:
-            os.lstat(path)
-            return True
-        except FileNotFoundError:
-            return False
-
-    def __retirement_cleanup_exclusions(self, source_parent: str) -> Optional[set[str]]:
-        """Protect journal-owned claims from the independent legacy cleanup."""
-        config_path = getattr(self.__context.config, "file_path", None)
-        roots = {source_parent}
-        if isinstance(config_path, str) and config_path:
-            roots.add(os.path.dirname(os.path.abspath(config_path)))
-        excluded: set[str] = set()
-        try:
-            paths = []
-            for root in roots:
-                with os.scandir(root) as entries:
-                    for entry in entries:
-                        if re.fullmatch(r"\.seedsync-retirement-[0-9a-f]{64}\.json", entry.name):
-                            paths.append(entry.path)
-                            if len(paths) > _EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT:
-                                return None
-            for path in paths:
-                record = self.__read_retirement_journal("", path)
-                if record is None:
-                    # The discovered record disappeared during classification.
-                    return None
-                claim = record["claim"]
-                if not isinstance(claim, str) or not isinstance(record["source"], str) or \
-                        re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None or \
-                        os.path.dirname(claim) != os.path.dirname(record["source"]):
-                    return None
-                excluded.add(os.path.normcase(os.path.abspath(claim)))
-            return excluded
-        except (OSError, ValueError, TypeError, KeyError):
-            # Unknown ownership never admits opportunistic cleanup.
-            return None
-
-    @staticmethod
-    def __retirement_journal_marker(config_path: Optional[str], file_id: str, src: str) -> str:
-        if isinstance(config_path, str) and config_path:
-            key = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
-            return os.path.join(os.path.dirname(os.path.abspath(config_path)), ".seedsync-retirement-" + key + ".json")
-        return Controller.__retirement_journal_path(src)
-
-    @staticmethod
-    def __retirement_journal_path(src: str) -> str:
-        # Resolve descriptor-anchored child paths while their descriptors live.
-        source = os.path.realpath(src)
-        key = hashlib.sha256(os.fsencode(os.path.basename(source))).hexdigest()
-        return os.path.join(os.path.dirname(source), ".seedsync-retirement-" + key + ".json")
-
-    @staticmethod
-    def __retirement_identity(path: str) -> list[int]:
-        value = os.lstat(path)
-        if stat.S_ISLNK(value.st_mode) or getattr(value, "st_file_attributes", 0) & \
-                getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-            raise OSError(errno.EAGAIN, "retirement path is a link", path)
-        return [value.st_dev, value.st_ino, value.st_mode]
-
-    @classmethod
-    def __retirement_roots_proof(
-            cls, src: str, dst: str, retirement_roots: Optional[tuple[str, str]],
-    ) -> dict[str, dict[str, object]]:
-        """Bind configured roots and contained no-follow leaf parents only.
-
-        The caller supplies the exact validated roots. Container-owned parents
-        above those roots are deliberately outside this persistent authority.
-        """
-        if not isinstance(retirement_roots, tuple) or len(retirement_roots) != 2 or \
-                not all(isinstance(root, str) and root for root in retirement_roots):
-            raise OSError(errno.EINVAL, "validated retirement roots are required")
-        proof: dict[str, dict[str, object]] = {}
-        for side, leaf, root in zip(("staging", "final"), (src, dst), retirement_roots):
-            configured_root = os.path.abspath(root)
-            canonical_root = os.path.realpath(configured_root)
-            leaf_parent = os.path.dirname(os.path.abspath(leaf))
-            try:
-                if os.path.normcase(os.path.commonpath([configured_root, leaf_parent])) != os.path.normcase(configured_root):
-                    raise OSError(errno.EAGAIN, "retirement parent is outside configured root", leaf)
-            except ValueError as error:
-                raise OSError(errno.EAGAIN, "retirement parent is outside configured root", leaf) from error
-            relative_parent = os.path.relpath(leaf_parent, configured_root)
-            components = [] if relative_parent == "." else relative_parent.split(os.sep)
-            parents: dict[str, list[int]] = {}
-            current = canonical_root
-            for component in [None, *components]:
-                if component is not None:
-                    if component in ("", ".", ".."):
-                        raise OSError(errno.EAGAIN, "unsafe retirement parent", leaf)
-                    current = os.path.join(current, component)
-                identity = cls.__retirement_identity(current)
-                if not stat.S_ISDIR(identity[2]):
-                    raise OSError(errno.ENOTDIR, "retirement parent is not an ordinary directory", current)
-                parents[current] = identity
-            proof[side] = {
-                "configured_path": configured_root,
-                "canonical_path": canonical_root,
-                "parents": parents,
-            }
-        return proof
-
-    @staticmethod
-    def __sync_retirement_directory(path: str) -> None:
-        """Require durable journal directory entries; unsupported is not success."""
-        directory_flag = getattr(os, "O_DIRECTORY", None)
-        if os.name != "posix" or type(directory_flag) is not int:
-            raise OSError(errno.ENOTSUP, "durable retirement directory sync unavailable", path)
-        descriptor = os.open(path, os.O_RDONLY | directory_flag)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
-    @classmethod
-    def __write_retirement_journal(cls, path: str, record: dict) -> None:
-        # The record and its directory entry precede the destructive boundary.
-        descriptor, temporary = tempfile.mkstemp(prefix=".seedsync-retirement-write-", dir=os.path.dirname(path))
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-                json.dump(record, stream, ensure_ascii=True, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            cls.__sync_retirement_directory(os.path.dirname(path))
-        finally:
-            if os.path.lexists(temporary):
-                os.unlink(temporary)
-
-    @classmethod
-    def __read_retirement_journal(cls, src: str, journal_path: Optional[str] = None) -> Optional[dict]:
-        path = journal_path or cls.__retirement_journal_path(src)
-        try:
-            before = os.lstat(path)
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISREG(before.st_mode) or before.st_size > 16 * 1024 * 1024:
-            raise OSError(errno.EAGAIN, "invalid retirement record", path)
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-            if not cls.__collision_claim_sidecar_identity_matches(before, os.fstat(stream.fileno())):
-                raise OSError(errno.EAGAIN, "retirement record changed", path)
-            record = json.load(stream)
-        if not isinstance(record, dict):
-            raise OSError(errno.EAGAIN, "invalid retirement record", path)
-        fields = {"version", "source", "destination", "claim", "source_identity", "final_snapshot",
-                  "root_authority", "directories", "phase", "context", "source_snapshot"}
-        valid_v2 = record.get("version") == 2 and record.get("phase") in ("planned", "deleting", "settled")
-        valid_v3 = record.get("version") == 3 and record.get("phase") in ("intent", "linked", "deleting", "settled")
-        if set(record) != fields or not (valid_v2 or valid_v3):
-            raise OSError(errno.EAGAIN, "invalid retirement record", path)
-        return record
+        retirement_journal.reset_settled(path, context, self.__sync_directory_if_supported)
 
     @classmethod
     def __settle_retirement_journal(
@@ -10179,184 +9921,10 @@ class Controller:
             context: Optional[list] = None,
             retirement_roots: Optional[tuple[str, str]] = None,
             tracker: Optional[_MoveMutationTracker] = None) -> Optional[bool]:
-        """Resume only an exact publication, removing owned empty directories.
-
-        No recovery path unlinks a payload. A retained record also closes the
-        crash gap between physical retirement and completion-marker flush.
-        """
-        record = cls.__read_retirement_journal(src, journal_path)
-        if record is None:
-            return None
-        if record["version"] == 3:
-            return cls.__settle_regular_link(src, dst, journal_path, context, retirement_roots, record, tracker)
-        source, destination = os.path.realpath(src), os.path.realpath(dst)
-        claim = record["claim"]
-        if record["context"] != context or record["source"] != source or record["destination"] != destination or \
-                not isinstance(claim, str) or os.path.dirname(claim) != os.path.dirname(source) or \
-                re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None or \
-                cls.__retirement_path_exists(source) or record["root_authority"] != cls.__retirement_roots_proof(src, dst, retirement_roots) or \
-                cls.__source_tree_snapshot(destination).hex() != record["final_snapshot"]:
-            raise OSError(errno.EAGAIN, "retirement publication identity changed", source)
-        if cls.__retirement_path_exists(claim):
-            if record["phase"] != "deleting" or \
-                    cls.__retirement_identity(claim) != record["source_identity"]:
-                return False
-            cls.__sync_retirement_directory(os.path.dirname(journal_path or cls.__retirement_journal_path(source)))
-            cls.__reject_nested_mounts_or_reparse_points(claim)
-            directories = record["directories"]
-            if not isinstance(directories, dict):
-                raise OSError(errno.EAGAIN, "invalid retirement directory inventory", claim)
-            pending = [(claim, ".")]
-            owned = []
-            while pending:
-                candidate, relative = pending.pop()
-                if relative not in directories or cls.__retirement_identity(candidate) != directories[relative]:
-                    return False
-                owned.append((candidate, relative))
-                with os.scandir(candidate) as entries:
-                    for entry in entries:
-                        if not entry.is_dir(follow_symlinks=False):
-                            return False
-                        pending.append((entry.path, os.path.relpath(entry.path, claim)))
-            for candidate, relative in reversed(owned):
-                if cls.__retirement_identity(candidate) != directories[relative]:
-                    return False
-                # rmdir is deliberately the only payload mutation in recovery.
-                os.rmdir(candidate)
-        if record["phase"] == "planned":
-            # No durable admission to deletion: absence cannot prove retirement.
-            return False
-        cls.__sync_retirement_directory(os.path.dirname(source))
-        if cls.__retirement_path_exists(source) or cls.__retirement_path_exists(claim) or \
-                record["root_authority"] != cls.__retirement_roots_proof(src, dst, retirement_roots) or \
-                cls.__source_tree_snapshot(destination).hex() != record["final_snapshot"]:
-            return False
-        if record["phase"] != "settled":
-            record["phase"] = "settled"
-            cls.__write_retirement_journal(journal_path or cls.__retirement_journal_path(source), record)
-        else:
-            cls.__sync_retirement_directory(os.path.dirname(journal_path or cls.__retirement_journal_path(source)))
-        return True
-
-    @classmethod
-    def __settle_regular_link(cls, src: str, dst: str, journal_path: Optional[str],
-                              context: Optional[list], roots: Optional[tuple[str, str]],
-                              record: dict, tracker: Optional[_MoveMutationTracker] = None) -> Optional[bool]:
-        """Recover only the exact same-inode regular-file publication."""
-        path = journal_path or cls.__retirement_journal_path(src)
-        source, destination, claim = record["source"], record["destination"], record["claim"]
-        if not isinstance(source, str) or not isinstance(destination, str) or not isinstance(claim, str) or \
-                source != os.path.abspath(src) or destination != os.path.abspath(dst) or \
-                record["context"] != context or os.path.dirname(claim) != os.path.dirname(source) or \
-                re.fullmatch(r"\.seedsync-retire-[0-9a-f]{48}", os.path.basename(claim)) is None or \
-                record["root_authority"] != cls.__retirement_roots_proof(src, dst, roots):
-            raise OSError(errno.EAGAIN, "regular link authority changed", src)
-        identity, snapshot = record["source_identity"], record["source_snapshot"]
-        if not isinstance(identity, list) or len(identity) != 3 or not stat.S_ISREG(identity[2]) or \
-                not isinstance(snapshot, str) or record["final_snapshot"] != snapshot or record["directories"] != {}:
-            raise OSError(errno.EAGAIN, "invalid regular link intent", path)
-
-        def matches(candidate: str) -> bool:
-            try:
-                return cls.__retirement_identity(candidate) == identity and \
-                    cls.__source_tree_snapshot(candidate, ignore_root_ctime=True).hex() == snapshot
-            except FileNotFoundError:
-                return False
-
-        source_exists = cls.__retirement_path_exists(src)
-        claim_exists = cls.__retirement_path_exists(claim)
-        final_exists = cls.__retirement_path_exists(dst)
-        if record["phase"] == "intent" and not final_exists and source_exists and not claim_exists and matches(src):
-            # No link happened. Removing only our intent permits a normal retry.
-            os.unlink(path)
-            cls.__sync_retirement_directory(os.path.dirname(path))
-            return None
-        if not final_exists or not matches(dst):
-            return False
-        if source_exists and claim_exists:
-            return False
-        if source_exists:
-            if record["phase"] not in ("intent", "linked") or not matches(src):
-                return False
-            if record["phase"] == "intent":
-                cls.__sync_retirement_directory(os.path.dirname(dst))
-                record["phase"] = "linked"
-                cls.__write_retirement_journal(path, record)
-            if cls.__retirement_roots_proof(src, dst, roots) != record["root_authority"] or \
-                    not matches(src) or not matches(dst) or cls.__retirement_path_exists(claim):
-                return False
-            os.rename(src, claim)
-            cls.__sync_retirement_directory(os.path.dirname(src))
-            claim_exists = True
-        if claim_exists:
-            if record["phase"] not in ("linked", "deleting") or not matches(claim):
-                return False
-            record["phase"] = "deleting"
-            cls.__write_retirement_journal(path, record)
-            if cls.__retirement_roots_proof(src, dst, roots) != record["root_authority"] or \
-                    cls.__retirement_path_exists(src) or not matches(dst) or not matches(claim):
-                return False
-            os.unlink(claim)
-            cls.__sync_retirement_directory(os.path.dirname(src))
-        elif record["phase"] != "deleting" and record["phase"] != "settled":
-            return False
-        if cls.__retirement_path_exists(src) or cls.__retirement_path_exists(claim) or \
-                cls.__retirement_roots_proof(src, dst, roots) != record["root_authority"] or not matches(dst):
-            return False
-        cls.__sync_retirement_directory(os.path.dirname(src))
-        if record["phase"] != "settled":
-            record["phase"] = "settled"
-            cls.__write_retirement_journal(path, record)
-        else:
-            cls.__sync_retirement_directory(os.path.dirname(path))
-        if tracker is not None:
-            tracker.capture_regular_destination(dst, identity)
-        return True
-
-    @classmethod
-    def __publish_regular_link(cls, src: str, dst: str, journal_path: Optional[str],
-                               context: Optional[list], roots: Optional[tuple[str, str]],
-                               tracker: Optional[_MoveMutationTracker]) -> None:
-        path = journal_path or cls.__retirement_journal_path(src)
-        authority = cls.__retirement_roots_proof(src, dst, roots)
-        identity = cls.__retirement_identity(src)
-        if cls.__retirement_path_exists(dst):
-            raise FileExistsError(errno.EEXIST, "destination already exists", dst)
-        if not stat.S_ISREG(identity[2]) or cls.__retirement_path_exists(path):
-            raise OSError(errno.EAGAIN, "regular link precondition changed", src)
-        snapshot = cls.__source_tree_snapshot(src, ignore_root_ctime=True).hex()
-        claim = os.path.join(os.path.dirname(os.path.abspath(src)), ".seedsync-retire-" + secrets.token_hex(24))
-        record = {"version": 3, "source": os.path.abspath(src), "destination": os.path.abspath(dst),
-                  "claim": claim, "source_identity": identity, "source_snapshot": snapshot,
-                  "final_snapshot": snapshot, "root_authority": authority, "directories": {},
-                  "phase": "intent", "context": context}
-        cls.__write_retirement_journal(path, record)
-        try:
-            if cls.__retirement_roots_proof(src, dst, roots) != authority or \
-                    cls.__retirement_identity(src) != identity or \
-                    cls.__source_tree_snapshot(src, ignore_root_ctime=True).hex() != snapshot:
-                raise OSError(errno.EAGAIN, "regular link source changed", src)
-            os.link(src, dst, follow_symlinks=False)
-        except OSError:
-            # A failing transport is not proof that it left no link behind.
-            # Retain the intent unless the exact authority and source remain
-            # intact and both destination and claim are positively absent.
-            untouched = False
-            try:
-                untouched = cls.__retirement_roots_proof(src, dst, roots) == authority and \
-                    cls.__retirement_identity(src) == identity and \
-                    cls.__source_tree_snapshot(src, ignore_root_ctime=True).hex() == snapshot and \
-                    not cls.__retirement_path_exists(dst) and not cls.__retirement_path_exists(claim)
-            except OSError:
-                pass
-            if untouched:
-                os.unlink(path)
-                cls.__sync_retirement_directory(os.path.dirname(path))
-            raise
-        if tracker is not None:
-            tracker.mutated()
-        if cls.__settle_regular_link(src, dst, path, context, roots, record, tracker) is not True:
-            raise OSError(errno.EAGAIN, "regular link retirement pending", src)
+        return retirement_journal.recover(
+            src, dst, journal_path, context, retirement_roots, tracker,
+            require_owned_directory=cls.__reject_nested_mounts_or_reparse_points,
+        )
 
     @staticmethod
     def __remove_published_source(
@@ -10398,29 +9966,10 @@ class Controller:
         retirement_record = None
         if verified_destination is not None and (
                 stat.S_ISDIR(expected_stat.st_mode) or stat.S_ISREG(expected_stat.st_mode)):
-            current_root_authority = Controller.__retirement_roots_proof(src, verified_destination, retirement_roots)
-            if expected_root_authority is None or current_root_authority != expected_root_authority:
-                raise OSError(errno.EAGAIN, "configured retirement roots changed before claim", src)
-            source = os.path.realpath(src)
-            destination = os.path.realpath(verified_destination)
-            retirement_journal_path = retirement_journal_path or Controller.__retirement_journal_path(source)
-            if Controller.__retirement_path_exists(retirement_journal_path):
-                raise OSError(errno.EAGAIN, "retirement record already exists", source)
-            directories = {}
-            if stat.S_ISDIR(expected_stat.st_mode):
-                for parent, children, _files in os.walk(src, followlinks=False):
-                    relative = os.path.relpath(parent, src)
-                    directories[relative] = Controller.__retirement_identity(parent)
-            retirement_record = {
-                "version": 2, "source": source, "destination": destination,
-                "claim": os.path.join(os.path.dirname(source), os.path.basename(claimed_path)),
-                "source_identity": Controller.__retirement_identity(src),
-                "source_snapshot": expected_snapshot.hex() if expected_snapshot is not None else None,
-                "final_snapshot": Controller.__source_tree_snapshot(verified_destination).hex(),
-                "root_authority": current_root_authority,
-                "directories": directories, "phase": "planned", "context": retirement_context,
-            }
-            Controller.__write_retirement_journal(retirement_journal_path, retirement_record)
+            retirement_journal_path, retirement_record = retirement_journal.plan_copy_claim(
+                src, verified_destination, claimed_path, expected_stat.st_mode, expected_snapshot,
+                retirement_journal_path, retirement_context, retirement_roots, expected_root_authority,
+            )
         with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_rename"):
             started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
             try:
@@ -10436,7 +9985,7 @@ class Controller:
             with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_parent_sync"):
                 started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
                 try:
-                    (Controller.__sync_retirement_directory if retirement_record is not None
+                    (retirement_journal.sync_directory if retirement_record is not None
                      else Controller.__sync_directory_if_supported)(source_parent)
                 finally:
                     _MoveMutationTracker.finish_publication_phase(
@@ -10448,7 +9997,7 @@ class Controller:
                 try:
                     if not Controller.__same_path_identity(claimed_path, expected_stat) or \
                             (expected_snapshot is not None and
-                             Controller.__source_tree_snapshot(claimed_path, ignore_root_ctime=True) != expected_snapshot):
+                             retirement_journal.source_tree_snapshot(claimed_path, ignore_root_ctime=True) != expected_snapshot):
                         raise OSError(errno.EAGAIN, "staging source changed during cleanup claim", src)
                     if validate_before_delete is not None:
                         validate_before_delete(claimed_path)
@@ -10461,13 +10010,8 @@ class Controller:
                     )
 
             if retirement_record is not None:
-                if Controller.__retirement_roots_proof(src, verified_destination, retirement_roots) != expected_root_authority:
-                    raise OSError(errno.EAGAIN, "configured retirement roots changed before deletion", src)
-                if Controller.__source_tree_snapshot(verified_destination).hex() != retirement_record["final_snapshot"]:
-                    raise OSError(errno.EAGAIN, "final changed before retirement", verified_destination)
-                retirement_record["phase"] = "deleting"
-                Controller.__write_retirement_journal(
-                    retirement_journal_path, retirement_record,
+                retirement_journal.admit_copy_deletion(
+                    src, verified_destination, retirement_journal_path, retirement_record, retirement_roots,
                 )
 
             def delete_claim() -> None:
@@ -10494,7 +10038,7 @@ class Controller:
             with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_final_sync"):
                 started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
                 try:
-                    (Controller.__sync_retirement_directory if retirement_record is not None
+                    (retirement_journal.sync_directory if retirement_record is not None
                      else Controller.__sync_directory_if_supported)(source_parent)
                 finally:
                     _MoveMutationTracker.finish_publication_phase(
@@ -10694,35 +10238,6 @@ class Controller:
     def __collision_claim_owner_is_valid(value: object) -> bool:
         return value is None or (isinstance(value, str) and 0 < len(value) <= 512 and "\x00" not in value)
 
-    @staticmethod
-    def __collision_claim_sidecar_identity_matches(
-            expected: os.stat_result, opened: os.stat_result,
-    ) -> bool:
-        """Compare the no-follow snapshot to the descriptor when identities exist.
-
-        Windows filesystems which do not expose an inode report zero for it.
-        Retain the prior lstat validation on those filesystems, but whenever
-        either snapshot has a usable identity, require both to match exactly.
-        This makes a supported identity mismatch a fail-closed recovery error.
-        """
-        expected_device = getattr(expected, "st_dev", None)
-        expected_inode = getattr(expected, "st_ino", None)
-        opened_device = getattr(opened, "st_dev", None)
-        opened_inode = getattr(opened, "st_ino", None)
-        expected_identity = (
-            (expected_device, expected_inode)
-            if type(expected_device) is int and type(expected_inode) is int and expected_inode != 0
-            else None
-        )
-        opened_identity = (
-            (opened_device, opened_inode)
-            if type(opened_device) is int and type(opened_inode) is int and opened_inode != 0
-            else None
-        )
-        if expected_identity is None and opened_identity is None:
-            return True
-        return expected_identity is not None and expected_identity == opened_identity
-
     @classmethod
     def __read_collision_claim_sidecar(cls, sidecar_path: str) -> Optional[tuple[str, Optional[str]]]:
         descriptor: Optional[int] = None
@@ -10735,7 +10250,7 @@ class Controller:
             opened_stat = os.fstat(descriptor)
             if not stat.S_ISREG(opened_stat.st_mode) or \
                     opened_stat.st_size > _COLLISION_CLAIM_SIDECAR_MAX_BYTES or \
-                    not cls.__collision_claim_sidecar_identity_matches(sidecar_stat, opened_stat):
+                    not retirement_journal.descriptor_identity_matches(sidecar_stat, opened_stat):
                 return None
             payload = bytearray()
             read_limit = _COLLISION_CLAIM_SIDECAR_MAX_BYTES + 1
@@ -10873,7 +10388,9 @@ class Controller:
         eligible only when it has no sidecar and its entire tree is made of
         ordinary, same-device empty directories.
         """
-        excluded_claims = self.__retirement_cleanup_exclusions(source_parent)
+        excluded_claims = retirement_journal.cleanup_exclusions(
+            self.__retirement_config_path(), source_parent, _EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT,
+        )
         if excluded_claims is None:
             return
         try:
@@ -11616,31 +11133,6 @@ class Controller:
             return False
 
     @staticmethod
-    def __source_tree_snapshot(path: str, ignore_root_ctime: bool = False) -> bytes:
-        """Return stable, no-follow source evidence before source deletion."""
-        digest = hashlib.sha256()
-
-        def visit(candidate: str, relative: str) -> None:
-            candidate_stat = os.lstat(candidate)
-            digest.update(os.fsencode(relative))
-            digest.update(repr((
-                candidate_stat.st_mode, candidate_stat.st_dev,
-                candidate_stat.st_ino, candidate_stat.st_size,
-                candidate_stat.st_mtime_ns,
-                None if ignore_root_ctime and relative == "." else candidate_stat.st_ctime_ns,
-            )).encode("ascii"))
-            if stat.S_ISLNK(candidate_stat.st_mode):
-                digest.update(os.fsencode(os.readlink(candidate)))
-                return
-            if stat.S_ISDIR(candidate_stat.st_mode):
-                with os.scandir(candidate) as entries:
-                    for entry in sorted(entries, key=lambda item: item.name):
-                        visit(entry.path, os.path.join(relative, entry.name))
-
-        visit(path, ".")
-        return digest.digest()
-
-    @staticmethod
     def __reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directory: Optional[str] = None) -> None:
         """Fail closed before recursively copying or deleting a directory."""
         root_stat = os.lstat(path)
@@ -12170,7 +11662,7 @@ class Controller:
         if not stat.S_ISDIR(source_stat.st_mode) or stat.S_ISLNK(source_stat.st_mode):
             raise OSError(errno.EAGAIN, "directory move source changed")
         cls.__reject_nested_mounts_or_reparse_points(source)
-        source_snapshot = cls.__source_tree_snapshot(source)
+        source_snapshot = retirement_journal.source_tree_snapshot(source)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         source_parent = os.path.dirname(source)
         destination_parent = os.path.dirname(destination)
@@ -12209,7 +11701,7 @@ class Controller:
             if not cls.__same_path_identity(source_parent, os.fstat(source_parent_fd)) or \
                     not cls.__same_path_identity(destination_parent, os.fstat(destination_parent_fd)) or \
                     not cls.__same_path_identity(source, source_stat) or \
-                    cls.__source_tree_snapshot(source) != source_snapshot:
+                    retirement_journal.source_tree_snapshot(source) != source_snapshot:
                 raise OSError(errno.EAGAIN, "directory move source or confinement changed")
             check_reservation()
             current_source = os.stat(source_name, dir_fd=source_parent_fd, follow_symlinks=False)
@@ -12336,11 +11828,11 @@ class Controller:
         )
         root_authority = None
         if journal_eligible:
-            root_authority = cls.__retirement_roots_proof(src, dst, retirement_roots)
+            root_authority = retirement_journal.roots_proof(src, dst, retirement_roots)
             if pending_regular is not None and pending_regular.get("root_authority") != root_authority:
                 raise OSError(errno.EAGAIN, "pending regular roots changed", src)
             if getattr(automatic_move_boundary, "native_only", False) is True and \
-                    cls.__retirement_path_exists(journal_path or cls.__retirement_journal_path(src)):
+                    retirement_journal.path_exists(journal_path or retirement_journal.source_marker_path(src)):
                 raise _MovePublicationDeferred()
             recovered = cls.__settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
             if recovered is not None:
@@ -12439,7 +11931,7 @@ class Controller:
 
         if journal_eligible and source_kind is not None and stat.S_ISREG(source_kind) and native_error is not None and native_error.errno != errno.EXDEV:
             def publish_link() -> None:
-                cls.__publish_regular_link(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
+                retirement_journal.publish_regular_link(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
             try:
                 if automatic_move_boundary is None:
                     publish_link()
@@ -12447,8 +11939,8 @@ class Controller:
                     raise _MovePublicationDeferred()
                 return
             except OSError as link_error:
-                if not cls.__is_no_replace_capability_error(link_error) or cls.__retirement_path_exists(
-                        journal_path or cls.__retirement_journal_path(src)):
+                if not cls.__is_no_replace_capability_error(link_error) or retirement_journal.path_exists(
+                        journal_path or retirement_journal.source_marker_path(src)):
                     raise
 
         destination_parent = os.path.dirname(dst)
@@ -12461,8 +11953,8 @@ class Controller:
                 temporary_created=False,
             )
         source_stat = os.lstat(src)
-        source_snapshot = cls.__source_tree_snapshot(src)
-        source_claim_snapshot = cls.__source_tree_snapshot(src, ignore_root_ctime=True)
+        source_snapshot = retirement_journal.source_tree_snapshot(src)
+        source_claim_snapshot = retirement_journal.source_tree_snapshot(src, ignore_root_ctime=True)
         temporary_path: Optional[str] = None
         temporary_root: Optional[str] = None
         prepared_copy: Optional[PreparedMoveCopy] = None
@@ -12480,7 +11972,7 @@ class Controller:
                     destination_parent_stat = os.lstat(prepared_root)
 
                     def source_is_current() -> bool:
-                        return cls.__source_tree_snapshot(src) == source_snapshot
+                        return retirement_journal.source_tree_snapshot(src) == source_snapshot
 
                     if stat.S_ISDIR(source_stat.st_mode):
                         cls.__reject_nested_mounts_or_reparse_points(src)
@@ -12513,7 +12005,7 @@ class Controller:
                                     cls.__same_path_identity(prepared_root, destination_parent_stat) and
                                     private_copy_root(src, dst, source_kind) == prepared_root and
                                     source_is_current() and
-                                    (not journal_eligible or cls.__retirement_roots_proof(src, dst, retirement_roots) == root_authority))
+                                    (not journal_eligible or retirement_journal.roots_proof(src, dst, retirement_roots) == root_authority))
                         except OSError:
                             return False
 
@@ -12663,7 +12155,7 @@ class Controller:
                 with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck"):
                     started_ns = _MoveMutationTracker.start_publication_phase(publication_metrics is not None)
                     try:
-                        if cls.__source_tree_snapshot(src) != source_snapshot:
+                        if retirement_journal.source_tree_snapshot(src) != source_snapshot:
                             raise OSError(errno.EAGAIN, "staging source changed during publication", src)
                     finally:
                         _MoveMutationTracker.finish_publication_phase(
@@ -13522,7 +13014,7 @@ class Controller:
             inspect_completed_root, authority.target, authority.deadline,
             max_entries=self._FINALIZED_RETRY_MAX_ENTRIES, max_depth=self._FINALIZED_RETRY_MAX_DEPTH,
             safe_candidate=Controller.__safe_final_move_candidate,
-            journal_path=Controller.__retirement_journal_marker,
+            journal_path=retirement_journal.marker_path,
             contains_mount=Controller.__has_linux_mountpoint_at_or_below,
             open_parent=Controller.__open_contained_finalization_parent,
         )
