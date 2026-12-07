@@ -16731,6 +16731,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     overlay.difference_update(local_pair_sources_committed_for_event.keys() - joint_unknown_local_ids)
 
                 remote_refresh_tokens = self.__remote_refresh_overlay_local_tokens
+                standing_local_remote_additions: set[str] = set()
                 configured_pairs = set(controller._Controller__path_pairs_by_id)
                 remote_refresh_pairs = set(remote_refresh_tokens).union(
                     (joint_unknown_local_ids - progressive_unknown_before_event)
@@ -16775,6 +16776,10 @@ class ModelUpdater(_ControllerCoreAccess):
                                 pair_id not in complete_remote_ids:
                             # The overlay was introduced solely by remote uncertainty.
                             remote_refresh_tokens[pair_id] = local_token
+                            if latest_remote_scan is not None and not latest_remote_scan.failed and \
+                                    not latest_remote_scan.is_scan_final and \
+                                    self._current_pair_scan_token(local_process, pair_id, local_token):
+                                standing_local_remote_additions.add(pair_id)
                         elif previous_local != local_token:
                             remote_refresh_rechecks.pop(pair_id, None)
                             if previous_local is not None and previous_local[0] == local_token[0] and \
@@ -16831,7 +16836,11 @@ class ModelUpdater(_ControllerCoreAccess):
                     del expired_remote_tokens[pair_id]
                 unknown_overlay_changed = overlay != progressive_unknown_before_event
                 progressive_unknown_after_event = set(overlay)
-                setter_unknown_local(overlay)
+                added = overlay - progressive_unknown_before_event
+                if added and added <= standing_local_remote_additions and isinstance(model_builder, ModelBuilder):
+                    model_builder.set_unknown_local_path_pair_ids(overlay, standing_local_progress_model=model)
+                else:
+                    setter_unknown_local(overlay)
 
         # A root is Queue-authoritative only after its exact source has been
         # adopted into the builder that owns the local bucket. Pair-level
