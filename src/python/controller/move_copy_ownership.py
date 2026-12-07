@@ -56,8 +56,8 @@ class MoveCopyAttempt:
     def verify_ready(self) -> bool:
         return self._current() and self._lane.verify_ready_directory(self._target)
 
-    def sync_published_parent(self, sync: Callable[[int], None]) -> Future[None] | None:
-        return self._lane.sync_published_parent(self._target, sync) if self._current() else None
+    def verify_publication(self, verify: Callable[[int], bytes]) -> Future[bytes] | None:
+        return self._lane.verify_publication(self._target, verify) if self._current() else None
 
     def discard(self) -> None:
         if self._current():

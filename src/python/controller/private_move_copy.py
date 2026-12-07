@@ -81,7 +81,7 @@ class _Copy:
     notified: bool = False
     error: Optional[Exception] = None
     prepared: Optional[PreparedMoveCopy] = None
-    final_sync: Future[None] | None = None
+    final_verification: Future[bytes] | None = None
     leaves: frozenset[PhysicalLeaf] = frozenset()
     paths: Optional[tuple[str, str]] = None
 
@@ -389,7 +389,7 @@ class PrivateMoveCopy:
                 raise OSError(errno.EAGAIN, "private move copy cleanup is unresolved")
             job = self._copy
             if job is not None:
-                if job.target != target or job.discard or job.final_sync is not None:
+                if job.target != target or job.discard or job.final_verification is not None:
                     return None
                 if job.key != key:
                     self._discard_locked(job)
@@ -581,41 +581,41 @@ class PrivateMoveCopy:
         with self._lock:
             job = self._copy
             if (job is None or job.target != target or not job.ready or job.discard or
-                    job.ticket is None or job.final_sync is not None):
+                    job.ticket is None or job.final_verification is not None):
                 return False
             parent, child = self._open_owned(job.ticket)
             os.close(child)
             os.close(parent)
             return True
 
-    def sync_published_parent(self, target: str, sync: Callable[[int], None]) -> Future[None] | None:
-        """Keep the prepared copy lease while its atomically published parent is flushed."""
+    def verify_publication(self, target: str, verify: Callable[[int], bytes]) -> Future[bytes] | None:
+        """Keep the prepared copy lease while its atomically published tree is verified."""
         with self._lock:
             job = self._copy
             if (self._closing or job is None or job.target != target or not job.ready or job.discard or
-                    job.ticket is None or job.final_sync is not None):
+                    job.ticket is None or job.final_verification is not None):
                 return None
-            future: Future[None] = Future()
-            thread = Thread(target=self._sync_published_parent, args=(job, sync),
-                            daemon=True, name="SeedSyncFinalParentSync")
-            job.final_sync = future
+            future: Future[bytes] = Future()
+            thread = Thread(target=self._verify_publication, args=(job, verify),
+                            daemon=True, name="SeedSyncFinalVerification")
+            job.final_verification = future
             job.ready = False
             try:
                 thread.start()
             except BaseException:
-                job.final_sync = None
+                job.final_verification = None
                 job.ready = True
                 raise
             job.thread = thread
             return future
 
-    def _sync_published_parent(self, job: _Copy, sync: Callable[[int], None]) -> None:
-        assert job.final_sync is not None and job.ticket is not None
+    def _verify_publication(self, job: _Copy, verify: Callable[[int], bytes]) -> None:
+        assert job.final_verification is not None and job.ticket is not None
         error = None
         try:
             parent, child = self._open_owned(job.ticket)
             try:
-                sync(parent)
+                snapshot = verify(parent)
             finally:
                 os.close(child)
                 os.close(parent)
@@ -625,9 +625,9 @@ class PrivateMoveCopy:
             discard = job.discard
             job.ready = not discard
         if error is None:
-            job.final_sync.set_result(None)
+            job.final_verification.set_result(snapshot)
         else:
-            job.final_sync.set_exception(error)
+            job.final_verification.set_exception(error)
         if discard:
             self._cleanup(job)
         else:
@@ -641,7 +641,7 @@ class PrivateMoveCopy:
                 return True
             job = self._copy
             if (job is None or job.target != target or not job.ready or job.notified or job.discard or
-                    job.final_sync is not None):
+                    job.final_verification is not None):
                 return False
             job.notified = True
             return True
@@ -657,7 +657,7 @@ class PrivateMoveCopy:
         with self._lock:
             job = self._copy
             return (not self._closing and job is not None and job.ticket is not None and not job.discard and job.error is None
-                    and job.final_sync is None
+                    and job.final_verification is None
                     and job.target == target and job.key[:len(binding)] == binding
                     and job.publication_source == publication_source)
 

@@ -175,12 +175,13 @@ def test_anchored_child_preparations_reserve_the_physical_leaf_across_pairs(layo
 
 
 @pytest.mark.parametrize("crash_state", ["ready", "empty_without_marker", "populated_without_marker", "substituted",
-                                         "reconfigured", "before_ticket", "published_pending_sync"])
+                                         "reconfigured", "before_ticket", "published_pending_sync", "published_verifying"])
 def test_restart_removes_only_the_durable_owned_directory(layout, crash_state):
     source, final, config, user = layout
     child = r'''
 from threading import Event
 import os, shutil, sys, time
+from controller.placement_manifest import verify_published_tree
 from controller.private_move_copy import PrivateMoveCopy
 config, source, final, crash_boundary = sys.argv[1:]
 owner = PrivateMoveCopy(config, lambda: None, lambda _: False)
@@ -189,12 +190,24 @@ if crash_boundary == "before_ticket":
 owner.request("one", ("first",), source, os.stat(source), final, shutil.copy2)
 for _ in range(300):
     if owner.take_ready_signal("one"):
-        if crash_boundary == "published_pending_sync":
+        if crash_boundary in {"published_pending_sync", "published_verifying"}:
             prepared = owner.request("one", ("first",), source, os.stat(source), final, shutil.copy2)
-            os.rename(prepared.path, os.path.join(final, "published"))
-            owner.sync_published_parent("one", lambda descriptor: os._exit(26))
+            published = os.path.join(final, "published")
+            os.rename(prepared.path, published)
+            expected = os.lstat(published)
+            if crash_boundary == "published_verifying":
+                scandir = os.scandir
+                def scan(path):
+                    if os.path.realpath(path) == published:
+                        os._exit(26)
+                    return scandir(path)
+                os.scandir = scan
+                owner.verify_publication("one", lambda descriptor: verify_published_tree(
+                    f"/proc/self/fd/{descriptor}/published", expected, prepared.manifest, prepared.tree_identity))
+            else:
+                owner.verify_publication("one", lambda descriptor: os._exit(26))
             time.sleep(3)
-            raise RuntimeError("crash fixture never entered post-publication sync")
+            raise RuntimeError("crash fixture never entered post-publication work")
         if crash_boundary not in {"ready", "reconfigured"}:
             native_rmdir = os.rmdir
             def rmdir(path, *, dir_fd=None):
@@ -213,7 +226,8 @@ raise RuntimeError("crash fixture never prepared its payload")
     env = dict(os.environ, PYTHONPATH=str(app_root))
     process = subprocess.run([sys.executable, "-B", "-c", child, str(config), str(source), str(final), crash_state],
                              cwd=app_root, env=env, capture_output=True, timeout=8)
-    expected_exit = {"ready": 23, "reconfigured": 23, "before_ticket": 25, "published_pending_sync": 26}.get(crash_state, 24)
+    published = crash_state in {"published_pending_sync", "published_verifying"}
+    expected_exit = 26 if published else {"ready": 23, "reconfigured": 23, "before_ticket": 25}.get(crash_state, 24)
     assert process.returncode == expected_exit, process.stderr
     ticket_file = config / ".seedsync-prepared-copy.json"
     if crash_state == "before_ticket":
@@ -228,7 +242,7 @@ raise RuntimeError("crash fixture never prepared its payload")
     retained = final / ticket["name"]
     if crash_state in {"ready", "reconfigured"}:
         assert (retained / "payload/payload").read_bytes() == b"complete source"
-    elif crash_state == "published_pending_sync":
+    elif published:
         assert [entry.name for entry in retained.iterdir()] == ["lease"]
         assert (final / "published/payload").read_bytes() == b"complete source"
     else:
@@ -238,7 +252,7 @@ raise RuntimeError("crash fixture never prepared its payload")
         elif crash_state == "substituted":
             retained.rename(final / "other-private-directory.lftp-pget-status")
             retained.mkdir()
-    visible = sorted([user.name, "published"]) if crash_state == "published_pending_sync" else [user.name]
+    visible = sorted([user.name, "published"]) if published else [user.name]
     assert sorted(row.name for row in SystemScanner(str(final)).scan()) == visible
     finished = Event()
     owner = PrivateMoveCopy(str(config), finished.set, lambda _: False)
@@ -251,11 +265,11 @@ raise RuntimeError("crash fixture never prepared its payload")
             return
         owner.recover({str(final)})
         assert finished.wait(2)
-        if crash_state in {"ready", "empty_without_marker", "published_pending_sync"}:
+        if published or crash_state in {"ready", "empty_without_marker"}:
             assert owner.available()
             assert not ticket_file.exists() and not retained.exists()
             assert sorted(path.name for path in final.iterdir()) == visible
-            if crash_state == "published_pending_sync":
+            if published:
                 assert (final / "published/payload").read_bytes() == b"complete source"
         else:
             assert not owner.available()

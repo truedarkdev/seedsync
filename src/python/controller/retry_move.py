@@ -195,8 +195,8 @@ class RetryMoveCoordinator:
             if attempt.continuation_is_current():
                 if not census_current(target.pair_id):
                     continue
-                if attempt.pending_final_sync is not None:
-                    if not attempt.pending_final_sync.future.done():
+                if attempt.pending_final_verification is not None:
+                    if not attempt.pending_final_verification.future.done():
                         continue
                 else:
                     attempt.copy_ready |= take_copy_ready(target.pair_id, target.file_id)
@@ -445,7 +445,7 @@ class RetryMoveCoordinator:
         if collision.conflicts:
             return RetryMoveFailure.coverage("claim_conflict")
         copy = command.retry_move_copy
-        if copy is not None and copy.pending_final_sync is not None:
+        if copy is not None and copy.pending_final_verification is not None:
             if not copy.continuation_is_current():
                 return RetryMoveFailure.coverage("publication_superseded")
             if collision.owned_claim is not None:

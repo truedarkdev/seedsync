@@ -14,6 +14,8 @@ from typing import Callable, Literal, Optional, Protocol, TypedDict, cast
 
 from common import Constants
 
+from .placement_manifest import retirement_entry
+
 
 class RegularRetirementTracker(Protocol):
     def mutated(self) -> None: ...
@@ -272,7 +274,7 @@ def _confirm_settled(path: str, record: RetirementRecord) -> None:
 def plan_copy_claim(
         src: str, dst: str, claim: str, source_mode: int, expected_snapshot: bytes | None,
         journal_path: str | None, context: list | None, roots: tuple[str, str] | None,
-        expected_authority: RootAuthority | None,
+        expected_authority: RootAuthority | None, *, expected_final_snapshot: bytes | None = None,
 ) -> tuple[str, RetirementRecord]:
     """Record the verified publication and owned claim before source rename."""
     authority = roots_proof(src, dst, roots)
@@ -286,12 +288,15 @@ def plan_copy_claim(
     if stat.S_ISDIR(source_mode):
         for parent, _children, _files in os.walk(src, followlinks=False):
             directories[os.path.relpath(parent, src)] = path_identity(parent)
+    final_snapshot = source_tree_snapshot(dst)
+    if expected_final_snapshot is not None and final_snapshot != expected_final_snapshot:
+        raise OSError(errno.EAGAIN, "final changed before retirement claim", dst)
     record: RetirementRecord = {
         "version": 2, "source": source, "destination": destination,
         "claim": os.path.join(os.path.dirname(source), os.path.basename(claim)),
         "source_identity": path_identity(src),
         "source_snapshot": expected_snapshot.hex() if expected_snapshot is not None else None,
-        "final_snapshot": source_tree_snapshot(dst).hex(),
+        "final_snapshot": final_snapshot.hex(),
         "root_authority": authority, "directories": directories, "phase": "planned", "context": context,
     }
     write(path, record)
@@ -485,16 +490,8 @@ def source_tree_snapshot(path: str, ignore_root_ctime: bool = False) -> bytes:
 
     def visit(candidate: str, relative: str) -> None:
         candidate_stat = os.lstat(candidate)
-        digest.update(os.fsencode(relative))
-        digest.update(repr((
-            candidate_stat.st_mode, candidate_stat.st_dev,
-            candidate_stat.st_ino, candidate_stat.st_size,
-            candidate_stat.st_mtime_ns,
-            None if ignore_root_ctime and relative == "." else candidate_stat.st_ctime_ns,
-        )).encode("ascii"))
-        if stat.S_ISLNK(candidate_stat.st_mode):
-            digest.update(os.fsencode(os.readlink(candidate)))
-            return
+        target = os.readlink(candidate) if stat.S_ISLNK(candidate_stat.st_mode) else None
+        digest.update(retirement_entry(relative, candidate_stat, target, ignore_root_ctime=ignore_root_ctime))
         if stat.S_ISDIR(candidate_stat.st_mode):
             with os.scandir(candidate) as entries:
                 for entry in sorted(entries, key=lambda item: item.name):
