@@ -24,7 +24,10 @@ from zoneinfo import ZoneInfo
 from controller import placement_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist, ModelBuilder
-from controller.active_progress_publication import replacement_status_evidence, status_rows_by_file_id
+from controller.active_progress_publication import (
+    admit_direct_root_counters, direct_root_status_rejection, replacement_status_evidence,
+    status_rows_by_file_id,
+)
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
 from controller.lftp_operation_owner import LftpOperationOwner
@@ -2162,6 +2165,34 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIn(file_id, evidence)
         self.assertNotIsInstance(evidence[file_id], LftpJobStatus)
         self.assertIs(peer, evidence[peer.file_id])
+
+    def test_direct_counter_admission_requires_wire_bytes_or_matching_pget_snapshot(self):
+        running = LftpJobStatus.State.RUNNING
+        mirror = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, running, "active", "")
+        mirror.path_pair_id = "one"
+        pget = LftpJobStatus(8, LftpJobStatus.Type.PGET, running, "active", "")
+        pget.path_pair_id = "two"
+        overlays = {
+            mirror.file_id: ActiveProgressOverlay(0, 0, None, None),
+            pget.file_id: ActiveProgressOverlay(42, 42, 11, 6),
+        }
+        self.assertEqual("status_identity", direct_root_status_rejection([mirror, pget], 2, 3))
+        self.assertEqual("status_shape", direct_root_status_rejection([], 0, 0))
+        self.assertIsNone(direct_root_status_rejection([mirror, pget], 2, 2))
+        mirror.total_transfer_state = LftpJobStatus.TransferState(None, None, None, 10, 7)
+        self.assertEqual("counter_shape", admit_direct_root_counters([mirror], overlays, {}).outcome)
+
+        mirror.total_transfer_state = LftpJobStatus.TransferState(0, 100, 0, None, None)
+        pget.total_transfer_state = LftpJobStatus.TransferState(None, None, None, 11, 6)
+        for prior in ({}, {pget.file_id: (7, "pget")}, {mirror.file_id: (8, "pget")}):
+            with self.subTest(prior=prior):
+                result = admit_direct_root_counters([mirror, pget], overlays, prior)
+                self.assertEqual("counter_shape", result.outcome)
+                self.assertEqual({}, result.job_identities)
+        prior = {pget.file_id: (8, "pget")}
+        result = admit_direct_root_counters([mirror, pget], overlays, prior)
+        self.assertEqual("accepted", result.outcome)
+        self.assertEqual({mirror.file_id: (7, "mirror"), pget.file_id: (8, "pget")}, result.job_identities)
 
     @staticmethod
     def _restart_progress_builder(

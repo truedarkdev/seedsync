@@ -93,8 +93,9 @@ from common.exclude_patterns import filter_excluded_files
 
 from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .active_progress_publication import (
-    older_counterless_overlay_ids, other_roots_need_reconciliation, replacement_status_evidence,
-    status_rows_by_file_id, unique_status_rows,
+    admit_direct_root_counters, direct_root_status_rejection, older_counterless_overlay_ids,
+    other_roots_need_reconciliation, replacement_status_evidence, status_rows_by_file_id,
+    unique_status_rows,
 )
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
@@ -11105,70 +11106,41 @@ class ModelUpdater(_ControllerCoreAccess):
                     direct_publish_timing["lock_wait_duration_bucket"] = _progress_lineage_duration_bucket(
                         (time.monotonic_ns() - overlay_lock_started_ns) // 1_000_000,
                     )
-                    direct_overlays: dict[str, ActiveProgressOverlay] = {}
                     direct_publish_started_ns = time.monotonic_ns()
-                    direct_outcome = "status_shape"
-                    if lftp_statuses and all(status.state == LftpJobStatus.State.RUNNING for status in lftp_statuses):
-                        if len(raw_status_rows) != raw_lftp_status_count:
-                            # A duplicate root has no unambiguous direct
-                            # projection. Preserve the normal authoritative
-                            # fallback rather than allowing dict last-write-wins.
-                            direct_outcome = "status_identity"
-                        else:
-                            direct_overlays = read_only_counter_builder(
-                                model_contains_root,
-                                lambda file_id: model.get_file(file_id).display_size_total is None and
-                                model.get_file(file_id).display_transferred_size is None and
-                                not (
-                                    callable(getattr(
-                                        controller, "_Controller__is_explicitly_stopped", None,
-                                    )) and controller._Controller__is_explicitly_stopped(
-                                        model.get_file(file_id).full_path,
-                                        model.get_file(file_id).path_pair_id,
-                                    )
-                                ),
+                    direct_outcome = direct_root_status_rejection(
+                        lftp_statuses, len(raw_status_rows), raw_lftp_status_count,
+                    )
+                    if direct_outcome is None:
+                        is_stopped = getattr(controller, "_Controller__is_explicitly_stopped", None)
+
+                        def remember_base_counters(file_id: str, root: ModelFile) -> None:
+                            direct_prior_base_counters[file_id] = (
+                                getattr(root, "transferred_size", None), getattr(root, "download_progress", None),
                             )
-                            if isinstance(direct_overlays, dict) and direct_overlays:
-                                direct_outcome = "accepted"
-                                for file_id in direct_overlays:
-                                    try:
-                                        base_file = model.get_file(file_id)
-                                        direct_prior_base_counters[file_id] = (
-                                            getattr(base_file, "transferred_size", None),
-                                            getattr(base_file, "download_progress", None),
-                                        )
-                                    except (AttributeError, ModelError):
-                                        pass
-                            for status in lftp_statuses:
-                                if direct_outcome != "accepted":
-                                    break
-                                state = status.total_transfer_state
-                                overlay = direct_overlays.get(status.file_id)
-                                counterless_pget_snapshot = status.type == LftpJobStatus.Type.PGET and \
-                                    state.size_local is None and state.percent_local is None and \
-                                    isinstance(overlay, ActiveProgressOverlay) and \
-                                    type(overlay.transferred_size) is int and overlay.transferred_size >= 0 and \
-                                    direct_prior_job_identities.get(status.file_id) == (
-                                        status.id, status.type.value,
-                                    )
-                                if type(status.id) is not int or status.id < 0 or \
-                                        not isinstance(status.type.value, str) or \
-                                        (not counterless_pget_snapshot and (
-                                            type(state.size_local) is not int or state.size_local < 0
-                                        )) or \
-                                        (state.percent_local is not None and
-                                         (type(state.percent_local) is not int or not 0 <= state.percent_local <= 100)) or \
-                                        (state.speed is not None and (type(state.speed) is not int or state.speed < 0)) or \
-                                        (state.eta is not None and (type(state.eta) is not int or state.eta < 0)):
-                                    direct_outcome = "counter_shape"
-                                    break
-                                direct_job_identities[status.file_id] = (status.id, status.type.value)
+
+                        def display_transfer_safe(file_id: str) -> bool:
+                            root = model.get_file(file_id)
+                            remember_base_counters(file_id, root)
+                            return (root.display_size_total is None and root.display_transferred_size is None
+                                    and not (callable(is_stopped) and is_stopped(root.full_path, root.path_pair_id)))
+
+                        direct_overlays = read_only_counter_builder(model_contains_root, display_transfer_safe)
+                        admission = admit_direct_root_counters(
+                            lftp_statuses, direct_overlays, direct_prior_job_identities,
+                        )
+                        direct_outcome = admission.outcome
+                        direct_job_identities = admission.job_identities
                         if direct_outcome == "accepted":
                             candidate_targets = set(direct_overlays).intersection(
                                 direct_job_identities,
                             )
                             if len(candidate_targets) == 1:
                                 direct_target_file_id = next(iter(candidate_targets))
+                                if direct_target_file_id not in direct_prior_base_counters:
+                                    try:
+                                        remember_base_counters(direct_target_file_id, model.get_file(direct_target_file_id))
+                                    except (AttributeError, ModelError):
+                                        pass
                     # An empty, fresh status poll retires the just-published
                     # overlay before the post-boundary comparison runs. Keep
                     # the target only when the model-owned overlay and its
@@ -11202,9 +11174,8 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                     if direct_outcome != "accepted":
                         deferred_rejected_overlay_clear = True
-                        changed = set()
                     else:
-                        changed, direct_outcome = model.publish_active_lftp_root_counters(
+                        _, direct_outcome = model.publish_active_lftp_root_counters(
                             direct_overlays, direct_job_identities,
                             lambda file_id: getattr(
                                 controller, "_Controller__progress_publication_epoch", 0,
@@ -11215,50 +11186,27 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                         if direct_outcome == "accepted":
                             accepted_overlay_snapshot = model.active_progress_overlays_snapshot()
-                            if not isinstance(accepted_overlay_snapshot, dict) or not all(
-                                    file_id in accepted_overlay_snapshot
-                                    and isinstance(accepted_overlay_snapshot[file_id], ActiveProgressOverlay)
-                                    for file_id in direct_overlays
-                            ):
-                                # The Model may normalize same-job counters at
-                                # admission.  Do not let the pre-admission map
-                                # seed the builder snapshot or replacement
-                                # restore path when that accepted projection
-                                # cannot be read coherently.
-                                deferred_rejected_overlay_clear = True
-                                changed = set()
-                                direct_outcome = "snapshot"
-                            else:
-                                direct_overlays = {
-                                    file_id: accepted_overlay_snapshot[file_id]
-                                    for file_id in direct_overlays
-                                }
+                            accepted_overlays = {
+                                file_id: overlay
+                                for file_id in direct_overlays
+                                if isinstance(accepted_overlay_snapshot, dict)
+                                and isinstance(overlay := accepted_overlay_snapshot.get(file_id), ActiveProgressOverlay)
+                            }
                             record_direct_snapshot = getattr(
                                 model_builder,
                                 "record_read_only_lftp_root_counter_overlays",
                                 None,
                             )
-                            if direct_outcome != "accepted" or \
+                            if len(accepted_overlays) != len(direct_overlays) or \
                                     not callable(record_direct_snapshot) or \
-                                    record_direct_snapshot(direct_overlays) is not True:
-                                # Keep Model and ModelBuilder as one coherent
-                                # publication.  Without the builder snapshot,
-                                # a later authoritative retirement could
-                                # regress the just-published root counter.
-                                # Apply the same deferred-retirement rule as
-                                # other rejected projections so a following
-                                # full build cannot expose its old raw base.
+                                    record_direct_snapshot(accepted_overlays) is not True:
+                                # Normalize through the Model before seeding
+                                # Builder or retaining replacement continuity.
                                 deferred_rejected_overlay_clear = True
-                                changed = set()
                                 direct_outcome = "snapshot"
                             else:
-                                # Keep this update's accepted projection in
-                                # the existing updater transaction so the
-                                # post-authoritative comparison describes the
-                                # just-published overlay, not only the base
-                                # observed before publication.
-                                direct_published_overlays = dict(direct_overlays)
-                                direct_published_job_identities = dict(direct_job_identities)
+                                direct_published_overlays = accepted_overlays
+                                direct_published_job_identities = direct_job_identities
                                 direct_published_target_file_id = direct_target_file_id
                     direct_publish_timing["publish_duration_bucket"] = _progress_lineage_duration_bucket(
                         (time.monotonic_ns() - direct_publish_started_ns) // 1_000_000,

@@ -1,11 +1,59 @@
 """Root status evidence for active overlays and authoritative replacement."""
 
-from typing import AbstractSet, Iterable, Mapping, Sequence, TypeVar
+from dataclasses import dataclass, field
+from typing import AbstractSet, Iterable, Literal, Mapping, Sequence, TypeVar
 
 from lftp.job_status import LftpJobStatus
+from model import ActiveProgressOverlay
 
 _Row = TypeVar("_Row")
 _AMBIGUOUS_COUNTERS = object()
+
+
+def direct_root_status_rejection(
+        statuses: Sequence[LftpJobStatus], raw_root_count: int, raw_status_count: int,
+) -> Literal["status_shape", "status_identity"] | None:
+    if not statuses or any(status.state != LftpJobStatus.State.RUNNING for status in statuses):
+        return "status_shape"
+    if raw_root_count != raw_status_count:
+        # A duplicate or unkeyed raw row cannot authorize a root projection.
+        return "status_identity"
+    return None
+
+
+@dataclass(frozen=True)
+class DirectRootCounterAdmission:
+    outcome: Literal["status_shape", "counter_shape", "accepted"]
+    job_identities: dict[str, tuple[int, str]] = field(default_factory=dict)
+
+
+def admit_direct_root_counters(
+        statuses: Sequence[LftpJobStatus], overlays: Mapping[str, ActiveProgressOverlay] | None,
+        prior_job_identities: Mapping[str, tuple[int, str]],
+) -> DirectRootCounterAdmission:
+    """Validate wire counters before the Model applies its own ownership fences."""
+    if not isinstance(overlays, dict) or not overlays:
+        return DirectRootCounterAdmission("status_shape")
+    identities: dict[str, tuple[int, str]] = {}
+    for status in statuses:
+        state = status.total_transfer_state
+        file_id = status.file_id
+        identity = status.id, status.type.value
+        overlay = overlays.get(file_id)
+        counterless_pget = (
+            status.type == LftpJobStatus.Type.PGET and state.size_local is None and state.percent_local is None
+            and isinstance(overlay, ActiveProgressOverlay) and type(overlay.transferred_size) is int
+            and overlay.transferred_size >= 0 and prior_job_identities.get(file_id) == identity
+        )
+        if (type(identity[0]) is not int or identity[0] < 0 or not isinstance(identity[1], str)
+                or (not counterless_pget and (type(state.size_local) is not int or state.size_local < 0))
+                or (state.percent_local is not None
+                    and (type(state.percent_local) is not int or not 0 <= state.percent_local <= 100))
+                or (state.speed is not None and (type(state.speed) is not int or state.speed < 0))
+                or (state.eta is not None and (type(state.eta) is not int or state.eta < 0))):
+            return DirectRootCounterAdmission("counter_shape")
+        identities[file_id] = identity
+    return DirectRootCounterAdmission("accepted", identities)
 
 
 def status_rows_by_file_id(rows: Iterable[_Row]) -> dict[str, list[_Row]]:
