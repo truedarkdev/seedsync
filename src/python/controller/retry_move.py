@@ -139,9 +139,12 @@ class RetryMoveOperations:
     reserve: Callable[[str, RootProofAuthority | _ManualRetryMove | None], object | None]
     release: Callable[[str, object], None]
     settle_collision: Callable[[Controller.Command, ModelFile, RetryMoveCollision], bool | RetryMoveFailure]
-    place: Callable[[ModelFile, bool, _ManualRetryMove | None, RetiredRetryCollision | None], MoveFromStagingResult]
+    place: Callable[
+        [ModelFile, bool, _ManualRetryMove | None, RetiredRetryCollision | None, Controller.Command | None],
+        MoveFromStagingResult,
+    ]
     publish_completion: Callable[[ModelFile, MoveFromStagingResult, bool], None]
-    defer_collision: Callable[[Controller.Command, ModelFile, tuple | None], None]
+    defer_collision: Callable[[Controller.Command, ModelFile, CollisionClaim | None], bool]
 
 
 class RetryMoveCoordinator:
@@ -293,14 +296,18 @@ class RetryMoveCoordinator:
                 census_refusal = "native_membership_nonempty"
         cached_idle = evidence.status_expired and not evidence.poll_pending and isinstance(evidence.statuses, list) and \
             not evidence.statuses and evidence.idle_authoritative
+        owned_named_claim = file.path_pair_id is not None and collision.prior_claim is not None and \
+            collision.owned_claim is collision.prior_claim and collision.claimed_paths is not None
         current_census = (evidence.status_expired or evidence.poll_pending) and (
-            command.retry_move_guard is not None or (file.path_pair_id is not None and collision.prior_claim is None)
+            command.retry_move_guard is not None or owned_named_claim or
+            (file.path_pair_id is not None and collision.prior_claim is None)
         )
         renewal_due = (cached_idle or current_census) and evidence.async_poll and \
             time.monotonic() < command.retry_move_census_deadline
         requires_idle = renewal is not None or initial or renewal_due or evidence.held_scan
         claim_can_renew = requires_idle and (collision.prior_claim is None or (
-            command.retry_move_guard is not None and collision.owned_claim is collision.prior_claim
+            collision.owned_claim is collision.prior_claim and
+            (command.retry_move_guard is not None or owned_named_claim)
         ))
         idle = (
             requires_idle and
@@ -530,8 +537,10 @@ class RetryMoveCoordinator:
         if manual is not None:
             manual.waiting_for_copy = False
         try:
+            first_claim = command if retired is None and collision.prior_claim is None and \
+                not command.retry_collision_fallback else None
             result = MoveFromStagingResult.ALREADY_COMPLETED if finalized else \
-                operations.place(file, collision.unresolved, manual, retired)
+                operations.place(file, collision.unresolved, manual, retired, first_claim)
             if result in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
                 operations.publish_completion(file, result, finalized)
                 return True
@@ -539,8 +548,8 @@ class RetryMoveCoordinator:
                 pending = manual is not None and manual.waiting_for_copy and manual.continuation_is_current()
                 if pending:
                     return False
-                if collision.unresolved:
-                    operations.defer_collision(command, file, collision.prior_claim)
+                if collision.unresolved and operations.defer_collision(command, file, collision.prior_claim):
+                    return False
                 fail(RetryMoveFailure(_TEMPORARILY_UNAVAILABLE))
             else:
                 fail(RetryMoveFailure("Final move failed", 500))

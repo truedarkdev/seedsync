@@ -1018,8 +1018,26 @@ class DeferredQueueIntent:
 
 
 @dataclass(slots=True)
-class _QueueCollisionPreparation:
-    intent: DeferredQueueIntent
+class _RetryFirstClaim:
+    command: Controller.Command | None
+    target: RootProofTarget
+    scanner: ScannerProcess
+    admitted_statuses: list[LftpJobStatus] | None
+    publication_epoch: int
+    requested_census: bool = False
+
+    @property
+    def file_id(self) -> str:
+        return self.target.file_id
+
+    @property
+    def path_pair_id(self) -> str:
+        return self.target.pair_id
+
+
+@dataclass(slots=True)
+class _CollisionPreparation:
+    intent: DeferredQueueIntent | _RetryFirstClaim
     root: str
     source: str
     destination: str
@@ -1844,7 +1862,7 @@ class Controller:
         self.__collision_compare_result = None
         self.__collision_compare_claim = None
         self.__collision_compare_cancel_event = None
-        self.__collision_preparation: _QueueCollisionPreparation | None = None
+        self.__collision_preparation: _CollisionPreparation | None = None
         self.__collision_settlement: _CollisionSettlement | None = None
         self.__collision_compare_epoch = 0
         self.__move_retry_due = {}
@@ -5544,6 +5562,12 @@ class Controller:
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
         with self.__work_state_lock:
+            preparation = getattr(self, "_Controller__collision_preparation", None)
+            if preparation is not None and isinstance(preparation.intent, _RetryFirstClaim):
+                preparation.cancelled.set()
+                if preparation.intent.command is not None:
+                    retry_commands.append(preparation.intent.command)
+                    preparation.intent.command = None
             settlement = getattr(self, "_Controller__collision_settlement", None)
             if settlement is not None and isinstance(settlement.scope, _RetryCollisionTerminal):
                 settlement.cancelled.set()
@@ -8342,7 +8366,9 @@ class Controller:
             self, src: str, dst: str, path_pair_id: Optional[str] = None,
             required_collision_sources: Optional[set[str]] = None,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
-            *, automatic_move_boundary: Optional[object] = None) -> bool:
+            *, automatic_move_boundary: Optional[object] = None,
+            retry_first_claim: _RetryFirstClaim | None = None,
+    ) -> bool:
         """Publish missing descendants and retain every collision in staging.
 
         A split-root directory is expected after an interrupted portable
@@ -8428,6 +8454,7 @@ class Controller:
                 nested_merge_succeeded = self.__merge_staging_directory_no_replace(
                     source_child, destination_child, path_pair_id, required_collision_sources,
                     mutation_tracker, automatic_move_boundary=automatic_move_boundary,
+                    retry_first_claim=retry_first_claim,
                 )
                 if required_collision_sources is not None and not nested_merge_succeeded and any(
                         path_is_within(path, source_child)
@@ -8439,6 +8466,10 @@ class Controller:
                 cached_outcome = self.__cached_collision_outcome(source_child, destination_child)
                 if cached_outcome is not None:
                     continue
+                if retry_first_claim is not None and self.__prepare_retry_first_claim(
+                        retry_first_claim, source_child, destination_child, source_stat, destination_stat):
+                    self.__collision_merge_deferred = True
+                    return False
                 outcome = self.__claim_and_compare_collision_leaf(
                     source_child, destination_child, path_pair_id, mutation_tracker,
                 )
@@ -8582,6 +8613,7 @@ class Controller:
             automatic_move_boundary: Optional[object] = None,
             *, retirement_journal_enabled: bool = True,
             retired_collision: RetiredRetryCollision | None = None,
+            retry_first_claim: _RetryFirstClaim | None = None,
     ) -> MoveFromStagingResult:
         selected = _private_terminal_target()
         target = None
@@ -8613,7 +8645,7 @@ class Controller:
             result = self.__move_from_staging_impl(
                 name, path_pair_id, require_collision_proof, anchored_paths, automatic_move_boundary,
                 retirement_journal_enabled=retirement_journal_enabled, terminal_operation=operation,
-                terminal_paths=terminal_paths, retired_collision=retired_collision,
+                terminal_paths=terminal_paths, retired_collision=retired_collision, retry_first_claim=retry_first_claim,
             )
             returned = True
             return result
@@ -8639,6 +8671,7 @@ class Controller:
             *, retirement_journal_enabled: bool = True, terminal_operation: Optional[str] = None,
             terminal_paths: Optional[list[str]] = None,
             retired_collision: RetiredRetryCollision | None = None,
+            retry_first_claim: _RetryFirstClaim | None = None,
     ) -> MoveFromStagingResult:
         if anchored_paths is None:
             resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -8848,7 +8881,7 @@ class Controller:
                 self.__collision_merge_deferred = False
                 if not self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
-                        automatic_move_boundary=automatic_move_boundary,
+                        automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
                 ):
                     if self.__collision_merge_deferred:
                         return Controller.MoveFromStagingResult.DEFERRED
@@ -9277,14 +9310,14 @@ class Controller:
 
         return lambda: future.add_done_callback(lambda _: self.wake_process())
 
-    def __prepare_queue_collision_claim(
-            self, owner: _QueueCollisionPreparation, staging: str, final: str,
+    def __prepare_collision_claim(
+            self, owner: _CollisionPreparation, staging: str, final: str,
     ) -> bool:
-        """Reserve an authoritative Queue leaf before a worker touches its paths."""
+        """Reserve the exact leaf before a worker touches its paths."""
         if not isinstance(getattr(self, "_Controller__local_scan_process", None), ScannerProcess):
             return False
         pair_id = owner.intent.path_pair_id
-        peers = tuple(
+        peers = owner.intent.target.peer_roots if isinstance(owner.intent, _RetryFirstClaim) else tuple(
             path for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
             for path in (self.__get_staging_path(key), pair.local_path)
         )
@@ -9310,24 +9343,77 @@ class Controller:
             except Exception:
                 self.__collision_preparation = None
                 raise
-            owner.future.add_done_callback(lambda _: self.wake_process())
+        owner.future.add_done_callback(lambda _: self.wake_process())
         return True
 
-    def __settle_queue_collision_preparation(self) -> None:
+    def __retry_first_claim_current(self, intent: _RetryFirstClaim, *, before_rename: bool) -> bool:
+        command = intent.command
+        if command is None or self.__local_scan_process is not intent.scanner or \
+                (before_rename and time.monotonic() >= command.retry_move_census_deadline):
+            return False
+        try:
+            file = self.__model.get_file(intent.file_id)
+        except ModelError:
+            return False
+        snapshot = intent.scanner.root_scan_authority_snapshot(intent.path_pair_id)
+        selected = intent.target.selected_scan
+        return selected is not None and snapshot is not None and snapshot[0] == selected[0] and \
+            (not before_rename or snapshot[2] <= selected[1]) and \
+            self.__retry_collision_target_is_current(file, intent.target)
+
+    def __retry_first_claim_membership(self, intent: _RetryFirstClaim) -> bool | None:
+        """Renew a stale view without dropping the owned private sidecar."""
+        command = intent.command
+        if command is None:
+            return False
+        expires = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
+        statuses = getattr(self, "_Controller__last_lftp_statuses", None)
+        healthy = getattr(self.__lftp, "last_status_poll_healthy", False) is True and \
+            not self.__lftp_status_poll_retry_active
+        requires_idle = command.retry_move_guard is not None or command.retry_move_census is not None
+        native_owner = self.__uses_async_lftp_owner()
+        new_view = (statuses is not intent.admitted_statuses or
+                    self.__progress_publication_epoch != intent.publication_epoch or intent.requested_census)
+        if healthy and isinstance(expires, datetime) and datetime.now() < expires and isinstance(statuses, list):
+            if (requires_idle and statuses) or any(
+                    status.path_pair_id not in self.__path_pairs_by_id or
+                    (status.path_pair_id == intent.path_pair_id and any(
+                        self.__pending_completion_overlaps_scope(status.name, name)
+                        for name in intent.target.logical_scopes
+                    ))
+                    for status in statuses):
+                return False
+            if requires_idle or (native_owner and new_view):
+                if self.__has_current_lftp_ownership_census():
+                    return True
+            else:
+                return True
+        if not native_owner or not healthy:
+            return False
+        if not intent.requested_census:
+            intent.requested_census = True
+            self.__request_retry_move_status_poll(datetime.now())
+        return None
+
+    def __settle_collision_preparation(self) -> None:
         owner = getattr(self, "_Controller__collision_preparation", None)
         if owner is None or owner.future is None or not owner.future.done():
             return
         intent = owner.intent
         pair_id, file_id = intent.path_pair_id, intent.file_id
-        token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
-        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
+        retry = isinstance(intent, _RetryFirstClaim)
         with self.__command_queue.mutex:
             stop_queued = any(command.action == Controller.Command.Action.STOP and command.filename == file_id
                               for command in self.__command_queue.queue)
         stale = (owner.cancelled.is_set() or stop_queued or getattr(self, "_Controller__path_pair_refresh_requested", False) or
-                 owner.epoch != getattr(self, "_Controller__collision_compare_epoch", 0) or owner.lifecycle != lifecycle or
-                 read_scan_token(token, nonempty=False) != owner.scan_token or
-                 self.__deferred_queue_intents_map().get(file_id) is not intent)
+                 owner.epoch != getattr(self, "_Controller__collision_compare_epoch", 0))
+        if retry:
+            stale = stale or not self.__retry_first_claim_current(intent, before_rename=owner.invalidation is None)
+        else:
+            token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
+            lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
+            stale = stale or owner.lifecycle != lifecycle or read_scan_token(token, nonempty=False) != owner.scan_token or \
+                self.__deferred_queue_intents_map().get(file_id) is not intent
         result = None
         failed = False
         try:
@@ -9336,11 +9422,17 @@ class Controller:
             failed = True
             if not stale:
                 owner.trace.record_failure(error)
-                intent.collision_claim_failure = owner.trace
+                if not retry:
+                    intent.collision_claim_failure = owner.trace
 
         if isinstance(result, collision_claim.PreparedCollisionSidecar):
             owner.sidecar = result
-            if not stale and self.__start_queue_claim_rename(owner, result):
+            if retry and not stale:
+                membership = self.__retry_first_claim_membership(intent)
+                if membership is None:
+                    return
+                stale = not membership
+            if not stale and self.__start_prepared_collision_rename(owner, result):
                 return
             stale = True
 
@@ -9352,7 +9444,7 @@ class Controller:
                     with self.__collision_compare_lock:
                         if self.__collision_preparation is owner:
                             owner.restore = self.__collision_executor().submit(
-                                self.__restore_queue_collision_preparation, owner, claim,
+                                self.__restore_collision_preparation, owner, claim,
                             )
                             owner.restore.add_done_callback(lambda _: self.wake_process())
                 return
@@ -9361,16 +9453,17 @@ class Controller:
             try:
                 owner.restore.result()
             except OSError as error:
-                self.logger.error("Retained cancelled Queue collision claim for '%s': %s", owner.source, error)
+                self.logger.error("Retained cancelled collision claim for '%s': %s", owner.source, error)
                 owner.restore = None
                 owner.retry_restore_at = time.monotonic() + 0.25
                 return
             claim = None
-        if stale:
-            if not intent.stop_requested:
+        fallback = not stale and not failed and claim is None and owner.sidecar is None
+        if not retry:
+            if stale and not intent.stop_requested:
                 intent.collision_claim_failure = owner.trace
-        elif not failed and claim is None and owner.sidecar is None:
-            intent.collision_claim_fallback = True
+            elif fallback:
+                intent.collision_claim_fallback = True
 
         register_completion = None
         with self.__collision_compare_lock:
@@ -9383,14 +9476,36 @@ class Controller:
                 )
             self.__collision_preparation = None
             if claim is not None:
-                intent.prepared_collision_claim = claim
+                if not retry:
+                    intent.prepared_collision_claim = claim
                 register_completion = self.__start_collision_comparison(claim, owner.cancelled, owner.trace.record_claim)
             elif owner.cancelled.is_set():
                 owner.stop_settled.set_result(None)
         if register_completion is not None:
             register_completion()
+        if retry:
+            self.__complete_retry_first_claim(intent, claim, fallback=fallback, failed=failed, stale=stale)
 
-    def __start_queue_claim_rename(self, owner: _QueueCollisionPreparation,
+    def __complete_retry_first_claim(
+            self, intent: _RetryFirstClaim, claim: CollisionClaim | None,
+            *, fallback: bool, failed: bool, stale: bool,
+    ) -> None:
+        command, intent.command = intent.command, None
+        if command is None:
+            return
+        if claim is not None:
+            self.__adopt_retry_collision_claim(command, claim)
+        if fallback:
+            command.retry_collision_fallback = True
+        elif stale:
+            command.retry_collision_result = RetryMoveFailure.coverage("claim_changed")
+        else:
+            command.retry_collision_result = RetryMoveFailure(
+                "Final move failed" if failed else "Move retry is temporarily unavailable", 500 if failed else 409,
+            )
+        self.__command_queue.put(command)
+
+    def __start_prepared_collision_rename(self, owner: _CollisionPreparation,
                                    receipt: collision_claim.PreparedCollisionSidecar) -> bool:
         pair_id, file_id = owner.intent.path_pair_id, owner.intent.file_id
         generation = getattr(self.__local_scan_process, "generation", None)
@@ -9407,11 +9522,11 @@ class Controller:
                 owner.source_signature, owner.destination_signature, self.logger, owner.trace.record_claim,
                 cancelled=owner.cancelled, prepared=receipt,
             )
-            owner.future.add_done_callback(lambda _: self.wake_process())
+        owner.future.add_done_callback(lambda _: self.wake_process())
         return True
 
     @staticmethod
-    def __restore_queue_collision_preparation(owner: _QueueCollisionPreparation, claim: CollisionClaim | None) -> None:
+    def __restore_collision_preparation(owner: _CollisionPreparation, claim: CollisionClaim | None) -> None:
         if claim is not None:
             claim.restore_cancelled()
         elif owner.sidecar is not None:
@@ -9818,7 +9933,7 @@ class Controller:
                     if isinstance(prepared, collision_claim.PreparedCollisionSidecar):
                         preparation.sidecar = prepared
                     try:
-                        self.__restore_queue_collision_preparation(
+                        self.__restore_collision_preparation(
                             preparation, prepared if isinstance(prepared, CollisionClaim) else None,
                         )
                     except OSError as error:
@@ -9840,6 +9955,12 @@ class Controller:
     def __queue_collision_io_overlaps(self, source: str, final: str) -> bool:
         current = getattr(self, "_Controller__collision_preparation", None)
         if current is not None:
+            if isinstance(current.intent, _RetryFirstClaim):
+                target = current.intent.target
+                return self.__collision_paths_overlap(
+                    os.path.join(target.staging_root, target.name), os.path.join(target.final_root, target.name),
+                    source, final,
+                )
             return self.__collision_paths_overlap(current.source, current.destination, source, final)
         settlement = getattr(self, "_Controller__collision_settlement", None)
         if settlement is not None and isinstance(settlement.scope, _RetryCollisionTerminal):
@@ -10712,6 +10833,54 @@ class Controller:
     def __request_retry_move_status_poll(self, now: datetime) -> None:
         self.__next_lftp_status_poll_at = now
 
+    def __capture_retry_collision_target(
+            self, file: ModelFile, scanner: ScannerProcess, pair: PathPair, staging: str,
+    ) -> RootProofTarget | None:
+        pair_id, final = file.path_pair_id, pair.local_path
+        remote = self.__model_builder.get_remote_source_root(file.file_id)
+        token = read_scan_token(self.__scan_authority_tokens.get("remote", {}).get(pair_id))
+        snapshot = scanner.root_scan_authority_snapshot(pair_id)
+        if remote is None or token is None or snapshot is None or (
+                not self.is_path_pair_reconciled(pair_id) and not self.__has_current_local_root_scan_proof(file)):
+            return None
+        peers = tuple(
+            path for key, other in self.__path_pairs_by_id.items() if key != pair_id and getattr(other, "enabled", False)
+            for path in (self.__get_staging_path(key), other.local_path)
+        )
+        return RootProofTarget(
+            file.file_id, file.name, staging, final, getattr(self.__context.config, "file_path", None),
+            pair_id, pair.remote_path, peers, retry_root_logical_scopes(file.name, staging, final),
+            remote, token, self.remote_delete_lifecycle_token(file), False, snapshot[:2],
+        )
+
+    def __capture_retry_first_claim(self, command: Command, file: ModelFile) -> _RetryFirstClaim | None:
+        pair_id = file.path_pair_id
+        scanner = self.__local_scan_process
+        if not file.is_dir or file.full_path != file.name or pair_id is None or not isinstance(scanner, ScannerProcess) or \
+                self.__path_pair_refresh_requested:
+            return None
+        pair, staging = self.__get_path_pair(pair_id), self.__get_staging_path(pair_id)
+        if not getattr(pair, "enabled", False) or not staging or not pair.local_path:
+            return None
+        with scanner.root_scan_admission_lock:
+            target = self.__capture_retry_collision_target(file, scanner, pair, staging)
+        return _RetryFirstClaim(
+            command, target, scanner, self.__last_lftp_statuses, self.__progress_publication_epoch,
+        ) if target is not None else None
+
+    def __prepare_retry_first_claim(
+            self, intent: _RetryFirstClaim, source: str, final: str,
+            source_stat: os.stat_result, final_stat: os.stat_result,
+    ) -> bool:
+        target = intent.target
+        owner = _CollisionPreparation(
+            intent, target.name, source, final,
+            collision_claim.regular_signature(source_stat), collision_claim.regular_signature(final_stat),
+            getattr(self, "_Controller__collision_compare_epoch", 0), 0, target.remote_token,
+            None, _MoveMutationTracker(target.file_id), CollisionLeafTrace(gate="claim"),
+        )
+        return self.__prepare_collision_claim(owner, target.staging_root, target.final_root)
+
     def __start_retry_collision_terminal(
             self, command: Command, file: ModelFile, collision: RetryMoveCollision,
     ) -> bool | RetryMoveFailure:
@@ -10724,7 +10893,6 @@ class Controller:
         staging = self.__get_staging_path(pair_id)
         if not getattr(pair, "enabled", False) or not staging or not pair.local_path:
             return False
-        final = pair.local_path
         admission = None
         if collision.paths is not None:
             relatives = self.__collision_move_relative_paths(file.file_id)
@@ -10742,27 +10910,14 @@ class Controller:
                     not self.__collision_move_source_has_physical_proof(src, dst, file.file_id, sources):
                 return False
             remaining = frozenset(sources - {claim.original})
-        remote = self.__model_builder.get_remote_source_root(file.file_id)
-        token = read_scan_token(self.__scan_authority_tokens.get("remote", {}).get(pair_id))
-        if remote is None or token is None:
-            return False
-        peers = tuple(
-            path for key, other in self.__path_pairs_by_id.items() if key != pair_id and getattr(other, "enabled", False)
-            for path in (self.__get_staging_path(key), other.local_path)
-        )
         with scanner.root_scan_admission_lock:
-            snapshot = scanner.root_scan_authority_snapshot(pair_id)
-            if snapshot is None or (not self.is_path_pair_reconciled(pair_id) and not self.__has_current_local_root_scan_proof(file)):
+            target = self.__capture_retry_collision_target(file, scanner, pair, staging)
+            if target is None or target.selected_scan is None:
                 return RetryMoveFailure.coverage("selected_scan_unreconciled")
-            target = RootProofTarget(
-                file.file_id, file.name, staging, final, getattr(self.__context.config, "file_path", None),
-                pair_id, pair.remote_path, peers, retry_root_logical_scopes(file.name, staging, final),
-                remote, token, self.remote_delete_lifecycle_token(file), False, snapshot[:2],
-            )
             authority = RootProofAuthority(target, command.retry_move_census_deadline)
             if self._reserve_move_attempt(file.file_id, root_proof=authority) is None:
                 return False
-            invalidation = self.__updater.begin_final_move_local_root_invalidation(file.name, pair_id, snapshot[1])
+            invalidation = self.__updater.begin_final_move_local_root_invalidation(file.name, pair_id, target.selected_scan[1])
         if invalidation is None:
             self._release_move_attempt(file.file_id, authority)
             return False
@@ -10782,6 +10937,7 @@ class Controller:
     def __place_manual_retry_move(
             self, file: ModelFile, collision: bool, manual: Optional[_ManualRetryMove],
             retired: RetiredRetryCollision | None = None,
+            first_claim: Command | None = None,
     ) -> MoveFromStagingResult:
         if retired is not None:
             if not self.__retired_retry_collision_current(file, retired):
@@ -10790,6 +10946,11 @@ class Controller:
                 file.full_path, file.path_pair_id, require_collision_proof=True, retired_collision=retired,
             )
         if collision:
+            scope = self.__capture_retry_first_claim(first_claim, file) if first_claim is not None else None
+            if scope is not None:
+                return self.__move_from_staging(
+                    file.full_path, file.path_pair_id, require_collision_proof=True, retry_first_claim=scope,
+                )
             return self.__move_from_staging(file.full_path, file.path_pair_id, require_collision_proof=True)
         if manual is not None:
             return self.__move_from_staging(file.full_path, file.path_pair_id, automatic_move_boundary=manual)
@@ -10822,19 +10983,27 @@ class Controller:
             remote_token[0] == target.remote_token[0] and remote_token[1] >= target.remote_token[1] and \
             (current_remote is target.remote or current_remote == target.remote)
 
-    def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: CollisionClaim | None) -> None:
+    def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: CollisionClaim | None) -> bool:
+        preparation = getattr(self, "_Controller__collision_preparation", None)
+        if preparation is not None and isinstance(preparation.intent, _RetryFirstClaim) and \
+                preparation.intent.command is command:
+            return True
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         if claim is None or claim is prior_claim or (claim.pair_id, claim.file_id) != (file.path_pair_id, file.file_id):
-            return
+            return False
+        self.__adopt_retry_collision_claim(command, claim)
+        return False
+
+    def __adopt_retry_collision_claim(self, command: Command, claim: CollisionClaim) -> None:
         self.__retry_moves.collision_claim = claim
         if command.retry_move_guard is not None:
             self.__retry_moves.arm_guarded_poll(
                 claim, self.__collision_compare_future, self.__retry_move_incarnation,
                 self.__lftp_status_cache_expires_at, self.__lftp_status_poll_retry_seconds,
             )
-        if file.path_pair_id is not None:
+        if claim.pair_id is not None:
             try:
-                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
+                force_scan_with_caller(self.__local_scan_process, claim.pair_id, caller="manual_move_retry")
             except Exception:
                 self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
 
@@ -11987,7 +12156,8 @@ class Controller:
     def __cancel_matching_deferred_collision_claim(self, intent: DeferredQueueIntent) -> bool:
         """Restore only the active claim owned by this deferred Queue file."""
         preparation = getattr(self, "_Controller__collision_preparation", None)
-        if preparation is not None and preparation.intent.file_id == intent.file_id:
+        if preparation is not None and isinstance(preparation.intent, DeferredQueueIntent) and \
+                preparation.intent.file_id == intent.file_id:
             preparation.cancelled.set()
             if intent.stop_settlement is not None:
                 intent.stop_restore = preparation.stop_settled
@@ -12847,9 +13017,9 @@ class Controller:
                         epoch = getattr(self, "_Controller__collision_compare_epoch", 0)
                         lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file.file_id, 0)
                         worker_trace = replace(trace, claim=trace.claim.copy())
-                        owner = _QueueCollisionPreparation(intent, root_name, source, destination, leaf.source, leaf.destination,
+                        owner = _CollisionPreparation(intent, root_name, source, destination, leaf.source, leaf.destination,
                                                            epoch, lifecycle, token, None, tracker, worker_trace)
-                        if self.__prepare_queue_collision_claim(owner, staging_root, final_root):
+                        if self.__prepare_collision_claim(owner, staging_root, final_root):
                             return outcome("deferred", "comparison_pending")
                     if callable(begin) and type(generation) is int:
                         invalidation = begin(root_name, file.path_pair_id, generation)
@@ -12877,7 +13047,7 @@ class Controller:
         """Settle a stopped-root collision before exclusions or LFTP."""
         preparation = getattr(self, "_Controller__collision_preparation", None)
         if preparation is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id):
-            if preparation.intent.file_id == file.file_id:
+            if isinstance(preparation.intent, DeferredQueueIntent) and preparation.intent.file_id == file.file_id:
                 return self.__queue_collision_wait(preparation.intent, command)
             return "reject", "collision_claim_identity_unknown", intent
         cancellation = getattr(self, "_Controller__collision_settlement", None)
@@ -13524,7 +13694,7 @@ class Controller:
             work_lock_attempt_ns = self.__command_monotonic_ns()
             with self.__work_state_lock:
                 work_lock_acquired_ns = self.__command_monotonic_ns()
-                self.__settle_queue_collision_preparation()
+                self.__settle_collision_preparation()
                 self.__harvest_collision_settlement()
                 self.__process_commands_impl(drain_file_ids, work_lock_attempt_ns, work_lock_acquired_ns)
         finally:
@@ -14230,6 +14400,9 @@ class Controller:
                 continue
             if command.action != Controller.Command.Action.RETRY_MOVE:
                 self.__supersede_retry_root_proofs(file.file_id)
+            if command.action == Controller.Command.Action.STOP and preparation is not None and \
+                    isinstance(preparation.intent, _RetryFirstClaim) and preparation.intent.file_id == file.file_id:
+                preparation.cancelled.set()
             self.__temp_diag(
                 "command_received",
                 file_id=file.file_id,

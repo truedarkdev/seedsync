@@ -286,6 +286,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
 
 def _collision_controller(tmp_path, peer_pair):
     controller = _fixture_controller(tmp_path)
+    controller._Controller__progress_publication_epoch = 0
     stage, remote, final = (tmp_path / name for name in ("stage", "remote", "final"))
     for path in (stage, remote, final):
         path.mkdir()
@@ -408,7 +409,10 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
         assert controller._Controller__model.get_file(target_id).state is ModelFile.State.MOVE_FAILED
         assert builder.has_verified_staging_collision_remote_identity(target_id)
         controller.queue_command(_collision_command(Controller.Command.Action.RETRY_MOVE, target_id, first_results))
-        controller.process()
+        deadline = time.monotonic() + 2
+        while not first_results and time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.01)
         assert [code for code, _ in first_results] == [409]
         claim = controller._Controller__collision_compare_claim
         assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target_id
