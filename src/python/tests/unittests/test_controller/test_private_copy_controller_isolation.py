@@ -579,7 +579,9 @@ def test_queue_collision_claim_settles_before_callback_or_refresh(tmp_path, requ
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires native descriptor-anchored collision restore")
-@pytest.mark.parametrize("held_phase", ["comparison", "restore_after_comparison", "superseded_while_restoring"])
+@pytest.mark.parametrize("held_phase", [
+    "comparison", "restore_after_comparison", "superseded_while_restoring", "restore_retries_after_conflict",
+])
 @pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
 def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path, held_phase, peer_pair):
     controller, scans, roots, source, destination, contents, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
@@ -588,6 +590,8 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
     comparison = collision_claim.compare_leaf
     restore = collision_claim.restore_source
     queue_failures, stop_results, peer_results, blocked_queue = [], [], [], []
+    restore_attempts = []
+    restore_refused = Event()
 
     def held_compare(*args):
         if held_phase == "comparison":
@@ -597,9 +601,14 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
 
     def held_restore(claim, original, *args, **kwargs):
         if held_phase != "comparison" and original == str(source):
+            restore_attempts.append(claim)
             entered.set()
             assert release.wait(8), "restore barrier expired"
-        return restore(claim, original, *args, **kwargs)
+        try:
+            return restore(claim, original, *args, **kwargs)
+        except OSError:
+            restore_refused.set()
+            raise
 
     try:
         for scan in scans:
@@ -637,7 +646,8 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                     collision_available = collision_lock.acquire(blocking=False)
                     if collision_available:
                         collision_lock.release()
-                    print(f"legacy {held_phase} {peer_pair} collision_state_lock_available={collision_available}")
+                    print(f"{held_phase} {peer_pair} collision_state_lock_available={collision_available}")
+                    assert collision_available, "held restoration retained the shared collision lock"
                     for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
                                  controller._Controller__command_flow_lock, controller._Controller__persist._ControllerPersist__lock):
                         assert lock.acquire(blocking=False), "a held Stop restore retained a shared lock"
@@ -668,8 +678,16 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                           f"scoped_progress_ms={[round(span * 1000, 1) for span in progress_times]}")
                     if held_phase == "superseded_while_restoring":
                         controller._Controller__advance_transfer_lifecycle(target_id)
+                    if held_phase == "restore_retries_after_conflict":
+                        source.write_bytes(b"independent staged bytes")
                 finally:
                     release.set()
+            if held_phase == "restore_retries_after_conflict":
+                assert restore_refused.wait(2)
+                assert controller._Controller__collision_compare_claim is claim
+                assert Path(claim.private).read_bytes() == contents and Path(claim.sidecar).is_file()
+                assert source.read_bytes() == b"independent staged bytes" and not stop_results
+                source.unlink()
             due = time.monotonic() + 2
             while not stop_results and time.monotonic() < due:
                 controller.process()
@@ -683,6 +701,177 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
             assert os.path.samestat(destination_id, destination.stat()) and destination.read_bytes() == contents
             assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
             assert target_id not in controller._Controller__deferred_queue_intents
+            if held_phase == "restore_retries_after_conflict":
+                assert restore_attempts == [claim.private, claim.private]
+    finally:
+        release.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native descriptor-anchored collision restore")
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
+def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_queue(tmp_path, peer_pair):
+    controller, scans, roots, source, destination, contents, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
+    compare_entered, release_comparison, restore_entered, release_restore = (Event() for _ in range(4))
+    apply_entered, refresh, queue_results, restores = Event(), [], [], []
+    cancelled_queue, stop_results = [], []
+    comparison = collision_claim.compare_leaf
+    restore = collision_claim.restore_source
+
+    def held_compare(*args):
+        compare_entered.set()
+        assert release_comparison.wait(8), "comparison barrier expired"
+        return comparison(*args)
+
+    def held_restore(claimed, original, *args, **kwargs):
+        assert original == str(source)
+        restores.append(time.monotonic())
+        restore_entered.set()
+        assert release_restore.wait(8), "restore barrier expired"
+        return restore(claimed, original, *args, **kwargs)
+
+    def apply_after_restore():
+        apply_entered.set()
+        assert controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+        assert os.path.samestat(original_id, source.stat()) and source.read_bytes() == contents
+        refresh.append(time.monotonic())
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        original_id, final_id = source.stat(), destination.stat()
+        with patch.object(collision_claim, "compare_leaf", side_effect=held_compare), \
+                patch.object(collision_claim, "restore_source", side_effect=held_restore), \
+                patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=apply_after_restore), \
+                ThreadPoolExecutor(max_workers=1) as processing:
+            try:
+                assert controller._Controller__claim_and_compare_collision_leaf(
+                    str(source), str(destination), "pair-a", _MoveMutationTracker(target_id),
+                ) == "pending"
+                assert compare_entered.wait(2)
+                claim = controller._Controller__collision_compare_claim
+                assert not source.exists() and os.path.samestat(original_id, os.stat(claim.private))
+                controller.refresh_path_pairs()
+                first_turn = processing.submit(controller.process)
+                try:
+                    first_turn.result(timeout=0.25)
+                except TimeoutError:
+                    start = time.monotonic()
+                    controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, queue_results))
+                    sleep_deadline = time.monotonic() + 0.15
+                    while time.monotonic() < sleep_deadline and not queue_results:
+                        time.sleep(0.01)
+                    scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                    print(f"refresh {peer_pair} elapsed_ms={(time.monotonic() - start) * 1000:.1f} "
+                          f"apply_entered={apply_entered.is_set()} callbacks={queue_results} "
+                          f"bytes={scoped['records'][0]['transferred_size']}")
+                    pytest.fail("ControllerJob awaited an admitted comparison")
+                assert not apply_entered.is_set() and controller._Controller__path_pair_refresh_requested
+                release_comparison.set()
+                assert restore_entered.wait(2)
+                assert not release_restore.is_set() and not refresh and not source.exists()
+                assert controller._has_active_collision_comparison("collision", "pair-a")
+                for lock in (controller._Controller__collision_compare_lock, controller._Controller__work_state_lock,
+                             controller._Controller__model_lock, controller._Controller__command_flow_lock,
+                             controller._Controller__persist._ControllerPersist__lock):
+                    assert lock.acquire(blocking=False), "held refresh restoration retained shared state"
+                    lock.release()
+                pending = _collision_command(Controller.Command.Action.QUEUE, target_id, cancelled_queue)
+                controller._Controller__deferred_queue_intents[target_id] = intent = DeferredQueueIntent(
+                    pending, target_id, "pair-a",
+                )
+                controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
+                controller.process()
+                assert intent.stop_restore is controller._Controller__collision_cancellation.settled
+                assert not stop_results and not cancelled_queue
+                start = time.monotonic()
+                controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, queue_results))
+                versions = []
+                for transferred in (15, 35, 60):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                    controller._Controller__next_lftp_status_poll_at = None
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        controller.process()
+                        scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                        if scoped["records"][0]["transferred_size"] == transferred:
+                            versions.append(scoped["model_version"])
+                            break
+                        time.sleep(0.01)
+                    else:
+                        pytest.fail(f"peer progress {transferred} did not publish while refresh held")
+                assert [code for code, _ in queue_results] == [200]
+                assert not refresh and not release_restore.is_set() and versions[0] < versions[1] < versions[2]
+                assert not stop_results and not cancelled_queue
+                print(f"refresh {peer_pair} queue_ms={(queue_results[0][1] - start) * 1000:.1f} versions={versions}")
+            finally:
+                release_comparison.set()
+                release_restore.set()
+            deadline = time.monotonic() + 2
+            while not refresh and time.monotonic() < deadline:
+                controller.process()
+                time.sleep(0.01)
+            assert queue_results[0][1] < refresh[0] and len(refresh) == len(restores) == 1
+            assert not controller._Controller__path_pair_refresh_requested
+            assert [code for code, _ in stop_results] == [409]
+            assert [code for code, _ in cancelled_queue] == [409]
+            assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
+            assert os.path.samestat(final_id, destination.stat()) and destination.read_bytes() == contents
+    finally:
+        release_comparison.set()
+        release_restore.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native descriptor-anchored collision restore")
+def test_cancellation_joins_already_admitted_terminal_restore(tmp_path):
+    controller, scans, _, source, destination, contents, target_id, _ = _collision_controller(tmp_path, "pair-a")
+    destination.write_bytes(b"nonmatching Final bytes")
+    entered, release = Event(), Event()
+    native_restore = collision_claim.restore_source
+    restore_attempts = []
+
+    def held_restore(claimed, *args, **kwargs):
+        restore_attempts.append(claimed)
+        entered.set()
+        assert release.wait(5), "native settlement barrier expired"
+        return native_restore(claimed, *args, **kwargs)
+
+    try:
+        original_inode = source.stat().st_ino
+        assert controller._Controller__claim_and_compare_collision_leaf(
+            str(source), str(destination), "pair-a", _MoveMutationTracker(target_id),
+        ) == "pending"
+        claim = controller._Controller__collision_compare_claim
+        assert controller._Controller__collision_compare_future.result(timeout=2)[0] == "mismatch"
+        with patch.object(collision_claim, "restore_source", side_effect=held_restore), \
+                ThreadPoolExecutor(max_workers=1) as processing:
+            work = processing.submit(controller._Controller__settle_collision_claim_for_tree,
+                                     str(source.parent), str(destination.parent))
+            try:
+                assert entered.wait(2)
+                lock = controller._Controller__collision_compare_lock
+                assert lock.acquire(blocking=False), "normal collision settlement retained shared state"
+                lock.release()
+                receipt = controller._Controller__request_collision_restore(claim)
+                assert not receipt.done() and not source.exists()
+                assert controller._Controller__collision_cancellation.attempt is None
+            finally:
+                release.set()
+            assert work.result(timeout=2) == "terminal"
+            receipt.result(timeout=2)
+        assert restore_attempts == [claim.private]
+        assert source.stat().st_ino == original_inode and source.read_bytes() == contents
+        assert destination.read_bytes() == b"nonmatching Final bytes"
+        assert controller._Controller__collision_compare_claim is None
+        assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
     finally:
         release.set()
         controller.exit()
