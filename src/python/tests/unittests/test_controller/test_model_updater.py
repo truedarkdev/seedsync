@@ -605,6 +605,31 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(outcomes[0], outcomes[2])
         updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
 
+    def test_private_status_join_keeps_envelope_and_payload_metadata(self):
+        import controller.model_updater as updater_module
+
+        target = ModelFile.build_file_id("sample-root", "pair-a")
+        payload = {"schema": "sample.details.v1", "phase": "producer_phase", "sequence": 41}
+        controller = SimpleNamespace(logger=MagicMock())
+        self.addCleanup(updater_module._PRIVATE_STATUS_JOIN_STATE.clear)
+        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory,
+                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
+                "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1",
+        }):
+            updater_module._private_terminal_emit(controller, target, "selected", {**payload, "present": True})
+            updater_module._private_terminal_emit(controller, target, "next", {"present": False})
+            path = next(Path(directory).glob("status-join-*.jsonl"))
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+        self.assertEqual(["seedsync.private-status-join.v1"] * 2, [row["schema"] for row in records])
+        self.assertEqual([0, 1], [row["sequence"] for row in records])
+        self.assertEqual(["terminal_selected", "terminal_next"], [row["phase"] for row in records])
+        self.assertEqual(payload, records[0]["payload_metadata"])
+        self.assertNotIn("payload_metadata", records[1])
+        self.assertEqual([True, False], [row["present"] for row in records])
+
     def test_private_status_join_payload_failure_marks_stream_and_preserves_publication(self):
         import controller.model_updater as updater_module
 

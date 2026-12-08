@@ -556,6 +556,28 @@ function runSelfTest() {
   assert(rawRegression.monotonic === false && rawRegression.regression_count === 1
     && rawRegression.gap_count === 1,
   'decreasing raw transferred bytes were accepted');
+  const stopReceipt = {
+    name: 'stop', measured: true, click_identity_match: true, response_reported: true,
+    http_status: 200, rendered_state: 'stopped', stop_click_attempt_t_ms: 250, stop_rendered_t_ms: 320,
+  };
+  const stoppedProgress = [
+    {t_ms: 100, status: 'downloading', transferred_size: 100},
+    {t_ms: 200, status: 'downloading', transferred_size: 200},
+    {t_ms: 300, status: 'default', transferred_size: 0},
+  ];
+  assert(measuredRawTransferProgress(stoppedProgress, [stopReceipt]).regression_count === 0,
+    'accepted Stop reset was counted as active raw regression');
+  assert(measuredRawTransferProgress(stoppedProgress, [{...stopReceipt, http_status: 500}]).regression_count === 1
+    && measuredRawTransferProgress(stoppedProgress, [{...stopReceipt, click_identity_match: false}]).regression_count === 1
+    && measuredRawTransferProgress(stoppedProgress, [{...stopReceipt, stop_click_attempt_t_ms: 310}]).regression_count === 1
+    && measuredRawTransferProgress(stoppedProgress, [{...stopReceipt, stop_rendered_t_ms: 290}]).regression_count === 1,
+  'an unproven Stop or a reset outside the Stop interval suppressed active raw regression');
+  const laterRegression = measuredRawTransferProgress(stoppedProgress.concat([
+    {t_ms: 400, status: 'downloading', transferred_size: 100},
+    {t_ms: 500, status: 'default', transferred_size: 0},
+  ]), [stopReceipt]);
+  assert(laterRegression.regression_count === 1,
+    'accepted Stop suppressed a later active transfer regression');
   const heartbeatSummary = mainThreadResponsiveness([
     {drift_ms: 1}, {drift_ms: 3}, {drift_ms: 2},
   ]);
@@ -1525,6 +1547,7 @@ function installPageDiagnostics(page, evidence) {
         heartbeatLastMs = measuredQueueMs;
         return measuredQueueMs;
       },
+      measurementTime: relative,
       markTransferEnded() { transferActive = false; },
       attachTarget(targetId, targetName, scopedPath, childNames) {
         targetSelector = {id: targetId ? String(targetId) : '', name: String(targetName || ''),
@@ -2218,6 +2241,9 @@ async function clickAction(page, target, targetId, name, endpointAction, allowed
   const clickAt = await page.evaluate(() => performance.now());
   const clickIdentity = await verifyTargetIdentity(row, targetId, target.name);
   const responsePromise = page.waitForResponse(responseMatcher(endpointAction), {timeout: timeoutMs});
+  const measuredStop = endpointAction === 'stop' && recordName === 'stop';
+  const stopClickAttempt = measuredStop
+    ? await page.evaluate(() => window.__seedSyncPerfTimeline?.measurementTime?.() ?? null) : null;
   const clickWall = Date.now();
   const clickMono = process.hrtime.bigint();
   await button.click();
@@ -2241,6 +2267,10 @@ async function clickAction(page, target, targetId, name, endpointAction, allowed
     click_monotonic_ns: clickMono.toString(), response_monotonic_ns: responseMono.toString(),
   };
   if (acceptedMarker != null) result.accepted_marker_t_ms = acceptedMarker;
+  if (measuredStop) {
+    result.stop_click_attempt_t_ms = stopClickAttempt;
+    result.stop_rendered_t_ms = await page.evaluate(() => window.__seedSyncPerfTimeline?.measurementTime?.() ?? null);
+  }
   return result;
 }
 
@@ -2567,7 +2597,9 @@ async function exerciseActions(page, target, targetId, timeoutMs, evidence, scop
     } else {
     await waitForActiveMaterialization(page, targetId, target.name, timeoutMs);
     const stopControlWaitMs = await waitForEnabledAction(page, targetId, target.name, 'Stop', timeoutMs);
-    const stopAction = await clickAction(page, target, targetId, 'Stop', 'stop', ['stopped'], timeoutMs, false);
+    const stopAction = await clickAction(
+      page, target, targetId, 'Stop', 'stop', ['stopped'], timeoutMs, false, 'stop',
+    );
     stopAction.control_enabled_wait_ms = stopControlWaitMs;
     actions.push(stopAction);
     await page.evaluate(() => window.__seedSyncPerfTimeline?.markTransferEnded?.());
@@ -2805,7 +2837,7 @@ function finalizeEvidence(evidence) {
     measuredQueueTMs,
   ).slice(0, MAX_MUTATIONS);
   evidence.samples.target_raw_progress = rawProgress;
-  const rawProgressSummary = progressGapForField(rawProgress, 'transferred_size');
+  const rawProgressSummary = measuredRawTransferProgress(rawProgress, evidence.actions);
   const heartbeats = (Array.isArray(evidence.samples.main_thread_responsiveness)
     ? evidence.samples.main_thread_responsiveness : [])
     .filter(sample => Number(sample?.t_ms) >= Number(measuredQueueTMs));
@@ -2918,6 +2950,25 @@ function measuredTargetMutations(samples, measuredQueueTMs) {
   return finiteMeasurementMarker(measuredQueueTMs)
     ? values.filter(sample => Number(sample?.t_ms) >= measuredQueueTMs)
     : [];
+}
+
+function measuredRawTransferProgress(samples, actions) {
+  const stop = actions.find(action => action.name === 'stop' && action.measured
+    && action.click_identity_match && action.response_reported
+    && action.http_status >= 200 && action.http_status < 300 && action.rendered_state === 'stopped'
+    && finiteMeasurementMarker(action.stop_click_attempt_t_ms) && finiteMeasurementMarker(action.stop_rendered_t_ms));
+  const stoppedIndex = stop ? samples.findIndex(sample => sample.t_ms >= stop.stop_click_attempt_t_ms
+    && sample.t_ms <= stop.stop_rendered_t_ms
+    && (sample.status === 'default' || TERMINAL_PROGRESS_STATUSES.has(sample.status))) : -1;
+  const stopTransition = samples[stoppedIndex];
+  if (stopTransition?.status !== 'default' || stopTransition.transferred_size !== 0) {
+    return progressGapForField(samples, 'transferred_size');
+  }
+  // The model publishes Default with cleared live bytes for an explicit Stop.
+  // Count that one transition as terminal while retaining the raw sample.
+  const measured = samples.slice();
+  measured[stoppedIndex] = {...stopTransition, status: 'stopped'};
+  return progressGapForField(measured, 'transferred_size');
 }
 
 function classifyFailure(error) {

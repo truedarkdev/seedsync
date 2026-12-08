@@ -382,9 +382,13 @@ def _private_status_join(controller: object, target: str, phase: str, details: d
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.close(fd)
                 state["path"] = path
-            record = {"schema": "seedsync.private-status-join.v1", "sequence": state["count"],
-                      "monotonic_ns": str(time.monotonic_ns()), "wall_ns": str(time.time_ns()),
-                      "target_ref": opaque_trace_correlation(target), "phase": phase, **details}
+            envelope = {"schema": "seedsync.private-status-join.v1", "sequence": state["count"],
+                        "monotonic_ns": str(time.monotonic_ns()), "wall_ns": str(time.time_ns()),
+                        "target_ref": opaque_trace_correlation(target), "phase": phase}
+            record = {**details, **envelope}
+            payload_metadata = {key: details[key] for key in envelope if key in details}
+            if payload_metadata:
+                record["payload_metadata"] = payload_metadata
             data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
             limit = _PRIVATE_TERMINAL_JOIN_LIMIT if _private_terminal_target() is not None else _PRIVATE_STATUS_JOIN_LIMIT
             if int(state["size"]) + len(data) > limit - 512:
