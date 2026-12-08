@@ -8,32 +8,16 @@ from threading import Lock
 import os
 
 from common import overrides, Constants, Context, Persist, PersistError, Serializable
-from common.breadcrumb_trace import opaque_trace_correlation
+from common.breadcrumb_trace import (
+    breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
+    opaque_trace_correlation,
+)
 from common.performance_diagnostics import DURATION_AUTO_QUEUE_PROCESS
 from model import IModelListener, ModelFile
 from .controller import Controller
 
 
 CandidateMatch = tuple[ModelFile, Optional["AutoQueuePattern"]]
-
-
-def _breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
-    """Check the cheap breadcrumb gate before constructing auto-queue evidence."""
-    if trace is None:
-        return False
-    gate = getattr(trace, "is_effectively_enabled", None)
-    if callable(gate):
-        try:
-            return bool(gate(category, level))
-        except Exception:
-            return False
-    enabled = getattr(trace, "is_enabled", None)
-    if callable(enabled):
-        try:
-            return bool(enabled())
-        except Exception:
-            return False
-    return True
 
 
 class _AutoQueueController(Protocol):

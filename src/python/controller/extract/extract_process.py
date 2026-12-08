@@ -17,6 +17,7 @@ from ..auxiliary_command_queue import AuxiliaryCommandQueue
 from .dispatch import ExtractDispatch, ExtractStatus, ExtractListener, ExtractDispatchError
 from .extract_request import ExtractRequest
 from common import overrides, AppProcess
+from common.breadcrumb_trace import breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled
 from model import ModelFile
 
 
@@ -24,25 +25,6 @@ class _BreadcrumbEmitter(Protocol):
     def is_effectively_enabled(self, category: object, level: object = "info") -> bool: ...
 
     def record(self, source: str, message: str, details: object = None, **metadata: object) -> str: ...
-
-
-def _breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
-    """Check the cheap breadcrumb gate before constructing extraction evidence."""
-    if trace is None:
-        return False
-    gate = getattr(trace, "is_effectively_enabled", None)
-    if callable(gate):
-        try:
-            return bool(gate(category, level))
-        except Exception:
-            return False
-    enabled = getattr(trace, "is_enabled", None)
-    if callable(enabled):
-        try:
-            return bool(enabled())
-        except Exception:
-            return False
-    return True
 
 
 ExtractItem = ExtractRequest | ModelFile

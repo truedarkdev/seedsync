@@ -18,7 +18,11 @@ from multiprocessing.synchronize import Event as EventType
 
 from common import AppError
 from common.app_process import ExceptionWrapper
-from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
+from common.breadcrumb_trace import (
+    breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
+    opaque_trace_correlation,
+    trace_session_digest,
+)
 from common.performance_diagnostics import FixedDurationRecorder, PerformanceDiagnosticsCollector
 from system import SystemFile
 
@@ -35,25 +39,6 @@ def force_scan_with_caller(process: object, *args: object, caller: str) -> None:
         process.force_scan(*args, caller=caller)
     else:
         getattr(process, "force_scan")(*args)
-
-
-def _breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
-    """Check the cheap breadcrumb gate before constructing scan evidence."""
-    if trace is None:
-        return False
-    gate = getattr(trace, "is_effectively_enabled", None)
-    if callable(gate):
-        try:
-            return bool(gate(category, level))
-        except Exception:
-            return False
-    enabled = getattr(trace, "is_enabled", None)
-    if callable(enabled):
-        try:
-            return bool(enabled())
-        except Exception:
-            return False
-    return True
 
 
 class ScannerError(AppError):
