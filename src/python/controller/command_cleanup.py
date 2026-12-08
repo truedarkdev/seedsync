@@ -6,8 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from logging import Logger
-from multiprocessing.queues import Queue
-from queue import Empty
+from multiprocessing.connection import Connection
 from time import monotonic
 from typing import TYPE_CHECKING, Callable, ContextManager, Iterator, TypeVar
 
@@ -22,6 +21,8 @@ from common.performance_diagnostics import (
 )
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
+
+from .delete.delete_process import DeleteProcess
 
 if TYPE_CHECKING:
     from .controller import Controller
@@ -54,7 +55,7 @@ class CommandProcess:
     await_completion: bool
     started_at_monotonic: float | None = None
     event_file: ModelFile | None = None
-    delete_local_result_queue: Queue[dict[str, object]] | None = None
+    delete_local_result: Connection | None = None
     delete_local_planned_location_count: int | None = None
     result_deadline: float | None = None
     stale_elapsed: float | None = None
@@ -62,6 +63,7 @@ class CommandProcess:
     accepts_callback_waiters: bool = True
     outcome: _TerminalOutcome | None = None
     callbacks_signaled: int = 0
+    terminal_observed: bool = False
     worker_receipt: Future[Exception | None] | None = None
     result_receipt: Future[dict[str, object] | None] | None = None
     disposal: Future[bool] | None = None
@@ -76,14 +78,13 @@ class CommandProcess:
             return None
         return self.result_deadline
 
-    def close_result_queue(self) -> None:
-        result_queue = self.delete_local_result_queue
-        self.delete_local_result_queue = None
-        if result_queue is not None:
+    def close_result(self) -> None:
+        result = self.delete_local_result
+        self.delete_local_result = None
+        if result is not None:
             try:
-                # Only the child puts results, so the parent has no feeder to join.
-                result_queue.close()
-            except Exception:
+                result.close()
+            except OSError:
                 pass
 
     def reserve_callbacks(self, final: bool) -> tuple[Controller.Command.ICallback, ...]:
@@ -96,8 +97,8 @@ class CommandProcess:
     def poll_result(self) -> dict[str, object] | None:
         """Return a diagnostic result, or None while its existing grace window is open."""
         planned = self.delete_local_planned_location_count
-        result_queue = self.delete_local_result_queue
-        if type(planned) is not int or not 0 <= planned <= 2 or result_queue is None:
+        result = self.delete_local_result
+        if type(planned) is not int or not 0 <= planned <= 2 or result is None:
             return {}
         now = monotonic()
         if self.result_deadline is None:
@@ -105,12 +106,12 @@ class CommandProcess:
         outcome = None
         if now < self.result_deadline:
             try:
-                outcome = result_queue.get(block=False)
-            except Empty:
-                return None
+                if not result.poll():
+                    return None
+                outcome = result.recv()
             except (OSError, EOFError, ValueError):
                 pass
-        self.close_result_queue()
+        self.close_result()
         removed = outcome.get("removed") if isinstance(outcome, dict) else None
         known = isinstance(outcome, dict) and outcome.get("known") is True and \
             type(removed) is int and 0 <= removed <= planned
@@ -140,6 +141,16 @@ class CommandProcesses:
     def register(self, owner: CommandProcess) -> None:
         self._active.append(owner)
 
+    def start(self, owner: CommandProcess) -> None:
+        try:
+            owner.process.start()
+        except Exception as error:
+            owner.worker_receipt = Future()
+            owner.worker_receipt.set_result(error)
+        else:
+            if isinstance(owner.process, DeleteProcess):
+                owner.worker_receipt = self.submit(owner.process.read_report)
+
     def retire(self, owner: CommandProcess) -> None:
         self._active.remove(owner)
 
@@ -150,11 +161,14 @@ class CommandProcesses:
         return future
 
     def close(self, teardown: Callable[..., bool], command_lock: ContextManager[object]) -> None:
+        for owner in self:
+            if isinstance(owner.process, DeleteProcess):
+                owner.process.interrupt_report()
         self._executor.shutdown(wait=True)
         for owner in self:
             if owner.disposal is None or not owner.disposal.result():
                 teardown(f"active command process {getattr(owner.process, 'name', '?')}", owner.process)
-                owner.close_result_queue()
+                owner.close_result()
         with command_lock:
             self._active.clear()
 
@@ -194,21 +208,25 @@ class CommandProcessCleanup:
                     else:
                         owner.disposal = active.submit(lambda owner=owner: self._dispose(owner), wake=False)
                 continue
-            if owner.outcome is None and owner.worker_receipt is None and not self._observe_terminal(owner, now):
-                continue
+            first_terminal_observation = not owner.terminal_observed
+            if first_terminal_observation:
+                if not self._observe_terminal(owner, now):
+                    continue
+                owner.terminal_observed = True
             finished = True
             try:
+                if first_terminal_observation and owner.stale_elapsed is None and not owner.await_completion:
+                    self._post_callback(owner)
                 if owner.outcome is None:
                     worker_error = None
                     if owner.stale_elapsed is None:
                         if owner.worker_receipt is None:
-                            if not owner.await_completion:
-                                self._post_callback(owner)
                             owner.worker_receipt = active.submit(lambda owner=owner: self._collect_worker_error(owner))
                         if not owner.worker_receipt.done():
                             finished = False
                             continue
-                        worker_error = owner.worker_receipt.result()
+                        worker_error = self._collect_worker_error(owner, owner.worker_receipt) \
+                            if isinstance(owner.process, DeleteProcess) else owner.worker_receipt.result()
                     owner.outcome = self._prepare_outcome(owner, worker_error)
                     if owner.outcome.failure is None:
                         # As before, a successful delete signals its outcome
@@ -237,7 +255,7 @@ class CommandProcessCleanup:
 
     def _collect_result(self, owner: CommandProcess, active: CommandProcesses) -> dict[str, object] | None:
         if owner.result_receipt is None:
-            if owner.delete_local_result_queue is None:
+            if owner.delete_local_result is None:
                 return {}
             # An empty poll uses the ordinary ControllerJob cadence rather
             # than waking immediately and spinning until the result deadline.
@@ -250,7 +268,7 @@ class CommandProcessCleanup:
 
     def _dispose(self, owner: CommandProcess) -> bool:
         label = "completed command process" if owner.stale_elapsed is None else "stale delete command process"
-        owner.close_result_queue()
+        owner.close_result()
         try:
             return self._teardown(label, owner.process, terminate=False)
         except Exception:
@@ -292,11 +310,18 @@ class CommandProcessCleanup:
                 owner.command.action, owner.file_name, error, exc_info=True,
             )
 
-    def _collect_worker_error(self, owner: CommandProcess) -> Exception | None:
+    def _collect_worker_error(self, owner: CommandProcess, receipt: Future[Exception | None] | None = None) -> Exception | None:
         try:
             with self._stage(owner, "worker_propagation", DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
                              "controller_cleanup_worker_exceptions"):
-                owner.process.propagate_exception()
+                if receipt is None:
+                    owner.process.propagate_exception()
+                else:
+                    error = receipt.result()
+                    if error is not None:
+                        raise error
+                    if owner.process.exitcode != 0:
+                        raise RuntimeError("Delete worker exited unsuccessfully")
         except Exception as error:
             return error
         return None

@@ -28,6 +28,7 @@ class TestDeleteProcessSpawn(unittest.TestCase):
                 process.join(timeout=5)
                 self.assertFalse(process.is_alive())
                 self.assertEqual(0, process.exitcode)
+                self.assertIsNone(process.read_report())
                 self.assertFalse(os.path.exists(target))
             finally:
                 if process.is_alive():
@@ -263,11 +264,11 @@ class TestDeleteLocalProcess(unittest.TestCase):
                 handle.write(b"partial")
             os.makedirs(os.path.join(final_root, "sibling"))
             os.makedirs(os.path.join(staging_root, "sibling"))
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, "selected", allow_recursive=True,
                 additional_targets=((staging_root, "selected", True),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
 
@@ -277,13 +278,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                 self.assertFalse(os.path.lexists(staging_target))
                 self.assertTrue(os.path.isdir(os.path.join(final_root, "sibling")))
                 self.assertTrue(os.path.isdir(os.path.join(staging_root, "sibling")))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 2, "known": True, "partial": False},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     def test_dual_root_preflight_rejects_second_symlink_before_first_delete(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -302,11 +304,11 @@ class TestDeleteLocalProcess(unittest.TestCase):
                 os.symlink(staging_sentinel, staging_target)
             except (NotImplementedError, OSError):
                 self.skipTest("symbolic links are unavailable")
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, "selected.bin",
                 additional_targets=((staging_root, "selected.bin", False),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
 
@@ -315,13 +317,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                     process.run_once()
                 self.assertTrue(os.path.isfile(final_target))
                 self.assertTrue(os.path.islink(staging_target))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 0, "known": True, "partial": False},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     def test_dual_root_second_unlink_failure_reports_partial_result(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -335,11 +338,11 @@ class TestDeleteLocalProcess(unittest.TestCase):
                 handle.write(b"final")
             with open(staging_target, "wb") as handle:
                 handle.write(b"staging")
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, "selected.bin",
                 additional_targets=((staging_root, "selected.bin", False),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
             real_unlink = os.unlink
@@ -356,13 +359,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                         process.run_once()
                 self.assertFalse(os.path.exists(final_target))
                 self.assertTrue(os.path.exists(staging_target))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 1, "known": True, "partial": True},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     def test_dual_root_rechecks_second_target_after_first_directory_removal(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -380,11 +384,11 @@ class TestDeleteLocalProcess(unittest.TestCase):
             except (NotImplementedError, OSError):
                 self.skipTest("symbolic links are unavailable")
             os.unlink(probe_link)
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, "selected", allow_recursive=True,
                 additional_targets=((staging_root, "selected", True),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
             real_rmtree = shutil.rmtree
@@ -401,13 +405,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                         process.run_once()
                 self.assertFalse(os.path.exists(final_target))
                 self.assertTrue(os.path.islink(staging_target))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 1, "known": True, "partial": True},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     def test_dual_root_rejects_in_root_parent_symlink_swap_before_second_delete(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -434,11 +439,11 @@ class TestDeleteLocalProcess(unittest.TestCase):
             except (NotImplementedError, OSError):
                 self.skipTest("symbolic links are unavailable")
             os.unlink(probe_link)
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, os.path.join("nested", "selected.bin"),
                 additional_targets=((staging_root, os.path.join("nested", "selected.bin"), False),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
             real_unlink = os.unlink
@@ -457,13 +462,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                 self.assertFalse(os.path.exists(final_target))
                 self.assertTrue(os.path.islink(staging_parent))
                 self.assertTrue(os.path.isfile(sibling_target))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 1, "known": True, "partial": True},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     def test_dual_root_first_directory_failure_reports_unknown_partial_state(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -476,11 +482,11 @@ class TestDeleteLocalProcess(unittest.TestCase):
             partial_path = os.path.join(final_target, "partially-removed.bin")
             with open(partial_path, "wb") as handle:
                 handle.write(b"may be removed before failure")
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, "selected", allow_recursive=True,
                 additional_targets=((staging_root, "selected", True),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
 
@@ -496,13 +502,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                         process.run_once()
                 self.assertFalse(os.path.exists(partial_path))
                 self.assertTrue(os.path.isdir(staging_target))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 0, "known": True, "partial": None},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     def test_dual_root_revalidates_artifact_before_unlink(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -527,12 +534,12 @@ class TestDeleteLocalProcess(unittest.TestCase):
             except (NotImplementedError, OSError):
                 self.skipTest("symbolic links are unavailable")
             os.unlink(probe_link)
-            result_queue = multiprocessing.Queue(maxsize=1)
+            result, result_writer = multiprocessing.Pipe(duplex=False)
             process = DeleteLocalProcess(
                 final_root, "selected.bin",
                 artifact_paths=(artifact_path,), artifact_root=staging_root,
                 additional_targets=((staging_root, "selected.bin", False),),
-                result_queue=result_queue,
+                result_writer=result_writer,
             )
             process.logger = MagicMock()
             real_unlink = os.unlink
@@ -551,13 +558,14 @@ class TestDeleteLocalProcess(unittest.TestCase):
                 self.assertFalse(os.path.exists(staging_target))
                 self.assertTrue(os.path.islink(artifact_path))
                 self.assertTrue(os.path.isfile(outside_target))
+                self.assertTrue(result.poll(1))
                 self.assertEqual(
                     {"planned": 2, "removed": 2, "known": True, "partial": True},
-                    result_queue.get(timeout=1),
+                    result.recv(),
                 )
             finally:
-                result_queue.close()
-                result_queue.join_thread()
+                result.close()
+                result_writer.close()
 
     @patch("controller.delete.delete_process.os.unlink", side_effect=FileNotFoundError)
     @patch("controller.delete.delete_process.os.path.isfile", return_value=True)

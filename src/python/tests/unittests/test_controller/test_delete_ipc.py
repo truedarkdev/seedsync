@@ -1,0 +1,207 @@
+import logging
+import multiprocessing
+import os
+import struct
+import time
+from threading import RLock
+from unittest.mock import Mock, patch
+
+import pytest
+
+from controller import Controller
+from controller.command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
+from controller.delete.delete_process import DeleteLocalProcess
+from ssh import RemoteRemovePermissionError
+
+
+class ReportWriter(DeleteLocalProcess):
+    def __init__(self, path, mode, ready, release, result_writer=None):
+        super().__init__(path, "selected", result_writer=result_writer)
+        self.mode = mode
+        self.ready = ready
+        self.release = release
+
+    def run_init(self):
+        if self.mode == "startup":
+            raise FileNotFoundError("startup path")
+
+    def run_once(self):
+        if self.mode == "partial":
+            self._report_writer.sendall(b"\x80\x04\x95")
+            os.write(self._result_writer.fileno(), struct.pack("!i", 32) + b"x")
+        self.ready.set()
+        if not self.release.wait(25):
+            raise RuntimeError("Test did not release the report writer")
+        if self.mode == "large":
+            raise RemoteRemovePermissionError("permission detail " * 65536)
+
+
+def _register(processes, process, file_id, result=None):
+    command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file_id)
+    callback = Mock()
+    command.add_callback(callback)
+    owner = CommandProcess(command, file_id, file_id, process, Mock(), True)
+    if result is not None:
+        owner.delete_local_result = result
+        owner.delete_local_planned_location_count = 2
+    processes.register(owner)
+    processes.start(owner)
+    return owner, callback
+
+
+def _teardown(label, process, *, terminate=True):
+    if terminate and process.is_alive():
+        process.kill()
+    if process.pid is not None:
+        process.join(3)
+        assert not process.is_alive(), label
+    process.close_queues()
+    return True
+
+
+def _cleanup(lock, record):
+    return CommandProcessCleanup(
+        logger=logging.getLogger(__name__), diagnostics=None, command_lock=lock,
+        stale_timeout=30, record_command=record, record_timing=Mock(),
+        complete_local=Mock(return_value=0), complete_remote=Mock(), clear_stopped=Mock(),
+        teardown=_teardown,
+    )
+
+
+def _until(cleanup, processes, done):
+    deadline = time.monotonic() + 6
+    while not done() and time.monotonic() < deadline:
+        cleanup.run(processes)
+        time.sleep(0.01)
+    assert done()
+
+
+@pytest.fixture(params=("forkserver", "spawn"))
+def native_context(request):
+    if os.name != "posix" or request.param not in multiprocessing.get_all_start_methods():
+        pytest.skip("Requires native POSIX process and pipe ownership")
+    previous = multiprocessing.get_start_method()
+    multiprocessing.set_start_method(request.param, force=True)
+    try:
+        yield multiprocessing.get_context()
+    finally:
+        multiprocessing.set_start_method(previous, force=True)
+
+
+@pytest.mark.timeout(30)
+def test_killed_writer_leaves_only_incomplete_reports_and_one_failure(native_context, tmp_path):
+    lock, record = RLock(), Mock()
+    processes = CommandProcesses(lambda: None, Controller._MAX_CONCURRENT_COMMAND_PROCESSES)
+    cleanup = _cleanup(lock, record)
+    ready, release = native_context.Event(), native_context.Event()
+    result, result_writer = native_context.Pipe(duplex=False)
+    process = ReportWriter(tmp_path, "partial", ready, release, result_writer)
+    try:
+        owner, callback = _register(processes, process, "selected", result)
+        assert process._report_writer.fileno() == -1
+        assert result_writer.closed
+        assert ready.wait(5)
+        assert process.is_alive() and not owner.worker_receipt.done()
+        process.kill()
+        process.join(3)
+        assert process.exitcode < 0
+        assert "incomplete terminal report" in str(owner.worker_receipt.result(3))
+        _until(cleanup, processes, lambda: not len(processes))
+        callback.on_failure.assert_called_once_with("Failed to delete local file 'selected'", 500)
+        callback.on_success.assert_not_called()
+        failure, = (call.kwargs["details"] for call in record.call_args_list
+                    if call.kwargs["message"] == "command_failed")
+        assert failure["delete_local_result_known"] is False
+        assert failure["delete_local_removed_location_count"] is None
+        assert failure["delete_local_partial_failure"] is None
+        assert result.closed
+    finally:
+        processes.close(_teardown, lock)
+
+
+@pytest.mark.timeout(45)
+def test_large_report_disposes_while_all_other_reader_slots_are_reserved(native_context, tmp_path):
+    lock = RLock()
+    limit = Controller._MAX_CONCURRENT_COMMAND_PROCESSES
+    processes = CommandProcesses(lambda: None, limit)
+    cleanup = _cleanup(lock, Mock())
+    owners = []
+    try:
+        for index in range(limit):
+            ready, release = native_context.Event(), native_context.Event()
+            mode = "large" if index == 0 else "success"
+            process = ReportWriter(tmp_path, mode, ready, release)
+            owners.append(_register(processes, process, str(index)))
+        deadline = time.monotonic() + 18
+        for owner, _ in owners:
+            assert owner.process.ready.wait(max(0, deadline - time.monotonic())), (
+                owner.file_id, owner.process.exitcode
+            )
+        large, failed = owners[0]
+        large.process.release.set()
+        error = large.worker_receipt.result(5)
+        assert type(error) is RemoteRemovePermissionError
+        assert str(error) == "permission detail " * 65536
+        _until(cleanup, processes, lambda: large not in processes)
+        failed.on_failure.assert_called_once_with("Failed to delete local file '0'", 500)
+        assert len(processes) == limit - 1
+        for owner, _ in owners[1:]:
+            assert owner.process.is_alive() and not owner.worker_receipt.done()
+            owner.process.release.set()
+        _until(cleanup, processes, lambda: not len(processes))
+        for _, callback in owners[1:]:
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+    finally:
+        processes.close(_teardown, lock)
+
+
+@pytest.mark.timeout(20)
+def test_parent_and_child_start_failures_settle_through_delete_owner(native_context, tmp_path):
+    lock = RLock()
+    processes = CommandProcesses(lambda: None, 2)
+    cleanup = _cleanup(lock, Mock())
+    ready, release = native_context.Event(), native_context.Event()
+    result, result_writer = native_context.Pipe(duplex=False)
+    parent = ReportWriter(tmp_path, "success", ready, release, result_writer)
+    child = ReportWriter(tmp_path, "startup", ready, release)
+    try:
+        with patch("multiprocessing.process.BaseProcess.start", side_effect=OSError("could not start")):
+            owner, first = _register(processes, parent, "parent", result)
+        assert parent.pid is None
+        assert parent._report_writer.fileno() == -1
+        assert result_writer.closed
+        assert isinstance(owner.worker_receipt.result(0), OSError)
+        owner, second = _register(processes, child, "child")
+        assert isinstance(owner.worker_receipt.result(4), FileNotFoundError)
+        _until(cleanup, processes, lambda: not len(processes))
+        first.on_failure.assert_called_once_with("Failed to delete local file 'parent'", 500)
+        second.on_failure.assert_called_once_with("File 'child' does not exist locally", 404)
+        first.on_success.assert_not_called()
+        second.on_success.assert_not_called()
+        assert result.closed
+    finally:
+        processes.close(_teardown, lock)
+
+
+@pytest.mark.timeout(20)
+def test_shutdown_interrupts_exact_partial_reader_before_waiting_for_live_child(native_context, tmp_path):
+    lock = RLock()
+    processes = CommandProcesses(lambda: None, 1)
+    ready, release = native_context.Event(), native_context.Event()
+    result, result_writer = native_context.Pipe(duplex=False)
+    process = ReportWriter(tmp_path, "partial", ready, release, result_writer)
+    owner, callback = _register(processes, process, "selected", result)
+    assert ready.wait(5)
+    assert process.is_alive() and not owner.worker_receipt.done()
+
+    def teardown(label, child, **kwargs):
+        assert child is process and child.is_alive()
+        assert "incomplete terminal report" in str(owner.worker_receipt.result(0))
+        return _teardown(label, child, **kwargs)
+
+    processes.close(teardown, lock)
+    assert result.closed
+    assert not len(processes)
+    callback.on_success.assert_not_called()
+    callback.on_failure.assert_not_called()

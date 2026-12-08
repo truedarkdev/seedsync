@@ -1,22 +1,92 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 import os
+import pickle
 import posixpath
 import shutil
+import socket
 import stat
+from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 from typing import Optional, Sequence
 
 from common import AppOneShotProcess, escape_remote_path_for_shell
+from common.app_process import ExceptionWrapper
 from ssh import Sshcp
 
 
-class DeleteLocalProcess(AppOneShotProcess):
+class DeleteProcess(AppOneShotProcess):
+    """Keep the one-shot report endpoints with the exact native Delete."""
+
+    def __init__(self, result_writer: Connection | None = None):
+        super().__init__(name=self.__class__.__name__, capture_exceptions=False)
+        self._report_reader, self._report_writer = socket.socketpair()
+        self._result_writer = result_writer
+
+    def start(self):
+        try:
+            super().start()
+        finally:
+            # Only the child can keep a terminal report open after start.
+            self._report_writer.close()
+            if self._result_writer is not None:
+                self._result_writer.close()
+
+    def run(self):
+        self._report_reader.close()
+        with self._report_writer:
+            try:
+                super().run()
+            except Exception as error:
+                try:
+                    self._send_report(ExceptionWrapper(error))
+                except Exception:
+                    self.logger.warning("Could not send Delete worker error", exc_info=True)
+                raise
+            else:
+                self._send_report(None)
+            finally:
+                if self._result_writer is not None:
+                    self._result_writer.close()
+
+    def _send_report(self, error: ExceptionWrapper | None) -> None:
+        self._report_writer.sendall(ForkingPickler.dumps(error))
+
+    def read_report(self) -> Exception | None:
+        # Drain while the child can still write a larger-than-buffer traceback.
+        # EOF from a dead writer, including a truncated pickle, is a failure.
+        try:
+            with self._report_reader.makefile("rb") as reader:
+                report = pickle.load(reader)
+        except Exception:
+            return RuntimeError("Delete worker returned an incomplete terminal report")
+        if report is None:
+            return None
+        if isinstance(report, ExceptionWrapper) and isinstance(report.ee, Exception):
+            return report.ee.with_traceback(report.tb)
+        return RuntimeError("Delete worker returned an invalid terminal report")
+
+    def interrupt_report(self) -> None:
+        try:
+            self._report_reader.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+
+    def close_queues(self):
+        self._report_reader.close()
+        self._report_writer.close()
+        if self._result_writer is not None:
+            self._result_writer.close()
+        super().close_queues()
+
+
+class DeleteLocalProcess(DeleteProcess):
     def __init__(self, local_path: str, file_name: str,
                  artifact_paths: Sequence[str] = (), artifact_root: Optional[str] = None,
                  delete_primary: bool = True, allow_recursive: bool = False,
                  additional_targets: Sequence[tuple[str, str, bool]] = (),
-                 result_queue=None):
-        super().__init__(name=self.__class__.__name__)
+                 result_writer: Connection | None = None):
+        super().__init__(result_writer)
         self.__local_path = local_path
         self.__file_name: object = file_name
         self.__artifact_paths = tuple(artifact_paths)
@@ -24,13 +94,12 @@ class DeleteLocalProcess(AppOneShotProcess):
         self.__delete_primary = delete_primary
         self.__allow_recursive = allow_recursive
         self.__additional_targets = tuple(additional_targets)
-        self.result_queue = result_queue
 
     def __report_result(self, planned: int, removed: int, partial: Optional[bool]) -> None:
-        if self.result_queue is None:
+        if self._result_writer is None:
             return
         try:
-            self.result_queue.put({
+            self._result_writer.send({
                 "planned": planned,
                 "removed": removed,
                 "known": True,
@@ -223,7 +292,7 @@ class DeleteLocalProcess(AppOneShotProcess):
             self.__report_result(planned, removed, False)
 
 
-class DeleteRemoteProcess(AppOneShotProcess):
+class DeleteRemoteProcess(DeleteProcess):
     def __init__(self,
                  remote_address: str,
                  remote_username: str,
@@ -231,7 +300,7 @@ class DeleteRemoteProcess(AppOneShotProcess):
                  remote_port: int,
                  remote_path: str,
                  file_name: str):
-        super().__init__(name=self.__class__.__name__)
+        super().__init__()
         self.__remote_path = remote_path
         self.__file_name: object = file_name
         self.__ssh = Sshcp(host=remote_address,

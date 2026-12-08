@@ -55,14 +55,16 @@ class AppProcess(Process):
     TERMINATION_GRACE_SECONDS = 1.0
     __TERMINATE_WAIT_POLL_INTERVAL_S = 0.01
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, *, capture_exceptions: bool = True):
         self.__name = name
         super().__init__(name=self.__name)
 
         self._mp_log_queue: MPQueue[logging.LogRecord] | None = None
         self._mp_log_level: int | None = None
         self.logger = logging.getLogger(self.__name)
-        self.__exception_queue: MPQueue[ExceptionWrapper] | None = multiprocessing.Queue()
+        self.__exception_queue: MPQueue[ExceptionWrapper] | None = (
+            multiprocessing.Queue() if capture_exceptions else None
+        )
         self._terminate: EventType | None = multiprocessing.Event()
 
     def set_mp_log_queue(self, log_queue: MPQueue[logging.LogRecord], log_level: int) -> None:
@@ -116,8 +118,8 @@ class AppProcess(Process):
             self.logger.debug("Process received a ServiceExit")
         except Exception as e:
             self.logger.debug("Process caught an exception")
-            assert self.__exception_queue is not None
-            self.__exception_queue.put(ExceptionWrapper(e))
+            if self.__exception_queue is not None:
+                self.__exception_queue.put(ExceptionWrapper(e))
             raise
         finally:
             self.run_cleanup()

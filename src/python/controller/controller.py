@@ -10945,7 +10945,7 @@ class Controller:
         # A bounded one-result IPC slot reports physical selected-location
         # outcomes for the dual-root operation without retaining new state.
         planned_locations = (1 if delete_primary else 0) + len(additional_targets)
-        result_queue = multiprocessing.Queue(maxsize=1) if planned_locations > 1 else None
+        result, result_writer = multiprocessing.Pipe(duplex=False) if planned_locations > 1 else (None, None)
         process_kwargs: dict[str, object] = {
             "local_path": delete_local_path,
             "file_name": delete_local_name,
@@ -10960,8 +10960,8 @@ class Controller:
             process_kwargs["delete_primary"] = False
         if additional_targets:
             process_kwargs["additional_targets"] = additional_targets
-        if result_queue is not None:
-            process_kwargs["result_queue"] = result_queue
+        if result_writer is not None:
+            process_kwargs["result_writer"] = result_writer
         process = DeleteLocalProcess(**process_kwargs)  # type: ignore[arg-type]
         process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         command_wrapper = Controller.CommandProcessWrapper(
@@ -10973,8 +10973,8 @@ class Controller:
             await_completion=True,
             event_file=file.detached_snapshot(),
         )
-        command_wrapper.delete_local_result_queue = result_queue
-        command_wrapper.delete_local_planned_location_count = planned_locations if result_queue is not None else None
+        command_wrapper.delete_local_result = result
+        command_wrapper.delete_local_planned_location_count = planned_locations if result is not None else None
         self.__start_delete_worker(command_wrapper)
         return command_wrapper
 
@@ -13183,7 +13183,7 @@ class Controller:
     def __start_delete_worker(self, owner: CommandProcessWrapper) -> None:
         with self.__command_state_lock():
             self.__command_processes.register(owner)
-        owner.process.start()
+        self.__command_processes.start(owner)
 
     def __process_delete_local(
             self, command: Command, file: ModelFile, deferred_commands: list[Command],

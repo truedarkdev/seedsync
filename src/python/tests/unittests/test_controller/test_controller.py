@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Queue
 from threading import Lock, RLock
 from unittest.mock import ANY, MagicMock, PropertyMock, mock_open, patch
 from types import SimpleNamespace
@@ -11552,7 +11552,7 @@ class TestController(unittest.TestCase):
             self.assertEqual("sample-directory", kwargs["file_name"])
             self.assertTrue(kwargs["allow_recursive"])
             self.assertEqual(((staging_root, "sample-directory", True),), kwargs["additional_targets"])
-            self.assertIsNotNone(delete_local_process.call_args.kwargs["result_queue"])
+            self.assertIsNotNone(delete_local_process.call_args.kwargs["result_writer"])
             callback.on_success.assert_called_once_with()
             callback.on_failure.assert_not_called()
 
@@ -12726,8 +12726,8 @@ class TestController(unittest.TestCase):
         rescan = MagicMock()
         owner = Controller.CommandProcessWrapper(command, "file", "file", process, rescan, True)
         owner.delete_local_planned_location_count = 2
-        owner.delete_local_result_queue = transport = MagicMock()
-        transport.get.side_effect = Empty
+        owner.delete_local_result = transport = MagicMock()
+        transport.poll.return_value = False
         self.controller._Controller__command_processes.register(owner)
         self.controller._Controller__persist.stopped_file_names.add("file")
 
@@ -12746,13 +12746,13 @@ class TestController(unittest.TestCase):
             self.assertTrue(self.controller._has_active_command_for_file("file"))
 
             clock.return_value = now + 0.5
-            transport.get.side_effect = None
-            transport.get.return_value = {"known": True, "removed": 1, "partial": True}
+            transport.poll.return_value = True
+            transport.recv.return_value = {"known": True, "removed": 1, "partial": True}
             self.controller._Controller__cleanup_commands()
             self.controller._Controller__cleanup_commands()
 
-        self.assertEqual(2, transport.get.call_count)
-        transport.get.assert_called_with(block=False)
+        self.assertEqual(2, transport.poll.call_count)
+        transport.recv.assert_not_called()
         transport.close.assert_called_once_with()
         transport.join_thread.assert_not_called()
         rescan.assert_called_once_with()

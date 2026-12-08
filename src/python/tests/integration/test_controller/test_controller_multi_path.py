@@ -9,7 +9,6 @@ import tempfile
 import unittest
 import shlex
 import time
-from queue import Empty
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -22,6 +21,7 @@ from common import Args, Config, Context, Status, overrides
 from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
+from controller.delete.delete_process import DeleteLocalProcess
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
 from web import WebAppBuilder
@@ -265,81 +265,85 @@ class TestControllerMultiPath(unittest.TestCase):
         delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
         callback = MagicMock()
         delete.add_callback(callback)
+        entered_receipt, release_receipt = Event(), Event()
+        native_receipt = DeleteLocalProcess.read_report
+
+        def held_native_receipt(process):
+            entered_receipt.set()
+            assert release_receipt.wait(5)
+            return native_receipt(process)
+
+        self.addCleanup(release_receipt.set)
         self.controller.queue_command(delete)
-        self.controller.process()
+        with patch.object(DeleteLocalProcess, "read_report", held_native_receipt):
+            self.controller.process()
         wrapper, = self.controller._Controller__command_processes
         wrapper.process.join(timeout=5)
         self.assertEqual(0, wrapper.process.exitcode)
         self.assertFalse(os.path.exists(os.path.join(stage, delete_name)))
         self.assertFalse(os.path.exists(os.path.join(self.local_movies, delete_name)))
-        result = wrapper.delete_local_result_queue
+        result = wrapper.delete_local_result
         self.assertIsNotNone(result)
 
         class HeldResult:
             released = False
             attempts = 0
 
-            def get(self, block=True, timeout=None):
+            def poll(self):
                 self.attempts += 1
-                if self.released:
-                    return result.get(block=block, timeout=timeout)
-                if block:
-                    time.sleep(timeout)
-                raise Empty
+                return self.released and result.poll()
+
+            def recv(self):
+                return result.recv()
 
             def close(self):
                 result.close()
 
         held_result = HeldResult()
-        wrapper.delete_local_result_queue = held_result
-        entered_receipt, release_receipt = Event(), Event()
-        native_receipt = wrapper.process.propagate_exception
-
-        def held_native_receipt():
-            entered_receipt.set()
-            assert release_receipt.wait(5)
-            native_receipt()
+        wrapper.delete_local_result = held_result
 
         overlapping = Controller.Command(Controller.Command.Action.QUEUE, selected.file_id)
         overlapping_callback = MagicMock()
         overlapping.add_callback(overlapping_callback)
         self.controller.queue_command(overlapping)
         peer = self._get_model_file_by_pair(self.tv_pair_id)
-        queue = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id)
-        peer_callback = MagicMock()
-        queue.add_callback(peer_callback)
-        self.controller.queue_command(queue)
+        app = self._authenticated_delete_app()
+        peer_query = urlencode({"file_id": peer.file_id, "path_pair_id": self.tv_pair_id})
+        requests = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(requests.shutdown)
+        queue = requests.submit(app.post, f"/server/command/queue/{delete_name}?{peer_query}")
         duplicate = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
         duplicate_callback = MagicMock()
         duplicate.add_callback(duplicate_callback)
-        with patch.object(wrapper.process, "propagate_exception", side_effect=held_native_receipt):
-            try:
-                self.controller.process()
-                self.assertTrue(entered_receipt.wait(2))
-                self.assertIn(wrapper, self.controller._Controller__command_processes)
-                overlapping_callback.on_failure.assert_called_once_with(
-                    "Local deletion is still pending; Queue was rejected", 409,
-                )
-                self._process_until(
-                    lambda: peer_callback.on_success.called and
-                    0 < (self._get_model_file_by_pair(self.tv_pair_id).local_size or 0) < peer.remote_size,
-                    "The peer must Queue and publish positive progress while the native receipt is held",
-                )
-                self.assertIn(wrapper, self.controller._Controller__command_processes)
-                callback.on_success.assert_not_called()
-                callback.on_failure.assert_not_called()
-                release_receipt.set()
-                self._process_until(
-                    lambda: callback.on_success.called and held_result.attempts > 0,
-                    "Delete Local must signal after worker confirmation before the optional report",
-                )
-                callback.on_success.assert_called_once_with()
-                self.assertIn(wrapper, self.controller._Controller__command_processes)
-                self.controller.queue_command(duplicate)
-                duplicate_callback.on_success.assert_not_called()
-            finally:
-                release_receipt.set()
-                held_result.released = True
+        try:
+            self.controller.process()
+            self.assertTrue(entered_receipt.wait(2))
+            self.assertIn(wrapper, self.controller._Controller__command_processes)
+            overlapping_callback.on_failure.assert_called_once_with(
+                "Local deletion is still pending; Queue was rejected", 409,
+            )
+            self._process_until(
+                lambda: queue.done() and
+                0 < (self._get_model_file_by_pair(self.tv_pair_id).local_size or 0) < peer.remote_size,
+                "The peer must Queue and publish positive progress while the native receipt is held",
+            )
+            self.assertEqual(200, queue.result().status_int)
+            self.assertEqual(f"Queued file '{delete_name}'", queue.result().text)
+            self.assertIn(wrapper, self.controller._Controller__command_processes)
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_not_called()
+            release_receipt.set()
+            self._process_until(
+                lambda: callback.on_success.called and held_result.attempts > 0,
+                "Delete Local must signal after worker confirmation before the optional report",
+            )
+            callback.on_success.assert_called_once_with()
+            self.assertIn(wrapper, self.controller._Controller__command_processes)
+            self.controller.queue_command(duplicate)
+            duplicate_callback.on_success.assert_not_called()
+        finally:
+            release_receipt.set()
+            held_result.released = True
         self._process_until(
             lambda: wrapper not in self.controller._Controller__command_processes,
             "Completed Delete Local must retire after the result is released",
@@ -349,7 +353,6 @@ class TestControllerMultiPath(unittest.TestCase):
         callback.on_failure.assert_not_called()
         duplicate_callback.on_success.assert_called_once_with()
         duplicate_callback.on_failure.assert_not_called()
-        peer_callback.on_success.assert_called_once_with()
 
     def test_pending_future_does_not_hold_same_and_other_pair_folder_settlement(self):
         root_name = "peer-folder"
@@ -436,13 +439,7 @@ class TestControllerMultiPath(unittest.TestCase):
             lambda: self._get_model_file_by_pair(self.tv_pair_id).state == ModelFile.State.DOWNLOADED,
             "Timed out waiting for tv download publication before Delete Local",
         )
-        self.context.args.html_path = self.temp_dir
-        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "delete-api-keys.json"))
-        key = store.create_api_key("delete-test", ["admin"])
-        app = WebTestApp(
-            WebAppBuilder(self.context, self.controller, AutoQueuePersist(), store).build(),
-            extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]},
-        )
+        app = self._authenticated_delete_app()
         query = urlencode({"file_id": tv_file.file_id, "path_pair_id": self.tv_pair_id})
         with ThreadPoolExecutor(max_workers=1) as executor:
             for scope, selected, peer in (
@@ -460,6 +457,15 @@ class TestControllerMultiPath(unittest.TestCase):
                 )
                 with open(os.path.join(peer, self.duplicate_name), "rb") as peer_file:
                     self.assertEqual(bytes([255]) * 1024, peer_file.read())
+
+    def _authenticated_delete_app(self):
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "delete-api-keys.json"))
+        key = store.create_api_key("delete-test", ["admin"])
+        return WebTestApp(
+            WebAppBuilder(self.context, self.controller, AutoQueuePersist(), store).build(),
+            extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]},
+        )
 
     def test_refresh_path_pairs_picks_up_newly_enabled_pair_without_restart(self):
         self.context.path_pair_manager.update_pair(
