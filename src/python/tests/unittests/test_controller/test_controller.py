@@ -590,7 +590,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.return_value = Future()
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         self.assertTrue(self.controller._Controller__submit_lftp_operation("queue", lambda: True, "sample", 1))
         self.assertEqual([], disabled.snapshot()["entries"])
 
@@ -628,7 +628,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.return_value = Future()
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         self.assertTrue(self.controller._Controller__submit_lftp_operation("queue", lambda: True, "sample", 1))
 
     def test_queue_lifecycle_retention_evicts_old_flow_and_admits_newest(self):
@@ -808,7 +808,7 @@ class TestController(unittest.TestCase):
                 with self.subTest(case=name):
                     controller._Controller__next_lftp_status_poll_at = anchor + timedelta(milliseconds=remaining_ms)
                     controller._Controller__lftp.backend_name = backend
-                    controller._Controller__lftp_status_future = future
+                    controller._Controller__lftp_owner._status_future = future
                     controller._Controller__lftp_status_poll_retry_active = retry
                     controller._Controller__lftp_reconfigure_requested = reconfigure
                     self.assertEqual(expected, controller.next_process_delay_seconds())
@@ -874,7 +874,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
         pending_status = Future()
-        self.controller._Controller__lftp_status_future = pending_status
+        self.controller._Controller__lftp_owner._status_future = pending_status
 
         self.assertTrue(self.controller.has_active_runtime_work())
         self.assertEqual(
@@ -887,21 +887,21 @@ class TestController(unittest.TestCase):
         )
 
         pending_status.set_result(([], True))
-        self.controller._Controller__lftp_status_future = None
+        self.controller._Controller__lftp_owner._status_future = None
 
     def test_pending_async_lftp_operations_keep_bounded_scheduler_cadence(self):
         self.controller._Controller__pending_queue_dispatches = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
-        self.controller._Controller__lftp_status_future = None
+        self.controller._Controller__lftp_owner._status_future = None
         self.controller._Controller__lftp_idle_status_authoritative = False
         self.controller._Controller__next_lftp_status_poll_at = None
 
         for action in ("queue", "stop", "reconfigure"):
             with self.subTest(action=action):
                 pending_operation = Future()
-                self.controller._Controller__lftp_operations = [
+                self.controller._Controller__lftp_owner._operations = [
                     SimpleNamespace(action=action, future=pending_operation)
                 ]
                 self.assertTrue(self.controller.has_active_runtime_work())
@@ -950,7 +950,7 @@ class TestController(unittest.TestCase):
         synthetic = self.controller._lftp_statuses_with_pending_dispatches([])
         self.assertEqual([file.file_id], [status.file_id for status in synthetic])
         release.set()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_manual_queue_resumes_valid_sidecar_binding_once_after_idle_retirement(self):
         """A resumable DEFAULT row keeps the confirmed remote binding on Queue."""
@@ -976,7 +976,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         self.controller._Controller__lftp.queue.assert_called_once_with(
             file.name,
@@ -1007,7 +1007,7 @@ class TestController(unittest.TestCase):
                 fixture.controller._Controller__context.breadcrumb_trace = trace
                 fixture.controller._Controller__lftp = backend
                 self.assertIsNone(fixture.controller._get_lftp_status_snapshot())
-                fixture.controller._Controller__lftp_executor.shutdown(wait=True)
+                fixture.controller._Controller__lftp_owner._executor.shutdown(wait=True)
                 self.assertEqual(([], False), fixture.controller._get_lftp_status_snapshot())
                 self.assertEqual("partial_queue", backend.last_status_parse_outcome)
                 if mode == "enabled":
@@ -1031,7 +1031,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.status = Status()
 
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
         self.assertEqual(([], False), self.controller._get_lftp_status_snapshot())
 
         status = self.controller._Controller__context.status.controller
@@ -1072,7 +1072,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(poll_correlation, self.controller._take_lftp_status_poll_correlation())
         self.assertIsNone(self.controller._take_lftp_status_poll_correlation())
         self.assertTrue(self.controller.wait_for_process_wake(observed_generation, 1))
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_async_lftp_status_forwards_opt_in_poll_correlation_to_real_lftp(self):
         trace = BreadcrumbTraceCollector(
@@ -1086,7 +1086,7 @@ class TestController(unittest.TestCase):
 
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
         correlation = self.controller._Controller__lftp_status_poll_correlation
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
         self.assertEqual(([], True), self.controller._get_lftp_status_snapshot())
 
         backend.status.assert_called_once_with(trace_poll_correlation=correlation)
@@ -1114,7 +1114,7 @@ class TestController(unittest.TestCase):
         # mutable correlation while the submitted PTY work remains running.
         self.controller._Controller__lftp_status_poll_correlation = "lftp-poll:fedcba9876543210"
         release.set()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
         self.assertEqual(([], True), self.controller._get_lftp_status_snapshot())
         self.assertIsNone(self.controller._take_lftp_status_poll_correlation())
 
@@ -1155,7 +1155,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(0, health["spans_evicted"])
         self.assertEqual(0, health["lineage_resets"])
         self.assertNotEqual(*observed)
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_async_queue_invalidates_completed_pre_queue_status_before_post_queue_poll(self):
         class TrackingFuture(Future):
@@ -1176,13 +1176,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         stale_status = TrackingFuture()
         stale_status.set_result(([], True))
-        self.controller._Controller__lftp_status_future = stale_status
+        self.controller._Controller__lftp_owner._status_future = stale_status
         self.controller._Controller__lftp.status.return_value = []
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertIsNone(self.controller._Controller__lftp_status_future)
+        self.assertIsNone(self.controller._Controller__lftp_owner.status_future)
         self.assertEqual(0, stale_status.result_calls)
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
         deadline = time.monotonic() + 1
@@ -1194,7 +1194,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(([], True), snapshot)
         self.assertEqual(1, self.controller._Controller__lftp.status.call_count)
         self.assertEqual(0, stale_status.result_calls)
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def _assert_async_lftp_status_fence(self, transition):
         """A fenced status result cannot cross a controller lifecycle boundary."""
@@ -1237,7 +1237,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__lftp.status.side_effect = [[stale], [fresh]]
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         self.addCleanup(executor.shutdown)
 
         # Submit the old poll, then make it look like a running worker so a
@@ -1266,6 +1266,24 @@ class TestController(unittest.TestCase):
 
     def test_async_lftp_status_reconfigure_fence_drops_completed_pre_transition_result(self):
         self._assert_async_lftp_status_fence(self.controller.request_lftp_reconfigure)
+
+    def test_async_lftp_status_cannot_harvest_a_receipt_retired_after_done_check(self):
+        controller = self.controller
+        controller._Controller__uses_async_lftp_owner = MagicMock(return_value=True)
+        before = Future()
+        before.set_result(([], True))
+        controller._Controller__lftp_owner._status_future = before
+        controller._Controller__lftp_status_future_publication_epoch = 0
+
+        def reconfigure_as_status_finishes():
+            controller.request_lftp_reconfigure()
+            return True
+
+        with patch.object(before, "done", side_effect=reconfigure_as_status_finishes), \
+                patch.object(before, "result", wraps=before.result) as result:
+            self.assertIsNone(controller._get_lftp_status_snapshot())
+            result.assert_not_called()
+        self.assertIsNone(controller._Controller__lftp_owner.status_future)
 
     def test_async_lftp_status_path_pair_refresh_fence_drops_completed_pre_transition_result(self):
         self.controller._Controller__started = False
@@ -1329,7 +1347,7 @@ class TestController(unittest.TestCase):
         executor = DeferredExecutor()
         self.controller._Controller__lftp.status.side_effect = [[stale], []]
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         self.addCleanup(executor.shutdown)
 
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
@@ -1344,7 +1362,7 @@ class TestController(unittest.TestCase):
 
         callback.on_success.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
-        self.assertIsNone(self.controller._Controller__lftp_status_future)
+        self.assertIsNone(self.controller._Controller__lftp_owner.status_future)
 
         # Let the old worker finish after Stop dispatch; its result must not
         # be consumed by the next model-updater status read.
@@ -1362,12 +1380,12 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         failed_future = Future()
         failed_future.set_exception(RuntimeError("status worker failed"))
-        self.controller._Controller__lftp_status_future = failed_future
+        self.controller._Controller__lftp_owner._status_future = failed_future
 
         snapshot = self.controller._get_lftp_status_snapshot()
 
         self.assertEqual(([], False), snapshot)
-        self.assertIsNone(self.controller._Controller__lftp_status_future)
+        self.assertIsNone(self.controller._Controller__lftp_owner.status_future)
 
     def test_lftp_executor_trace_is_explicit_opt_in_without_disabled_timing(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
@@ -1375,7 +1393,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.return_value = Future()
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         operation = lambda: True
 
         with patch("controller.controller.secrets.token_hex") as token_hex:
@@ -1399,7 +1417,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.return_value = Future()
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         poll = "lftp-poll:0123456789abcdef"
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "stop", lambda: True, "private-name", 1, stop_poll_correlation=poll))
@@ -1423,8 +1441,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__queue_executor_info_emitter = trace.create_emitter()
             self.controller._Controller__lftp.backend_name = "lftp"
             executor = ThreadPoolExecutor(max_workers=1)
-            self.controller._Controller__lftp_executor = executor
-            self.controller._Controller__lftp_operations = []
+            self.controller._Controller__lftp_owner._executor = executor
+            self.controller._Controller__lftp_owner._operations = []
             file_id = "private-file-id-sentinel"
             started = threading.Event()
             blocker_started = threading.Event()
@@ -1448,7 +1466,7 @@ class TestController(unittest.TestCase):
                 release_blocker.set()
                 self.assertTrue(started.wait(2))
                 blocker.result(timeout=2)
-                result = self.controller._Controller__lftp_operations[0].future.result(timeout=2)
+                result = self.controller._Controller__lftp_owner._operations[0].future.result(timeout=2)
                 trace.close(timeout=2.0)
                 with open(os.path.join(spool_dir, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
                     records = [json.loads(line) for line in handle if line.strip()]
@@ -1490,14 +1508,14 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__queue_executor_info_emitter = trace.create_emitter()
         self.controller._Controller__lftp.backend_name = "lftp"
-        self.controller._Controller__lftp_operations = []
+        self.controller._Controller__lftp_owner._operations = []
 
         error = KeyboardInterrupt("worker sentinel")
         error_future = Future()
         submitted = []
         executor = MagicMock()
         executor.submit.side_effect = lambda operation: submitted.append(operation) or error_future
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "queue", lambda: (_ for _ in ()).throw(error), "private-error-id", 1,
             diagnostic_admission_attempted=True,
@@ -1596,8 +1614,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__lftp.backend_name = "lftp"
             executor = MagicMock()
             executor.submit.side_effect = RuntimeError("executor closed")
-            self.controller._Controller__lftp_executor = executor
-            self.controller._Controller__lftp_operations = []
+            self.controller._Controller__lftp_owner._executor = executor
+            self.controller._Controller__lftp_owner._operations = []
 
             self.assertFalse(self.controller._Controller__submit_lftp_operation(
                 "queue", lambda: True, "private-reject-id", 1,
@@ -1629,14 +1647,14 @@ class TestController(unittest.TestCase):
         with patch.object(emitter, "record", side_effect=RuntimeError("diagnostic failure")):
             self.controller._Controller__lftp.backend_name = "lftp"
             executor = ThreadPoolExecutor(max_workers=1)
-            self.controller._Controller__lftp_executor = executor
-            self.controller._Controller__lftp_operations = []
+            self.controller._Controller__lftp_owner._executor = executor
+            self.controller._Controller__lftp_owner._operations = []
             try:
                 self.assertTrue(self.controller._Controller__submit_lftp_operation(
                     "queue", lambda: True, "private-failure-id", 1,
                     diagnostic_admission_attempted=True,
                 ))
-                self.assertTrue(self.controller._Controller__lftp_operations[0].future.result(timeout=2))
+                self.assertTrue(self.controller._Controller__lftp_owner._operations[0].future.result(timeout=2))
             finally:
                 executor.shutdown(wait=True)
                 trace.close(timeout=2.0)
@@ -1667,8 +1685,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__queue_executor_info_emitter = emitter
             self.controller._Controller__lftp.backend_name = "lftp"
             executor = ThreadPoolExecutor(max_workers=1)
-            self.controller._Controller__lftp_executor = executor
-            self.controller._Controller__lftp_operations = []
+            self.controller._Controller__lftp_owner._executor = executor
+            self.controller._Controller__lftp_owner._operations = []
             retention_lock = trace._BreadcrumbTraceCollector__lock
             retention_lock.acquire()
             try:
@@ -1682,7 +1700,7 @@ class TestController(unittest.TestCase):
             finally:
                 retention_lock.release()
             try:
-                self.assertTrue(self.controller._Controller__lftp_operations[0].future.result(timeout=2))
+                self.assertTrue(self.controller._Controller__lftp_owner._operations[0].future.result(timeout=2))
                 trace.close(timeout=2.0)
                 with open(os.path.join(spool_dir, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
                     records = [json.loads(line) for line in handle if line.strip()]
@@ -1705,7 +1723,7 @@ class TestController(unittest.TestCase):
         future = Future()
         submitted = []
         executor.submit.side_effect = lambda operation: submitted.append(operation) or future
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
 
         with patch("controller.controller.secrets.token_hex", return_value="0123456789abcdef"):
             self.assertTrue(self.controller._Controller__submit_lftp_operation(
@@ -1736,7 +1754,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.side_effect = RuntimeError("executor unavailable")
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         with patch("controller.controller.secrets.token_hex", return_value="1111111111111111"):
             self.assertFalse(self.controller._Controller__submit_lftp_operation("stop", lambda: True))
 
@@ -1749,7 +1767,7 @@ class TestController(unittest.TestCase):
         future = Future()
         submitted = []
         executor.submit.side_effect = lambda operation: submitted.append(operation) or future
-        self.controller._Controller__lftp_operations = []
+        self.controller._Controller__lftp_owner._operations = []
         def fail_worker():
             raise LftpError("backend failure")
         with patch("controller.controller.secrets.token_hex", return_value="2222222222222222"):
@@ -1775,7 +1793,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.side_effect = RuntimeError("unavailable")
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
 
         with patch("controller.controller.secrets.token_hex", return_value="abcdef0123456789"):
             self.assertFalse(self.controller._Controller__submit_lftp_operation("stop", lambda: True))
@@ -1813,7 +1831,7 @@ class TestController(unittest.TestCase):
         submitted = []
         executor = MagicMock()
         executor.submit.side_effect = lambda operation: submitted.append(operation) or future
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         expected = RuntimeError("worker failure")
 
         def fail_worker():
@@ -1842,7 +1860,7 @@ class TestController(unittest.TestCase):
 
         executor = MagicMock()
         executor.submit.side_effect = submit_and_run
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
         with patch("controller.controller.secrets.token_hex", return_value="3333333333333333"), \
                 patch("controller.controller.time.monotonic_ns", side_effect=(1, 2, 3, 4)):
             self.assertTrue(self.controller._Controller__submit_lftp_operation("stop", lambda: True))
@@ -1867,7 +1885,7 @@ class TestController(unittest.TestCase):
         submitted = []
         executor = MagicMock()
         executor.submit.side_effect = lambda operation: submitted.append(operation) or futures[len(submitted) - 1]
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
 
         with patch("controller.controller.secrets.token_hex", side_effect=("4444444444444444", "5555555555555555")):
             self.assertTrue(self.controller._Controller__submit_lftp_operation("queue", lambda: True, "first.bin", 1))
@@ -1899,7 +1917,7 @@ class TestController(unittest.TestCase):
         future = Future()
         executor = MagicMock()
         executor.submit.return_value = future
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
 
         with patch("controller.controller.secrets.token_hex", return_value="6666666666666666"):
             self.assertTrue(self.controller._Controller__submit_lftp_operation("status", lambda: []))
@@ -1923,7 +1941,7 @@ class TestController(unittest.TestCase):
         future = Future()
         executor = MagicMock()
         executor.submit.return_value = future
-        self.controller._Controller__lftp_executor = executor
+        self.controller._Controller__lftp_owner._executor = executor
 
         with patch("controller.controller.secrets.token_hex", return_value="8888888888888888"):
             self.assertTrue(self.controller._Controller__submit_lftp_operation("status", lambda: []))
@@ -1943,7 +1961,7 @@ class TestController(unittest.TestCase):
             file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 1),
         }
         self.controller._Controller__lftp_operation_sequences = {file_id: 1}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="queue",
                 future=operation_future,
@@ -1962,7 +1980,7 @@ class TestController(unittest.TestCase):
         operation_future.set_exception(RuntimeError("stale stop failed"))
         self.controller._Controller__persist.stopped_file_names.add(file_id)
         self.controller._Controller__lftp_operation_sequences = {file_id: 2}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="stop",
                 future=operation_future,
@@ -1982,7 +2000,7 @@ class TestController(unittest.TestCase):
         operation_future.set_exception(RuntimeError("stop failed"))
         self.controller._Controller__persist.stopped_file_names.add(file_id)
         self.controller._Controller__lftp_operation_sequences = {file_id: 2}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="stop",
                 future=operation_future,
@@ -2007,7 +2025,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_queue_dispatches = {}
         self.controller._Controller__persist.stopped_file_names.add(file_id)
         self.controller._Controller__lftp_operation_sequences = {file_id: 2}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="queue",
                 future=queue_future,
@@ -2035,7 +2053,7 @@ class TestController(unittest.TestCase):
             operation_future = Future()
             operation_future.set_exception(RuntimeError("queue failed"))
             self.controller._Controller__lftp_operation_sequences = {file_id: sequence}
-            self.controller._Controller__lftp_operations = [
+            self.controller._Controller__lftp_owner._operations = [
                 SimpleNamespace(
                     action="queue",
                     future=operation_future,
@@ -2073,7 +2091,7 @@ class TestController(unittest.TestCase):
             Controller.Command(Controller.Command.Action.STOP, file.file_id)
         )
         self.controller._Controller__process_commands()
-        operation = self.controller._Controller__lftp_operations[0]
+        operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
 
@@ -2088,7 +2106,7 @@ class TestController(unittest.TestCase):
         self.controller._confirm_fresh_healthy_download_starts([running])
 
         listener.assert_called_once_with(file)
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_async_queue_failure_clears_lifecycle_so_retry_can_notify_once(self):
         file = ModelFile("movie.mkv", False)
@@ -2110,7 +2128,7 @@ class TestController(unittest.TestCase):
             Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         )
         self.controller._Controller__process_commands()
-        first_operation = self.controller._Controller__lftp_operations[0]
+        first_operation = self.controller._Controller__lftp_owner._operations[0]
         with self.assertRaises(RuntimeError):
             first_operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
@@ -2120,7 +2138,7 @@ class TestController(unittest.TestCase):
             Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         )
         self.controller._Controller__process_commands()
-        second_operation = self.controller._Controller__lftp_operations[0]
+        second_operation = self.controller._Controller__lftp_owner._operations[0]
         second_operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
 
@@ -2135,7 +2153,7 @@ class TestController(unittest.TestCase):
         self.controller._confirm_fresh_healthy_download_starts([running])
 
         listener.assert_called_once_with(file)
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_stale_queue_failure_cannot_remove_newer_pending_dispatch(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
@@ -2147,7 +2165,7 @@ class TestController(unittest.TestCase):
             file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 2),
         }
         self.controller._Controller__lftp_operation_sequences = {file_id: 2}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="queue",
                 future=operation_future,
@@ -3926,7 +3944,7 @@ class TestController(unittest.TestCase):
         controller._Controller__lftp.backend_name = "lftp"
         with patch.dict(os.environ), patch.object(
                 controller, "_Controller__preflight_runtime_storage_roots"), patch.object(
-                controller, "_Controller__ensure_lftp_executor"):
+                controller._Controller__lftp_owner, "start"):
             os.environ.pop("SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER", None)
             controller.start()
 
@@ -3941,7 +3959,7 @@ class TestController(unittest.TestCase):
         controller._Controller__progress_publication_epoch = 4
         with patch.dict(os.environ, {"SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER": "1"}), patch.object(
                 controller, "_Controller__preflight_runtime_storage_roots"), patch.object(
-                controller, "_Controller__ensure_lftp_executor"):
+                controller._Controller__lftp_owner, "start"):
             controller.start()
         lane = controller._Controller__detached_render
         self.addCleanup(lane.close)
@@ -3952,7 +3970,7 @@ class TestController(unittest.TestCase):
         def harvest(rows, healthy, submitted_epoch):
             future = Future()
             future.set_result((rows, healthy))
-            controller._Controller__lftp_status_future = future
+            controller._Controller__lftp_owner._status_future = future
             controller._Controller__lftp_status_future_publication_epoch = submitted_epoch
             controller._Controller__next_lftp_status_poll_at = None
             controller._Controller__update_model()
@@ -4615,14 +4633,14 @@ class TestController(unittest.TestCase):
         self.controller.request_lftp_reconfigure()
 
         self.controller.process()
-        future = self.controller._Controller__lftp_operations[0].future
+        future = self.controller._Controller__lftp_owner._operations[0].future
         with self.assertRaises(RuntimeError):
             future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
 
         self.assertEqual("stale", self.controller._Controller__exclude_patterns)
         self.assertTrue(self.controller._Controller__lftp_reconfigure_requested)
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_update_model_records_scan_and_extract_breadcrumbs(self):
         remote_scan = SimpleNamespace(
@@ -8055,7 +8073,7 @@ class TestController(unittest.TestCase):
             Controller.Command(Controller.Command.Action.QUEUE, zero_file.file_id),
         )
         self.controller._Controller__process_commands()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         queue_call = self.controller._Controller__lftp.queue.call_args
         self.assertEqual(("zero-byte-async", False), queue_call.args)
@@ -8868,13 +8886,13 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "queue", lambda: False, file.file_id, 1,
         ))
-        operation = self.controller._Controller__lftp_operations[0]
+        operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
 
         self.assertEqual(
             set(), self.controller._reconcile_pending_queue_dispatches_from_fresh_status([]),
         )
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
         time.sleep(0.05)
@@ -9034,7 +9052,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_queue_dispatches = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", future, file.file_id, 1),
         ]
 
@@ -9078,11 +9096,11 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "queue", lambda: True, file.file_id, 1,
         ))
-        operation = self.controller._Controller__lftp_operations[0]
+        operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
         retired = self.controller._reconcile_pending_queue_dispatches_from_fresh_status([])
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         self.assertEqual({(file.name, None, None)}, retired)
         expected_correlation = "fractional-mtime:{}".format(
@@ -9117,7 +9135,7 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "queue", timed_out_queue, file.file_id, 1,
         ))
-        operation = self.controller._Controller__lftp_operations[0]
+        operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         # Model the next serialized PTY command completing before the
         # controller consumes the Queue future. The breadcrumb must retain
@@ -9125,7 +9143,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_command_timed_out = False
 
         self.controller._Controller__drain_lftp_operations()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         time.sleep(0.05)
         outcome = next(
@@ -9148,7 +9166,7 @@ class TestController(unittest.TestCase):
         future = Future()
         self.assertTrue(future.cancel())
         self.controller._Controller__lftp_operation_sequences = {file.file_id: 1}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", future, file.file_id, 1),
         ]
 
@@ -9187,7 +9205,7 @@ class TestController(unittest.TestCase):
         )
         self.assertEqual(admitted_completion, command.callbacks[0].completion_trace_correlation)
 
-        operation = self.controller._Controller__lftp_operations[0]
+        operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
         self.controller._Controller__pending_queue_dispatches.clear()
@@ -9313,12 +9331,12 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "queue", successful_queue, file.file_id, 1,
         ))
-        operation = self.controller._Controller__lftp_operations[0]
+        operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         self.controller._Controller__lftp.last_command_timed_out = True
 
         self.controller._Controller__drain_lftp_operations()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         time.sleep(0.05)
         outcome = next(
@@ -9335,7 +9353,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__lftp.backend_name = "lftp"
         self.controller._Controller__lftp_operation_sequences = {file.file_id: 1}
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", future, file.file_id, 1),
         ]
 
@@ -9436,7 +9454,7 @@ class TestController(unittest.TestCase):
             _LftpOperation("queue", cancelled, complete.file_id, 1),
             _LftpOperation("stop", cancelled, complete.file_id, 2),
         ])
-        controller._Controller__lftp_operations = operations
+        controller._Controller__lftp_owner._operations = operations
 
         retired = controller._reconcile_pending_queue_dispatches_from_fresh_status(
             [], idle_completion_proven_file_ids=set(pending),
@@ -9459,7 +9477,7 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__pending_queue_dispatches = {
                     file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
                 }
-                self.controller._Controller__lftp_operations = [
+                self.controller._Controller__lftp_owner._operations = [
                     _LftpOperation("queue", future, file.file_id, 1),
                 ]
 
@@ -9505,7 +9523,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         self.assertTrue(self.controller._Controller__lftp.queue.call_args.kwargs["allow_resume"])
 
@@ -9531,7 +9549,7 @@ class TestController(unittest.TestCase):
                 Controller.Command(Controller.Command.Action.QUEUE, file.file_id),
             )
             self.controller._Controller__process_commands()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         expected_flow = "fractional-queue:{}".format(
             opaque_trace_correlation("queue:{}:1".format(file.file_id)),
@@ -9551,7 +9569,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         self.assertFalse(self.controller._Controller__lftp.queue.call_args.kwargs["allow_resume"])
 
@@ -9567,7 +9585,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
         self.assertFalse(queue_kwargs["allow_resume"])
@@ -9595,7 +9613,7 @@ class TestController(unittest.TestCase):
         }
         failed = Future()
         failed.set_exception(LftpError("Cannot safely restart a changed remote file while a local partial exists"))
-        self.controller._Controller__lftp_operations = [
+        self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", failed, file.file_id, 1),
         ]
         self.controller._Controller__lftp_operation_sequences = {file.file_id: 1}
@@ -9988,7 +10006,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__lftp = backend
             executor = MagicMock()
             executor.submit.return_value = Future()
-            self.controller._Controller__lftp_executor = executor
+            self.controller._Controller__lftp_owner._executor = executor
             try:
                 with patch("lftp.lftp._lftp_private_status_frame_capture_enabled", return_value=True):
                     self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
@@ -10136,7 +10154,7 @@ class TestController(unittest.TestCase):
         controller._Controller__path_pair_staging_paths = {"first-pair": str(first_stage), "peer-pair": str(peer_stage)}
         controller._Controller__lftp = MagicMock(spec=Lftp)
         controller._Controller__lftp.last_status_poll_healthy = True
-        controller._Controller__lftp_operations = []
+        controller._Controller__lftp_owner._operations = []
         controller._Controller__accepted_child_resumes = {}
         epoch = 5
         poll = "lftp-poll:" + "a" * 16
@@ -10171,7 +10189,7 @@ class TestController(unittest.TestCase):
                     datetime.now() + timedelta(seconds=-1 if case == "expired" else 60)
                 )
                 controller._Controller__lftp_status_poll_retry_active = case == "retry"
-                controller._Controller__lftp_status_future = Future() if case == "inflight" else None
+                controller._Controller__lftp_owner._status_future = Future() if case == "inflight" else None
                 controller._Controller__path_pair_refresh_requested = case == "scope_refresh"
                 controller._Controller__path_pairs_by_id["peer-pair"].local_path = str(
                     first_root if case == "shared_final" else peer_root
@@ -10188,7 +10206,7 @@ class TestController(unittest.TestCase):
                     file.file_id if case == "scheduled_dispatch" else
                     ModelFile.build_file_id(file.name + "/child", file.path_pair_id)
                 } if case in {"scheduled_dispatch", "descendant_dispatch"} else set()
-                controller._Controller__lftp_operations = [SimpleNamespace(
+                controller._Controller__lftp_owner._operations = [SimpleNamespace(
                     action="queue", file_id=file.file_id if case == "own_operation" else None,
                 )] if case in {"own_operation", "unknown_operation"} else []
                 mount_scope = nullcontext()
@@ -17065,7 +17083,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = SimpleNamespace(
             is_effectively_enabled=lambda category, level="info": False,
         )
-        self.controller._Controller__lftp_operations = []
+        self.controller._Controller__lftp_owner._operations = []
         self.controller._Controller__lftp_operation_sequences = {}
         futures = {}
 
@@ -17074,7 +17092,7 @@ class TestController(unittest.TestCase):
             if action == "stop":
                 future.set_result(True)
             futures[action] = future
-            self.controller._Controller__lftp_operations.append(_LftpOperation(
+            self.controller._Controller__lftp_owner._operations.append(_LftpOperation(
                 action, future, file_id, operation_sequence,
                 pending_dispatch=kwargs.get("pending_dispatch"),
                 download_start_lifecycle_before=kwargs.get("download_start_lifecycle_before"),
@@ -24583,7 +24601,7 @@ class TestController(unittest.TestCase):
         file_id = ModelFile.build_file_id("movie.mkv", None)
         self.assertIn(file_id, self.controller._Controller__pending_queue_dispatches)
         release.set()
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()
@@ -24599,7 +24617,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
         deadline = time.monotonic() + 1
-        while self.controller._Controller__lftp_operations and time.monotonic() < deadline:
+        while self.controller._Controller__lftp_owner._operations and time.monotonic() < deadline:
             self.controller._Controller__drain_lftp_operations()
             time.sleep(0.01)
         self.controller._reconcile_pending_queue_dispatches_from_fresh_status([])
@@ -24648,7 +24666,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         stale_status = TrackingFuture()
         stale_status.set_result(([], True))
-        self.controller._Controller__lftp_status_future = stale_status
+        self.controller._Controller__lftp_owner._status_future = stale_status
         self.controller._Controller__lftp_idle_status_authoritative = True
         self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(minutes=1)
         queued = threading.Event()
@@ -24666,7 +24684,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
         self.assertTrue(queued.wait(1))
-        self.assertIsNone(self.controller._Controller__lftp_status_future)
+        self.assertIsNone(self.controller._Controller__lftp_owner.status_future)
         self.assertIsNone(self.controller._Controller__next_lftp_status_poll_at)
         self.assertFalse(self.controller._Controller__lftp_idle_status_authoritative)
         self.assertEqual(0, stale_status.result_calls)
@@ -24681,7 +24699,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(([], True), snapshot)
         self.assertEqual(1, self.controller._Controller__lftp.status.call_count)
         self.assertEqual(0, stale_status.result_calls)
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_recover_interrupted_downloads_bootstraps_legacy_sidecarless_partial(self):
         self.controller._Controller__persist.downloaded_file_names = set()
@@ -24694,7 +24712,7 @@ class TestController(unittest.TestCase):
         with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
                 patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
         self.assertFalse(queue_kwargs["allow_resume"])
@@ -24713,7 +24731,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__legacy_local_path = final_path
 
             self.controller._Controller__recover_interrupted_downloads([remote_file])
-            self.controller._Controller__lftp_executor.shutdown(wait=True)
+            self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
         self.assertTrue(queue_kwargs["allow_legacy_get_resume"])
@@ -24764,7 +24782,7 @@ class TestController(unittest.TestCase):
         with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
                 patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
-        self.controller._Controller__lftp_executor.shutdown(wait=True)
+        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
         self.assertTrue(queue_kwargs["allow_resume"])
@@ -24796,7 +24814,7 @@ class TestController(unittest.TestCase):
             controller._Controller__staging_path = staging_path
             controller._Controller__legacy_local_path = final_path
             controller._Controller__recover_interrupted_downloads([source])
-            controller._Controller__lftp_executor.shutdown(wait=True)
+            controller._Controller__lftp_owner._executor.shutdown(wait=True)
             self.assertEqual(b"valid partial", target.read_bytes())
 
         self.assertIn(file_id, controller._Controller__pending_queue_dispatches)
@@ -24876,7 +24894,7 @@ class TestController(unittest.TestCase):
         controller._Controller__persist.resume_source_identities = {}
 
         def finish_executor():
-            executor = getattr(controller, "_Controller__lftp_executor", None)
+            executor = controller._Controller__lftp_owner._executor
             if executor is not None:
                 executor.shutdown(wait=True)
 
@@ -24955,7 +24973,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(controller.is_path_pair_reconciled("pair-a"))
             self.assertFalse(controller.is_path_pair_reconciled("pair-b"))
             self.assertEqual({"pair-a"}, controller._Controller__startup_recovered_path_pair_ids)
-            for operation in controller._Controller__lftp_operations:
+            for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)
             transfer.queue.assert_called_once_with(
                 "resume.bin", False, allow_resume=True, expected_size=10,
@@ -24977,7 +24995,7 @@ class TestController(unittest.TestCase):
             updater.update()
             self.assertTrue(controller.is_path_pair_reconciled("pair-b"))
             self.assertEqual({"pair-a", "pair-b"}, controller._Controller__startup_recovered_path_pair_ids)
-            for operation in controller._Controller__lftp_operations:
+            for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)
             self.assertEqual(2, transfer.queue.call_count)
             self.assertEqual(2, lftp._Lftp__run_command.call_count)
@@ -28136,7 +28154,7 @@ def test_private_census_is_bound_to_actual_async_status_result():
     controller._Controller__lftp = backend
     try:
         assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_executor.shutdown(wait=True)
+        controller._Controller__lftp_owner._executor.shutdown(wait=True)
         assert controller._get_lftp_status_snapshot() == ([], True)
         snapshot = controller._Controller__private_status_census_snapshot
         assert snapshot[0] == () and snapshot[1:3] == (True, True)

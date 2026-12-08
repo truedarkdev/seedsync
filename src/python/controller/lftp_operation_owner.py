@@ -1,0 +1,204 @@
+"""Own the single LFTP executor and the receipts it has accepted."""
+
+from __future__ import annotations
+
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from logging import Logger
+from time import monotonic_ns
+from typing import TYPE_CHECKING, Callable, Iterator, Literal
+
+from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
+
+if TYPE_CHECKING:
+    from .controller import DownloadStartLifecycleEntry, PendingQueueDispatch
+    from .stop_settlement import StopSettlement
+
+
+LftpAction = Literal["queue", "stop", "status", "reconfigure"]
+
+
+@dataclass(frozen=True)
+class LftpCommand:
+    action: LftpAction
+    run: Callable[[], object]
+    file_id: str | None = None
+    sequence: int = 0
+    dispatch: PendingQueueDispatch | None = None
+    download_start: DownloadStartLifecycleEntry | None = None
+    stop: StopSettlement | None = None
+    can_retry: bool = False
+
+
+@dataclass(frozen=True)
+class LftpExecutionTrace:
+    correlation: str | None = None
+    observe: Callable[..., None] | None = None
+    submitted: Callable[[int | None, RuntimeError | None], None] | None = None
+    cancelled: Callable[[], None] | None = None
+
+
+def _emit(callback: Callable[..., None], *args: object, **kwargs: object) -> None:
+    try:
+        callback(*args, **kwargs)
+    except Exception:
+        pass
+
+
+class LftpOperationOwner:
+    """The controller thread changes ownership; executor callbacks wake it."""
+
+    def __init__(self, wake: Callable[[], None]):
+        self._wake = wake
+        self._executor: Executor | None = None
+        self._closing = False
+        self._shutdown_started = False
+        self._operations: list[LftpOperation] = []
+        self._status_future: Future[object] | None = None
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    def begin_closing(self) -> None:
+        self._closing = True
+
+    def operations(self) -> Iterator[LftpOperation]:
+        return iter(self._operations)
+
+    def operation_count(self) -> int:
+        return len(self._operations)
+
+    def start(self) -> None:
+        if self._executor is None and not self.closing:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedsync-lftp")
+
+    def submit(self, command: LftpCommand, trace: LftpExecutionTrace) -> bool:
+        if self.closing or (command.action == "status" and self._status_future is not None):
+            return False
+        self.start()
+        executor = self._executor
+        if executor is None:
+            return False
+        observe = trace.observe
+        run = command.run
+        if observe is not None:
+            def observed_run() -> object:
+                _emit(observe, "worker_enter", "running")
+                try:
+                    result = command.run()
+                except BaseException as error:
+                    _emit(observe, "worker_exception", "exception", error=error)
+                    raise
+                _emit(observe, "worker_return", "returned")
+                return result
+
+            run = observed_run
+
+        def completed(future: Future[object]) -> None:
+            try:
+                if future.cancelled() and trace.cancelled is not None:
+                    _emit(trace.cancelled)
+                if command.action == "status" and observe is not None:
+                    if future.cancelled():
+                        _emit(observe, "harvest", "cancelled", exception_family="cancelled")
+                    else:
+                        try:
+                            error = future.exception()
+                        except BaseException as exc:
+                            error = exc
+                        _emit(observe, "harvest", "error" if error is not None else "accepted", error=error)
+            finally:
+                self._wake()
+
+        def attempt(*, initial: bool = False) -> Future[object]:
+            if self.closing:
+                raise RuntimeError("LFTP executor is closing")
+            submit = trace.submitted if initial else None
+            before = monotonic_ns() if submit is not None else None
+            try:
+                future = executor.submit(run)
+            except RuntimeError as error:
+                if submit is not None:
+                    _emit(submit, before, error)
+                if initial and observe is not None:
+                    _emit(observe, "enqueue_failed", "failed", error=error)
+                raise
+            if submit is not None:
+                _emit(submit, before, None)
+            if initial and observe is not None:
+                _emit(observe, "enqueue_returned", "enqueued")
+            future.add_done_callback(completed)
+            return future
+
+        if observe is not None:
+            _emit(observe, "enqueue_attempt", "attempted")
+        try:
+            future = attempt(initial=True)
+        except RuntimeError:
+            return False
+        if command.action == "status":
+            self._status_future = future
+        else:
+            self._operations.append(LftpOperation(
+                command.action, future, file_id=command.file_id, operation_sequence=command.sequence,
+                pending_dispatch=command.dispatch, download_start_lifecycle_before=command.download_start,
+                executor_correlation=trace.correlation, stop=command.stop,
+                retry_staged_queue=attempt if command.can_retry else None,
+            ))
+        return True
+
+    def discard_status(self, *, cancel: bool = False) -> None:
+        future, self._status_future = self._status_future, None
+        if cancel and future is not None:
+            future.cancel()
+
+    @property
+    def status_future(self) -> Future[object] | None:
+        return self._status_future
+
+    def status_state(self) -> Literal["none", "pending", "done"]:
+        future = self._status_future
+        if future is None:
+            return "none"
+        try:
+            return "done" if future.done() is True else "pending"
+        except Exception:
+            return "pending"
+
+    def settle(
+            self, failed_sequences: set[tuple[str, int]], actions: LftpSettlementActions,
+    ) -> list[tuple[LftpOperation, LftpCompletion]]:
+        self._operations, retired = drain_lftp_operations(self._operations, failed_sequences, actions)
+        return retired
+
+    def shutdown(
+            self, close: Callable[[], object], force_close: Callable[[], object] | None,
+            timeout: float, logger: Logger,
+    ) -> None:
+        if self._shutdown_started:
+            return
+        self.begin_closing()
+        self._shutdown_started = True
+        executor, self._executor = self._executor, None
+        if executor is None:
+            close()
+            return
+        try:
+            try:
+                future = executor.submit(close)
+            except RuntimeError:
+                logger.warning("Lftp executor was already closed during teardown")
+                return
+            try:
+                future.result(timeout=timeout)
+            except TimeoutError:
+                logger.warning("Lftp executor did not exit within %ss; continuing teardown", timeout)
+                if force_close is not None:
+                    force_close()
+                try:
+                    future.result(timeout=0.5)
+                except TimeoutError:
+                    logger.warning("Lftp executor remained blocked after forced close")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)

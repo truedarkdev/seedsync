@@ -36,7 +36,6 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
     persist = ControllerPersist()
     controller._Controller__persist = persist
     controller._Controller__started = True
-    controller._Controller__lftp_executor_closing = False
 
     def operation_count():
         census = controller.get_performance_diagnostic_runtime_counts()['lftp_operations']
@@ -88,7 +87,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
             summary = client.get('/server/model/v1/summary')
             assert summary.status_code == 200 and summary.json['model_version'] == 1
             release.set()
-            operation = controller._Controller__lftp_operations[0]
+            operation = controller._Controller__lftp_owner._operations[0]
             try:
                 operation.future.result(timeout=1)
             except RuntimeError:
@@ -100,7 +99,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
                 assert thread.is_alive()
                 assert operation_count() == 1
                 assert controller._get_lftp_status_snapshot() is None
-                controller._Controller__lftp_status_future.result(timeout=1)
+                controller._Controller__lftp_owner.status_future.result(timeout=1)
                 # The normal process drains the executor before ModelUpdater
                 # considers whether to consume this completed status future.
                 with persist.state_transaction():
@@ -116,7 +115,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
     finally:
         release.set()
         thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None:
             executor.shutdown(wait=True)
         ht.tearDown()
@@ -141,7 +140,7 @@ def test_stop_snapshot_retains_uncertain_target(case):
                                                                waiting=True,
                                                            ))
     controller._Controller__lftp_operation_sequences = {file_id: 1}
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__path_pairs_by_id = {'pair-a': SimpleNamespace(remote_path='/remote/a', local_path='/local/a')}
     row = LftpJobStatus(1, LftpJobStatus.Type.MIRROR if case == 'ancestor' else LftpJobStatus.Type.GET,
                         LftpJobStatus.State.RUNNING, 'root' if case == 'ancestor' else 'root/peer.bin', '',
@@ -165,12 +164,12 @@ def test_superseded_stop_does_not_undo_newer_lifecycle():
     future.set_result(True)
     operation = _LftpOperation('stop', future, file_id, 1, stop=StopSettlement(callbacks=[callback], epoch=3, waiting=True))
     controller._Controller__lftp_operation_sequences = {file_id: 2}
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__persist.stopped_file_names = {file_id}
     controller._Controller__drain_lftp_operations()
     assert received == [409]
     assert file_id in controller._Controller__persist.stopped_file_names
-    assert controller._Controller__lftp_operations == []
+    assert controller._Controller__lftp_owner._operations == []
 
 
 def test_unknown_status_can_retry_and_settle_exactly_once():
@@ -191,7 +190,7 @@ def test_unknown_status_can_retry_and_settle_exactly_once():
                                                                waiting=True,
                                                            ))
     controller._Controller__lftp_operation_sequences = {file_id: 1}
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__path_pairs_by_id = {'pair-a': SimpleNamespace(remote_path='/remote/a', local_path='/local/a')}
     unknown = LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, 'target.bin', '',
                             remote_path='/unknown/target.bin', local_path='/stage/a')
@@ -269,10 +268,10 @@ def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
                                                                waiting=True,
                                                            ))
     controller._Controller__lftp_operation_sequences = {file_id: 1}
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     try:
         assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_status_future.result(timeout=2)
+        controller._Controller__lftp_owner.status_future.result(timeout=2)
         with patch.object(
             controller, '_Controller__observe_child_resume_census',
             wraps=controller._Controller__observe_child_resume_census,
@@ -292,7 +291,7 @@ def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
             assert controller._Controller__private_status_census_snapshot[2] is False
         assert (received == ['success']) is settles
     finally:
-        controller._Controller__lftp_executor.shutdown(wait=True)
+        controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
 
 def test_pending_stop_keeps_waiter_and_worker_ownership():
@@ -304,10 +303,10 @@ def test_pending_stop_keeps_waiter_and_worker_ownership():
     operation = _LftpOperation('stop', future, file_id, 1, stop=StopSettlement(callbacks=[object()]))
     controller._Controller__lftp_operation_sequences = {file_id: 1}
     controller._Controller__persist.stopped_file_names = {file_id}
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__drain_lftp_operations()
     assert operation.stop.callbacks is not None
-    assert controller._Controller__lftp_operations == [operation]
+    assert controller._Controller__lftp_owner._operations == [operation]
     future.set_result(False)
     controller._Controller__drain_lftp_operations()
     assert file_id not in controller._Controller__persist.stopped_file_names
@@ -323,7 +322,7 @@ def test_cancelled_stop_rolls_back_and_reports_unavailable():
                                on_failure=lambda _message, status: received.append(status))
     future = Future()
     assert future.cancel()
-    controller._Controller__lftp_operations = [_LftpOperation('stop', future, file_id, 1,
+    controller._Controller__lftp_owner._operations = [_LftpOperation('stop', future, file_id, 1,
                                                               stop=StopSettlement(callbacks=[callback]))]
     controller._Controller__lftp_operation_sequences = {file_id: 1}
     controller._Controller__persist.stopped_file_names = {file_id}
@@ -343,8 +342,8 @@ def test_shutdown_settles_pending_stop_as_unavailable_once():
                                on_failure=lambda _message, status: received.append(status))
     future = Future()
     operation = _LftpOperation('stop', future, 'target.bin', 1, stop=StopSettlement(callbacks=[callback]))
-    controller._Controller__lftp_operations = [operation]
-    controller._Controller__lftp_executor = None
+    controller._Controller__lftp_owner._operations = [operation]
+    controller._Controller__lftp_owner._executor = None
     controller.exit()
     assert received == [503]
     assert operation.stop.callbacks is None
@@ -383,7 +382,7 @@ def test_stop_handler_receives_shutdown_failure_while_worker_is_blocked():
                 time.sleep(.005)
             controller._Controller__process_commands()
             assert entered.wait(1)
-            executor = controller._Controller__lftp_executor
+            executor = controller._Controller__lftp_owner._executor
             controller._Controller__started = True
             controller._Controller__JOIN_TIMEOUT_IN_SECS = .01
             ct._set_exit_worker_processes_not_alive()
@@ -433,7 +432,7 @@ def test_actual_queue_supersedes_inflight_stop_without_stale_rollback():
             time.sleep(.005)
         controller._Controller__process_commands()
         assert entered.wait(1)
-        stop_op = controller._Controller__lftp_operations[0]
+        stop_op = controller._Controller__lftp_owner._operations[0]
         queue_thread.start()
         for _ in range(100):
             if not controller._Controller__command_queue.empty(): break
@@ -453,7 +452,7 @@ def test_actual_queue_supersedes_inflight_stop_without_stale_rollback():
         release.set()
         stop_thread.join(4)
         queue_thread.join(4)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ht.tearDown()
         ct.doCleanups()
@@ -485,19 +484,19 @@ def test_bulk_duplicate_stop_settles_once_after_status():
             if not controller._Controller__command_queue.empty(): break
             time.sleep(.005)
         controller._Controller__process_commands()
-        operation = controller._Controller__lftp_operations[0]
+        operation = controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         controller._Controller__drain_lftp_operations()
         assert thread.is_alive()
         assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_status_future.result(timeout=1)
+        controller._Controller__lftp_owner.status_future.result(timeout=1)
         assert controller._get_lftp_status_snapshot()[1] is True
         thread.join(1)
         assert replies[0].status_code == 200 and '1 succeeded, 0 failed' in replies[0].text
         assert backend.kill.call_count == 1
     finally:
         thread.join(4)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ht.tearDown()
         ct.doCleanups()
@@ -545,14 +544,14 @@ def test_stop_handler_timeout_remains_unknown_and_late_failure_rolls_back(dispat
                 assert entered.wait(1)
             assert file.file_id in controller._Controller__persist.stopped_file_names
             release.set()
-            controller._Controller__lftp_operations[0].future.result(timeout=1)
+            controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
             controller._Controller__drain_lftp_operations()
             assert file.file_id not in controller._Controller__persist.stopped_file_names
             assert len(replies) == 1
     finally:
         release.set()
         thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None:
             executor.shutdown(wait=True)
         ht.tearDown()
@@ -590,7 +589,7 @@ def test_actual_stop_pending_completion_requires_current_idle_census(proof, expe
             time.sleep(.005)
         controller._Controller__process_commands()
         if not proof:
-            controller._Controller__lftp_operations[0].future.result(timeout=2)
+            controller._Controller__lftp_owner._operations[0].future.result(timeout=2)
             controller._Controller__drain_lftp_operations()
         thread.join(2)
         assert replies[0].status_code == expected
@@ -600,7 +599,7 @@ def test_actual_stop_pending_completion_requires_current_idle_census(proof, expe
             controller._Controller__lftp.kill.assert_called_once()
     finally:
         thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None:
             executor.shutdown(wait=True)
         ht.tearDown()
@@ -634,25 +633,25 @@ def test_handler_timeout_after_kill_keeps_target_owner_until_later_census():
                     break
                 time.sleep(.005)
             controller._Controller__process_commands()
-            controller._Controller__lftp_operations[0].future.result(timeout=1)
+            controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
             controller._Controller__drain_lftp_operations()
             assert controller._get_lftp_status_snapshot() is None
-            controller._Controller__lftp_status_future.result(timeout=1)
+            controller._Controller__lftp_owner.status_future.result(timeout=1)
             controller._get_lftp_status_snapshot()
             thread.join(1)
             assert replies[0].status_code == 504
             controller._Controller__drain_lftp_operations()
-            assert len(controller._Controller__lftp_operations) == 1
+            assert len(controller._Controller__lftp_owner._operations) == 1
             backend._status_with_private_census.return_value = ([], True, True)
             assert controller._get_lftp_status_snapshot() is None
-            controller._Controller__lftp_status_future.result(timeout=1)
+            controller._Controller__lftp_owner.status_future.result(timeout=1)
             controller._get_lftp_status_snapshot()
             controller._Controller__drain_lftp_operations()
-            assert controller._Controller__lftp_operations == []
+            assert controller._Controller__lftp_owner._operations == []
             assert len(replies) == 1 and replies[0].status_code == 504
     finally:
         thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None:
             executor.shutdown(wait=True)
         ht.tearDown()
@@ -677,7 +676,7 @@ def test_attributable_other_pair_peer_does_not_hide_target_absence(wrong_local):
                                                                waiting=True,
                                                            ))
     controller._Controller__lftp_operation_sequences = {file_id: 1}
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__path_pairs_by_id = {
         'pair-a': SimpleNamespace(remote_path='/remote/a', local_path='/local/a'),
         'pair-b': SimpleNamespace(remote_path='/remote/b', local_path='/local/b'),
@@ -725,23 +724,23 @@ def test_actual_stop_pending_completion_consumed_only_after_confirmed_census():
             if not controller._Controller__command_queue.empty(): break
             time.sleep(.005)
         controller._Controller__process_commands()
-        controller._Controller__lftp_operations[0].future.result(timeout=1)
+        controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
         controller._Controller__drain_lftp_operations()
         assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_status_future.result(timeout=1)
+        controller._Controller__lftp_owner.status_future.result(timeout=1)
         controller._get_lftp_status_snapshot()
         controller._Controller__consume_pending_completion_transaction.assert_not_called()
         assert thread.is_alive()
         backend._status_with_private_census.return_value = ([], True, True)
         assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_status_future.result(timeout=1)
+        controller._Controller__lftp_owner.status_future.result(timeout=1)
         controller._get_lftp_status_snapshot()
         thread.join(1)
         assert replies[0].status_code == 200
         controller._Controller__consume_pending_completion_transaction.assert_called_once_with(file.file_id)
     finally:
         thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ht.tearDown()
         ct.doCleanups()
@@ -783,11 +782,11 @@ def test_pending_stop_waiter_cap_does_not_block_unrelated_requests():
                     time.sleep(.005)
                 controller._Controller__process_commands()
                 if index == 0:
-                    controller._Controller__lftp_operations[0].future.result(timeout=1)
+                    controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
                     controller._Controller__drain_lftp_operations()
             threads[8].join(1)
             assert replies[8].status_code == 503
-            assert len(controller._Controller__lftp_operations[0].stop.callbacks) == 8
+            assert len(controller._Controller__lftp_owner._operations[0].stop.callbacks) == 8
             assert client.get('/server/model/v1/summary').json['model_version'] == 1
             queue_replies = []
             queue_thread = threading.Thread(target=lambda: queue_replies.append(
@@ -801,13 +800,13 @@ def test_pending_stop_waiter_cap_does_not_block_unrelated_requests():
             assert queue_replies[0].status_code == 200
             for thread in threads[:8]: thread.join(2)
             assert all(replies[index].status_code == 504 for index in range(8))
-            operation = controller._Controller__lftp_operations[0]
+            operation = controller._Controller__lftp_owner._operations[0]
             controller._Controller__settle_stop_callbacks(operation, False, "Stop unavailable", 503)
             assert operation.stop.callbacks is None
             assert all(replies[index].status_code == 504 for index in range(8))
     finally:
         for thread in threads: thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ht.tearDown()
         ct.doCleanups()
@@ -850,14 +849,14 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
         with patch.object(ControllerHandler, '_ACTION_TIMEOUT', .2):
             first = submit('first', '/server/command/stop/target.bin')
             threads.append(first)
-            controller._Controller__lftp_operations[0].future.result(timeout=1)
+            controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
             controller._Controller__drain_lftp_operations()
-            operation = controller._Controller__lftp_operations[0]
+            operation = controller._Controller__lftp_owner._operations[0]
             assert operation.stop.waiting and operation.stop.deadline > time.monotonic()
             first.join(1)
             assert replies['first'].status_code == 504
             controller._Controller__drain_lftp_operations()
-            assert operation in controller._Controller__lftp_operations
+            assert operation in controller._Controller__lftp_owner._operations
             assert client.get('/server/model/v1/summary').json['model_version'] == 1
             queue = submit('queue', '/server/command/queue/other.bin')
             threads.append(queue)
@@ -865,14 +864,14 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
             assert replies['queue'].status_code == 200
             operation.stop.deadline = time.monotonic() - 1
             controller._Controller__drain_lftp_operations()
-            assert operation not in controller._Controller__lftp_operations
+            assert operation not in controller._Controller__lftp_owner._operations
             assert operation.stop.callbacks is None
             assert replies['first'].status_code == 504
             target.state = ModelFile.State.DEFAULT
             target.is_stoppable = False
             retry = submit('retry', '/server/command/stop/target.bin')
             threads.append(retry)
-            retry_op = next(op for op in controller._Controller__lftp_operations if op.action == 'stop')
+            retry_op = next(op for op in controller._Controller__lftp_owner._operations if op.action == 'stop')
             retry_op.future.result(timeout=1)
             controller._Controller__drain_lftp_operations()
             retry.join(1)
@@ -881,7 +880,7 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
             assert backend.kill.call_count == 2
     finally:
         for thread in threads: thread.join(3)
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ht.tearDown()
         ct.doCleanups()
@@ -912,16 +911,16 @@ def test_expired_stop_retry_orders_behind_inflight_old_poll():
     try:
         controller.queue_command(first)
         controller._Controller__process_commands()
-        controller._Controller__lftp_operations[0].future.result(timeout=1)
+        controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
         controller._Controller__drain_lftp_operations()
-        first_op = controller._Controller__lftp_operations[0]
+        first_op = controller._Controller__lftp_owner._operations[0]
         assert controller._get_lftp_status_snapshot() is None and entered.wait(1)
         first_op.stop.deadline = time.monotonic() - 1
         controller._Controller__drain_lftp_operations()
         first_callback.on_failure.assert_called_once_with('Stop outcome remains unknown; retry Stop', 504)
         controller.queue_command(retry)
         controller._Controller__process_commands()
-        retry_op = controller._Controller__lftp_operations[0]
+        retry_op = controller._Controller__lftp_owner._operations[0]
         assert backend.kill.call_count == 1 and not retry_op.future.done()
         release.set()
         retry_op.future.result(timeout=1)
@@ -932,7 +931,7 @@ def test_expired_stop_retry_orders_behind_inflight_old_poll():
         assert backend.kill.call_count == 2
     finally:
         release.set()
-        executor = getattr(controller, '_Controller__lftp_executor', None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ct.doCleanups()
 
@@ -948,7 +947,7 @@ def test_expired_unknown_stop_restores_prior_pending_intent_once():
     pending = PendingQueueDispatch(time.monotonic(), 'target.bin', None, False, 1)
     operation = _LftpOperation('stop', future, 'target.bin', 2, pending_dispatch=pending,
                                stop=StopSettlement(callbacks=[callback], waiting=True, deadline=time.monotonic() - 1))
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__lftp_operation_sequences = {'target.bin': 2}
     controller._Controller__pending_queue_dispatches = {}
     controller._Controller__consume_pending_completion_transaction = MagicMock()
@@ -975,7 +974,7 @@ def test_census_after_deadline_cannot_turn_unknown_into_success():
                                                                     epoch=2,
                                                                     deadline=time.monotonic() - 1,
                                                                 ))
-    controller._Controller__lftp_operations = [operation]
+    controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__lftp_operation_sequences = {'target.bin': 1}
     controller._Controller__consume_pending_completion_transaction = MagicMock()
     controller._Controller__settle_stops_from_snapshot((), True, 2, True)

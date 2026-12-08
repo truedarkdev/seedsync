@@ -1243,12 +1243,9 @@ def _active_delta_status_missing_provenance(
         failure_reason = _lftp_status_poll_failure_reason(backend, poll_error)
         if failure_reason is not None:
             result["failure_reason"] = failure_reason
-    status_future = getattr(controller, "_Controller__lftp_status_future", None)
-    if status_future is not None:
-        try:
-            result["future_state"] = "done" if status_future.done() is True else "pending"
-        except Exception:
-            result["future_state"] = "pending"
+    status_future_state = getattr(controller, "_lftp_status_future_state", None)
+    if callable(status_future_state):
+        result["future_state"] = status_future_state()
     if isinstance(poll_decision, Mapping):
         result["poll_decision"] = dict(poll_decision)
     return result

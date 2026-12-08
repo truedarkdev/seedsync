@@ -99,7 +99,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         source.run_loop()
         local.run_loop()
         updater.update()
-        controller._Controller__lftp_status_future.result(timeout=3)
+        controller._Controller__lftp_owner.status_future.result(timeout=3)
         for _ in range(5):
             updater.update()
         controller._release_move_attempt(child_id, placement_token)
@@ -154,7 +154,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             command.add_callback(callback)
             enqueue(command)
             controller._Controller__process_commands()
-            operation, = (op for op in controller._Controller__lftp_operations if op.action == "queue")
+            operation, = (op for op in controller._Controller__lftp_owner._operations if op.action == "queue")
             assert operation.pending_dispatch.guarded_staging is not None
             assert file_id not in controller._Controller__persist.folder_resume_intents
             if retry:
@@ -167,8 +167,8 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 future = operation.future
                 if case == "retry-expired":
                     command.queue_deadline_monotonic = time.monotonic() - 1
-                status_future = controller._Controller__lftp_executor.submit(lambda: "peer work completed")
-                controller._Controller__lftp_status_future = status_future
+                status_future = controller._Controller__lftp_owner._executor.submit(lambda: "peer work completed")
+                controller._Controller__lftp_owner._status_future = status_future
                 with controller._Controller__work_state_lock:
                     controller._Controller__drain_lftp_operations()
                     if case == "retry-expired":
@@ -177,7 +177,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     assert operation.future is not future
                     assert controller._Controller__pending_queue_dispatches[file_id] is operation.pending_dispatch
                     assert operation.pending_dispatch.guarded_staging is not None
-                    assert controller._Controller__lftp_status_future is None
+                    assert controller._Controller__lftp_owner.status_future is None
                 results.append(operation.future.result(timeout=15))
                 assert status_future.result(timeout=1) == "peer work completed"
             else:
@@ -269,7 +269,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             historical_identity.st_ino, historical_identity.st_mtime_ns, historical_identity.st_ctime_ns,
         )
     finally:
-        if "controller" in locals() and controller._Controller__lftp_executor is not None:
-            controller._Controller__lftp_executor.shutdown(wait=True)
+        if "controller" in locals() and controller._Controller__lftp_owner._executor is not None:
+            controller._Controller__lftp_owner._executor.shutdown(wait=True)
         fixture.tearDown()
         fixture.doCleanups()

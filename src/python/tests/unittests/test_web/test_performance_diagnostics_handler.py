@@ -38,11 +38,10 @@ def _controller() -> Controller:
     controller._Controller__last_lftp_statuses = []
     controller._Controller__lftp_status_cache_expires_at = None
     controller._Controller__lftp_status_poll_retry_active = False
-    controller._Controller__lftp_status_future = None
-    controller._Controller__lftp_operations = []
+    controller._Controller__lftp_owner._status_future = None
+    controller._Controller__lftp_owner._operations = []
     controller._Controller__lftp_reconfigure_lock = Lock()
     controller._Controller__lftp_reconfigure_requested = False
-    controller._Controller__lftp_executor_closing = False
     controller._Controller__started = True
     controller._Controller__persist = ControllerPersist()
     return controller
@@ -134,7 +133,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
                 self.assertIsNone(busy["count"])
                 self.assertEqual(reason, busy["reason"])
 
-        controller._Controller__lftp_executor_closing = True
+        controller._Controller__lftp_owner.begin_closing()
         closing = controller.get_performance_diagnostic_runtime_counts()["lftp_operations"]
         self.assertFalse(closing["known"])
         self.assertIsNone(closing["count"])
@@ -184,7 +183,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertEqual("status_cache_expired_or_missing", stale["reason"])
 
         controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
-        controller._Controller__lftp_status_future = Future()
+        controller._Controller__lftp_owner._status_future = Future()
         inflight = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertFalse(inflight["known"])
         self.assertEqual("status_poll_inflight_or_unharvested", inflight["reason"])
@@ -211,9 +210,9 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertTrue(idle["known"])
         self.assertEqual((0, 0), (idle["queued"], idle["running"]))
 
-        controller._Controller__lftp_status_future = Future()
+        controller._Controller__lftp_owner._status_future = Future()
         self.assertEqual("status_poll_inflight_or_unharvested", status()["reason"])
-        controller._Controller__lftp_status_future = None
+        controller._Controller__lftp_owner._status_future = None
 
         controller._Controller__progress_publication_epoch = 8
         self.assertEqual("status_membership_incomplete", status()["reason"])

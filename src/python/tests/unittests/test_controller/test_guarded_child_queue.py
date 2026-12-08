@@ -48,7 +48,6 @@ def test_guarded_child_queue_requires_clear_current_census(case):
     }
     controller._Controller__path_pair_staging_paths = {pair_id: "/stage/a"}
     controller._Controller__scan_authority_tokens = {side: {pair_id: (side, 1)} for side in ("local", "remote")}
-    controller._Controller__lftp_executor_closing = False
     transaction = threading.RLock()
     controller._Controller__persist.state_transaction.side_effect = lambda: transaction
     source_identity = (1072, 1700000000)
@@ -113,7 +112,7 @@ def test_guarded_child_queue_requires_clear_current_census(case):
             waiter.on_success.assert_not_called()
             backend.queue.assert_not_called()
         release.set()
-        controller._Controller__lftp_operations[0].future.result(timeout=2)
+        controller._Controller__lftp_owner._operations[0].future.result(timeout=2)
         controller._Controller__drain_lftp_operations()
         caller.join(2)
         assert not caller.is_alive()
@@ -131,7 +130,7 @@ def test_guarded_child_queue_requires_clear_current_census(case):
     finally:
         release.set()
         caller.join(3)
-        executor = getattr(controller, "_Controller__lftp_executor", None)
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None:
             executor.shutdown(wait=True)
         handler_test.tearDown()

@@ -26,6 +26,7 @@ from controller import retirement_journal
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
+from controller.lftp_operation_owner import LftpOperationOwner
 from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.persist_keys import KEY_SEP
 from controller.private_move_copy import PrivateMoveCopy
@@ -6489,6 +6490,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__validate_process.pop_latest_statuses.return_value = None
         controller._Controller__lftp.status.return_value = []
         controller._Controller__lftp.last_status_poll_healthy = True
+        controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         return controller, model_builder
 
     def _make_v092_pending_completion_controller(
@@ -6672,12 +6674,9 @@ class TestModelUpdater(unittest.TestCase):
                     future.set_exception(error)
 
         status_future = Future()
-        controller._Controller__lftp_status_future = status_future
+        controller._Controller__lftp_owner._status_future = status_future
         controller._Controller__uses_async_lftp_owner = MagicMock(return_value=True)
-        controller._Controller__lftp_executor = DeferredStatusExecutor()
-        controller._Controller__ensure_lftp_executor = (
-            Controller._Controller__ensure_lftp_executor.__get__(controller, Controller)
-        )
+        controller._Controller__lftp_owner._executor = DeferredStatusExecutor()
         controller._Controller__submit_lftp_operation = (
             Controller._Controller__submit_lftp_operation.__get__(controller, Controller)
         )
@@ -6688,7 +6687,7 @@ class TestModelUpdater(unittest.TestCase):
         queue_future = Future()
         controller._Controller__lftp_operation_sequences = {file_id: 7}
         controller._Controller__lftp_failed_operation_sequences = set()
-        controller._Controller__lftp_operations = [
+        controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", queue_future, file_id, 7),
         ]
         controller._Controller__lftp_operation_is_current = (
@@ -6722,7 +6721,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp_status_cache_expires_at = (
             datetime.now() + timedelta(seconds=3)
         )
-        return queue_future, controller._Controller__lftp_executor
+        return queue_future, controller._Controller__lftp_owner._executor
 
     def test_fresh_poll_correlation_reaches_unique_queue_lifecycle_membership(self):
         controller, _, _ = self._make_v092_fast_get_controller()
@@ -6857,7 +6856,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         queue_future = Future()
         queue_future.set_result(None)
-        controller._Controller__lftp_operations = [
+        controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", queue_future, file_id, 7),
         ]
         controller._Controller__lftp_status_poll_retry_active = True
@@ -6898,7 +6897,7 @@ class TestModelUpdater(unittest.TestCase):
 
         queue_future.set_result(None)
         controller._Controller__drain_lftp_operations()
-        self.assertEqual([], controller._Controller__lftp_operations)
+        self.assertEqual([], controller._Controller__lftp_owner._operations)
         self.assertEqual(0, controller._Controller__lftp.status.call_count)
         status_executor.run_next()
         ModelUpdater(controller).update()
@@ -9158,8 +9157,8 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
             controller._Controller__deferred_queue_intents_map = dict
             controller._Controller__accepted_child_resumes = {}
-            controller._Controller__lftp_status_future = None
-            controller._Controller__lftp_operations = []
+            controller._Controller__lftp_owner._status_future = None
+            controller._Controller__lftp_owner._operations = []
             controller._Controller__file_id_targets_path_pair = Controller._Controller__file_id_targets_path_pair
             controller._Controller__local_scan_process = local
             controller._Controller__remote_scan_process = self._progressive_process("remote-session", [
@@ -11956,11 +11955,11 @@ class TestModelUpdater(unittest.TestCase):
         pending_queue_future = Future()
         done_queue_future = Future()
         done_queue_future.set_result(True)
-        controller._Controller__lftp_status_future = pending_status_future
+        controller._Controller__lftp_owner._status_future = pending_status_future
         controller._Controller__pending_queue_dispatches = {
             "private-file-id": PendingQueueDispatch(0.0, "private-name"),
         }
-        controller._Controller__lftp_operations = [
+        controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", pending_queue_future),
             _LftpOperation("queue", done_queue_future),
             _LftpOperation("stop", pending_queue_future),
@@ -11982,9 +11981,9 @@ class TestModelUpdater(unittest.TestCase):
         done_context = controller._lftp_status_authority_context(True)
         self.assertEqual("done", done_context["status_future_state"])
 
-        controller._Controller__lftp_status_future = None
+        controller._Controller__lftp_owner._status_future = None
         controller._Controller__pending_queue_dispatches = {}
-        controller._Controller__lftp_operations = []
+        controller._Controller__lftp_owner._operations = []
         idle_context = controller._lftp_status_authority_context(False)
         self.assertEqual(
             {
@@ -12000,7 +11999,7 @@ class TestModelUpdater(unittest.TestCase):
     def test_lftp_status_authority_context_bounds_counts_and_omits_identity(self):
         controller = Controller.__new__(Controller)
         controller._Controller__work_state_lock = RLock()
-        controller._Controller__lftp_status_future = None
+        controller._Controller__lftp_owner._status_future = None
         controller._Controller__pending_queue_dispatches = {
             "private-file-{}".format(index): PendingQueueDispatch(0.0, "private-name-{}".format(index))
             for index in range(40)
@@ -12009,7 +12008,7 @@ class TestModelUpdater(unittest.TestCase):
         done_futures = [Future() for _ in range(40)]
         for future in done_futures:
             future.set_result(True)
-        controller._Controller__lftp_operations = [
+        controller._Controller__lftp_owner._operations = [
             *[_LftpOperation("queue", future) for future in pending_futures],
             *[_LftpOperation("queue", future) for future in done_futures],
         ]
@@ -16368,7 +16367,7 @@ class TestModelUpdater(unittest.TestCase):
                     self.assertEqual("status", operation_type)
                     result = Future()
                     result.set_result(operation())
-                    controller._Controller__lftp_status_future = result
+                    controller._Controller__lftp_owner._status_future = result
                     return True
 
                 controller._Controller__submit_lftp_operation = submit_status
@@ -22356,7 +22355,7 @@ class TestModelUpdater(unittest.TestCase):
                     backend._Lftp__last_status_poll_healthy = True
                     future = Future(); future.set_result(snapshot)
                     controller._Controller__uses_async_lftp_owner = MagicMock(return_value=True)
-                    controller._Controller__lftp_status_future = future
+                    controller._Controller__lftp_owner._status_future = future
                     controller._Controller__lftp_status_future_publication_epoch = controller._Controller__progress_publication_epoch
                     controller._Controller__next_lftp_status_poll_at = None
                     ModelUpdater(controller).update()

@@ -209,7 +209,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         source.run_loop()
         local.run_loop()
         updater.update()
-        controller._Controller__lftp_status_future.result(timeout=3)
+        controller._Controller__lftp_owner.status_future.result(timeout=3)
         for _ in range(5):
             updater.update()
         assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
@@ -653,7 +653,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                                 backend._status_with_private_census.return_value = ([job], True, True)
                                 produced = time.monotonic()
                                 while time.monotonic() < produced + 1:
-                                    if controller._Controller__lftp_status_future is None:
+                                    if controller._Controller__lftp_owner.status_future is None:
                                         controller._Controller__next_lftp_status_poll_at = datetime.now()
                                     controller.process()
                                     scoped = controller.get_model_root_updates(pair, [peer_id])
@@ -861,8 +861,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         proofs = getattr(locals().get("controller"), "_Controller__completed_root_retries", None)
         if proofs is not None:
             proofs.close()
-        if "controller" in locals() and controller._Controller__lftp_executor is not None:
-            controller._Controller__lftp_executor.shutdown(wait=True)
+        if "controller" in locals() and controller._Controller__lftp_owner._executor is not None:
+            controller._Controller__lftp_owner._executor.shutdown(wait=True)
         fixture.tearDown()
         fixture.doCleanups()
 
@@ -962,7 +962,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         remote_scan.run_loop()
         local.run_loop()
         updater.update()
-        controller._Controller__lftp_status_future.result(timeout=3)
+        controller._Controller__lftp_owner.status_future.result(timeout=3)
         for _ in range(5):
             updater.update()
         assert pair not in controller._Controller__reconciled_local_path_pair_ids
@@ -1112,7 +1112,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         proofs = getattr(locals().get("controller"), "_Controller__completed_root_retries", None)
         if proofs is not None:
             proofs.close()
-        if "controller" in locals() and controller._Controller__lftp_executor is not None:
-            controller._Controller__lftp_executor.shutdown(wait=True)
+        if "controller" in locals() and controller._Controller__lftp_owner._executor is not None:
+            controller._Controller__lftp_owner._executor.shutdown(wait=True)
         fixture.tearDown()
         fixture.doCleanups()

@@ -77,9 +77,10 @@ from .startup_resume import (
     file_resume_queue_options,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, delete_local_timing_correlation
+from .lftp_operation_owner import LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpQueueResult as _LftpQueueResult,
-    LftpSettlementActions, QueueStagingAuthority as _QueueStagingAuthority, drain_lftp_operations,
+    LftpSettlementActions, QueueStagingAuthority as _QueueStagingAuthority,
 )
 from .validate import ValidateProcess
 from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -1550,7 +1551,7 @@ class Controller:
                 any(overlaps(status.file_id) for status in self.__last_lftp_statuses) or \
                 any(operation.action != "status" and (operation.file_id is None or overlaps(operation.file_id)) and
                     not (own_dispatch and operation.action == "queue" and operation.file_id == file_id)
-                    for operation in self.__lftp_operations):
+                    for operation in self.__lftp_owner.operations()):
             return False
         return not self.__is_explicitly_stopped(name, pair_id) and not any(
             self.__is_explicitly_stopped(name + "/" + leaf.relative_path, pair_id) for leaf in leaves
@@ -1576,7 +1577,7 @@ class Controller:
             current = self.__queue_dispatch_pending().get(file_id) is pending and \
                 self.__lftp_operation_sequences.get(file_id) == pending.operation_sequence and \
                 self.__path_pair_refresh_generation == refresh_generation and not self.__path_pair_refresh_requested and \
-                not self.__lftp_executor_closing and \
+                not self.__lftp_owner.closing and \
                 pending.path_pair_id in self.__reconciled_remote_path_pair_ids and \
                 self.__model_builder.get_remote_source_root(file_id) is remote_root and \
                 self.__queue_staging_scope_clear(pending.name, pending.path_pair_id, file_id, leaves, own_dispatch=True)
@@ -1826,12 +1827,8 @@ class Controller:
         self.__startup_failed = False
         self.__lftp_reconfigure_lock = Lock()
         self.__lftp_reconfigure_requested = False
-        self.__lftp_executor: Optional[ThreadPoolExecutor] = None
-        self.__lftp_executor_closing = False
-        self.__lftp_operations: list[_LftpOperation] = []
         self.__lftp_operation_sequences: dict[str, int] = {}
         self.__lftp_failed_operation_sequences: set[tuple[str, int]] = set()
-        self.__lftp_status_future: Optional[Future[object]] = None
         self.__lftp_status_future_correlation: Optional[str] = None
         self.__lftp_status_future_publication_epoch: Optional[int] = None
 
@@ -1845,6 +1842,7 @@ class Controller:
         self.logger = context.logger.getChild("Controller")
         self.__process_wake_condition = Condition()
         self.__process_wake_generation = 0
+        self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
         if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
@@ -2096,13 +2094,9 @@ class Controller:
         # Diagnostic-only lineage for the current PTY status poll.  It is
         # intentionally ephemeral and never participates in transfer state.
         self.__lftp_status_poll_correlation = None
-        self.__lftp_executor = None
-        self.__lftp_executor_closing = False
-        self.__lftp_operations = []
         self.__lftp_operation_sequences = {}
         self.__accepted_child_resumes: dict[str, PendingQueueDispatch] = {}
         self.__lftp_failed_operation_sequences = set()
-        self.__lftp_status_future = None
         self.__lftp_status_future_correlation = None
 
         # Keep track of active command processes
@@ -2334,18 +2328,16 @@ class Controller:
             # Queue diagnostics cannot affect executor admission or ownership.
             return
 
-    def __ensure_lftp_executor(self) -> Optional[ThreadPoolExecutor]:
-        if not self.__uses_async_lftp_owner() or getattr(self, "_Controller__lftp_executor_closing", False):
-            return None
-        executor = getattr(self, "_Controller__lftp_executor", None)
-        if executor is None:
-            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedsync-lftp")
-            self.__lftp_executor = executor
-        return executor
+    @property
+    def __lftp_owner(self) -> LftpOperationOwner:
+        owner = getattr(self, "_Controller__transport_owner", None)
+        if owner is None:
+            owner = self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
+        return owner
 
     def __submit_lftp_operation(
             self,
-            action: str,
+            action: LftpAction,
             operation: Callable[[], object],
             file_id: Optional[str] = None,
             operation_sequence: int = 0,
@@ -2363,23 +2355,17 @@ class Controller:
         queue_flow_id = _fractional_queue_flow_id(
             self, file_id, operation_sequence,
         ) if action == "queue" and isinstance(file_id, str) else None
-        executor = self.__ensure_lftp_executor()
-        if executor is None:
-            if action == "queue" and queue_flow_id is not None:
-                try:
-                    rejected_at = time.monotonic_ns()
-                    self.__record_queue_executor_info(
-                        queue_flow_id, "submit", "rejected",
-                        monotonic_ns=rejected_at,
-                        submit_return_monotonic_ns=rejected_at,
-                    )
-                except Exception:
-                    pass
+        owner = self.__lftp_owner
+        if not self.__uses_async_lftp_owner() or owner.closing:
+            if queue_flow_id is not None:
+                rejected_at = time.monotonic_ns()
+                self.__record_queue_executor_info(
+                    queue_flow_id, "submit", "rejected",
+                    monotonic_ns=rejected_at, submit_return_monotonic_ns=rejected_at,
+                )
             if diagnostic_recorder is not None:
                 diagnostic_recorder("executor_error", {"classification": "command_error"})
             return False
-
-        queue_correlation_flow_id = stop_poll_correlation if action == "stop" else queue_flow_id
         if diagnostic_recorder is not None:
             diagnostic_recorder("queue_admitted", {})
 
@@ -2455,171 +2441,59 @@ class Controller:
                 )
             submitted_operation = queue_operation
 
-        # The default path submits the original callable unchanged.
         context = getattr(self, "_Controller__context", None)
-        breadcrumb_trace = getattr(context, "breadcrumb_trace", None)
-        executor_trace_enabled = _lftp_executor_trace_enabled(breadcrumb_trace)
-        executor_correlation: Optional[str] = None
-        submit_callable = submitted_operation
-        if executor_trace_enabled:
+        observer = None
+        correlation = None
+        if _lftp_executor_trace_enabled(getattr(context, "breadcrumb_trace", None)):
             try:
-                executor_correlation = "lftp-executor:{}".format(secrets.token_hex(8))
-            except Exception:
-                executor_trace_enabled = False
-            if executor_trace_enabled:
-                self.__record_lftp_executor_observation(
-                    executor_correlation, action, "enqueue_attempt", "attempted",
-                    flow_id=queue_correlation_flow_id,
-                )
-
-                def observed_operation() -> object:
-                    self.__record_lftp_executor_observation(
-                        executor_correlation, action, "worker_enter", "running",
-                        flow_id=queue_correlation_flow_id,
-                    )
-                    try:
-                        result = submitted_operation()
-                    except BaseException as exc:
-                        self.__record_lftp_executor_observation(
-                            executor_correlation, action, "worker_exception", "exception", error=exc,
-                            flow_id=queue_correlation_flow_id,
-                        )
-                        raise
-                    self.__record_lftp_executor_observation(
-                        executor_correlation, action, "worker_return", "returned",
-                        flow_id=queue_correlation_flow_id,
-                    )
-                    return result
-
-                submit_callable = observed_operation
-
-        submit_monotonic_ns = None
-        if action == "queue" and queue_flow_id is not None:
-            try:
-                submit_monotonic_ns = time.monotonic_ns()
+                correlation = "lftp-executor:{}".format(secrets.token_hex(8))
             except Exception:
                 pass
-        try:
-            future = executor.submit(submit_callable)
-        except RuntimeError as exc:
-            submit_return_monotonic_ns = None
-            if action == "queue" and queue_flow_id is not None:
-                try:
-                    submit_return_monotonic_ns = time.monotonic_ns()
-                except Exception:
-                    pass
-            if action == "queue" and queue_flow_id is not None and submit_monotonic_ns is not None and \
-                    submit_return_monotonic_ns is not None:
-                try:
-                    exception_family = _lftp_executor_exception_family(exc)
-                except BaseException:
-                    exception_family = "unknown"
-                self.__record_queue_executor_info(
-                    queue_flow_id, "submit", "rejected",
-                    monotonic_ns=submit_monotonic_ns,
-                    submit_return_monotonic_ns=submit_return_monotonic_ns,
-                    exception_family=exception_family,
+            else:
+                observer = partial(
+                    self.__record_lftp_executor_observation, correlation, action,
+                    flow_id=stop_poll_correlation if action == "stop" else queue_flow_id,
                 )
-            if executor_trace_enabled:
-                self.__record_lftp_executor_observation(
-                    executor_correlation, action, "enqueue_failed", "failed", error=exc,
-                    flow_id=queue_correlation_flow_id,
+
+        def submitted(before: int | None, error: RuntimeError | None) -> None:
+            if queue_flow_id is not None and before is not None:
+                self.__record_queue_executor_info(
+                    queue_flow_id, "submit", "rejected" if error is not None else "accepted",
+                    monotonic_ns=before, submit_return_monotonic_ns=time.monotonic_ns(),
+                    exception_family=_lftp_executor_exception_family(error) if error is not None else None,
                 )
             if diagnostic_recorder is not None:
-                diagnostic_recorder("executor_error", {"classification": "command_error"})
-            return False
-        submit_return_monotonic_ns = None
-        if action == "queue" and queue_flow_id is not None:
-            try:
-                submit_return_monotonic_ns = time.monotonic_ns()
-            except Exception:
-                pass
-        if action == "queue" and queue_flow_id is not None and submit_monotonic_ns is not None and \
-                submit_return_monotonic_ns is not None:
-            self.__record_queue_executor_info(
-                queue_flow_id, "submit", "accepted",
-                monotonic_ns=submit_monotonic_ns,
-                submit_return_monotonic_ns=submit_return_monotonic_ns,
-            )
-        if diagnostic_recorder is not None:
-            # ``submit`` returning a Future is the existing executor admission
-            # boundary. Keep the state projection fixed and do not retain the
-            # Future or backend return value in the Queue flow.
-            diagnostic_recorder("operation_scheduled", {})
-        if executor_trace_enabled:
-            self.__record_lftp_executor_observation(
-                executor_correlation, action, "enqueue_returned", "enqueued",
-                flow_id=queue_correlation_flow_id,
-            )
-
-        def on_lftp_future_done(done_future: Future[object]) -> None:
-            if action == "queue" and done_future.cancelled():
-                self.__record_queue_executor_info(
-                    queue_flow_id, "worker_terminal", "cancelled",
-                    exception_family="cancelled",
-                )
-                if diagnostic_recorder is not None:
-                    diagnostic_recorder("executor_error", {"classification": "command_error"})
-            if action == "status" and executor_trace_enabled:
-                harvest_error = None
-                harvest_outcome = "accepted"
-                if done_future.cancelled():
-                    harvest_outcome = "cancelled"
+                if error is None:
+                    diagnostic_recorder("operation_scheduled", {})
                 else:
-                    try:
-                        harvest_error = done_future.exception()
-                        if harvest_error is not None:
-                            harvest_outcome = "error"
-                    except BaseException as exc:
-                        harvest_error = exc
-                        harvest_outcome = "error"
-                self.__record_lftp_executor_observation(
-                    executor_correlation,
-                    action,
-                    "harvest",
-                    harvest_outcome,
-                    error=harvest_error,
-                    exception_family="cancelled" if harvest_outcome == "cancelled" else None,
-                    flow_id=queue_correlation_flow_id,
-                )
-            self.wake_process()
+                    diagnostic_recorder("executor_error", {"classification": "command_error"})
 
-        future.add_done_callback(on_lftp_future_done)
+        def cancelled_queue() -> None:
+            self.__record_queue_executor_info(
+                queue_flow_id, "worker_terminal", "cancelled", exception_family="cancelled",
+            )
+            if diagnostic_recorder is not None:
+                diagnostic_recorder("executor_error", {"classification": "command_error"})
 
-        def retry_staged_queue() -> Future[object]:
-            retry = executor.submit(submit_callable)
-            retry.add_done_callback(on_lftp_future_done)
-            return retry
-
-        if action == "status":
-            self.__lftp_status_future = future
-        else:
-            operations = getattr(self, "_Controller__lftp_operations", None)
-            if not isinstance(operations, list):
-                operations = []
-                self.__lftp_operations = operations
-            operations.append(_LftpOperation(
-                action,
-                future,
-                file_id,
-                operation_sequence,
-                pending_dispatch,
-                download_start_lifecycle_before,
-                executor_correlation,
-                stop=stop,
-                retry_staged_queue=(
-                    retry_staged_queue if pending_dispatch is not None and
-                    pending_dispatch.guarded_staging is not None else None
-                ),
-            ))
-            if action == "queue":
-                self.__invalidate_lftp_status_for_queue()
-        return True
+        accepted = owner.submit(
+            LftpCommand(
+                action, submitted_operation, file_id=file_id, sequence=operation_sequence,
+                dispatch=pending_dispatch, download_start=download_start_lifecycle_before, stop=stop,
+                can_retry=pending_dispatch is not None and pending_dispatch.guarded_staging is not None,
+            ),
+            LftpExecutionTrace(
+                correlation, observer, submitted if queue_flow_id is not None or diagnostic_recorder else None,
+                cancelled_queue if action == "queue" else None,
+            ),
+        )
+        if accepted and action == "queue":
+            self.__invalidate_lftp_status_for_queue()
+        return accepted
 
     def __invalidate_lftp_status_for_queue(self) -> None:
         # Let any old poll finish in PTY order, but use a poll submitted behind
         # this Queue to observe its lifecycle.
-        self.__lftp_status_future = None
+        self.__lftp_owner.discard_status()
         self.__lftp_status_future_correlation = None
         self.__lftp_status_poll_correlation = None
         self.__next_lftp_status_poll_at = None
@@ -2762,7 +2636,7 @@ class Controller:
                     == dispatch.child_resume_source_identity
                 and self.__allow_file_resume(file_id, False, dispatch.child_resume_source_identity)
                 and guarded.boundary.run_if_scope_current()
-                and not self.__lftp_executor_closing
+                and not self.__lftp_owner.closing
                 and (deadline is None or time.monotonic() < deadline)
             )
 
@@ -3382,7 +3256,7 @@ class Controller:
             return
         census = None
         census_bound = False
-        for operation in getattr(self, "_Controller__lftp_operations", []):
+        for operation in self.__lftp_owner.operations():
             stop = getattr(operation, "stop", None)
             if stop is None or not stop.waiting or stop.callbacks is None:
                 continue
@@ -3415,7 +3289,7 @@ class Controller:
             is_current=self.__lftp_operation_is_current,
             read_pending=lambda file_id: self.__pending_queue_dispatches.get(file_id),
             read_dispatch=Controller.__lftp_completion_dispatch,
-            executor_closing=lambda: self.__lftp_executor_closing,
+            executor_closing=lambda: self.__lftp_owner.closing,
             invalidate_queue_status=lambda: self.__invalidate_lftp_status_for_queue(),
             report=partial(Controller.__report_lftp_completion, self),
             publish_guarded=partial(Controller.__publish_lftp_guarded_queue, self),
@@ -3429,9 +3303,7 @@ class Controller:
             ),
             rollback=partial(Controller.__rollback_lftp_operation, self),
         )
-        self.__lftp_operations, retired = drain_lftp_operations(
-            getattr(self, "_Controller__lftp_operations", []), failed_sequences, actions,
-        )
+        retired = self.__lftp_owner.settle(failed_sequences, actions)
         for operation, completion in retired:
             recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence, create=False)
             if recorder is not None:
@@ -3508,7 +3380,7 @@ class Controller:
 
     def __schedule_lftp_stop_poll(self, stop: StopSettlement) -> None:
         self.__next_lftp_status_poll_at = stop.observation_retry_at(
-            self.__next_lftp_status_poll_at, getattr(self, "_Controller__lftp_status_future", None) is not None,
+            self.__next_lftp_status_poll_at, self.__lftp_owner.status_future is not None,
             getattr(self, "_Controller__lftp_status_poll_retry_seconds", 1), datetime.now(),
         )
 
@@ -3688,7 +3560,7 @@ class Controller:
                 self.__lftp_status_poll_correlation = None
                 raise
             return completed_snapshot(list(statuses or []), bool(getattr(self.__lftp, "last_status_poll_healthy", True)), correlation)
-        future = getattr(self, "_Controller__lftp_status_future", None)
+        future = self.__lftp_owner.status_future
         if future is None:
             self.__private_status_census_snapshot = None
             if callable(begin_lineage):
@@ -3748,12 +3620,14 @@ class Controller:
             return None
         if not future.done():
             return None
-        self.__lftp_status_future = None
-        completed_correlation = getattr(self, "_Controller__lftp_status_future_correlation", None)
-        self.__lftp_status_future_correlation = None
-        submitted_epoch = getattr(self, "_Controller__lftp_status_future_publication_epoch", None)
-        self.__lftp_status_future_publication_epoch = None
         with self.__model_lock:
+            if future is not self.__lftp_owner.status_future:
+                return None
+            self.__lftp_owner.discard_status()
+            completed_correlation = getattr(self, "_Controller__lftp_status_future_correlation", None)
+            self.__lftp_status_future_correlation = None
+            submitted_epoch = getattr(self, "_Controller__lftp_status_future_publication_epoch", None)
+            self.__lftp_status_future_publication_epoch = None
             if submitted_epoch is None:
                 submitted_epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
             epoch_matches = submitted_epoch == getattr(self, "_Controller__progress_publication_epoch", 0)
@@ -3808,18 +3682,12 @@ class Controller:
             self.logger.warning("Asynchronous lftp status poll failed: %s", exc)
             return (list(getattr(self, "_Controller__last_lftp_statuses", None) or []), False)
 
+    def _lftp_status_future_state(self) -> str:
+        return self.__lftp_owner.status_state()
+
     def _lftp_status_authority_context(self, poll_due: bool) -> dict[str, object]:
         """Return bounded, identity-free Queue/LFTP poll authority context."""
-        status_future = getattr(self, "_Controller__lftp_status_future", None)
-        if status_future is None:
-            status_future_state = "none"
-        else:
-            try:
-                status_future_state = "done" if status_future.done() is True else "pending"
-            except Exception:
-                # A future that cannot report completion is still not a safe
-                # basis for claiming that the status poll completed.
-                status_future_state = "pending"
+        status_future_state = self._lftp_status_future_state()
 
         pending_dispatch_count = 0
         lftp_queue_operation_pending_count = 0
@@ -3837,10 +3705,7 @@ class Controller:
                         if pending_dispatch_count >= _LFTP_STATUS_AUTHORITY_COUNT_LIMIT:
                             break
 
-            operations = getattr(self, "_Controller__lftp_operations", None)
-            if not isinstance(operations, list):
-                return
-            for operation in operations:
+            for operation in self.__lftp_owner.operations():
                 if getattr(operation, "action", None) != "queue":
                     continue
                 future = getattr(operation, "future", None)
@@ -4742,10 +4607,7 @@ class Controller:
         """Invalidate the one in-flight status snapshot at a fence boundary."""
         self.__private_status_census_snapshot = None
         self.__positive_status_rows = None
-        future = getattr(self, "_Controller__lftp_status_future", None)
-        if future is not None:
-            future.cancel()
-        self.__lftp_status_future = None
+        self.__lftp_owner.discard_status(cancel=True)
         self.__lftp_status_future_correlation = None
         self.__lftp_status_future_publication_epoch = None
         self.__lftp_status_poll_correlation = None
@@ -5179,14 +5041,10 @@ class Controller:
             # A real-LFTP status poll owns the PTY until its future settles.
             # Keep the controller on the bounded active cadence while it is
             # pending; the future completion callback wakes it immediately.
-            status_future = getattr(self, "_Controller__lftp_status_future", None)
+            status_future = self.__lftp_owner.status_future
             if status_future is not None and not status_future.done():
                 return True
-            operations = getattr(self, "_Controller__lftp_operations", None)
-            if isinstance(operations, list) and any(
-                    getattr(operation, "future", None) is not None and
-                    not operation.future.done()
-                    for operation in operations
+            if any(not operation.future.done() for operation in self.__lftp_owner.operations()
             ):
                 return True
             future = self.__collision_compare_future
@@ -5214,7 +5072,7 @@ class Controller:
             next_lftp_poll = self.__next_lftp_status_poll_at
             if next_lftp_poll is not None and not self.__lftp_idle_status_authoritative and \
                     not self.__lftp_status_poll_retry_active and not self.__lftp_reconfigure_requested and \
-                    getattr(self, "_Controller__lftp_status_future", None) is None and self.__uses_async_lftp_owner():
+                    self.__lftp_owner.status_future is None and self.__uses_async_lftp_owner():
                 # Another active wake can arrive just before a healthy poll is
                 # due. Wait only for the remaining time without spinning on
                 # an overdue poll that the current turn could not service.
@@ -5512,7 +5370,8 @@ class Controller:
             self.__detached_render = DetachedRender(self)
         # Startup configuration is intentionally synchronous. From here on,
         # every LFTP PTY interaction is serialized by this sole owner.
-        self.__ensure_lftp_executor()
+        if self.__uses_async_lftp_owner():
+            self.__lftp_owner.start()
         self.__record_breadcrumb(
             stage="controller",
             message="start",
@@ -5745,24 +5604,15 @@ class Controller:
             self.__retire_lftp_status_future_locked()
         self.__shutdown_collision_compare_worker()
         if self.__started or getattr(self, "_Controller__startup_failed", False):
-            teardown_recorded = False
-
-            def record_incoming_recovery_teardown(event: str) -> None:
-                del event
-                nonlocal teardown_recorded
-                if teardown_recorded:
-                    return
-                teardown_recorded = True
-
             try:
-                self.__lftp_executor_closing = True
+                self.__lftp_owner.begin_closing()
                 for intent in tuple(self.__deferred_queue_intents_map().values()):
                     if intent.stop_settlement is not None:
                         self.__notify_stop_callbacks(
                             intent.stop_settlement.take_callbacks() or [], False,
                             "Stop outcome unavailable during shutdown", 503,
                         )
-                for operation in getattr(self, "_Controller__lftp_operations", []):
+                for operation in self.__lftp_owner.operations():
                     if getattr(operation, "stop", None) is not None:
                         self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
                     dispatch = getattr(operation, "pending_dispatch", None)
@@ -5771,55 +5621,14 @@ class Controller:
                         dispatch.guarded_child = None
                         dispatch.guarded_staging = None
                         self.__notify_queue_failure_callbacks(guarded.command, "transfer backend is shutting down", 503)
-                executor = getattr(self, "_Controller__lftp_executor", None)
-                if executor is not None and self.__uses_async_lftp_owner():
-                    # exit is queued behind any in-flight PTY operation. Do
-                    # not wait indefinitely during process shutdown.
-                    try:
-                        try:
-                            future = executor.submit(self.__lftp.exit)
-                        except RuntimeError:
-                            # A concurrent/previous teardown may have closed
-                            # the pool between the state check and submit.
-                            # There is no safe direct PTY fallback here.
-                            self.logger.warning("Lftp executor was already closed during teardown")
-                            record_incoming_recovery_teardown("controller_exit")
-                        else:
-                            try:
-                                future.result(timeout=self.__JOIN_TIMEOUT_IN_SECS)
-                            except TimeoutError:
-                                self.logger.warning(
-                                    "Lftp executor did not exit within %ss; continuing teardown",
-                                    self.__JOIN_TIMEOUT_IN_SECS,
-                                )
-                                force_close = getattr(self.__lftp, "force_close", None)
-                                if callable(force_close):
-                                    record_incoming_recovery_teardown("controller_force_close")
-                                    self.__best_effort_teardown(
-                                        "lftp forced close",
-                                        force_close,
-                                    )
-                                else:
-                                    record_incoming_recovery_teardown("controller_exit")
-                                try:
-                                    future.result(timeout=0.5)
-                                except TimeoutError:
-                                    self.logger.warning(
-                                        "Lftp executor remained blocked after forced close"
-                                    )
-                            else:
-                                record_incoming_recovery_teardown("controller_exit")
-                    finally:
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        self.__lftp_executor = None
-                else:
-                    record_incoming_recovery_teardown("controller_exit")
-                    self.__lftp.exit()
+                forced = getattr(self.__lftp, "force_close", None)
+                self.__lftp_owner.shutdown(
+                    self.__lftp.exit, partial(self.__best_effort_teardown, "lftp forced close", forced)
+                    if callable(forced) else None, self.__JOIN_TIMEOUT_IN_SECS, self.logger,
+                )
             except LftpError as exc:
-                record_incoming_recovery_teardown("controller_exit")
                 self.logger.warning("Ignoring lftp teardown failure: {}".format(exc))
             except Exception:
-                record_incoming_recovery_teardown("controller_exit")
                 self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
             finally:
                 self.__cleanup_active_command_processes_for_exit()
@@ -10235,7 +10044,7 @@ class Controller:
         idle = self.__lftp_idle_status_authoritative and statuses == []
         return (isinstance(statuses, list) and (current or idle) and
                 getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self.__lftp_status_poll_retry_active and
-                self.__lftp_status_future is None and
+                self.__lftp_owner.status_future is None and
                 (not isinstance(self.__lftp, Lftp) or self._has_current_complete_lftp_membership(statuses)) and
                 all(status.path_pair_id in self.__path_pairs_by_id for status in statuses))
 
@@ -10271,7 +10080,7 @@ class Controller:
                 any(overlaps_or_unknown(file_id) for file_id in self.__accepted_child_resumes):
             return False
         if any(operation.action != "status" and overlaps_or_unknown(operation.file_id)
-               for operation in self.__lftp_operations):
+               for operation in self.__lftp_owner.operations()):
             return False
         return self.__pending_regular_scope_is_disjoint(pair_id)
 
@@ -10315,7 +10124,7 @@ class Controller:
         for file_ids in (self.__deferred_queue_intents_map(), self.__accepted_child_resumes,
                          getattr(self, "_Controller__transient_final_sources", {}), self.__move_retry_due):
             busy.update(file_id for file_id in file_ids if self.__file_id_targets_path_pair(file_id, pair_id))
-        for operation in self.__lftp_operations:
+        for operation in self.__lftp_owner.operations():
             if operation.action == "status":
                 continue
             if operation.file_id is None:
@@ -10354,7 +10163,7 @@ class Controller:
         if any(map(overlaps, busy)):
             return True
         return any(operation.action != "status" and (operation.file_id is None or overlaps(operation.file_id))
-                   for operation in self.__lftp_operations)
+                   for operation in self.__lftp_owner.operations())
 
     def __capture_retry_move_admission(self, command: Command, file: ModelFile) -> RetryMoveAdmissionSnapshot:
         pair_id = file.path_pair_id
@@ -10562,7 +10371,7 @@ class Controller:
         expires_at = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
         return RetryMoveCollisionEvidence(
             held_scan, refusal, active, statuses,
-            getattr(self, "_Controller__lftp_status_future", None) is not None,
+            self.__lftp_owner.status_future is not None,
             getattr(self.__lftp, "last_status_poll_healthy", False) is True and
             not bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False)),
             not isinstance(expires_at, datetime) or datetime.now() > expires_at,
@@ -10576,7 +10385,7 @@ class Controller:
         return not self.__path_pair_busy_file_ids_locked(
             file.path_pair_id, file.file_id,
             pending_completion_scope=file.full_path if file.path_pair_id is not None else None,
-        ) and not any(operation.action != "status" for operation in getattr(self, "_Controller__lftp_operations", ()))
+        ) and not any(operation.action != "status" for operation in self.__lftp_owner.operations())
 
     def __request_retry_move_status_poll(self, now: datetime) -> None:
         self.__next_lftp_status_poll_at = now
@@ -11009,7 +10818,7 @@ class Controller:
         busy_ids.update(self.__deferred_queue_intents_map())
         busy_ids.update(getattr(self, "_Controller__accepted_child_resumes", {}))
         busy_ids.update(
-            operation.file_id for operation in getattr(self, "_Controller__lftp_operations", ())
+            operation.file_id for operation in self.__lftp_owner.operations()
             if operation.action != "status" and operation.file_id is not None
         )
         return self.__startup_recovery_relative_paths(busy_ids, path_pair_id)
@@ -11640,7 +11449,7 @@ class Controller:
             except Exception:
                 pass
             if not active_file_ids and idle_operations is None:
-                idle_operations = latest_queue_operations(getattr(self, "_Controller__lftp_operations", ()))
+                idle_operations = latest_queue_operations(self.__lftp_owner.operations())
             operation = idle_operations.get((file_id, dispatch.operation_sequence)) if idle_operations else None
             acknowledgement = acknowledge_queue_status(
                 statuses_by_file_id.get(file_id),
@@ -11680,7 +11489,7 @@ class Controller:
             # dispatch to a running job, then to the completion owner. Keep
             # last tick's active names through that retirement handoff.
             owned_ids = set(pending) | set(status_counts) | (filtered_status_file_ids or set())
-            owned_ids.update(operation.file_id for operation in getattr(self, "_Controller__lftp_operations", ())
+            owned_ids.update(operation.file_id for operation in self.__lftp_owner.operations()
                              if operation.action != "status" and operation.file_id is not None)
             owned_ids.update(
                 ModelFile.build_file_id(name, pair_id)
@@ -13008,7 +12817,7 @@ class Controller:
         file_id = file.file_id
         deferred = self.__deferred_queue_intents_map().get(file_id)
         existing = next((
-            operation.stop for operation in getattr(self, "_Controller__lftp_operations", ())
+            operation.stop for operation in self.__lftp_owner.operations()
             if operation.file_id == file_id and getattr(operation, "stop", None) is not None
             and operation.stop.callbacks is not None and self.__lftp_operation_is_current(operation)
         ), None)
@@ -14664,7 +14473,7 @@ class Controller:
             "pending_auto_purge": summarize(pending_auto_purge),
             "pending_extract": summarize(set(self.__pending_extract_file_ids)),
             "pending_validation": summarize(set(self.__pending_validation_file_ids)),
-            "non_status_lftp_operation": any(operation.action != "status" for operation in self.__lftp_operations),
+            "non_status_lftp_operation": any(operation.action != "status" for operation in self.__lftp_owner.operations()),
             "poll_requested": renewal is not None,
             "poll_inflight": evidence.poll_pending,
             "poll_result_observed": renewal is not None and status_witness is not None
@@ -14845,7 +14654,7 @@ class Controller:
             idle_empty = getattr(self, "_Controller__lftp_idle_status_authoritative", None) is True and statuses == []
             if not idle_empty and (not isinstance(expires_at, datetime) or expires_at <= datetime.now()):
                 return "status_cache_expired_or_missing"
-            if getattr(self, "_Controller__lftp_status_future", None) is not None:
+            if self.__lftp_owner.status_future is not None:
                 return "status_poll_inflight_or_unharvested"
             if not isinstance(statuses, list):
                 return "status_cache_unavailable"
@@ -14864,15 +14673,14 @@ class Controller:
 
         def read_lftp_operations() -> object:
             if getattr(self, "_Controller__started", None) is not True or \
-                    getattr(self, "_Controller__lftp_executor_closing", None) is not False:
+                    self.__lftp_owner.closing is not False:
                 return "lftp_owner_unavailable"
-            operations = getattr(self, "_Controller__lftp_operations", None)
             reconfigure = getattr(self, "_Controller__lftp_reconfigure_requested", None)
-            if not isinstance(operations, list) or type(reconfigure) is not bool:
+            if type(reconfigure) is not bool:
                 return "lftp_registry_unavailable"
             # The registry retains completed futures until the controller
             # harvests them. Stop can stay registered until its callback settles.
-            return {"count": len(operations) + int(reconfigure)}
+            return {"count": self.__lftp_owner.operation_count() + int(reconfigure)}
 
         operation_fields = ("count",)
         persist = getattr(self, "_Controller__persist", None)

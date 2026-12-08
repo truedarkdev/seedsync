@@ -349,7 +349,7 @@ class TestControllerMultiPath(unittest.TestCase):
         held_file = ModelFile.build_file_id(self.duplicate_name, self.movies_pair_id)
         operation = _LftpOperation("queue", held, held_file, operation_sequence=1)
         self.controller._Controller__lftp_operation_sequences[held_file] = 1
-        self.controller._Controller__lftp_operations.append(operation)
+        self.controller._Controller__lftp_owner._operations.append(operation)
 
         def find(file_id):
             return next(file for file in self.controller.get_model_files() if file.file_id == file_id)
@@ -380,11 +380,11 @@ class TestControllerMultiPath(unittest.TestCase):
                     callback.on_success.assert_called_once_with()
                     callback.on_failure.assert_not_called()
                 self.assertFalse(held.done())
-                self.assertIn(operation, self.controller._Controller__lftp_operations)
+                self.assertIn(operation, self.controller._Controller__lftp_owner._operations)
         finally:
             held.set_result(True)
         self.controller.process()
-        self.assertNotIn(operation, self.controller._Controller__lftp_operations)
+        self.assertNotIn(operation, self.controller._Controller__lftp_owner._operations)
 
     def test_queue_and_delete_commands_use_matching_path_pair_roots(self):
         self._start_controller()

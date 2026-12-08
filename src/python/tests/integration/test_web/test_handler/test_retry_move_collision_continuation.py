@@ -399,7 +399,7 @@ def _exercise_expired_idle_retry(
         controller._Controller__next_lftp_status_poll_at = datetime.now()
         updater.update()
         assert entered.wait(1)
-        existing_poll = controller._Controller__lftp_status_future
+        existing_poll = controller._Controller__lftp_owner.status_future
         assert existing_poll is not None
         assert not controller._Controller__lftp_idle_status_authoritative
     if no_idle or reuse_inflight:
@@ -460,11 +460,11 @@ def _exercise_expired_idle_retry(
                 backend._status_with_private_census.assert_not_called()
             else:
                 backend._status_with_private_census.assert_called_once()
-                assert controller._Controller__lftp_status_future is existing_poll
+                assert controller._Controller__lftp_owner.status_future is existing_poll
             updater.update()
             assert entered.wait(1)
             if existing_poll is not None:
-                assert controller._Controller__lftp_status_future is existing_poll
+                assert controller._Controller__lftp_owner.status_future is existing_poll
             controller._Controller__process_commands()
             assert not callback.wait(0)
             assert controller._Controller__retry_moves.census_owner is command
@@ -476,9 +476,9 @@ def _exercise_expired_idle_retry(
                 assert callback.wait(0)
                 assert controller._Controller__retry_moves.census_owner is None
                 assert controller._Controller__collision_compare_claim is None
-                assert controller._Controller__lftp_status_future is existing_poll
+                assert controller._Controller__lftp_owner.status_future is existing_poll
             release.set()
-            future = controller._Controller__lftp_status_future
+            future = controller._Controller__lftp_owner.status_future
             future.result(timeout=2)
             if scenario in ('renew-guard-delayed', 'renew-cache-expired-after-poll'):
                 original_build = builder.build_model
@@ -630,6 +630,6 @@ def _exercise_expired_idle_retry(
         if reservation is not None:
             controller._release_move_attempt(reserved_id, reservation)
         release.set()
-        executor = controller._Controller__lftp_executor
+        executor = controller._Controller__lftp_owner._executor
         if executor is not None:
             executor.shutdown(wait=True)
