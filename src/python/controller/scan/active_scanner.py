@@ -94,7 +94,7 @@ class ActiveScanner(IScanner):
     methods are called by different processes.
     """
     def __init__(self, local_path: str, use_temp_file: bool = False):
-        self.__scanner = SystemScanner(local_path)
+        self.__scanner = SystemScanner(local_path, staging=True)
         self.__scanner.set_scan_role("active")
         self.__breadcrumb_trace: object = None
         self.__use_temp_file = use_temp_file

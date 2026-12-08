@@ -276,8 +276,9 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                     effective_root = builder._ModelBuilder__build_effective_local_files()[file_id]
                     observed_leaves = tuple(leaf.name for season in effective_root.iter_children()
                                             for release in season.iter_children() for leaf in release.iter_children())
-                    artifact_names = tuple(Path(active_claim[index]).name for index in (1, 4))
-                    assert all(name in observed_leaves for name in artifact_names)
+                    assert Path(active_claim.private).name in observed_leaves
+                    assert Path(active_claim.sidecar).is_file()
+                    assert Path(active_claim.sidecar).name not in observed_leaves
                     assert file_id not in builder.get_terminalizable_staging_collision_file_ids()
             response = app.post(url, expect_errors=True)
             statuses = (response.status_code, response.text)

@@ -65,6 +65,25 @@ def test_cancelled_claim_preserves_an_occupied_public_path(tmp_path):
     assert not Path(claim.sidecar).exists()
 
 
+def test_prepared_cancellation_requires_exact_returned_source_after_move(tmp_path):
+    source = tmp_path / "stage.bin"
+    other = tmp_path / "other.bin"
+    source.write_bytes(b"complete fixture")
+    other.write_bytes(b"complete fixture")
+    source_signature = collision_claim.path_signature(str(source))
+    sidecar = collision_claim.prepare_sidecar(str(source), "pair-a", None)
+    private = collision_claim.claim_source(str(source), pair_id="pair-a", prepared=sidecar)
+    collision_claim.restore_source(private, str(source), sidecar.path, "pair-a")
+
+    with pytest.raises(OSError) as failure:
+        sidecar.recover_cancelled("pair-a", collision_claim.path_signature(str(other)), may_have_moved=True)
+    assert failure.value.errno == errno.EAGAIN
+    assert Path(sidecar.path).is_file() and source.read_bytes() == b"complete fixture"
+
+    sidecar.recover_cancelled("pair-a", source_signature, may_have_moved=True)
+    assert not Path(sidecar.path).exists() and source.read_bytes() == b"complete fixture"
+
+
 def test_equal_comparison_retains_claim_after_owner_record_changes(tmp_path):
     claim = begin(tmp_path, b"complete fixture")
     comparison = claim.compare(Event())

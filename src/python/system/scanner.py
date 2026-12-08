@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import stat
 import time
 from typing import Callable, List, Optional, Protocol
@@ -214,14 +215,16 @@ class SystemScanner:
     Children are returned in alphabetical order
     """
     __LFTP_STATUS_FILE_SUFFIX = ".lftp-pget-status"
+    __COLLISION_SIDECAR = re.compile(r"\.seedsync-retire-[0-9a-f]{48}\.json")
 
-    def __init__(self, path_to_scan: str):
+    def __init__(self, path_to_scan: str, *, staging: bool = False):
         """
         :param path_to_scan: path to file or directory to scan
         """
         self.path_to_scan = path_to_scan
         self.exclude_prefixes: list[str] = []
         self.exclude_suffixes: list[str] = [SystemScanner.__LFTP_STATUS_FILE_SUFFIX]
+        self.__staging = staging
         self.__lftp_temp_file_suffix: str | None = None
         self.__scan_had_errors = False
         self.__scan_root_errors: set[str] = set()
@@ -354,7 +357,7 @@ class SystemScanner:
                     pass
             if entry.is_symlink() and entry.is_dir():
                 continue
-            if self.__excluded(entry.name):
+            if self.__excluded(entry):
                 continue
             name = entry.name
             if self.__lftp_temp_file_suffix and name != self.__lftp_temp_file_suffix and \
@@ -428,9 +431,12 @@ class SystemScanner:
         finally:
             self.__active_stat_witness_remaining = previous_budget
 
-    def __excluded(self, name: str) -> bool:
+    def __excluded(self, entry: os.DirEntry) -> bool:
+        name = entry.name
         return any(name.startswith(prefix) for prefix in self.exclude_prefixes) or \
-            any(name.endswith(suffix) for suffix in self.exclude_suffixes)
+            any(name.endswith(suffix) for suffix in self.exclude_suffixes) or \
+            (self.__staging and self.__COLLISION_SIDECAR.fullmatch(name) is not None and
+             entry.is_file(follow_symlinks=False))
 
     @staticmethod
     def __get_created_time(stat_result: os.stat_result) -> Optional[datetime]:
@@ -715,7 +721,7 @@ class SystemScanner:
             if entry.is_symlink() and entry.is_dir():
                 continue
             # Skip excluded entries
-            if self.__excluded(entry.name):
+            if self.__excluded(entry):
                 continue
 
             try:

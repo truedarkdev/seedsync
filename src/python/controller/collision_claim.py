@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+from dataclasses import dataclass
 from logging import Logger
 import os
 import secrets
@@ -398,18 +399,53 @@ def restore_source(
         placement_publication.sync_directory_if_supported(os.path.dirname(original))
 
 
-def claim_source(
-        source: str, mutation_tracker: Optional[_MoveMutationTracker] = None,
-        *, pair_id: str | None = None, claim_diagnostic: Optional[Callable[..., None]] = None,
-) -> str:
-    step = "reserve"
+@dataclass(frozen=True)
+class PreparedCollisionSidecar:
+    original: str
+    private: str
+    path: str
+    identity: Signature
 
-    def mark(value: str, error: Optional[Exception] = None, **outcomes) -> None:
-        nonlocal step
-        step = value
-        _observe(claim_diagnostic, value, error, **outcomes)
+    def discard(self, tracker: _MoveMutationTracker | None = None) -> None:
+        """Remove only this durable reservation while its private leaf is absent."""
+        try:
+            os.lstat(self.private)
+        except FileNotFoundError:
+            pass
+        else:
+            raise OSError(errno.EAGAIN, "collision claim became present before cleanup", self.private)
+        try:
+            signature = path_signature(self.path)
+        except FileNotFoundError:
+            return
+        if signature != self.identity:
+            raise OSError(errno.EAGAIN, "collision sidecar replaced before cleanup", self.path)
+        remove_sidecar(self.path, tracker)
 
-    mark("reserve")
+    def recover_cancelled(self, pair_id: str | None, source_signature: Signature, *, may_have_moved: bool) -> None:
+        try:
+            os.lstat(self.private)
+        except FileNotFoundError:
+            if not may_have_moved:
+                self.discard()
+            elif os.path.lexists(self.path) and path_signature(self.path) != self.identity:
+                raise OSError(errno.EAGAIN, "collision sidecar replaced before restore", self.path)
+            elif not verify_returned(self.original, self.private, self.path, pair_id, source_signature):
+                raise OSError(errno.EAGAIN, "collision source not verified after restore", self.original)
+        else:
+            if path_signature(self.path) != self.identity:
+                raise OSError(errno.EAGAIN, "collision sidecar replaced before restore", self.path)
+            restore_and_clear(self.original, self.private, self.path, pair_id, expected_source=source_signature)
+
+
+def prepare_sidecar(
+        source: str, pair_id: str | None, tracker: _MoveMutationTracker | None,
+        observe: Callable[..., None] | None = None, cancelled: Event | None = None,
+) -> PreparedCollisionSidecar:
+    """Create a private receipt without changing the public Stage leaf."""
+    _observe(observe, "reserve")
+    if cancelled is not None and cancelled.is_set():
+        raise OSError(errno.ECANCELED, "collision claim cancelled", source)
     source_parent = os.path.dirname(source)
     for _ in range(16):
         claimed_path = os.path.join(source_parent, ".seedsync-retire-" + secrets.token_hex(24))
@@ -418,12 +454,39 @@ def claim_source(
             break
     else:
         raise OSError(errno.EEXIST, "could not reserve private collision claim", source)
-    mark("sidecar_create")
-    write_sidecar(sidecar_path, os.path.basename(source), pair_id, mutation_tracker)
+    _observe(observe, "sidecar_create")
+    write_sidecar(sidecar_path, os.path.basename(source), pair_id, tracker)
+    return PreparedCollisionSidecar(source, claimed_path, sidecar_path, path_signature(sidecar_path))
+
+
+def claim_source(
+        source: str, mutation_tracker: Optional[_MoveMutationTracker] = None,
+        *, pair_id: str | None = None, claim_diagnostic: Optional[Callable[..., None]] = None,
+        cancelled: Event | None = None, expected_source: Signature | None = None,
+        prepared: PreparedCollisionSidecar | None = None,
+) -> str:
+    step = "reserve"
+
+    def mark(value: str, error: Optional[Exception] = None, **outcomes) -> None:
+        nonlocal step
+        step = value
+        _observe(claim_diagnostic, value, error, **outcomes)
+
+    sidecar = prepared or prepare_sidecar(source, pair_id, mutation_tracker, mark, cancelled)
+    claimed_path, sidecar_path = sidecar.private, sidecar.path
+    source_parent = os.path.dirname(source)
+    if sidecar.original != source:
+        raise OSError(errno.EAGAIN, "collision sidecar belongs to another source", source)
     try:
         mark("claim_rename")
+        if cancelled is not None and cancelled.is_set():
+            raise OSError(errno.ECANCELED, "collision claim cancelled", source)
         before = path_signature(source)
+        if expected_source is not None and not signatures_match(before, expected_source):
+            raise OSError(errno.EAGAIN, "collision source changed before private claim", source)
         sidecar_signature = path_signature(sidecar_path)
+        if not signatures_match(sidecar_signature, sidecar.identity):
+            raise OSError(errno.EAGAIN, "collision sidecar replaced before claim", sidecar_path)
         try:
             placement_publication.rename_no_replace(source, claimed_path)
         except OSError as error:
@@ -439,6 +502,8 @@ def claim_source(
             # ownership sidecar. As in retired-source cleanup, an external
             # noncooperating writer can race the rename; it is not kernel
             # no-clobber equivalence. Retain any mismatched moved object.
+            if cancelled is not None and cancelled.is_set():
+                raise OSError(errno.ECANCELED, "collision claim cancelled", source)
             os.rename(source, claimed_path)
         if mutation_tracker is not None:
             mutation_tracker.mutated()
@@ -455,7 +520,7 @@ def claim_source(
             raise
         mark("sidecar_cleanup", cleanup="pending")
         try:
-            remove_sidecar(sidecar_path, mutation_tracker)
+            sidecar.discard(mutation_tracker)
         except Exception as cleanup_error:
             mark("sidecar_cleanup", cleanup_error, cleanup="failed")
             raise
@@ -562,6 +627,7 @@ def begin_comparison(
         expected_source_signature: Signature | None,
         expected_destination_signature: Signature | None,
         logger: Logger, claim_diagnostic: Callable[..., None] | None = None,
+        *, cancelled: Event | None = None, prepared: PreparedCollisionSidecar | None = None,
 ) -> CollisionClaim:
     """Claim and bind the two current paths before scheduling a byte comparison."""
     step = "not_started"
@@ -579,7 +645,11 @@ def begin_comparison(
     if expected_destination_signature is not None and not signatures_match(
             path_signature(destination), expected_destination_signature):
         raise OSError(errno.EAGAIN, "collision destination changed before claim")
-    claimed_source = claim_source(source, mutation_tracker, pair_id=pair_id, claim_diagnostic=mark)
+    if cancelled is None and prepared is None:
+        claimed_source = claim_source(source, mutation_tracker, pair_id=pair_id, claim_diagnostic=mark)
+    else:
+        claimed_source = claim_source(source, mutation_tracker, pair_id=pair_id, claim_diagnostic=mark,
+                                      cancelled=cancelled, expected_source=expected_source_signature, prepared=prepared)
     sidecar_path = claim_sidecar_path(claimed_source)
     try:
         mark("postclaim_source")

@@ -56,7 +56,7 @@ class LocalScanner(IScanner):
         if self.__is_valid_scan_path(local_path) and isinstance(staging_path, str) and \
                 self.__is_valid_scan_path(staging_path) and \
                 self.__normalize_path(staging_path) != self.__normalize_path(local_path):
-            self.__staging_scanner = SystemScanner(staging_path)
+            self.__staging_scanner = SystemScanner(staging_path, staging=True)
             self.__staging_scanner.set_scan_role("local")
             if use_temp_file:
                 self.__staging_scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)

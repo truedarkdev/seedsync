@@ -1,6 +1,7 @@
 """Exercise the normal controller during blocked staged-copy preparation."""
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import os
 from pathlib import Path
 import tempfile
@@ -19,6 +20,7 @@ from controller.model_builder import ModelBuilder
 from controller.model_updater import ModelUpdater
 from controller.observed_lock import ObservedLock
 from controller.private_move_copy import PrivateMoveCopy
+from controller.scan.active_scanner import ActiveScanner
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.multi_path_active_scanner import MultiPathActiveScanner
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
@@ -262,12 +264,8 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                 scan.close_queues()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires native descriptor-anchored collision restore")
-@pytest.mark.parametrize("held_phase", ["comparison", "restore_after_comparison", "superseded_while_restoring"])
-@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
-def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path, held_phase, peer_pair):
+def _collision_controller(tmp_path, peer_pair):
     controller = _fixture_controller(tmp_path)
-    entered, release = Event(), Event()
     stage, remote, final = (tmp_path / name for name in ("stage", "remote", "final"))
     for path in (stage, remote, final):
         path.mkdir()
@@ -277,6 +275,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
     destination = final / "collision" / source.name
     destination.parent.mkdir()
     destination.write_bytes(contents)
+    os.utime(destination, ns=(1_700_000_000_000_000_000,) * 2)
     pair_id = "pair-a"
     roots = {pair_id: (stage, remote, final)}
     if peer_pair != pair_id:
@@ -309,6 +308,265 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
     controller._Controller__active_scan_process, controller._Controller__local_scan_process, \
         controller._Controller__remote_scan_process = scans
     controller._Controller__lftp.status.return_value = []
+    return controller, scans, roots, source, destination, contents, target_id, peer_id
+
+
+def _collision_command(action, file_id, results):
+    value = Controller.Command(action, file_id)
+    value.add_callback(SimpleNamespace(
+        on_success=lambda: results.append((200, time.monotonic())),
+        on_failure=lambda _, code: results.append((code, time.monotonic())),
+    ))
+    return value
+
+
+def test_collision_sidecar_is_hidden_only_from_staging_enumeration(tmp_path):
+    staging, final = (tmp_path / name for name in ("stage", "final"))
+    for path in (staging, final):
+        (path / "folder").mkdir(parents=True)
+    sidecar = ".seedsync-retire-" + "a" * 48 + ".json"
+    lookalike = ".seedsync-retire-user.json"
+    directory = ".seedsync-retire-" + "b" * 48 + ".json"
+    collision_claim.write_sidecar(str(staging / "folder" / sidecar), "payload.bin", "pair-a")
+    (staging / "folder" / lookalike).write_bytes(b"stage payload")
+    (staging / "folder" / directory).mkdir()
+    (final / "folder" / sidecar).write_bytes(b"final payload")
+    local = LocalScanner(str(final), False, staging_path=str(staging), path_pair_id="pair-a")
+    active = ActiveScanner(str(staging))
+    multipath = MultiPathActiveScanner({"pair-a": str(staging)})
+    try:
+        active.set_active_files(["folder"])
+        multipath.set_active_files([("folder", "pair-a", None)])
+        for scanner in (active, multipath):
+            folder, = scanner.scan()
+            assert {child.name for child in folder.children} == {lookalike, directory}
+        folder, = local.scan()
+        assert {child.name for child in folder.children} == {lookalike, sidecar, directory}
+    finally:
+        active.close()
+        multipath.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
+@pytest.mark.parametrize("sidecar_ready", [False, True], ids=["before-sidecar", "after-sidecar"])
+def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, peer_pair, sidecar_ready):
+    controller, scans, roots, source, destination, contents, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
+    held, release = Event(), Event()
+    claim_times, target_results, peer_results, stop_results, joined_results = [], [], [], [], []
+    write_sidecar = collision_claim.write_sidecar
+
+    def held_write(path, basename, pair_id, tracker=None):
+        assert basename == source.name and pair_id == "pair-a"
+        if sidecar_ready:
+            write_sidecar(path, basename, pair_id, tracker)
+        claim_times.append(time.monotonic())
+        print(f"admission {peer_pair} caller={[frame.function for frame in inspect.stack(context=0)[1:14]]}")
+        held.set()
+        assert release.wait(5), "sidecar barrier expired"
+        claim_times.append(time.monotonic())
+        if not sidecar_ready:
+            write_sidecar(path, basename, pair_id, tracker)
+
+    def admit():
+        due = time.monotonic() + 2
+        while not held.is_set() and not target_results and time.monotonic() < due:
+            for scan in scans:
+                scan.run_loop()
+            controller.process()
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        assert controller._Controller__model_builder.has_unresolved_staging_collision(target_id)
+        target_before = controller.get_model_root_updates("pair-a", [target_id])["records"][0]
+        with patch.object(collision_claim, "write_sidecar", side_effect=held_write), \
+                ThreadPoolExecutor(max_workers=1) as processing:
+            controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, target_results))
+            admission = processing.submit(admit)
+            try:
+                assert held.wait(2), f"target never reached claim custody, receipts={target_results!r}"
+                assert not target_results and source.read_bytes() == destination.read_bytes() == contents
+                before_peer = time.monotonic()
+                controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, peer_results))
+                try:
+                    admission.result(timeout=0.25)
+                except TimeoutError:
+                    pass
+                available = {}
+                for label, mutex in (
+                    ("work_state", controller._Controller__work_state_lock),
+                    ("persist", controller._Controller__persist._ControllerPersist__lock),
+                    ("collision", controller._Controller__collision_compare_lock),
+                ):
+                    available[label] = mutex.acquire(blocking=False)
+                    if available[label]:
+                        mutex.release()
+                if not all(available.values()):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, 15)]
+                    deadline = time.monotonic() + 0.15
+                    while time.monotonic() < deadline and not peer_results:
+                        time.sleep(0.01)
+                    scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                    print(f"admission {peer_pair} elapsed_ms={(time.monotonic() - before_peer)*1000:.1f} "
+                          f"peer_callbacks={peer_results} peer_bytes={scoped['records'][0]['transferred_size']}")
+                print(f"admission {peer_pair} held_at={claim_times[0]:.6f} locks={available}")
+                assert all(available.values()), "native sidecar preparation is holding shared controller state"
+                admission.result(timeout=1)
+                queue_deadline = time.monotonic() + 1
+                while not peer_results and time.monotonic() < queue_deadline:
+                    controller.process()
+                    time.sleep(0.01)
+                assert [code for code, _ in peer_results] == [200], peer_results
+                versions = []
+                for transferred in (15, 35, 60):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                    controller._Controller__next_lftp_status_poll_at = None
+                    due = time.monotonic() + 1
+                    while time.monotonic() < due:
+                        controller.process()
+                        scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                        if scoped["records"][0]["transferred_size"] == transferred:
+                            versions.append(scoped["model_version"])
+                            break
+                        time.sleep(0.01)
+                    else:
+                        cached = controller._Controller__last_lftp_statuses or []
+                        pytest.fail(f"peer progress {transferred} did not publish while admission held: "
+                                    f"polls={controller._Controller__lftp.status.call_count}, "
+                                    f"cached={[status.file_id for status in cached]}, "
+                                    f"unknown={controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot()}, "
+                                    f"scoped={scoped}")
+                assert len(set(versions)) == 3 and versions == sorted(versions)
+                assert not release.is_set() and not target_results
+                print(f"admission {peer_pair} peer_queue_ms={(peer_results[0][1] - before_peer)*1000:.1f} versions={versions}")
+                assert controller._has_active_collision_comparison("collision/completed.bin", "pair-a")
+                assert not controller._has_active_collision_comparison("peer", peer_pair)
+                controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, joined_results))
+                controller.process()
+                assert not joined_results and len(claim_times) == 1
+                if sidecar_ready:
+                    sidecars = list(source.parent.glob(".seedsync-retire-*.json"))
+                    assert len(sidecars) == 1 and sidecars[0].is_file()
+                    scans[1].force_scan("pair-a", caller="collision_admission_test")
+                    scans[1].run_loop()
+                    controller.process()
+                    target = controller.get_model_root_updates("pair-a", [target_id])["records"][0]
+                    page = controller.get_model_page("pair-a", 32, parent_file_id=target_id)
+                    assert sidecars[0].name not in repr(page)
+                    assert (target["child_count"], target["local_size"]) == (
+                        target_before["child_count"], target_before["local_size"],
+                    )
+                controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
+                controller.process()
+                assert not stop_results
+                assert not release.is_set() and source.exists()
+            finally:
+                release.set()
+                admission.result(timeout=5)
+            due = time.monotonic() + 2
+            while not stop_results and time.monotonic() < due:
+                controller.process()
+                time.sleep(0.01)
+            assert [code for code, _ in stop_results] == [200]
+            assert [code for code, _ in target_results] == [409]
+            assert [code for code, _ in joined_results] == [409]
+            assert source.read_bytes() == destination.read_bytes() == contents
+            assert not list(source.parent.glob(".seedsync-retire-*"))
+    finally:
+        release.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+        if len(claim_times) > 1:
+            print(f"admission {peer_pair} released_at={claim_times[1]:.6f}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
+@pytest.mark.parametrize("request_refresh", [False, True], ids=["compare-and-queue", "refresh-restores-claim"])
+def test_queue_collision_claim_settles_before_callback_or_refresh(tmp_path, request_refresh):
+    controller, scans, roots, source, destination, contents, target_id, _ = _collision_controller(tmp_path, "pair-b")
+    claimed, release = Event(), Event()
+    results, receipts, refresh = [], [], []
+    begin_comparison = collision_claim.begin_comparison
+
+    def hold_after_rename(*args, **kwargs):
+        receipt = begin_comparison(*args, **kwargs)
+        receipts.append(receipt)
+        claimed.set()
+        assert release.wait(5), "claim barrier expired"
+        return receipt
+
+    def observe_refresh():
+        assert source.stat().st_ino == original_inode and source.read_bytes() == contents
+        assert not Path(receipts[0].private).exists() and not Path(receipts[0].sidecar).exists()
+        refresh.append(time.monotonic())
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        original_inode = source.stat().st_ino
+        destination_inode = destination.stat().st_ino
+        with patch.object(collision_claim, "begin_comparison", side_effect=hold_after_rename), \
+                patch.object(controller, "_Controller__trace_queue_admission") as admission, \
+                patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=observe_refresh) as apply:
+            controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, results))
+            controller.process()
+            assert controller._Controller__deferred_queue_intents[target_id].rescan_requested
+            scans[1].run_loop()
+            scans[2].run_loop()
+            due = time.monotonic() + 2
+            while not claimed.is_set() and not results and time.monotonic() < due:
+                controller.process()
+                claimed.wait(0.01)
+            assert claimed.is_set() and not results and not source.exists(), [call.args[1:] for call in admission.call_args_list]
+            receipt, = receipts
+            assert Path(receipt.private).stat().st_ino == original_inode
+            assert Path(receipt.sidecar).is_file() and destination.stat().st_ino == destination_inode
+            if request_refresh:
+                controller.refresh_path_pairs()
+                controller.process()
+                apply.assert_not_called()
+                assert controller._Controller__path_pair_refresh_requested
+                assert not results and not source.exists()
+            release.set()
+            due = time.monotonic() + 2
+            while not results and time.monotonic() < due:
+                controller.process()
+                intent = controller._Controller__deferred_queue_intents.get(target_id)
+                if not request_refresh and intent is not None and intent.rescan_requested:
+                    scans[1].run_loop()
+                    scans[2].run_loop()
+                time.sleep(0.01)
+            if request_refresh:
+                apply.assert_called_once()
+                assert len(refresh) == 1 and not controller._Controller__path_pair_refresh_requested
+                assert [code for code, _ in results] == [409]
+            else:
+                apply.assert_not_called()
+                assert [code for code, _ in results] == [200], [call.args[1:] for call in admission.call_args_list]
+                assert not source.exists() and not Path(receipt.private).exists() and not Path(receipt.sidecar).exists()
+            assert destination.stat().st_ino == destination_inode and destination.read_bytes() == contents
+    finally:
+        release.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native descriptor-anchored collision restore")
+@pytest.mark.parametrize("held_phase", ["comparison", "restore_after_comparison", "superseded_while_restoring"])
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
+def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path, held_phase, peer_pair):
+    controller, scans, roots, source, destination, contents, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
+    entered, release = Event(), Event()
+    pair_id = "pair-a"
     comparison = collision_claim.compare_leaf
     restore = collision_claim.restore_source
     queue_failures, stop_results, peer_results, blocked_queue = [], [], [], []
@@ -324,14 +582,6 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
             entered.set()
             assert release.wait(8), "restore barrier expired"
         return restore(claim, original, *args, **kwargs)
-
-    def command(action, file_id, results):
-        value = Controller.Command(action, file_id)
-        value.add_callback(SimpleNamespace(
-            on_success=lambda: results.append((200, time.monotonic())),
-            on_failure=lambda _, code: results.append((code, time.monotonic())),
-        ))
-        return value
 
     try:
         for scan in scans:
@@ -355,9 +605,9 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                 controller._Controller__collision_compare_executor.submit(lambda: None).result(timeout=2)
                 assert controller._Controller__collision_compare_future.done()
                 assert not entered.is_set()
-            queue = command(Controller.Command.Action.QUEUE, target_id, queue_failures)
+            queue = _collision_command(Controller.Command.Action.QUEUE, target_id, queue_failures)
             controller._Controller__deferred_queue_intents[target_id] = DeferredQueueIntent(queue, target_id, pair_id)
-            controller.queue_command(command(Controller.Command.Action.STOP, target_id, stop_results))
+            controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
             with ThreadPoolExecutor(max_workers=1) as processing:
                 work = processing.submit(controller.process)
                 try:
@@ -365,13 +615,18 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                     work.result(timeout=1)
                     assert not stop_results and target_id in controller._Controller__persist.stopped_file_names
                     assert Path(claim.private).read_bytes() == contents
+                    collision_lock = controller._Controller__collision_compare_lock
+                    collision_available = collision_lock.acquire(blocking=False)
+                    if collision_available:
+                        collision_lock.release()
+                    print(f"legacy {held_phase} {peer_pair} collision_state_lock_available={collision_available}")
                     for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
                                  controller._Controller__command_flow_lock, controller._Controller__persist._ControllerPersist__lock):
                         assert lock.acquire(blocking=False), "a held Stop restore retained a shared lock"
                         lock.release()
-                    controller.queue_command(command(Controller.Command.Action.QUEUE, target_id, blocked_queue))
+                    controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, blocked_queue))
                     peer_queue_started = time.monotonic()
-                    controller.queue_command(command(Controller.Command.Action.QUEUE, peer_id, peer_results))
+                    controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, peer_results))
                     versions = []
                     progress_times = []
                     for transferred in (15, 35, 60):

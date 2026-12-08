@@ -102,7 +102,7 @@ class MultiPathActiveScanner(IScanner):
         self.__use_temp_file = use_temp_file
         self.__breadcrumb_trace: object = None
         self.__scanners = {
-            path_pair_id: SystemScanner(local_path)
+            path_pair_id: SystemScanner(local_path, staging=True)
             for path_pair_id, local_path in path_pair_paths.items()
         }
         for scanner in self.__scanners.values():
