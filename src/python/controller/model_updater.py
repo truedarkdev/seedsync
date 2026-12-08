@@ -119,7 +119,9 @@ from .scan.intake import (
     completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
-from .scan.authority_trace import record_settled_scan_authority
+from .scan.authority_trace import (
+    record_remote_root_membership, record_scan_join, record_settled_scan_authority, select_remote_root_joins,
+)
 from .scan.publication import (
     ScanSidePublication, SettledScanFacts, SettledScanPublication, retained_scan_complete,
     scan_authority_semantic_snapshot, scan_generation, scan_pair_count, scan_result_final,
@@ -4945,7 +4947,9 @@ class ModelUpdater(_ControllerCoreAccess):
                 return trace_session_digest(value) if isinstance(value, str) else None
 
             total = len(all_pairs)
-            selected_pairs = sorted(all_pairs)[:8]
+            pair_correlations = {
+                pair_id: opaque_trace_correlation("scan-pair|" + pair_id) for pair_id in sorted(all_pairs)[:8]
+            }
             local_digest = digest(local_scan, "local")
             remote_digest = digest(remote_scan, "remote")
             local_generation = generation(local_scan)
@@ -4999,8 +5003,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     pass
                 return result
 
-            for index, pair_id in enumerate(selected_pairs):
-                pair_token = opaque_trace_correlation("scan-pair|" + pair_id)
+            for index, (pair_id, pair_token) in enumerate(pair_correlations.items()):
                 local_standing = standing_side("local", pair_id)
                 remote_standing = standing_side("remote", pair_id)
                 details: dict[str, object] = {
@@ -5050,181 +5053,46 @@ class ModelUpdater(_ControllerCoreAccess):
                         pair_membership(builder_unknown_local_ids, pair_id),
                     ],
                 }
-                emitter.record(
-                    "model_updater", "scan_pair_join", details,
-                    stage="scan_authority", event_type="state_transition",
-                    category="scan.pair_join", level="info",
-                    corr_id=pair_token, flow_id=pair_token, trace_scope="flow",
-                )
+                record_scan_join(emitter, "scan_pair_join", details, pair_token)
 
-            # Join a small prefix of the already-computed scoped accumulator
-            # snapshot to its filtered/reconciled inputs and the published
-            # Model.  This is one sibling record at the existing publication
-            # boundary, rather than another per-root event family or retained
-            # signature owner.  Root IDs and names never leave this function.
             if isinstance(remote_scoped_snapshot, Mapping):
                 root_total = len(remote_scoped_snapshot)
-                pair_indexes = {pair_id: index for index, pair_id in enumerate(selected_pairs)}
-                selected_roots: list[tuple[int, tuple[Optional[str], str], SystemFile]] = []
-                for key, root in islice(remote_scoped_snapshot.items(), 8):
-                    if not isinstance(key, tuple) or len(key) != 2 or not isinstance(root, SystemFile):
-                        continue
-                    pair_id, root_name = key
-                    if (pair_id is not None and not isinstance(pair_id, str)) or \
-                            not isinstance(root_name, str) or not root_name:
-                        continue
-                    if pair_id not in pair_indexes:
-                        continue
-                    selected_roots.append((pair_indexes[pair_id], key, root))
-
-                selected_keys = {key for _index, key, _root in selected_roots}
-                reconciled_keys: set[tuple[Optional[str], str]] = set()
-                if isinstance(reconciled_remote_roots, (list, tuple)) and selected_keys:
-                    for reconciled_root in islice(reconciled_remote_roots, 8):
-                        if not isinstance(reconciled_root, SystemFile):
-                            continue
-                        key = (reconciled_root.path_pair_id, reconciled_root.name)
-                        if key in selected_keys:
-                            reconciled_keys.add(key)
-
-                model_states: dict[tuple[Optional[str], str], str] = {
-                    key: "unknown" for _index, key, _root in selected_roots
-                }
-                model = getattr(controller, "_Controller__model", None)
-                model_lock = getattr(controller, "_Controller__model_lock", None)
-                expected_publication_id = authority.get("publication_id")
-                expected_model_version = authority.get("model_version")
-                scan_authority_snapshot = getattr(
-                    controller, "_Controller__scan_authority_snapshot", None,
-                )
-                publication_matches = isinstance(scan_authority_snapshot, dict) and \
-                    scan_authority_snapshot.get("publication_id") == expected_publication_id
-                if model is not None and model_lock is not None and publication_matches and \
-                        type(expected_model_version) is int:
-                    try:
-                        with model_lock:
-                            published_model = getattr(controller, "_Controller__model", None)
-                            if published_model is model and \
-                                    getattr(published_model, "version", None) == expected_model_version:
-                                for _index, key, root in selected_roots:
-                                    try:
-                                        model_file = published_model.get_file(
-                                            ModelFile.build_file_id(root.name, key[0]),
-                                        )
-                                    except (KeyError, ModelError):
-                                        model_states[key] = "missing"
-                                    except Exception:
-                                        model_states[key] = "unknown"
-                                    else:
-                                        remote_present = getattr(model_file, "remote_present", None)
-                                        model_states[key] = (
-                                            "present_remote" if remote_present else "present_local_only"
-                                        ) if type(remote_present) is bool else "unknown"
-                    except Exception:
-                        pass
-
-                root_pair_indexes: list[int] = []
-                root_correlations: list[str] = []
-                root_filtered_states: list[str] = []
-                root_delta_states: list[str] = []
-                root_reconciled_states: list[str] = []
-                root_builder_states: list[str] = []
-                root_model_states: list[str] = []
-                root_pair_authority: list[object] = []
-                builder_remote_reader = getattr(model_builder, "_ModelBuilder__remote_file", None)
-                remote_reconciled = getattr(
-                    controller, "_Controller__reconciled_remote_path_pair_ids", None,
-                )
-                for pair_index, key, root in selected_roots:
-                    pair_id, root_name = key
-                    file_id = ModelFile.build_file_id(root_name, pair_id)
-                    if isinstance(remote_filtered_snapshot, Mapping):
-                        filtered_state = "present" if key in remote_filtered_snapshot else "absent"
-                    else:
-                        filtered_state = "unknown"
-                    if isinstance(progressive_delta_keys, (set, frozenset, list, tuple)):
-                        delta_state = "present" if key in progressive_delta_keys else "unknown"
-                    else:
-                        delta_state = "unknown"
-                    reconciled_state = (
-                        "present" if key in reconciled_keys else "unknown"
-                    ) if isinstance(reconciled_remote_roots, (list, tuple)) else "unknown"
-                    try:
-                        builder_state = "present" if callable(builder_remote_reader) and \
-                            builder_remote_reader(file_id) is not None else \
-                            "missing" if callable(builder_remote_reader) else "unknown"
-                    except Exception:
-                        builder_state = "unknown"
-                    if isinstance(remote_reconciled, (set, frozenset, list, tuple)):
-                        pair_authority = pair_id in remote_reconciled
-                    else:
-                        pair_authority = "unknown"
-                    root_pair_indexes.append(pair_index)
-                    root_correlations.append(opaque_trace_correlation("scan-root|" + file_id))
-                    root_filtered_states.append(filtered_state)
-                    root_delta_states.append(delta_state)
-                    root_reconciled_states.append(reconciled_state)
-                    root_builder_states.append(builder_state)
-                    root_model_states.append(model_states.get(key, "unknown"))
-                    root_pair_authority.append(pair_authority)
-
-                # A mapping's insertion order defines this bounded prefix.  If
-                # it contains more roots than the cap, omitted_count covers
-                # the whole scoped snapshot; it does not imply absence for any
-                # omitted or out-of-selected-pair root.
-                root_omitted = max(0, root_total - len(selected_roots))
+                selected_roots = select_remote_root_joins(remote_scoped_snapshot, pair_correlations)
                 if selected_roots:
-                    root_event_id = opaque_trace_correlation(
-                        "scan-root-set|{}".format(expected_publication_id),
-                    )
-                    # The child-ingress record is capped at 8 KiB including
-                    # metadata. Encode fixed-width opaque correlations and
-                    # one-character state codes to fit eight roots while
-                    # preserving the category metadata.
-                    # Schema v1 column order is filtered, delta, reconciled,
-                    # Builder, published Model, remote-pair authority.
-                    state_code = {
-                        "present": "p", "absent": "a", "unknown": "u",
-                        "missing": "m", "present_remote": "r",
-                        "present_local_only": "l", True: "t", False: "f",
-                    }
-                    root_states = "".join(
-                        state_code.get(filtered, "u") +
-                        state_code.get(delta, "u") +
-                        state_code.get(reconciled, "u") +
-                        state_code.get(builder, "u") +
-                        state_code.get(model, "u") +
-                        state_code.get(authority_value, "u")
-                        for filtered, delta, reconciled, builder, model, authority_value in zip(
-                            root_filtered_states, root_delta_states, root_reconciled_states,
-                            root_builder_states, root_model_states, root_pair_authority,
-                        )
-                    )
-                    emitter.record(
-                        "model_updater", "scan_root_membership_join", {
-                            "schema": "scan_remote_root_membership.v1",
-                            "target_correlation": root_event_id,
-                            "publication_id": expected_publication_id,
-                            "model_version": expected_model_version,
-                            "scoped_root_total": root_total,
-                            "selected_root_count": len(selected_roots),
-                            "omitted_root_count": root_omitted,
-                            "omitted_scope": "prefix_or_unselected_pairs",
-                            "selection": "scoped_iteration_prefix_8",
-                            "reconciled_scope": "delta_output",
-                            "pair_correlations": "".join(
-                                opaque_trace_correlation("scan-pair|" + pair_id)
-                                for pair_id in selected_pairs
-                            ),
-                            "root_pair_indexes": "".join(
-                                format(index, "x") for index in root_pair_indexes
-                            ),
-                            "root_correlations": "".join(root_correlations),
-                            "root_state_codes": root_states,
-                        },
-                        stage="scan_authority", event_type="state_transition",
-                        category="scan.pair_join", level="info",
-                        corr_id=root_event_id, flow_id=root_event_id, trace_scope="flow",
+                    model_codes: dict[tuple[str, str], str] = {}
+                    model = getattr(controller, "_Controller__model", None)
+                    model_lock = getattr(controller, "_Controller__model_lock", None)
+                    expected_model_version = authority.get("model_version")
+                    standing = getattr(controller, "_Controller__scan_authority_snapshot", None)
+                    publication_matches = isinstance(standing, dict) and \
+                        standing.get("publication_id") == authority.get("publication_id")
+                    if model is not None and model_lock is not None and publication_matches and \
+                            type(expected_model_version) is int:
+                        try:
+                            with model_lock:
+                                published_model = getattr(controller, "_Controller__model", None)
+                                if published_model is model and \
+                                        getattr(published_model, "version", None) == expected_model_version:
+                                    for row in selected_roots:
+                                        try:
+                                            model_file = published_model.get_file(row.model_file_id)
+                                        except (KeyError, ModelError):
+                                            model_codes[row.key] = "m"
+                                        except Exception:
+                                            pass
+                                        else:
+                                            remote_present = getattr(model_file, "remote_present", None)
+                                            if type(remote_present) is bool:
+                                                model_codes[row.key] = "r" if remote_present else "l"
+                        except Exception:
+                            pass
+                    record_remote_root_membership(
+                        emitter, authority, pair_correlations, selected_roots, root_total,
+                        filtered=remote_filtered_snapshot, delta=progressive_delta_keys,
+                        reconciled=reconciled_remote_roots,
+                        builder_lookup=getattr(model_builder, "_ModelBuilder__remote_file", None),
+                        model_codes=model_codes,
+                        remote_authority=getattr(controller, "_Controller__reconciled_remote_path_pair_ids", None),
                     )
 
             # Sample bounded raw and consumed prefixes as one sibling of the
@@ -5425,8 +5293,7 @@ class ModelUpdater(_ControllerCoreAccess):
         correlation = opaque_trace_correlation(
             "scan-status-publication|{}|{}".format(publication_id, expected_version),
         )
-        emitter.record(
-            "model_updater", "scan_status_publication_join", {
+        record_scan_join(emitter, "scan_status_publication_join", {
                 "schema": "scan_status_publication_join.v2",
                 "pub": publication_id if type(publication_id) is int else None,
                 "ver": expected_version if type(expected_version) is int else None,
@@ -5448,10 +5315,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 "msrc": "".join(cast(str, row["model_presence"]) for row in rows),
                 "rel": "".join(cast(str, row["relation"]) for row in rows),
                 "join": "".join(cast(str, row["join"]) for row in rows),
-            }, stage="scan_authority", event_type="state_transition",
-            category="scan.pair_join", level="info", corr_id=correlation,
-            flow_id=correlation, trace_scope="flow",
-        )
+            }, correlation)
 
     def _completion_gate_trace_enabled(self, level: str = "info") -> bool:
         """Check the global trace gate before diagnostic-only marker reads."""

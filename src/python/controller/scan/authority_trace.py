@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 import time
+from itertools import islice
 from logging import Logger
-from typing import TYPE_CHECKING, Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping, NamedTuple
 
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
+from model import ModelFile
+from system import SystemFile
 
 from .authority import (
     ScanAuthorityIntake, ScanIntentDecision, bounded_generation, external_scan_failure_reason,
@@ -82,6 +85,86 @@ def record_settled_scan_authority(
                 logger.debug("Ignoring scan authority breadcrumb failure", exc_info=True)
             except Exception:
                 pass
+
+
+def record_scan_join(emitter: object, message: str, details: dict[str, object], correlation: str) -> None:
+    emitter.record(
+        "model_updater", message, details, stage="scan_authority", event_type="state_transition",
+        category="scan.pair_join", level="info", corr_id=correlation, flow_id=correlation, trace_scope="flow",
+    )
+
+
+class RemoteRootJoin(NamedTuple):
+    pair_index: int
+    key: tuple[str, str]
+    file_id: str
+    source: SystemFile
+
+    @property
+    def model_file_id(self) -> str:
+        # A mismatched input key still uses the source name for the Model lookup.
+        pair_id, name = self.key
+        source_name = self.source.name
+        return self.file_id if source_name == name else ModelFile.build_file_id(source_name, pair_id)
+
+
+def select_remote_root_joins(snapshot: Mapping[object, object], pairs: Mapping[str, str]) -> list[RemoteRootJoin]:
+    """Take the first eight input slots, retaining only roots in selected pairs."""
+    indexes = {pair_id: index for index, pair_id in enumerate(pairs)}
+    selected = []
+    for key, root in islice(snapshot.items(), 8):
+        if not isinstance(key, tuple) or len(key) != 2 or not isinstance(root, SystemFile):
+            continue
+        pair_id, name = key
+        if not isinstance(pair_id, str) or pair_id not in indexes or not isinstance(name, str) or not name:
+            continue
+        selected.append(RemoteRootJoin(indexes[pair_id], (pair_id, name), ModelFile.build_file_id(name, pair_id), root))
+    return selected
+
+
+def record_remote_root_membership(
+        emitter: object, authority: Mapping[str, object], pair_correlations: Mapping[str, str],
+        roots: list[RemoteRootJoin], root_total: int, *,
+        filtered: object, delta: object, reconciled: object, builder_lookup: object,
+        model_codes: Mapping[tuple[str, str], str], remote_authority: object,
+) -> None:
+    reconciled_keys = {(root.path_pair_id, root.name) for root in islice(reconciled, 8)
+                       if isinstance(root, SystemFile)} if isinstance(reconciled, (list, tuple)) else set()
+    codes = []
+    for row in roots:
+        # Schema v1 columns: filtered, delta, reconciled, Builder, Model, remote-pair authority.
+        filtered_code = ("p" if row.key in filtered else "a") if isinstance(filtered, Mapping) else "u"
+        delta_code = "p" if isinstance(delta, (set, frozenset, list, tuple)) and row.key in delta else "u"
+        reconciled_code = "p" if row.key in reconciled_keys else "u"
+        builder_code = "u"
+        if callable(builder_lookup):
+            try:
+                builder_code = "p" if builder_lookup(row.file_id) is not None else "m"
+            except Exception:
+                pass
+        pair_code = ("t" if row.key[0] in remote_authority else "f") \
+            if isinstance(remote_authority, (set, frozenset, list, tuple)) else "u"
+        codes.append(filtered_code + delta_code + reconciled_code + builder_code + model_codes.get(row.key, "u") + pair_code)
+
+    publication_id = authority.get("publication_id")
+    correlation = opaque_trace_correlation("scan-root-set|{}".format(publication_id))
+    # Compact columns keep all eight rows and event metadata within the ingress byte cap.
+    record_scan_join(emitter, "scan_root_membership_join", {
+        "schema": "scan_remote_root_membership.v1",
+        "target_correlation": correlation,
+        "publication_id": publication_id,
+        "model_version": authority.get("model_version"),
+        "scoped_root_total": root_total,
+        "selected_root_count": len(roots),
+        "omitted_root_count": max(0, root_total - len(roots)),
+        "omitted_scope": "prefix_or_unselected_pairs",
+        "selection": "scoped_iteration_prefix_8",
+        "reconciled_scope": "delta_output",
+        "pair_correlations": "".join(pair_correlations.values()),
+        "root_pair_indexes": "".join(format(row.pair_index, "x") for row in roots),
+        "root_correlations": "".join(opaque_trace_correlation("scan-root|" + row.file_id) for row in roots),
+        "root_state_codes": "".join(codes),
+    }, correlation)
 
 
 def _token_facts(token: object, baseline: object) -> tuple[bool | None, str]:

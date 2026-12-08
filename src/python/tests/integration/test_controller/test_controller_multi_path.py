@@ -722,7 +722,7 @@ class TestControllerMultiPath(unittest.TestCase):
         spool = os.path.join(self.work_dir, "settled-scan-spool")
         trace = BreadcrumbTraceCollector(
             lambda: True, max_entries=128, durable_enabled=True, durable_path=spool,
-            policy={"default": "off", "rules": {"scan.authority": "info"}},
+            policy={"default": "off", "rules": {"scan.authority": "info", "scan.pair_join": "info"}},
         )
         self.context.breadcrumb_trace = trace
         try:
@@ -787,6 +787,23 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertEqual(expected_prefix, list(retained.items()))
                 self.assertEqual(authority["outcome"], retained["outcome"])
                 self.assertNotIn(name, json.dumps(finalized))
+                pair_ref = opaque_trace_correlation("scan-pair|" + pair)
+                root_ref = opaque_trace_correlation("scan-root|" + file_id)
+                joined_pair = next(row["details"] for row in records if row.get("message") == "scan_pair_join"
+                                   and row.get("corr_id") == pair_ref
+                                   and row["details"]["publication_id"] == authority["publication_id"])
+                self.assertEqual(authority["outcome"], joined_pair["outcome"])
+                joined_roots = next(row["details"] for row in records
+                                    if row.get("message") == "scan_root_membership_join"
+                                    and row["details"]["publication_id"] == authority["publication_id"])
+                self.assertEqual(authority["model_version"], joined_roots["model_version"])
+                root_refs = joined_roots["root_correlations"]
+                width = len(root_ref)
+                position = [root_refs[index:index + width] for index in range(0, len(root_refs), width)].index(root_ref)
+                pair_index = int(joined_roots["root_pair_indexes"][position], 16)
+                self.assertEqual(pair_ref, joined_roots["pair_correlations"][pair_index * width:(pair_index + 1) * width])
+                self.assertEqual("r", joined_roots["root_state_codes"][position * 6 + 4])
+                self.assertNotIn(name, json.dumps(joined_roots))
             finally:
                 body.close()
         finally:
