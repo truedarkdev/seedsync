@@ -19,7 +19,6 @@ import math
 import multiprocessing
 import os
 import posixpath
-import ntpath
 import stat
 import time
 import errno
@@ -73,7 +72,7 @@ from .retry_root_proof import (
 )
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, path_contains, path_is_within,
-    retry_root_layout_is_disjoint, retry_root_logical_scopes,
+    retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
@@ -127,7 +126,7 @@ from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
-from .delete.delete_plan import LocalDeleteMode, LocalDeleteTargets, locate_local_delete_targets, plan_local_delete
+from .delete.delete_plan import LocalDeleteMode, LocalDeletePlan, LocalDeleteProof, LocalDeleteScope
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
@@ -775,6 +774,14 @@ class _PendingFinalVerification:
     invalidation: tuple[str, int] | None = None
 
 
+@dataclass(frozen=True)
+class _LocalDeletePreparation:
+    file_id: str
+    scope: LocalDeleteScope
+    lifecycle: int
+    future: Future[LocalDeletePlan]
+
+
 class _ManualRetryMove(_ChildPublicationBoundary):
     """Use the native publisher's private-copy path for one fully staged root."""
 
@@ -1410,6 +1417,7 @@ class Controller:
             self.callbacks: List[Controller.Command.ICallback] = []
             self.duplicate_waiter_count = 0
             self.delete_identity = filename
+            self.local_delete_preparation: _LocalDeletePreparation | None = None
             self.lifecycle_token: Optional[tuple[int, int]] = None
             self.retry_move_guard: Optional[str] = None
             self.retry_collision_result: RetiredRetryCollision | RetryMoveFailure | None = None
@@ -5601,6 +5609,7 @@ class Controller:
             except Exception:
                 self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
             finally:
+                self.__cancel_local_delete_proofs()
                 self.__command_processes.close(self.__teardown_process, self.__command_state_lock())
                 active_scan_process_stopped = self.__teardown_process("active scan process", self.__active_scan_process)
                 self.__teardown_process("local scan process", self.__local_scan_process)
@@ -8280,31 +8289,7 @@ class Controller:
         self.__persist.extracted_file_names.difference_update(stale_extracted_file_names)
         self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
 
-    @staticmethod
-    def __safe_final_move_candidate(root: str, name: str) -> Optional[str]:
-        normalized_name = name.replace("\\", "/")
-        if not normalized_name or os.path.isabs(name) or ntpath.isabs(name):
-            return None
-        parts = normalized_name.split("/")
-        if any(part in ("", ".", "..") for part in parts):
-            return None
-        try:
-            canonical_root = os.path.realpath(root)
-            candidate = os.path.normpath(os.path.join(root, *parts))
-            resolved_candidate = os.path.realpath(candidate)
-            if os.path.normcase(os.path.commonpath([canonical_root, resolved_candidate])) != os.path.normcase(canonical_root):
-                return None
-            current = os.path.normpath(root)
-            for part in parts:
-                current = os.path.join(current, part)
-                try:
-                    if stat.S_ISLNK(os.lstat(current).st_mode):
-                        return None
-                except FileNotFoundError:
-                    continue
-            return candidate
-        except (OSError, ValueError):
-            return None
+    __safe_final_move_candidate = staticmethod(safe_local_candidate)
 
     @staticmethod
     def __safe_recovery_staging_entry(root: str, name: str, is_dir: bool) -> Optional[str]:
@@ -10333,34 +10318,15 @@ class Controller:
             return visit(src, "")
         return os.path.lexists(src + suffix) or os.path.lexists(src + ".lftp-pget-status")
 
-    def __get_delete_local_target(self, file: ModelFile) -> Tuple[str, str]:
+    def __local_delete_scope(self, file: ModelFile) -> LocalDeleteScope:
         path_pair = self.__get_path_pair(file.path_pair_id)
-        final_path = path_pair.local_path if path_pair is not None else self.__legacy_local_path
-        staging_path = self.__get_staging_path(file.path_pair_id if path_pair is not None else None)
-        relative_path = self.__canonical_relative_transfer_path(file)
-        local_name = os.path.join(*relative_path.split("/"))
-        final_target = os.path.join(final_path, local_name)
-
-        if os.path.exists(final_target) or not staging_path:
-            return final_path, local_name
-
-        staging_target = os.path.join(staging_path, local_name)
-        if os.path.exists(staging_target):
-            return staging_path, local_name
-
-        staging_target = os.path.join(staging_path, local_name + Constants.LFTP_TEMP_FILE_SUFFIX)
-        if os.path.exists(staging_target):
-            return staging_path, local_name + Constants.LFTP_TEMP_FILE_SUFFIX
-
-        return final_path, local_name
-
-    def __plan_delete_local_targets(self, file: ModelFile) -> LocalDeleteTargets:
-        path_pair = self.__get_path_pair(file.path_pair_id)
-        return locate_local_delete_targets(
+        stage = self.__get_staging_path(file.path_pair_id)
+        return LocalDeleteScope(
             path_pair.local_path if path_pair is not None else self.__legacy_local_path,
-            self.__get_staging_path(file.path_pair_id if path_pair is not None else None),
-            self.__canonical_relative_transfer_path(file), bool(file.is_dir), self.__safe_final_move_candidate,
-            lambda: self.__get_delete_local_target(file),
+            stage if path_pair is not None or file.path_pair_id is None else self.__get_staging_path(),
+            stage,
+            self.__canonical_relative_transfer_path(file), bool(file.is_dir),
+            file.local_size is not None, file.state == ModelFile.State.MOVE_FAILED,
         )
 
     def __absent_move_failure_repair_blocker(self, file: ModelFile) -> Optional[str]:
@@ -11175,6 +11141,50 @@ class Controller:
                     deferred_refs.remove(deferred_command)
                 self.__command_queue.put(deferred_command)
 
+    def __requeue_ready_delete_proofs(self, drain_file_ids: set[str]) -> None:
+        with self.__command_state_lock():
+            pending = self.__deferred_delete_commands()
+            for command in tuple(pending):
+                proof = command.local_delete_preparation
+                if proof is not None and proof.future.done():
+                    drain_file_ids.add(proof.file_id)
+                    pending.remove(command)
+                    self.__command_queue.put(command)
+
+    def __cancel_local_delete_proofs(self) -> None:
+        proofs: list[tuple[Controller.Command, _LocalDeletePreparation]] = []
+        with self.__command_state_lock():
+            pending = self.__deferred_delete_commands()
+            for command in tuple(pending):
+                proof = command.local_delete_preparation
+                if proof is not None:
+                    pending.remove(command)
+                    self.__pending_command_dispatch_file_ids.discard(proof.file_id)
+                    proofs.append((command, proof))
+        for command, proof in proofs:
+            proof.future.cancel()
+            for callback in command.callbacks:
+                self.__best_effort_teardown(
+                    "Delete Local proof callback", lambda: callback.on_failure("Controller is busy", 503),
+                )
+
+    def __defer_delete_at_capacity(
+            self, command: Command, deferred_commands: list[Command], *, preparing: bool = False,
+    ) -> bool:
+        with self.__command_state_lock():
+            preparations = sum(
+                command.local_delete_preparation is not None for command in self.__deferred_delete_commands()
+            )
+            active = len(self.__command_processes) + preparations
+        limit = self._MAX_CONCURRENT_COMMAND_PROCESSES
+        # Leave one executor thread available to collect or dispose a native
+        # Delete, even when every in-flight preparation is blocked on storage.
+        if active < limit and (not preparing or preparations < limit - 1):
+            return False
+        self.__defer_delete_command(command, deferred_commands)
+        self.logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename, active)
+        return True
+
     def __should_auto_purge_local_file(self, file: ModelFile) -> bool:
         if file.is_dir or file.remote_size is not None or file.local_size != 0:
             return False
@@ -11192,34 +11202,15 @@ class Controller:
         file: ModelFile,
         post_callback: Callable[[], None],
         command: Optional["Controller.Command"] = None,
-        artifact_paths: tuple[str, ...] = (),
-        artifact_root: Optional[str] = None,
-        delete_primary: bool = True,
-        additional_targets: tuple[tuple[str, str, bool], ...] = (),
-        primary_target: Optional[tuple[str, str]] = None,
+        proof: LocalDeleteProof | None = None,
     ) -> "Controller.CommandProcessWrapper":
-        delete_local_path, delete_local_name = primary_target or self.__get_delete_local_target(file)
-        # A bounded one-result IPC slot reports physical selected-location
-        # outcomes for the dual-root operation without retaining new state.
-        planned_locations = (1 if delete_primary else 0) + len(additional_targets)
+        planned_locations = 1 if proof is None else int(proof.plan.delete_primary) + len(proof.plan.additional_targets)
         result, result_writer = multiprocessing.Pipe(duplex=False) if planned_locations > 1 else (None, None)
-        process_kwargs: dict[str, object] = {
-            "local_path": delete_local_path,
-            "file_name": delete_local_name,
-            # Preserve the model/plan target kind across the process boundary;
-            # DeleteLocalProcess rejects any later filesystem type change.
-            "allow_recursive": file.is_dir,
-        }
-        if artifact_paths:
-            process_kwargs["artifact_paths"] = artifact_paths
-            process_kwargs["artifact_root"] = artifact_root
-        if not delete_primary:
-            process_kwargs["delete_primary"] = False
-        if additional_targets:
-            process_kwargs["additional_targets"] = additional_targets
-        if result_writer is not None:
-            process_kwargs["result_writer"] = result_writer
-        process = DeleteLocalProcess(**process_kwargs)  # type: ignore[arg-type]
+        if proof is None:
+            local_path, file_name = self.__local_delete_scope(file).auto_purge_target()
+            process = DeleteLocalProcess(local_path=local_path, file_name=file_name, allow_recursive=file.is_dir)
+        else:
+            process = DeleteLocalProcess(proof=proof, result_writer=result_writer)
         process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         command_wrapper = Controller.CommandProcessWrapper(
             command=command or Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id),
@@ -11234,14 +11225,6 @@ class Controller:
         command_wrapper.delete_local_planned_location_count = planned_locations if result is not None else None
         self.__start_delete_worker(command_wrapper)
         return command_wrapper
-
-    def __delete_local_artifact_plan(self, file: ModelFile) -> tuple[tuple[str, ...], Optional[str]]:
-        staging_path = self.__get_staging_path(file.path_pair_id)
-        if not isinstance(staging_path, str) or not staging_path or not os.path.exists(staging_path):
-            return (), None
-        return Lftp.get_safe_file_artifact_delete_paths(
-            staging_path, self.__canonical_relative_transfer_path(file),
-        ), staging_path
 
     @staticmethod
     def __startup_recovery_relative_paths(file_ids: Iterable[str], pair_id: Optional[str]) -> set[str]:
@@ -13421,15 +13404,12 @@ class Controller:
             self, command: Command, file: ModelFile, deferred_commands: list[Command],
             fail: Callable[[Command, str, int, ModelFile], None],
     ) -> bool:
-        active = len(self.__command_processes)
-        at_capacity = active >= Controller._MAX_CONCURRENT_COMMAND_PROCESSES
-        if at_capacity or any(
+        if self.__defer_delete_at_capacity(command, deferred_commands):
+            return False
+        if any(
                 owner.disposal is not None and self.__active_command_matches_delete(owner, file.file_id, command.action)
                 for owner in self.__command_processes):
             self.__defer_delete_command(command, deferred_commands)
-            if at_capacity:
-                self.logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename,
-                                  active)
             return False
         if not self.__cancel_folder_resume_for(file):
             fail(command, "Folder restart intent could not be revoked", 503, file)
@@ -13480,18 +13460,36 @@ class Controller:
                     return
                 fail(command, "Local file is still being compared; Delete Local was rejected", 409, file)
                 return
-            targets = self.__plan_delete_local_targets(file)
         except (LftpError, OSError) as error:
             fail(command, str(error), 409, file)
             return
 
         try:
-            artifacts, artifact_root = ((), None) if file.is_dir else self.__delete_local_artifact_plan(file)
-        except LftpError as error:
+            scope = self.__local_delete_scope(file)
+            lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
+            preparation = command.local_delete_preparation
+            if preparation is not None:
+                if (preparation.file_id, preparation.scope, preparation.lifecycle) != (file_id, scope, lifecycle):
+                    fail(command, "Delete Local target could not be verified", 409, file)
+                    return
+                plan = preparation.future.result()
+            elif scope.move_failed and not scope.modeled_local:
+                # Metadata-only repair requires immediate physical absence
+                # alongside the existing current scan/status authority.
+                plan = scope.prepare()
+            else:
+                if self.__defer_delete_at_capacity(command, deferred_commands, preparing=True):
+                    return
+                receipt = self.__command_processes.submit(scope.prepare)
+                command.local_delete_preparation = _LocalDeletePreparation(file_id, scope, lifecycle, receipt)
+                if not receipt.done():
+                    with self.__command_state_lock():
+                        self.__deferred_delete_commands().append(command)
+                    return
+                plan = receipt.result()
+        except (LftpError, OSError) as error:
             fail(command, str(error), 409, file)
             return
-        plan = plan_local_delete(*targets, artifacts, artifact_root,
-                                 modeled_local=file.local_size is not None, move_failed=file.state == ModelFile.State.MOVE_FAILED)
 
         if plan.mode is LocalDeleteMode.MISSING:
             fail(command, "File '{}' does not exist locally".format(command.filename), 404, file)
@@ -13527,9 +13525,7 @@ class Controller:
                 if path_pair_id is None
                 else force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="delete_local")
             ),
-            command=command, artifact_paths=plan.artifact_paths, artifact_root=plan.artifact_root,
-            delete_primary=plan.delete_primary, additional_targets=plan.additional_targets,
-            primary_target=plan.primary_target,
+            command=command, proof=LocalDeleteProof(scope, plan),
         )
         self.__persist.stopped_file_names.add(file_id)
         self.__validate_worker.control_process.clear(file_id)
@@ -13602,6 +13598,9 @@ class Controller:
         finally:
             with self.__work_state_lock:
                 parked = {entry.file_id for entry in self.__auxiliary_start_dispatches.values()}
+                with self.__command_state_lock():
+                    parked.update(command.local_delete_preparation.file_id for command in self.__deferred_delete_commands()
+                                  if command.local_delete_preparation is not None)
                 self.__pending_command_dispatch_file_ids.difference_update(drain_file_ids - parked)
             self.__command_dispatch_drain_file_ids = None
 
@@ -14168,6 +14167,7 @@ class Controller:
         # (or bounded reconciliation expires an unobserved acknowledgement).
         self.__reconcile_queue_dispatch_pending()
         joined_queue_commands = self.__prepare_deferred_queue_retries()
+        self.__requeue_ready_delete_proofs(drain_file_ids)
         pending_queue_dispatches = self.__pending_queues
         stopped_queue_lifecycle_ids: set[str] = set()
         # Commands already queued keep precedence over proof and copy settlement.

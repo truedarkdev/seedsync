@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import os
 import stat
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 from common import Constants
-from lftp import LftpError
+from lftp import Lftp, LftpError
+from ..storage_geometry import safe_local_candidate
 
 
 class LocalDeleteTargets(NamedTuple):
@@ -20,23 +21,18 @@ class LocalDeleteTargets(NamedTuple):
 
 def locate_local_delete_targets(
         final_root: str, staging_root: str | None, relative_name: str, recursive: bool,
-        safe_candidate: Callable[[str, str], str | None], fallback: Callable[[], tuple[str, str]],
 ) -> LocalDeleteTargets:
     """Select physical locations in Final-first order before starting the worker."""
     targets: list[tuple[str, str, bool]] = []
     seen: set[str] = set()
-    for root in (final_root, staging_root):
+    for root in dict.fromkeys((final_root, staging_root)):
         if not isinstance(root, str) or not root:
             continue
-        names = [relative_name]
+        names = (relative_name,)
         if not recursive and root == staging_root:
-            direct = safe_candidate(root, relative_name)
-            if direct is None:
-                raise LftpError("Delete Local target is unsafe")
-            if not os.path.lexists(direct):
-                names.append(relative_name + Constants.LFTP_TEMP_FILE_SUFFIX)
+            names += (relative_name + Constants.LFTP_TEMP_FILE_SUFFIX,)
         for name in names:
-            candidate = safe_candidate(root, name)
+            candidate = safe_local_candidate(root, name)
             if candidate is None:
                 raise LftpError("Delete Local target is unsafe")
             try:
@@ -54,14 +50,13 @@ def locate_local_delete_targets(
                     (not recursive and not stat.S_ISREG(info.st_mode)):
                 raise LftpError("Delete Local target type or root is unsafe")
             identity = _path_identity(candidate)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            targets.append((root, name, recursive))
+            if identity not in seen:
+                seen.add(identity)
+                targets.append((root, name, recursive))
             if not recursive:
                 break
     if not targets:
-        return LocalDeleteTargets(fallback(), (), 0)
+        return LocalDeleteTargets((final_root, _local_name(relative_name)), (), 0)
     root, name, _ = targets[0]
     return LocalDeleteTargets((root, name), tuple(targets[1:]), len(targets))
 
@@ -81,6 +76,74 @@ class LocalDeletePlan:
     delete_primary: bool
     requires_absence_proof: bool
     mode: LocalDeleteMode
+    witness: tuple[tuple[str, int, int, int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class LocalDeleteScope:
+    final_root: str
+    staging_root: str | None
+    artifact_root: str | None
+    relative_name: str
+    recursive: bool
+    modeled_local: bool
+    move_failed: bool
+
+    def prepare(self) -> LocalDeletePlan:
+        targets = locate_local_delete_targets(
+            self.final_root, self.staging_root, self.relative_name, self.recursive,
+        )
+        artifact_root = self.artifact_root
+        if self.recursive or not isinstance(artifact_root, str) or not artifact_root or not os.path.exists(artifact_root):
+            artifact_root = None
+        artifacts = Lftp.get_safe_file_artifact_delete_paths(artifact_root, self.relative_name) if artifact_root else ()
+        plan = plan_local_delete(*targets, artifacts, artifact_root,
+                                 modeled_local=self.modeled_local, move_failed=self.move_failed)
+        paths = tuple(os.path.join(root, name) for root, name, _ in targets.additional) + plan.artifact_paths
+        if targets.count:
+            paths = (os.path.join(*targets.primary), *paths)
+        return replace(plan, witness=tuple(_witness(path) for path in paths))
+
+    def auto_purge_target(self) -> tuple[str, str]:
+        """Auto-purge continues to select only the first modeled zero-byte location."""
+        local_name = _local_name(self.relative_name)
+        final = self.final_root, local_name
+        if self.staging_root:
+            for root, name in (final, (self.staging_root, local_name),
+                               (self.staging_root, local_name + Constants.LFTP_TEMP_FILE_SUFFIX)):
+                if os.path.exists(os.path.join(root, name)):
+                    return root, name
+        return final
+
+
+@dataclass(frozen=True)
+class LocalDeleteProof:
+    scope: LocalDeleteScope
+    plan: LocalDeletePlan
+
+    def recheck(self) -> None:
+        try:
+            current = self.scope.prepare()
+        except LftpError as error:
+            raise OSError("Delete Local target could not be verified") from error
+        if current == self.plan:
+            return
+        # Preserve the existing missing-target failure when a selected entry
+        # is gone. Other substitutions leave both locations untouched.
+        current_paths = {path for path, *_ in current.witness}
+        for path, *_ in self.plan.witness:
+            if path not in current_paths and not os.path.lexists(path):
+                raise FileNotFoundError(path)
+        raise OSError("Delete Local target could not be verified")
+
+
+def _local_name(relative_name: str) -> str:
+    return os.path.join(*relative_name.split("/"))
+
+
+def _witness(path: str) -> tuple[str, int, int, int, int]:
+    entry = os.lstat(path)
+    return path, entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode), entry.st_ctime_ns
 
 
 def plan_local_delete(

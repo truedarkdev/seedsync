@@ -22,6 +22,7 @@ from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
+from lftp import Lftp
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
 from web import WebAppBuilder
@@ -276,7 +277,10 @@ class TestControllerMultiPath(unittest.TestCase):
         self.addCleanup(release_receipt.set)
         self.controller.queue_command(delete)
         with patch.object(DeleteLocalProcess, "read_report", held_native_receipt):
-            self.controller.process()
+            self._process_until(
+                lambda: bool(self.controller._Controller__command_processes),
+                "Delete Local did not start after target proof",
+            )
         wrapper, = self.controller._Controller__command_processes
         wrapper.process.join(timeout=5)
         self.assertEqual(0, wrapper.process.exitcode)
@@ -353,6 +357,129 @@ class TestControllerMultiPath(unittest.TestCase):
         callback.on_failure.assert_not_called()
         duplicate_callback.on_success.assert_called_once_with()
         duplicate_callback.on_failure.assert_not_called()
+
+    def test_held_delete_target_proof_allows_authenticated_peer_queue(self):
+        name = self.duplicate_name
+        self._write_file(self.local_movies, name, 16)
+        self._write_file(self.remote_tv, name, 1024 * 1024)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self._start_controller()
+        self._wait_for_duplicate_roots()
+        self._process_until(
+            lambda: all(self.controller.is_path_pair_reconciled(pair) for pair in (
+                self.movies_pair_id, self.tv_pair_id,
+            )),
+            "The selected Delete and peer Queue must start with reconciled pairs",
+        )
+        selected = self._get_model_file_by_pair(self.movies_pair_id)
+        peer = self._get_model_file_by_pair(self.tv_pair_id)
+        stage = self.controller._Controller__get_staging_path(self.movies_pair_id)
+        selected_path = os.path.join(self.local_movies, name)
+        self._write_file(stage, f"{name}.lftp-pget-status", 8)
+        sidecar = os.path.join(stage, f"{name}.lftp-pget-status")
+        app = self._authenticated_delete_app()
+        selected_query = urlencode({"file_id": selected.file_id, "path_pair_id": self.movies_pair_id})
+        peer_query = urlencode({"file_id": peer.file_id, "path_pair_id": self.tv_pair_id})
+        entered, release, stop = Event(), Event(), Event()
+        read_artifacts = Lftp.get_safe_file_artifact_delete_paths
+
+        def held_artifact_read(local_dir, relative_name):
+            if (local_dir, relative_name) == (stage, name):
+                entered.set()
+                assert release.wait(12)
+            return read_artifacts(local_dir, relative_name)
+
+        def run_controller():
+            while not stop.is_set():
+                self.controller.process()
+                stop.wait(0.03)
+
+        with patch.object(Lftp, "get_safe_file_artifact_delete_paths", side_effect=held_artifact_read), \
+                ThreadPoolExecutor(max_workers=3) as executor:
+            cycle = executor.submit(run_controller)
+            delete = executor.submit(app.delete, f"/server/command/delete_local/{name}?{selected_query}")
+            duplicate = None
+            try:
+                self.assertTrue(entered.wait(5), "Delete did not start native target proof")
+                with self.controller_persist.try_state_transaction() as persist_available:
+                    work_available = self.controller._Controller__work_state_lock.acquire(blocking=False)
+                    if work_available:
+                        self.controller._Controller__work_state_lock.release()
+                queue = executor.submit(app.post, f"/server/command/queue/{name}?{peer_query}")
+                try:
+                    self.assertEqual(200, queue.result(timeout=3).status_int)
+                except TimeoutError:
+                    self.fail(f"Peer Queue waited for Delete proof, persist={persist_available}, work={work_available}")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    current = self._get_model_file_by_pair(self.tv_pair_id)
+                    if 0 < (current.local_size or 0) < peer.remote_size:
+                        break
+                    time.sleep(0.03)
+                else:
+                    self.fail("Peer did not publish positive progress while Delete proof was held")
+                self.assertFalse(delete.done())
+                self.assertTrue(os.path.isfile(selected_path))
+                self.assertTrue(os.path.isfile(sidecar))
+                overlapping = executor.submit(app.post, f"/server/command/queue/{name}?{selected_query}", status=409)
+                self.assertEqual("Local deletion is still pending; Queue was rejected", overlapping.result(timeout=3).text)
+                duplicate = executor.submit(app.delete, f"/server/command/delete_local/{name}?{selected_query}")
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    with self.controller._Controller__command_state_lock():
+                        if any(len(command.callbacks) == 2 for command in
+                               self.controller._Controller__deferred_delete_command_refs):
+                            break
+                    time.sleep(0.03)
+                else:
+                    self.fail("Duplicate Delete did not attach to the exact held proof")
+                self.assertFalse(duplicate.done())
+            finally:
+                release.set()
+                try:
+                    self.assertEqual(200, delete.result(timeout=6).status_int)
+                    if duplicate is not None:
+                        self.assertEqual(200, duplicate.result(timeout=6).status_int)
+                finally:
+                    stop.set()
+                    cycle.result(timeout=5)
+        self.assertFalse(os.path.exists(selected_path))
+        self.assertFalse(os.path.exists(sidecar))
+
+    def test_authenticated_delete_local_ambiguous_stage_proof_is_read_only(self):
+        name = self.duplicate_name
+        self._write_file(self.local_movies, name, 16)
+        self._write_file(self.local_tv, name, 32)
+        self._start_controller()
+        self._wait_for_duplicate_roots()
+        self._process_until(
+            lambda: self.controller.is_path_pair_reconciled(self.movies_pair_id),
+            "Selected pair must have current scans",
+        )
+        selected = self._get_model_file_by_pair(self.movies_pair_id)
+        stage = self.controller._Controller__get_staging_path(self.movies_pair_id)
+        expected = {
+            os.path.join(stage, name): b"direct",
+            os.path.join(stage, f"{name}.lftp-pget-status"): b"direct-map",
+            os.path.join(stage, f"{name}.lftp"): b"temporary",
+            os.path.join(stage, f"{name}.lftp.lftp-pget-status"): b"temporary-map",
+        }
+        for path, payload in expected.items():
+            with open(path, "wb") as stream:
+                stream.write(payload)
+        expected[os.path.join(self.local_movies, name)] = bytes([255]) * 16
+        expected[os.path.join(self.local_tv, name)] = bytes([255]) * 32
+        app = self._authenticated_delete_app()
+        query = urlencode({"file_id": selected.file_id, "path_pair_id": self.movies_pair_id})
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = executor.submit(app.delete, f"/server/command/delete_local/{name}?{query}", status=409)
+            self._process_until(request.done, "Delete did not reject ambiguous staging proof")
+            self.assertEqual("Delete Local has ambiguous local partial artifacts", request.result().text)
+        self.assertNotIn(selected.file_id, self.controller_persist.stopped_file_names)
+        self.assertEqual([], list(self.controller._Controller__command_processes))
+        for path, payload in expected.items():
+            with open(path, "rb") as stream:
+                self.assertEqual(payload, stream.read())
 
     def test_pending_future_does_not_hold_same_and_other_pair_folder_settlement(self):
         root_name = "peer-folder"

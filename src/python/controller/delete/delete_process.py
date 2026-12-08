@@ -14,6 +14,7 @@ from common import AppOneShotProcess, escape_remote_path_for_shell
 from common.app_process import ExceptionWrapper
 from ssh import Sshcp
 
+from .delete_plan import LocalDeleteProof
 
 class DeleteProcess(AppOneShotProcess):
     """Keep the one-shot report endpoints with the exact native Delete."""
@@ -81,12 +82,19 @@ class DeleteProcess(AppOneShotProcess):
 
 
 class DeleteLocalProcess(DeleteProcess):
-    def __init__(self, local_path: str, file_name: str,
+    def __init__(self, local_path: str = "", file_name: str = "",
                  artifact_paths: Sequence[str] = (), artifact_root: Optional[str] = None,
                  delete_primary: bool = True, allow_recursive: bool = False,
                  additional_targets: Sequence[tuple[str, str, bool]] = (),
-                 result_writer: Connection | None = None):
+                 result_writer: Connection | None = None, proof: LocalDeleteProof | None = None):
         super().__init__(result_writer)
+        if proof is not None:
+            plan = proof.plan
+            local_path, file_name = plan.primary_target
+            artifact_paths, artifact_root = plan.artifact_paths, plan.artifact_root
+            delete_primary = plan.delete_primary
+            allow_recursive = proof.scope.recursive
+            additional_targets = plan.additional_targets
         self.__local_path = local_path
         self.__file_name: object = file_name
         self.__artifact_paths = tuple(artifact_paths)
@@ -94,6 +102,7 @@ class DeleteLocalProcess(DeleteProcess):
         self.__delete_primary = delete_primary
         self.__allow_recursive = allow_recursive
         self.__additional_targets = tuple(additional_targets)
+        self.__proof = proof
 
     def __report_result(self, planned: int, removed: int, partial: Optional[bool]) -> None:
         if self._result_writer is None:
@@ -117,6 +126,13 @@ class DeleteLocalProcess(DeleteProcess):
         if type(self.__allow_recursive) is not bool:
             self.logger.error("Invalid local delete target kind: {}".format(self.__allow_recursive))
             raise ValueError("Invalid local delete target kind")
+        if self.__proof is not None:
+            try:
+                self.__proof.recheck()
+            except OSError:
+                # This check happens before any mutation in either root.
+                self.__report_result(1 + len(self.__additional_targets), 0, False)
+                raise
 
         # Preserve the established one-location path exactly. The stricter
         # all-target preflight below is needed only when one request spans

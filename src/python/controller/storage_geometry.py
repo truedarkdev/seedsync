@@ -1,5 +1,6 @@
 """Resolve Linux storage paths in the mount namespace's backing coordinates."""
 
+import ntpath
 import os
 import posixpath
 import re
@@ -11,6 +12,32 @@ MountRoots = list[tuple[str, str, str]]
 
 def path_contains(parent: str, child: str) -> bool:
     return os.path.commonpath((parent, child)) == parent
+
+
+def safe_local_candidate(root: str, name: str) -> str | None:
+    normalized_name = name.replace("\\", "/")
+    if not normalized_name or os.path.isabs(name) or ntpath.isabs(name):
+        return None
+    parts = normalized_name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    try:
+        canonical_root = os.path.realpath(root)
+        candidate = os.path.normpath(os.path.join(root, *parts))
+        resolved_candidate = os.path.realpath(candidate)
+        if os.path.normcase(os.path.commonpath([canonical_root, resolved_candidate])) != os.path.normcase(canonical_root):
+            return None
+        current = os.path.normpath(root)
+        for part in parts:
+            current = os.path.join(current, part)
+            try:
+                if stat.S_ISLNK(os.lstat(current).st_mode):
+                    return None
+            except FileNotFoundError:
+                continue
+        return candidate
+    except (OSError, ValueError):
+        return None
 
 
 def linux_mountinfo_roots() -> list[tuple[str, str, str]]:

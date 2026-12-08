@@ -1,11 +1,12 @@
 import os
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
-from controller import Controller
-from controller.delete.delete_plan import LocalDeleteMode, locate_local_delete_targets, plan_local_delete
+from controller.delete.delete_plan import (
+    LocalDeleteMode, LocalDeleteProof, LocalDeleteScope, locate_local_delete_targets, plan_local_delete,
+)
+from controller.delete.delete_process import DeleteLocalProcess
 from lftp import LftpError
 
 
@@ -20,12 +21,10 @@ def test_delete_plan_selects_exact_final_and_staged_temporary_payload_without_co
     sidecar = Path(str(staged_payload) + ".lftp-pget-status")
     sidecar.write_bytes(b"repairable map")
 
-    fallback = Mock()
     targets = locate_local_delete_targets(
-        str(final), str(stage), "folder/payload", False, Controller._Controller__safe_final_move_candidate, fallback,
+        str(final), str(stage), "folder/payload", False,
     )
     assert targets == ((str(final), "folder/payload"), ((str(stage), "folder/payload.lftp", False),), 2)
-    fallback.assert_not_called()
     plan = plan_local_delete(*targets, (str(staged_payload), str(sidecar)), str(stage),
                              modeled_local=False, move_failed=True)
     assert plan.mode is LocalDeleteMode.WORKER
@@ -36,19 +35,14 @@ def test_delete_plan_selects_exact_final_and_staged_temporary_payload_without_co
 def test_shared_physical_root_stays_a_single_target(tmp_path):
     path = tmp_path / "payload"
     path.write_bytes(b"abc")
-    owned = locate_local_delete_targets(
-        str(tmp_path), str(tmp_path), "payload", False, Controller._Controller__safe_final_move_candidate, Mock(),
-    )
+    owned = locate_local_delete_targets(str(tmp_path), str(tmp_path), "payload", False)
     assert owned == ((str(tmp_path), "payload"), (), 1)
 
 
-def test_rejected_shape_never_reaches_fallback(tmp_path):
+def test_rejected_shape_never_selects_an_absent_final_target(tmp_path):
     (tmp_path / "folder").mkdir()
-    fallback = Mock()
     with pytest.raises(LftpError, match="target type or root is unsafe"):
-        locate_local_delete_targets(str(tmp_path), None, "folder", False,
-                                    Controller._Controller__safe_final_move_candidate, fallback)
-    fallback.assert_not_called()
+        locate_local_delete_targets(str(tmp_path), None, "folder", False)
 
 
 @pytest.mark.parametrize("modeled_local,move_failed,has_artifact,mode,delete,proof", [
@@ -61,11 +55,33 @@ def test_rejected_shape_never_reaches_fallback(tmp_path):
 def test_absent_local_target_keeps_worker_and_metadata_repair_distinct(
         tmp_path, modeled_local, move_failed, has_artifact, mode, delete, proof,
 ):
-    fallback = Mock(return_value=(str(tmp_path), "missing"))
-    targets = locate_local_delete_targets(str(tmp_path), None, "missing", False,
-                                          Controller._Controller__safe_final_move_candidate, fallback)
-    fallback.assert_called_once_with()
+    targets = locate_local_delete_targets(str(tmp_path), None, "missing", False)
+    assert targets.primary == (str(tmp_path), "missing")
     artifact = (os.path.join(str(tmp_path), "missing.lftp-pget-status"),) if has_artifact else ()
     plan = plan_local_delete(*targets, artifact, str(tmp_path), modeled_local=modeled_local, move_failed=move_failed)
     assert (plan.mode, plan.delete_primary, plan.requires_absence_proof) == (mode, delete, proof)
     assert plan.artifact_paths == artifact
+
+
+def test_native_delete_rechecks_both_roots_before_mutating_a_replaced_selection(tmp_path):
+    final = tmp_path / "final"
+    stage = tmp_path / "stage"
+    final.mkdir()
+    stage.mkdir()
+    (final / "payload").write_bytes(b"final")
+    (stage / "payload.lftp").write_bytes(b"staged")
+    (stage / "payload.lftp.lftp-pget-status").write_bytes(b"map")
+    scope = LocalDeleteScope(str(final), str(stage), str(stage), "payload", False, True, False)
+    plan = scope.prepare()
+    replacement = stage / "replacement"
+    replacement.write_bytes(b"later owner")
+    replacement.replace(stage / "payload.lftp")
+    process = DeleteLocalProcess(proof=LocalDeleteProof(scope, plan))
+    try:
+        with pytest.raises(OSError, match="could not be verified"):
+            process.run_once()
+    finally:
+        process.close_queues()
+    assert (final / "payload").read_bytes() == b"final"
+    assert (stage / "payload.lftp").read_bytes() == b"later owner"
+    assert (stage / "payload.lftp.lftp-pget-status").read_bytes() == b"map"
