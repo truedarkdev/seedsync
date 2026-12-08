@@ -1,0 +1,126 @@
+"""Scoped Stage evidence through the actual scanner and model renderers."""
+
+import os
+
+import pytest
+
+from controller.model_builder import ModelBuilder
+from controller.scan import LocalScanner, MultiPathActiveScanner
+from lftp import LftpJobStatus
+from model import ModelFile
+
+
+EPOCH = 1_700_000_000_000_000_000
+
+
+def test_published_final_survives_empty_stage_scan_with_same_name_peer_progress(tmp_path):
+    final_pair, peer_pair = "pair-final", "pair-active"
+    name = "bundle"
+    final_id, peer_id = (ModelFile.build_file_id(name, pair) for pair in (final_pair, peer_pair))
+    final_parent = tmp_path / "final"
+    path = final_parent / name / "payload.bin"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"f" * 80)
+    os.utime(path, ns=(EPOCH, EPOCH))
+    os.utime(path.parent, ns=(EPOCH, EPOCH))
+    final_stat = path.stat()
+    local, = LocalScanner(str(final_parent), use_temp_file=False).scan()
+    local.path_pair_id = final_pair
+
+    remotes = []
+    for pair, size in ((final_pair, 80), (peer_pair, 120)):
+        source = tmp_path / ("source-" + pair)
+        payload = source / name / "payload.bin"
+        payload.parent.mkdir(parents=True)
+        payload.write_bytes(b"f" * size)
+        os.utime(payload, ns=(EPOCH, EPOCH))
+        os.utime(payload.parent, ns=(EPOCH + 2_000_000_000, EPOCH + 2_000_000_000))
+        remote, = LocalScanner(str(source), use_temp_file=False).scan()
+        remote.path_pair_id = pair
+        remotes.append(remote)
+
+    final_stage, peer_stage = tmp_path / "stage-final", tmp_path / "stage-peer"
+    final_stage.mkdir()
+    peer_stage_leaf = peer_stage / name / "payload.bin"
+    peer_stage_leaf.parent.mkdir(parents=True)
+    peer_stage_leaf.write_bytes(b"p" * 23)
+    scanner = MultiPathActiveScanner({final_pair: str(final_stage), peer_pair: str(peer_stage)})
+
+    def scan(scopes):
+        scanner.set_active_files([(name, scope, scope) for scope in scopes])
+        for _ in range(8):
+            active = scanner.scan()
+            if {root.path_pair_id for root in active} == set(scopes):
+                return active
+        pytest.fail("Exact requested Active Stage scopes were not observed")
+
+    def peer_status(size):
+        status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+        status.path_pair_id = peer_pair
+        status.total_transfer_state = LftpJobStatus.TransferState(size, 120, size * 100 // 120, 9, None)
+        return status
+
+    builder = ModelBuilder()
+    builder.set_remote_files(remotes)
+    builder.set_local_files([local])
+    try:
+        builder.set_active_files(scan((peer_pair,)))
+        builder.set_lftp_statuses([peer_status(23)])
+        prior = builder.build_model()
+        final_before = prior.published_file(final_id)
+        assert final_before.complete_local_coverage and final_before.local_size == 80
+        assert prior.published_file(peer_id).transferred_size == 23
+
+        (final_stage / name).mkdir()
+        peer_stage_leaf.write_bytes(b"p" * 51)
+        active = scan((final_pair, peer_pair))
+        empty, = (root for root in active if root.path_pair_id == final_pair)
+        assert empty.size == 0 and not list(empty.iter_children())
+        builder.set_active_files(active)
+        assert empty.is_staging
+        builder.set_lftp_statuses([peer_status(51)])
+
+        scoped = builder.build_active_transfer_roots({final_id, peer_id}).model
+        assert scoped is not None
+        full = builder.build_model()
+        assert full._model_builder_candidate_local_source_origins[final_id] == "final"
+        for model in (scoped, full):
+            final_after = model.published_file(final_id)
+            assert final_after.state == final_before.state == ModelFile.State.DOWNLOADED
+            assert final_after.local_size == 80 and final_after.complete_local_coverage
+            assert not final_after.final_move_pending
+            peer = model.published_file(peer_id)
+            assert peer.state == ModelFile.State.DOWNLOADING and peer.transferred_size == 51
+
+        builder.set_lftp_statuses([peer_status(69)])
+        overlay = builder.build_read_only_lftp_root_counter_overlays({final_id, peer_id})
+        assert overlay is not None and set(overlay) == {peer_id}
+        assert overlay[peer_id].transferred_size == 69
+        following = builder.build_model()
+        assert following.published_file(final_id).state == ModelFile.State.DOWNLOADED
+        assert following.published_file(peer_id).transferred_size == 69
+        assert path.stat().st_ino == final_stat.st_ino and path.read_bytes() == b"f" * 80
+    finally:
+        scanner.close()
+
+
+def test_source_selection_keeps_split_and_empty_stage_reasons_distinct():
+    from controller.effective_local_source import (
+        RetainedSourceEvidence, SplitSourceEvidence, select_effective_local_source,
+    )
+
+    local = RetainedSourceEvidence(local_staging=True)
+    for evidence in (SplitSourceEvidence(strict_final_leaf=True),
+                     SplitSourceEvidence(portable_unshadowed_final=True),
+                     SplitSourceEvidence(collision_descendant=True)):
+        assert select_effective_local_source(evidence, local) == ("split", "split_merge")
+
+    split = SplitSourceEvidence()
+    assert select_effective_local_source(split, local) == ("local", "local_staging_retained")
+    assert select_effective_local_source(split, RetainedSourceEvidence(
+        retired_final_over_empty_stage=True,
+    )) == ("local", "local_retained_over_empty_active_staging")
+    assert select_effective_local_source(split, RetainedSourceEvidence(
+        selected_final_over_empty_stage=True,
+    )) == ("local", "selected_final_retained_over_empty_staging")
+    assert select_effective_local_source(split, RetainedSourceEvidence()) == ("active", "active_selected")

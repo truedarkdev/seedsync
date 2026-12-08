@@ -53,6 +53,10 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
+from .effective_local_source import (
+    EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
+    select_effective_local_source,
+)
 from .extract import ExtractStatus, Extract
 from .final_leaf_inventory import (
     QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
@@ -4967,66 +4971,39 @@ class ModelBuilder:
         return cloned
 
     @staticmethod
-    def __has_verified_split_root_final_leaf(existing_file: SystemFile,
-                                             remote_file: Optional[SystemFile],
-                                             leaf_observer: Optional[Callable[
-                                                 [SystemFile, SystemFile, bool], None
-                                             ]] = None,
-                                             queue_leaf_observer: Optional[Callable[
-                                                 [SystemFile, SystemFile, bool], None
-                                             ]] = None,
-                                             active_file: Optional[SystemFile] = None,
-                                             active_path_missing: bool = False,
-                                             active_path_conflict: bool = False) -> bool:
-        if remote_file is None or existing_file.is_dir != remote_file.is_dir:
-            return False
-        if queue_leaf_observer is not None and not active_path_missing and not active_path_conflict:
-            if active_file is None:
-                active_path_missing = True
-            elif active_file.is_dir != existing_file.is_dir:
-                active_path_conflict = True
-        if not existing_file.is_dir:
-            verified = not existing_file.has_staging_collision and \
-                ModelBuilder.__is_verified_final_leaf(remote_file, existing_file)
-            if leaf_observer is not None:
-                try:
-                    leaf_observer(remote_file, existing_file, verified)
-                except Exception:
-                    pass
-            if queue_leaf_observer is not None:
-                try:
-                    queue_leaf_observer(
-                        remote_file, existing_file,
-                        active_path_missing and not active_path_conflict,
-                    )
-                except Exception:
-                    pass
-            return verified
-        remote_children = {child.name: child for child in remote_file.iter_children()}
-        active_children = {
-            child.name: child for child in active_file.iter_children()
-        } if queue_leaf_observer is not None and not active_path_missing and \
-            not active_path_conflict and active_file is not None and active_file.is_dir else {}
-        return any(
-            ModelBuilder.__has_verified_split_root_final_leaf(
-                child, remote_children.get(child.name), leaf_observer,
-                queue_leaf_observer,
-                active_children.get(child.name) if queue_leaf_observer is not None and
-                not active_path_missing and not active_path_conflict else None,
-                active_path_missing or (
-                    queue_leaf_observer is not None and
-                    not active_path_missing and not active_path_conflict and
-                    child.name not in active_children
-                ),
-                active_path_conflict or (
-                    queue_leaf_observer is not None and
-                    not active_path_missing and not active_path_conflict and
-                    child.name in active_children and
-                    active_children[child.name].is_dir != child.is_dir
-                ),
+    def __split_root_leaf_proof(
+            existing: SystemFile, remote: Optional[SystemFile], active: Optional[SystemFile] = None, *,
+            allow_portable: bool = False, observations: Optional[EffectiveLocalObservations] = None,
+    ) -> SplitLeafProof:
+        portable_unshadowed_final = False
+
+        def visit(local: SystemFile, source: Optional[SystemFile], stage: Optional[SystemFile],
+                  active_type_conflict: bool = False) -> bool:
+            nonlocal portable_unshadowed_final
+            if source is None or local.is_dir != source.is_dir:
+                return False
+            active_type_conflict = active_type_conflict or (stage is not None and stage.is_dir != local.is_dir)
+            if not local.is_dir:
+                strict = ModelBuilder.__is_verified_final_leaf(source, local)
+                if observations is not None:
+                    try:
+                        observations.split_leaf(source, local, strict)
+                    except Exception:
+                        pass
+                if allow_portable and stage is None and not active_type_conflict and not local.status_sidecar_ready:
+                    portable_unshadowed_final = portable_unshadowed_final or \
+                        ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(source, local)
+                return strict
+            source_children = {child.name: child for child in source.iter_children()}
+            active_children = {child.name: child for child in stage.iter_children()} \
+                if allow_portable and stage is not None and not active_type_conflict else {}
+            return any(
+                visit(child, source_children.get(child.name), active_children.get(child.name), active_type_conflict)
+                for child in local.iter_children()
             )
-            for child in existing_file.iter_children()
-        )
+
+        strict_final = visit(existing, remote, active)
+        return SplitLeafProof(strict_final, portable_unshadowed_final)
 
     @staticmethod
     def __final_split_root_structure(existing_file: SystemFile,
@@ -5064,9 +5041,7 @@ class ModelBuilder:
     def __merge_active_split_root(existing_file: SystemFile,
                                   active_file: SystemFile,
                                   remote_file: Optional[SystemFile],
-                                  split_leaf_observer: Optional[Callable[
-                                      [SystemFile, SystemFile, SystemFile, bool], None
-                                  ]] = None) -> SystemFile:
+                                  observations: Optional[EffectiveLocalObservations] = None) -> SystemFile:
         """Overlay fresh staging state without hiding verified final leaves."""
         if existing_file.is_dir != active_file.is_dir:
             if remote_file is not None and existing_file.is_dir == remote_file.is_dir:
@@ -5098,7 +5073,7 @@ class ModelBuilder:
                     existing_child,
                     active_child,
                     remote_children.get(existing_child.name),
-                    split_leaf_observer,
+                    observations,
                 ))
             merged_children.extend(active_children.values())
             merged_children.sort(key=lambda child: child.name)
@@ -5123,9 +5098,9 @@ class ModelBuilder:
             # source identity; otherwise retain a terminal collision marker.
             active_matches_remote = ModelBuilder.__leaf_matches_remote_identity(remote_file, active_file)
             merged.has_staging_collision = not active_matches_remote
-            if split_leaf_observer is not None:
+            if observations is not None:
                 try:
-                    split_leaf_observer(remote_file, existing_file, active_file, active_matches_remote)
+                    observations.merged_leaf(remote_file, active_file, active_matches_remote)
                 except Exception:
                     pass
             if active_file.is_staging or active_file.has_staging_origin is True:
@@ -5368,262 +5343,103 @@ class ModelBuilder:
                 self.__verified_staged_placement_views.popitem(last=False)
         return has_candidate
 
+    def __effective_local_split_evidence(
+            self, file_id: str, existing: SystemFile, remote: SystemFile, active: SystemFile,
+            authority: Optional[_LocalScanAuthority], observations: Optional[EffectiveLocalObservations],
+    ) -> SplitSourceEvidence:
+        staging = self.__has_staging_descendant(existing)
+        collision = None if staging else self.__has_staging_collision_descendant(existing)
+        if not staging and not collision:
+            return SplitSourceEvidence(staging, collision)
+        pair_id = self.__file_id_path_pair_id(file_id)
+        allow_portable = pair_id not in self.__unknown_local_path_pair_ids
+        if not allow_portable and authority is not None:
+            session, generation, reconciled_remote_ids, _ = authority
+            allow_portable = pair_id in reconciled_remote_ids and self.has_current_local_root_scan_proof(
+                file_id, session, generation, expected_source=existing,
+            )
+        proof = self.__split_root_leaf_proof(
+            existing, remote, active, allow_portable=allow_portable, observations=observations,
+        )
+        if not proof.strict_final and collision is None:
+            collision = self.__has_staging_collision_descendant(existing)
+        return SplitSourceEvidence(staging, collision, proof.strict_final, proof.portable_unshadowed_final)
+
+    def __effective_local_retained_evidence(
+            self, file_id: str, existing: SystemFile, remote: Optional[SystemFile], active: SystemFile,
+            split: SplitSourceEvidence, authority: Optional[_LocalScanAuthority], retain_final_for_model: bool,
+    ) -> RetainedSourceEvidence:
+        if existing.is_staging:
+            return RetainedSourceEvidence(local_staging=True)
+        authoritative = self.__is_authoritative_local_file(existing)
+        if not authoritative or not active.is_staging:
+            return RetainedSourceEvidence(local_authoritative=authoritative)
+        if existing.size < active.size:
+            return RetainedSourceEvidence(local_authoritative=authoritative, local_size_ge_active=False)
+        remote_newer = self.__remote_indicates_newer_content(existing, remote)
+        evidence = RetainedSourceEvidence(
+            local_authoritative=authoritative, local_size_ge_active=True, remote_indicates_newer=remote_newer,
+        )
+        if not remote_newer or split.staging_descendant is not False or split.collision_descendant is not False:
+            return evidence
+
+        # An empty Active Stage root cannot revoke an admitted Final after the
+        # transfer retires. While the pair is unknown, the selected-root proof
+        # separately establishes whether this exact Local source can be shown.
+        retired_final = retain_final_for_model and (
+            existing.is_dir and existing.size > 0 and active.is_dir and active.size == 0
+            and next(active.iter_children(), None) is None
+            and existing.path_pair_id is not None
+            and existing.path_pair_id not in self.__unknown_local_path_pair_ids
+            and file_id not in self.__lftp_statuses
+            and not self.__is_stopped_file(file_id, remote, existing)
+        )
+        selected_final = remote is not None and self.__selected_final_over_empty_stage(
+            file_id, existing, remote, active, authority,
+        )
+        return evidence._replace(
+            retired_final_over_empty_stage=retired_final, selected_final_over_empty_stage=selected_final,
+        )
+
     def __build_effective_local_files(
             self, input_witness: Optional[dict] = None, *,
             local_scan_authority: Optional[_LocalScanAuthority] = None,
             private_selection: Optional[dict] = None,
             retain_final_for_model: bool = False,
     ) -> Dict[str, SystemFile]:
-        if not self.__active_files:
-            return self.__local_files()
-
         effective_local_files = self.__local_files()
-
-        def record_selection(file_id: str, reason: str, **guards: Optional[bool]) -> None:
-            if private_selection is not None and file_id == private_selection.get("root_id"):
-                private_selection["reason"] = reason
-            if input_witness is None or file_id not in input_witness.get("priority_roots", ()):
-                return
-            selected = input_witness.setdefault("selection_by_root", {})
-            if len(selected) >= input_witness.get("root_row_limit", 4) and file_id not in selected:
-                return
-            selected[file_id] = {
-                "selection_reason": reason,
-                "selection_guards": {
-                    "sd": guards.get("local_staging_descendant"),
-                    "cd": guards.get("local_staging_collision_descendant"),
-                    "sv": guards.get("split_has_verified_leaf"),
-                    "lce": guards.get("local_candidate_eligible"),
-                    "sga": guards.get("local_size_ge_active"),
-                    "rn": guards.get("remote_indicates_newer"),
-                },
-            }
-
+        if not self.__active_files:
+            return effective_local_files
+        observations = EffectiveLocalObservations(input_witness, private_selection) \
+            if input_witness is not None or private_selection is not None else None
         for file_id, active_file in self.__active_files.items():
-            # A recovery-produced active PGET leaf has a canonical descendant
-            # identity. It is inserted while building that remote root below,
-            # rather than being published as a separate local-only root.
+            # Descendant PGET rows are inserted while building the owned root.
             if self.__nested_active_file_root_file_id(active_file) is not None:
-                record_selection(file_id, "nested_active_omitted")
+                if observations is not None:
+                    observations.selection(file_id, "nested_active_omitted")
                 continue
-            existing_file = effective_local_files.get(file_id)
-            remote_file = self.__remote_file(file_id)
-            staging_descendant: Optional[bool] = None
-            collision_descendant: Optional[bool] = None
-            verified_split_leaf: Optional[bool] = None
-            if existing_file is not None and remote_file is not None:
-                staging_descendant = self.__has_staging_descendant(existing_file)
-                if not staging_descendant:
-                    collision_descendant = self.__has_staging_collision_descendant(existing_file)
-                if staging_descendant or collision_descendant:
-                    queue_trusted_final_leaf_absent_from_active = False
-                    path_pair_id = self.__file_id_path_pair_id(file_id)
-                    known_path_pair = path_pair_id not in self.__unknown_local_path_pair_ids
-                    if not known_path_pair and local_scan_authority is not None:
-                        session_token, generation, reconciled_remote_ids, _ = local_scan_authority
-                        known_path_pair = path_pair_id in reconciled_remote_ids and \
-                            self.has_current_local_root_scan_proof(
-                                file_id, session_token, generation, expected_source=existing_file,
-                            )
-                    leaf_observer = None
-                    merge_leaf_observer = None
-                    if input_witness is not None and file_id in input_witness.get("priority_roots", ()):
-                        def capture_split_leaf(
-                                remote_leaf: SystemFile, local_leaf: SystemFile, strict_verified: bool,
-                        ) -> None:
-                            try:
-                                split_leaf_facts = input_witness.setdefault("split_leaf_facts", {})
-                                remote_key = id(remote_leaf)
-                                if (local_leaf.is_staging and not local_leaf.has_staging_collision) or \
-                                        remote_key in split_leaf_facts or \
-                                        len(split_leaf_facts) >= 8:
-                                    return
-                                local_mtime_ns = local_leaf.mtime_ns
-                                remote_mtime_ns = remote_leaf.mtime_ns
-                                split_leaf_facts[remote_key] = {
-                                    "local_present": True,
-                                    "local_size": str(local_leaf.size)
-                                        if type(local_leaf.size) is int else None,
-                                    "local_mtime_ns": str(local_mtime_ns)
-                                        if type(local_mtime_ns) is int else None,
-                                    "local_mtime_known": type(local_mtime_ns) is int,
-                                    "remote_size": str(remote_leaf.size)
-                                        if type(remote_leaf.size) is int else None,
-                                    "remote_mtime_ns": str(remote_mtime_ns)
-                                        if type(remote_mtime_ns) is int else None,
-                                    "remote_mtime_known": type(remote_mtime_ns) is int,
-                                    "strict_verified": strict_verified,
-                                    "portable_queue_exclusion_match":
-                                        ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
-                                            remote_leaf, local_leaf,
-                                        ),
-                                    "provenance": "split_candidate_local_staging"
-                                        if local_leaf.is_staging else "split_candidate_local",
-                                    "local_object_ref": opaque_trace_correlation(
-                                        "system-root-object|{}".format(id(local_leaf))
-                                    ),
-                                    "local_is_staging": local_leaf.is_staging,
-                                    "local_has_staging_origin": local_leaf.has_staging_origin
-                                        if type(local_leaf.has_staging_origin) is bool else None,
-                                    "local_has_staging_collision": local_leaf.has_staging_collision,
-                                    "local_collision_scope": "leaf"
-                                        if local_leaf.has_staging_collision else "unknown",
-                                }
-                            except Exception:
-                                pass
-
-                        leaf_observer = capture_split_leaf
-
-                        def capture_merged_split_leaf(
-                                remote_leaf: SystemFile, local_leaf: SystemFile, active_leaf: SystemFile,
-                                active_matches_remote: bool,
-                        ) -> None:
-                            try:
-                                split_leaf_facts = input_witness.setdefault("split_leaf_facts", {})
-                                remote_key = id(remote_leaf)
-                                prior_facts = split_leaf_facts.get(remote_key)
-                                if not isinstance(prior_facts, dict):
-                                    return
-                                facts = dict(prior_facts)
-                                facts.update({
-                                    "active_present": True,
-                                    "active_matches_remote_identity": active_matches_remote,
-                                })
-                                active_mtime_ns = active_leaf.mtime_ns
-                                facts.update({
-                                    "active_object_ref": opaque_trace_correlation(
-                                        "system-root-object|{}".format(id(active_leaf))
-                                    ),
-                                    "active_size": str(active_leaf.size)
-                                        if type(active_leaf.size) is int else None,
-                                    "active_mtime_ns": str(active_mtime_ns)
-                                        if type(active_mtime_ns) is int else None,
-                                    "active_is_staging": active_leaf.is_staging,
-                                    "active_has_staging_origin": active_leaf.has_staging_origin
-                                        if type(active_leaf.has_staging_origin) is bool else None,
-                                    "active_has_staging_collision": active_leaf.has_staging_collision,
-                                })
-                                split_leaf_facts[remote_key] = facts
-                            except Exception:
-                                pass
-
-                        merge_leaf_observer = capture_merged_split_leaf
-                    queue_leaf_observer = None
-                    if known_path_pair:
-                        def capture_queue_trusted_split_leaf(
-                                remote_leaf: SystemFile, local_leaf: SystemFile, active_missing: bool,
-                        ) -> None:
-                            nonlocal queue_trusted_final_leaf_absent_from_active
-                            if active_missing and not local_leaf.status_sidecar_ready and \
-                                    ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
-                                        remote_leaf, local_leaf,
-                                    ):
-                                queue_trusted_final_leaf_absent_from_active = True
-
-                        queue_leaf_observer = capture_queue_trusted_split_leaf
-                    verified_split_leaf = self.__has_verified_split_root_final_leaf(
-                        existing_file, remote_file, leaf_observer,
-                        queue_leaf_observer, active_file,
-                    )
-                    if verified_split_leaf:
-                        record_selection(
-                            file_id, "split_merge",
-                            local_staging_descendant=staging_descendant,
-                            local_staging_collision_descendant=collision_descendant,
-                            split_has_verified_leaf=verified_split_leaf,
-                        )
-                        effective_local_files[file_id] = self.__merge_active_split_root(
-                            existing_file, active_file, remote_file, merge_leaf_observer
-                        )
-                        continue
-                    split_collision_descendant = self.__has_staging_collision_descendant(existing_file)
-                    if collision_descendant is None:
-                        collision_descendant = split_collision_descendant
-                    if not split_collision_descendant and queue_trusted_final_leaf_absent_from_active:
-                        record_selection(
-                            file_id, "split_merge",
-                            local_staging_descendant=staging_descendant,
-                            local_staging_collision_descendant=collision_descendant,
-                            split_has_verified_leaf=verified_split_leaf,
-                        )
-                        effective_local_files[file_id] = self.__merge_active_split_root(
-                            existing_file, active_file, remote_file, merge_leaf_observer
-                        )
-                        continue
-                    if split_collision_descendant:
-                        record_selection(
-                            file_id, "split_merge",
-                            local_staging_descendant=staging_descendant,
-                            local_staging_collision_descendant=collision_descendant,
-                            split_has_verified_leaf=verified_split_leaf,
-                        )
-                        effective_local_files[file_id] = self.__merge_active_split_root(
-                            existing_file, active_file, remote_file, merge_leaf_observer
-                        )
-                        continue
-            if existing_file is not None and getattr(existing_file, "is_staging", False):
-                record_selection(
-                    file_id, "local_staging_retained",
-                    local_staging_descendant=staging_descendant,
-                    local_staging_collision_descendant=collision_descendant,
-                    split_has_verified_leaf=verified_split_leaf,
+            existing = effective_local_files.get(file_id)
+            remote = self.__remote_file(file_id)
+            selected_observations = observations if observations is not None and observations.observes(file_id) else None
+            split = self.__effective_local_split_evidence(
+                file_id, existing, remote, active_file, local_scan_authority, selected_observations,
+            ) if existing is not None and remote is not None else SplitSourceEvidence()
+            retained = self.__effective_local_retained_evidence(
+                file_id, existing, remote, active_file, split, local_scan_authority, retain_final_for_model,
+            ) if existing is not None and not split.requires_merge else RetainedSourceEvidence()
+            choice = select_effective_local_source(split, retained)
+            if observations is not None:
+                if retained.selected_final_over_empty_stage:
+                    observations.selection(file_id, choice.reason)
+                else:
+                    observations.selection(file_id, choice.reason, split, retained)
+            if choice.source == "split":
+                assert existing is not None
+                effective_local_files[file_id] = self.__merge_active_split_root(
+                    existing, active_file, remote, selected_observations,
                 )
-                continue
-            local_authoritative: Optional[bool] = None
-            local_size_ge_active: Optional[bool] = None
-            remote_indicates_newer: Optional[bool] = None
-            if existing_file is not None:
-                local_authoritative = self.__is_authoritative_local_file(existing_file)
-                if local_authoritative and getattr(active_file, "is_staging", False):
-                    local_size_ge_active = existing_file.size >= active_file.size
-                    if local_size_ge_active:
-                        remote_indicates_newer = self.__remote_indicates_newer_content(
-                            existing_file, remote_file,
-                        )
-                        # The active scanner sees only Stage. Once a mirror
-                        # retires, an empty Stage root cannot revoke the
-                        # retained Local scan's known Final directory.
-                        keep_final_after_retirement = remote_indicates_newer and retain_final_for_model and (
-                            existing_file.is_dir and existing_file.size > 0
-                            and active_file.is_dir and active_file.size == 0
-                            and next(active_file.iter_children(), None) is None
-                            and staging_descendant is False and collision_descendant is False
-                            and existing_file.path_pair_id is not None
-                            and existing_file.path_pair_id not in self.__unknown_local_path_pair_ids
-                            and file_id not in self.__lftp_statuses
-                            and not self.__is_stopped_file(file_id, remote_file, existing_file)
-                        )
-                        if (
-                            remote_indicates_newer and remote_file is not None
-                            and staging_descendant is False and collision_descendant is False
-                            and self.__selected_final_over_empty_stage(
-                                file_id, existing_file, remote_file, active_file, local_scan_authority,
-                            )
-                        ):
-                            record_selection(file_id, "selected_final_retained_over_empty_staging")
-                            continue
-                        if not remote_indicates_newer or keep_final_after_retirement:
-                            record_selection(
-                                file_id, "local_retained_over_empty_active_staging" if keep_final_after_retirement
-                                else "local_retained_over_active_staging",
-                                local_staging_descendant=staging_descendant,
-                                local_staging_collision_descendant=collision_descendant,
-                                split_has_verified_leaf=verified_split_leaf,
-                                local_candidate_eligible=local_authoritative,
-                                local_size_ge_active=local_size_ge_active,
-                                remote_indicates_newer=remote_indicates_newer,
-                            )
-                            continue
-            record_selection(
-                file_id, "active_selected",
-                local_staging_descendant=staging_descendant,
-                local_staging_collision_descendant=collision_descendant,
-                split_has_verified_leaf=verified_split_leaf,
-                local_candidate_eligible=local_authoritative,
-                local_size_ge_active=local_size_ge_active,
-                remote_indicates_newer=remote_indicates_newer,
-            )
-            effective_local_files[file_id] = active_file
+            elif choice.source == "active":
+                effective_local_files[file_id] = active_file
         return effective_local_files
 
     @staticmethod

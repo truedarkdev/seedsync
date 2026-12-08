@@ -5435,9 +5435,9 @@ class TestModelBuilder(unittest.TestCase):
         builder.set_local_files([final_root])
         builder.set_active_files([active_root])
 
-        self.assertFalse(ModelBuilder._ModelBuilder__has_verified_split_root_final_leaf(
+        self.assertFalse(ModelBuilder._ModelBuilder__split_root_leaf_proof(
             final_root, remote_root,
-        ))
+        ).strict_final)
         self.assertEqual(("final.bin",), builder.get_trusted_final_leaf_paths(file_id))
         input_witness = {"priority_roots": {file_id}}
         effective_root = builder._ModelBuilder__build_effective_local_files(input_witness)[file_id]
@@ -5601,9 +5601,9 @@ class TestModelBuilder(unittest.TestCase):
             file_id, local_scan_session="scan-session-a", local_scan_generation=17,
             reconciled_remote_path_pair_ids={pair_id},
         ))
-        self.assertFalse(ModelBuilder._ModelBuilder__has_verified_split_root_final_leaf(
+        self.assertFalse(ModelBuilder._ModelBuilder__split_root_leaf_proof(
             local_root, remote_root,
-        ))
+        ).strict_final)
 
         for changed_context in (
                 {},
