@@ -5703,7 +5703,7 @@ class TestModelUpdater(unittest.TestCase):
         ])
         accepted = accumulator.accepted_root_fingerprints()["pair"]["root"]
 
-        with patch("controller.model_updater.stream_root_fingerprint") as fingerprint:
+        with patch("controller.scan.progressive.stream_root_fingerprint") as fingerprint:
             retained = accumulator.apply([
                 ScannerResult(
                     datetime.now(), [], scanned_path_pair_ids={"pair"}, generation=2,

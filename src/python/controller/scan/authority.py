@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Literal
 
 
@@ -21,6 +22,26 @@ _RECOVERABLE_REASONS = {
     "initial_local_scan_recoverable_failed": "initial_local_scan_failed",
     "initial_local_scan_recoverable_unknown": "initial_local_scan_unknown",
 }
+
+
+def datetime_strictly_after(left: object, right: object) -> bool | None:
+    """Compare datetimes by instant, preserving local-time DST folds.
+
+    Naive datetimes are interpreted in the process-local timezone, matching
+    the existing ``datetime.now()`` timestamps used by scanner and move
+    lifecycle records. Mixed naive/aware values and conversion failures are
+    unknown so callers retain their conservative behavior.
+    """
+    if not isinstance(left, datetime) or not isinstance(right, datetime):
+        return None
+    try:
+        left_aware = left.utcoffset() is not None
+        right_aware = right.utcoffset() is not None
+        if left_aware != right_aware:
+            return None
+        return left.astimezone(timezone.utc) > right.astimezone(timezone.utc)
+    except Exception:
+        return None
 
 
 def external_scan_failure_reason(reason: str) -> str:
