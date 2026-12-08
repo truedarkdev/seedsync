@@ -46,7 +46,7 @@ from .scan import (
     MultiPathLocalScanner,
     MultiPathRemoteScanner,
 )
-from .auxiliary_process import AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
+from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt
 from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
@@ -4840,13 +4840,6 @@ class Controller:
                 if self.__command_targets_path_pair(command, pair_id):
                     file_ids.add(command.delete_identity)
         return file_ids
-
-    def _record_worker_dispatch(self, kind: str, file_id: str) -> None:
-        with self.__work_state_lock:
-            if kind == "extract":
-                self.__pending_extract_file_ids.add(file_id)
-            elif kind == "validate":
-                self.__pending_validation_file_ids.add(file_id)
 
     def _record_worker_terminal_ids(self, extract_ids: set[str], validation_ids: set[str]) -> None:
         with self.__work_state_lock:
@@ -13764,11 +13757,78 @@ class Controller:
     def __auxiliary_unavailable(command: Command) -> str:
         return f"{command.action.name.capitalize()} worker unavailable"
 
-    def __park_auxiliary_start(self, command: Command, file: ModelFile, receipt: AuxiliaryStartReceipt) -> None:
-        self.__auxiliary_start_dispatches[command] = _AuxiliaryStartDispatch(
-            receipt, file.file_id, file.full_path, file.path_pair_id,
-            time.monotonic() + self.__AUXILIARY_START_TIMEOUT_IN_SECS,
+    def __trace_extract_command(self, message: str, file: ModelFile, traced: bool = False, **details: object) -> None:
+        self.__temp_diag(
+            message, file_id=file.file_id, file_name=file.name, state=getattr(file.state, "name", file.state), **details,
         )
+        if traced:
+            self.__trace_target_archive_event(message, {"file": self.__summarize_target_archive_file(file), **details})
+
+    def __dispatch_auxiliary_command(
+            self, command: Command, file: ModelFile, fail: Callable[[Command, str, int, ModelFile | None], None],
+    ) -> bool:
+        extracting = command.action == Controller.Command.Action.EXTRACT
+        if extracting:
+            self.__trace_extract_command(
+                "extract_command_evaluating", file, local_size=file.local_size, remote_size=file.remote_size,
+            )
+            traced = self.__target_archive_trace_selector_matches_file(file.file_id, file.name)
+            states = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
+        else:
+            traced = False
+            states = (ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED,
+                      ModelFile.State.VALIDATED, ModelFile.State.CORRUPT)
+
+        error = None
+        if file.state not in states:
+            requested = "extracted" if extracting else "validated"
+            error = (f"File '{command.filename}' in state {file.state} cannot be {requested}", 409, "state_not_allowed")
+        elif file.local_size is None:
+            error = (f"File '{command.filename}' does not exist locally", 404, "missing_local_file")
+        elif not extracting and file.remote_size is None:
+            error = (f"File '{command.filename}' does not exist remotely", 404, "missing_remote_file")
+        if error is not None:
+            message, status, reason = error
+            if extracting:
+                self.__trace_extract_command("extract_command_blocked", file, traced, reason=reason)
+            fail(command, message, status, file)
+            return False
+
+        if extracting:
+            self.__trace_extract_command("extract_command_queued", file, traced)
+            try:
+                request = self.__build_extract_request(file)
+            except Exception:
+                self.logger.warning("Extract worker dispatch failed for %s", file.file_id, exc_info=True)
+                fail(command, self.__auxiliary_unavailable(command), 500, file)
+                return False
+            if request is None:
+                fail(command, f"Path pair '{file.path_pair_id}' is unavailable for extraction", 404, file)
+                return False
+            outcome = self.__extract_worker.dispatch(
+                file.file_id, self.__pending_extract_file_ids, lambda process: process.extract(request, flow_id=command.flow_id),
+            )
+        else:
+            outcome = self.__validate_worker.dispatch(
+                file.file_id, self.__pending_validation_file_ids, lambda process: process.validate(file),
+            )
+
+        if isinstance(outcome, AuxiliaryStartReceipt):
+            self.__auxiliary_start_dispatches[command] = _AuxiliaryStartDispatch(
+                outcome, file.file_id, file.full_path, file.path_pair_id,
+                time.monotonic() + self.__AUXILIARY_START_TIMEOUT_IN_SECS,
+            )
+            return False
+        if outcome is not AuxiliaryDispatchStatus.DISPATCHED:
+            fail(command, self.__auxiliary_unavailable(command), outcome.value, file)
+            return False
+        if extracting:
+            self.__trace_extract_command("extract_command_dispatched", file)
+        self.__record_command_breadcrumb(
+            command=command, message="command_dispatched",
+            details={"command": command.action.name, "mode": f"{command.action.name.lower()}_process_queue"}, file=file,
+        )
+        return True
 
     def __take_auxiliary_starts(
             self, drain_file_ids: set[str], fail: Callable[[Command, str, int, ModelFile | None], None],
@@ -14893,178 +14953,9 @@ class Controller:
                                             _notify_failure)
                 continue
 
-            elif command.action == Controller.Command.Action.EXTRACT:
-                self.__temp_diag(
-                    "extract_command_evaluating",
-                    file_id=file.file_id,
-                    file_name=file.name,
-                    state=getattr(file.state, "name", file.state),
-                    local_size=file.local_size,
-                    remote_size=file.remote_size,
-                )
-                # Note: We don't check the is_extractable flag because it's just a guess
-                should_trace_target = self.__target_archive_trace_selector_matches_file(file.file_id, file.name)
-                if file.state not in (
-                        ModelFile.State.DEFAULT,
-                        ModelFile.State.DOWNLOADED,
-                        ModelFile.State.EXTRACTED
-                ):
-                    self.__temp_diag(
-                        "extract_command_blocked",
-                        file_id=file.file_id,
-                        file_name=file.name,
-                        state=getattr(file.state, "name", file.state),
-                        reason="state_not_allowed",
-                    )
-                    if should_trace_target:
-                        self.__trace_target_archive_event("extract_command_blocked", {
-                            "file": self.__summarize_target_archive_file(file),
-                            "reason": "state_not_allowed",
-                        })
-                    _notify_failure(
-                        command,
-                        "File '{}' in state {} cannot be extracted".format(
-                            command.filename, str(file.state)
-                        ),
-                        409,
-                        file
-                    )
+            elif command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE):
+                if not self.__dispatch_auxiliary_command(command, file, _notify_failure):
                     continue
-                elif file.local_size is None:
-                    self.__temp_diag(
-                        "extract_command_blocked",
-                        file_id=file.file_id,
-                        file_name=file.name,
-                        state=getattr(file.state, "name", file.state),
-                        reason="missing_local_file",
-                    )
-                    if should_trace_target:
-                        self.__trace_target_archive_event("extract_command_blocked", {
-                            "file": self.__summarize_target_archive_file(file),
-                            "reason": "missing_local_file",
-                        })
-                    _notify_failure(command, "File '{}' does not exist locally".format(command.filename), 404, file)
-                    continue
-                else:
-                    self.__temp_diag(
-                        "extract_command_queued",
-                        file_id=file.file_id,
-                        file_name=file.name,
-                        state=getattr(file.state, "name", file.state),
-                    )
-                    if should_trace_target:
-                        self.__trace_target_archive_event("extract_command_queued", {
-                            "file": self.__summarize_target_archive_file(file),
-                        })
-                    was_pending = file.file_id in self.__pending_extract_file_ids
-                    try:
-                        extract_request = self.__build_extract_request(file)
-                        if extract_request is None:
-                            _notify_failure(
-                                command,
-                                "Path pair '{}' is unavailable for extraction".format(file.path_pair_id),
-                                404,
-                                file
-                            )
-                            continue
-                        extract_worker = self.__extract_worker.ready(bool(self.__pending_extract_file_ids))
-                        if isinstance(extract_worker, AuxiliaryStartReceipt):
-                            self.__park_auxiliary_start(command, file, extract_worker)
-                            continue
-                        self._record_worker_dispatch("extract", file.file_id)
-                        extract_worker.extract(extract_request, flow_id=command.flow_id)
-                    except IdleReapInProgress:
-                        _notify_failure(command, "Extract worker unavailable", 503, file)
-                        continue
-                    except Exception:
-                        if not was_pending:
-                            self._record_worker_terminal_ids({file.file_id}, set())
-                        self.logger.warning(
-                            "Extract worker dispatch failed for %s",
-                            file.file_id,
-                            exc_info=True
-                        )
-                        _notify_failure(
-                            command,
-                            "Extract worker unavailable",
-                            500,
-                            file
-                        )
-                        continue
-                    self.__temp_diag(
-                        "extract_command_dispatched",
-                        file_id=file.file_id,
-                        file_name=file.name,
-                        state=getattr(file.state, "name", file.state),
-                    )
-                    self.__record_command_breadcrumb(
-                        command=command,
-                        message="command_dispatched",
-                        details={
-                            "command": "EXTRACT",
-                            "mode": "extract_process_queue",
-                        },
-                        file=file,
-                    )
-
-            elif command.action == Controller.Command.Action.VALIDATE:
-                if file.state not in (
-                    ModelFile.State.DOWNLOADED,
-                    ModelFile.State.EXTRACTED,
-                    ModelFile.State.VALIDATED,
-                    ModelFile.State.CORRUPT
-                ):
-                    _notify_failure(
-                        command,
-                        "File '{}' in state {} cannot be validated".format(
-                            command.filename, str(file.state)
-                        ),
-                        409,
-                        file
-                    )
-                    continue
-                elif file.local_size is None:
-                    _notify_failure(command, "File '{}' does not exist locally".format(command.filename), 404, file)
-                    continue
-                elif file.remote_size is None:
-                    _notify_failure(command, "File '{}' does not exist remotely".format(command.filename), 404, file)
-                    continue
-                else:
-                    was_pending = file.file_id in self.__pending_validation_file_ids
-                    try:
-                        validate_worker = self.__validate_worker.ready(bool(self.__pending_validation_file_ids))
-                        if isinstance(validate_worker, AuxiliaryStartReceipt):
-                            self.__park_auxiliary_start(command, file, validate_worker)
-                            continue
-                        self._record_worker_dispatch("validate", file.file_id)
-                        validate_worker.validate(file)
-                    except IdleReapInProgress:
-                        _notify_failure(command, "Validate worker unavailable", 503, file)
-                        continue
-                    except Exception:
-                        if not was_pending:
-                            self._record_worker_terminal_ids(set(), {file.file_id})
-                        self.logger.warning(
-                            "Validate worker dispatch failed for %s",
-                            file.file_id,
-                            exc_info=True
-                        )
-                        _notify_failure(
-                            command,
-                            "Validate worker unavailable",
-                            500,
-                            file
-                        )
-                        continue
-                    self.__record_command_breadcrumb(
-                        command=command,
-                        message="command_dispatched",
-                        details={
-                            "command": "VALIDATE",
-                            "mode": "validate_process_queue",
-                        },
-                        file=file,
-                    )
 
             elif command.action == Controller.Command.Action.DELETE_LOCAL:
                 self.__process_delete_local(command, file, deferred_commands, _notify_failure)

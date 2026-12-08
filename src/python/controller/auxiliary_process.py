@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from enum import IntEnum
 from logging import Logger
 from typing import Callable, Generic, Protocol, TypeVar
 
@@ -12,6 +13,12 @@ _Process = TypeVar("_Process", bound=AppProcess)
 
 class IdleReapInProgress(RuntimeError):
     """The idle generation still owns process or queue teardown."""
+
+
+class AuxiliaryDispatchStatus(IntEnum):
+    DISPATCHED = 200
+    FAILED = 500
+    UNAVAILABLE = 503
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,26 @@ class AuxiliaryProcess(Generic[_Process]):
         process = self._process
         self._start = AuxiliaryStartReceipt(process, self._submit(self._start_process, process))
         return self._start
+
+    def dispatch(
+            self, file_id: str, pending: set[str], send: Callable[[_Process], None],
+    ) -> AuxiliaryStartReceipt | AuxiliaryDispatchStatus:
+        """Queue one worker request under the caller's existing work lock."""
+        was_pending = file_id in pending
+        try:
+            process = self.ready(bool(pending))
+            if isinstance(process, AuxiliaryStartReceipt):
+                return process
+            pending.add(file_id)
+            send(process)
+        except IdleReapInProgress:
+            return AuxiliaryDispatchStatus.UNAVAILABLE
+        except Exception:
+            if not was_pending:
+                pending.discard(file_id)
+            self._logger.warning(f"{self._name.capitalize()} worker dispatch failed for %s", file_id, exc_info=True)
+            return AuxiliaryDispatchStatus.FAILED
+        return AuxiliaryDispatchStatus.DISPATCHED
 
     def started(self, receipt: AuxiliaryStartReceipt) -> bool | None:
         if self._start is receipt:

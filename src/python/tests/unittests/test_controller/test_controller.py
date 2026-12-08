@@ -13687,7 +13687,7 @@ class TestController(unittest.TestCase):
         validate_process = controller.validate_process
         validate_process.pid = 123
         validate_process.is_alive.return_value = False
-        controller._record_worker_dispatch("validate", file.file_id)
+        controller._Controller__pending_validation_file_ids.add(file.file_id)
         controller._Controller__validate_worker.observe()
         command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
         callback = MagicMock()

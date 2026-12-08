@@ -14,6 +14,7 @@ from multiprocessing.process import BaseProcess
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.parse import urlencode
+from zipfile import ZipFile
 
 import pytest
 from webtest import TestApp as WebTestApp
@@ -711,6 +712,80 @@ class TestControllerMultiPath(unittest.TestCase):
             WebAppBuilder(self.context, self.controller, AutoQueuePersist(), store).build(),
             extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]},
         )
+
+    def test_authenticated_extract_and_held_validate_allow_peer_folder_queue(self):
+        archive_name, leaf_name, peer_name = "bundle.zip", "contents.txt", "peer-folder"
+        payload = b"native archive payload"
+        with ZipFile(os.path.join(self.remote_movies, archive_name), "w") as archive:
+            archive.writestr(leaf_name, payload)
+        remote_peer = os.path.join(self.remote_tv, peer_name)
+        os.mkdir(remote_peer)
+        self._write_file(remote_peer, "part.bin", 256 * 1024)
+        self._allow_group_access(self.remote_movies)
+        self._allow_group_access(self.remote_tv)
+        self._start_controller()
+        app = self._authenticated_delete_app()
+
+        def find(name, pair):
+            return next((file for file in self.controller.get_model_files()
+                         if file.name == name and file.path_pair_id == pair), None)
+
+        def submit(action, file):
+            query = urlencode({"file_id": file.file_id, "path_pair_id": file.path_pair_id})
+            return http.submit(app.post, f"/server/command/{action}/{file.name}?{query}")
+
+        def response(receipt):
+            self._process_until(receipt.done, "Authenticated command did not return")
+            return receipt.result()
+
+        self._process_until(lambda: find(archive_name, self.movies_pair_id) and find(peer_name, self.tv_pair_id),
+                            "Archive and peer folder were not scanned")
+        selected = find(archive_name, self.movies_pair_id)
+        peer = find(peer_name, self.tv_pair_id)
+        with ThreadPoolExecutor(max_workers=2) as http:
+            self.assertEqual(200, response(submit("queue", selected)).status_int)
+            self._process_until(lambda: find(archive_name, self.movies_pair_id).state == ModelFile.State.DOWNLOADED,
+                                "Archive did not reach Final")
+            extract = response(submit("extract", selected))
+            self.assertEqual(200, extract.status_int)
+            self.assertEqual(f"Requested extraction for file '{archive_name}'", extract.text)
+            extracted = os.path.join(self.local_movies, "bundle", leaf_name)
+            self._process_until(lambda: os.path.isfile(extracted) and os.path.getsize(extracted) == len(payload),
+                                "Native Extract did not write the scoped output")
+            with open(extracted, "rb") as file:
+                self.assertEqual(payload, file.read())
+            self._process_until(lambda: find(archive_name, self.movies_pair_id).state == ModelFile.State.EXTRACTED,
+                                "Extract did not settle on the scoped model row")
+
+            process = self.controller.validate_process
+            start, release = Event(), Event()
+            native_start = type(process).start
+
+            def hold_start(worker):
+                if worker is process:
+                    start.set()
+                    assert release.wait(7)
+                native_start(worker)
+
+            with patch.object(type(process), "start", hold_start):
+                validate = submit("validate", selected)
+                try:
+                    self._process_until(start.is_set, "Native Validate startup was not held")
+                    self.assertIsNone(process.pid)
+                    self.assertFalse(validate.done())
+                    self.assertEqual(200, response(submit("queue", peer)).status_int)
+                    self._process_until(lambda: find(peer_name, self.tv_pair_id).state == ModelFile.State.DOWNLOADED,
+                                        "Disjoint folder did not reach Final during held Validate startup")
+                    with open(os.path.join(self.local_tv, peer_name, "part.bin"), "rb") as file:
+                        self.assertEqual(bytes([255]) * (256 * 1024), file.read())
+                    self.assertFalse(validate.done())
+                finally:
+                    release.set()
+                validated = response(validate)
+            self.assertEqual(200, validated.status_int)
+            self.assertEqual(f"Requested validation for file '{archive_name}'", validated.text)
+            self._process_until(lambda: find(archive_name, self.movies_pair_id).state == ModelFile.State.VALIDATED,
+                                "Native Validate did not publish a result for the selected archive")
 
     def test_refresh_path_pairs_picks_up_newly_enabled_pair_without_restart(self):
         self.context.path_pair_manager.update_pair(

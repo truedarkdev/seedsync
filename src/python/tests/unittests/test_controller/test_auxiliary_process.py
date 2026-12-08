@@ -5,7 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from controller.auxiliary_process import AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
+from controller.auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
 from controller.auxiliary_command_queue import AuxiliaryCommandQueue
 
 
@@ -33,6 +33,35 @@ def _start(owner):
     return receipt.process
 
 
+def test_dispatch_reserves_an_id_only_when_sent_and_preserves_a_failed_duplicate():
+    process = _process()
+    owner, _, _, _ = _owner(process)
+    pending = {"peer"}
+    send = Mock()
+    try:
+        start = owner.dispatch("selected", pending, send)
+        assert isinstance(start, AuxiliaryStartReceipt)
+        assert owner.dispatch("selected", pending, send) is start
+        assert pending == {"peer"}
+        send.assert_not_called()
+        assert start.finished.result(timeout=2)
+        owner.observe()
+
+        def fail_send(worker):
+            assert worker is process
+            assert pending == {"peer", "selected"}
+            raise OSError("worker queue failed")
+
+        assert owner.dispatch("selected", pending, fail_send) is AuxiliaryDispatchStatus.FAILED
+        assert pending == {"peer"}
+        assert owner.dispatch("selected", pending, send) is AuxiliaryDispatchStatus.DISPATCHED
+        send.assert_called_once_with(process)
+        assert owner.dispatch("selected", pending, fail_send) is AuxiliaryDispatchStatus.FAILED
+        assert pending == {"peer", "selected"}
+    finally:
+        owner.close()
+
+
 def test_starts_once_and_reaps_only_after_an_uninterrupted_idle_interval():
     initial, replacement = _process(), _process()
     owner, logs, teardown, _ = _owner(initial, replacement)
@@ -58,6 +87,11 @@ def test_starts_once_and_reaps_only_after_an_uninterrupted_idle_interval():
     initial.close_queues.assert_not_called()
     with pytest.raises(IdleReapInProgress):
         owner.ready(False)
+    pending: set[str] = set()
+    send = Mock()
+    assert owner.dispatch("selected", pending, send) is AuxiliaryDispatchStatus.UNAVAILABLE
+    assert not pending
+    send.assert_not_called()
     owner.reap(False, 8, 2)
     initial.close_queues.assert_not_called()
     owner.observe()
