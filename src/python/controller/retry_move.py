@@ -20,6 +20,7 @@ from .storage_geometry import MountRoots, retry_root_layout_is_disjoint
 
 if TYPE_CHECKING:
     from logging import Logger
+    from .collision_claim import CollisionClaim
     from .controller import Controller, _ManualRetryMove
 
 
@@ -60,14 +61,14 @@ class RetryMoveCensus:
     lifecycle: tuple[int, int]
     publication_epoch: int
     previous_statuses: list[LftpJobStatus] | None
-    comparison_claim: tuple | None
+    comparison_claim: CollisionClaim | None
     previous_status_witness: object
 
 
 @dataclass(frozen=True)
 class RetryMoveCollision:
-    prior_claim: tuple | None
-    owned_claim: tuple | None
+    prior_claim: CollisionClaim | None
+    owned_claim: CollisionClaim | None
     claimed_paths: tuple[str, ...] | None
     conflicts: bool
     unresolved: bool
@@ -99,7 +100,7 @@ class RetryMoveAdmissionSnapshot:
 
 @dataclass(frozen=True)
 class _GuardedStatusPoll:
-    claim: tuple
+    claim: CollisionClaim
     comparison: Future
     incarnation: str
     due: datetime
@@ -136,15 +137,15 @@ class RetryMoveCoordinator:
         self._operations = operations
         self._proofs: CompletedRootRetries[Controller.Command] = CompletedRootRetries(wake, logger)
         self.census_owner: Controller.Command | None = None
-        self.collision_claim: tuple | None = None
+        self.collision_claim: CollisionClaim | None = None
         self._guarded_poll: _GuardedStatusPoll | None = None
 
     def arm_guarded_poll(
-            self, claim: tuple, comparison: Future | None, incarnation: str,
+            self, claim: CollisionClaim, comparison: Future | None, incarnation: str,
             expires_at: datetime | None, retry_seconds: float,
     ) -> None:
         self._guarded_poll = None
-        if comparison is None or expires_at is None:
+        if comparison is None or expires_at is None or claim.file_id is None:
             return
         seconds_left = (expires_at - datetime.now()).total_seconds()
         if seconds_left > 0:
@@ -161,7 +162,7 @@ class RetryMoveCoordinator:
         return self._guarded_poll is not None
 
     def take_guarded_poll(
-            self, now: datetime, claim: tuple | None, comparison: Future | None, incarnation: str,
+            self, now: datetime, claim: CollisionClaim | None, comparison: Future | None, incarnation: str,
             cancelled: bool, retry_seconds: float, observe_state: Callable[[str], object],
     ) -> bool:
         poll = self._guarded_poll
@@ -174,7 +175,7 @@ class RetryMoveCoordinator:
             return False
         if now < poll.due:
             return False
-        subject = hashlib.sha256(poll.claim[6].encode("utf-8")).hexdigest()
+        subject = hashlib.sha256(poll.claim.file_id.encode("utf-8")).hexdigest()
         state = observe_state(subject)
         if state == "busy":
             self._guarded_poll = replace(poll, due=now + timedelta(seconds=retry_seconds))

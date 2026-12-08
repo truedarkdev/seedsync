@@ -34,7 +34,8 @@ import pexpect
 from .scan.scanner_process import force_scan_with_caller
 from .scan.authority import ScanAuthorityIntake, external_scan_failure_reason, read_scan_token
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
-from . import retirement_journal
+from . import collision_claim, retirement_journal
+from .collision_claim import CollisionClaim
 from .scan import (
     ScannerProcess,
     ActiveScanner,
@@ -1134,9 +1135,6 @@ _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA = "fractional_mtime_redownload.queue_lifecyc
 _QUEUE_TRACE_MAX_EPOCH = 2_147_483_647
 
 
-_COLLISION_COMPARE_MAX_BYTES = 16 * 1024 * 1024 * 1024
-_COLLISION_COMPARE_CHUNK_BYTES = 128 * 1024
-_COLLISION_CLAIM_SIDECAR_MAX_BYTES = 4096
 _COLLISION_CLAIM_SCAN_LIMIT = 128
 _EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT = 128
 _EMPTY_RETIRED_DIRECTORY_TREE_LIMIT = 1024
@@ -8708,7 +8706,7 @@ class Controller:
         claim_before_settle = getattr(self, "_Controller__collision_compare_claim", None)
         settled_claim = self.__settle_collision_claim_for_tree(src, dst, mutation_tracker)
         if settled_claim == "equal" and required_collision_sources is not None and claim_before_settle is not None:
-            required_collision_sources.discard(claim_before_settle[0])
+            required_collision_sources.discard(claim_before_settle.original)
         if settled_claim == "pending":
             self.__collision_merge_deferred = True
         elif settled_claim == "retry":
@@ -8724,8 +8722,8 @@ class Controller:
         ):
             return False
         active_claim = getattr(self, "_Controller__collision_compare_claim", None)
-        active_claimed_path = active_claim[1] if active_claim is not None else None
-        active_sidecar_path = active_claim[4] if active_claim is not None and len(active_claim) > 4 else None
+        active_claimed_path = active_claim.private if active_claim is not None else None
+        active_sidecar_path = active_claim.sidecar if active_claim is not None else None
         private_claim_artifacts, recovery_overflow = self.__recover_collision_claims(
             src, path_pair_id, active_claimed_path, mutation_tracker,
         )
@@ -8747,7 +8745,7 @@ class Controller:
                 continue
             active_claim = getattr(self, "_Controller__collision_compare_claim", None)
             if active_claim is not None and os.path.normcase(os.path.abspath(source_child)) == \
-                    os.path.normcase(os.path.abspath(active_claim[1])):
+                    os.path.normcase(os.path.abspath(active_claim.private)):
                 continue
             try:
                 source_stat = os.lstat(source_child)
@@ -8859,28 +8857,28 @@ class Controller:
                 return None
             required_sources.add(source_leaf)
         claim = self.__completed_manual_retry_collision_claim(file_id)
-        if claim is not None and path_is_within(claim[0], src):
-            required_sources.add(claim[0])
+        if claim is not None and path_is_within(claim.original, src):
+            required_sources.add(claim.original)
         return required_sources or None
 
-    def __completed_manual_retry_collision_claim(self, file_id: str) -> Optional[tuple]:
+    def __completed_manual_retry_collision_claim(self, file_id: str) -> CollisionClaim | None:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         future = getattr(self, "_Controller__collision_compare_future", None)
         if claim is not None and claim is self.__held_retry_move_claim() and \
-                len(claim) == 7 and claim[6] == file_id and future is not None and future.done():
+                claim.file_id == file_id and future is not None and future.done():
             return claim
         return None
 
-    def __manual_retry_collision_paths(self, file: ModelFile, claim: tuple) -> Optional[tuple[str, str, str]]:
+    def __manual_retry_collision_paths(self, file: ModelFile, claim: CollisionClaim) -> Optional[tuple[str, str, str]]:
         """Bind the original, private payload and sidecar to the current move roots."""
         resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-        if resolved is None or claim[5] != file.path_pair_id:
+        if resolved is None or claim.pair_id != file.path_pair_id:
             return None
         _, _, source_root, destination_root = resolved
-        source, private_path, destination, _, sidecar = claim[:5]
+        source, private_path, destination, sidecar = claim.original, claim.private, claim.destination, claim.sidecar
         if not path_is_within(source, source_root) or os.path.lexists(source) or \
                 os.path.dirname(private_path) != os.path.dirname(source) or \
-                sidecar != self.__collision_claim_sidecar_path(private_path):
+                sidecar != collision_claim.claim_sidecar_path(private_path):
             return None
         relative = os.path.relpath(source, source_root).replace(os.sep, "/")
         private_relative = os.path.relpath(private_path, source_root).replace(os.sep, "/")
@@ -8888,7 +8886,7 @@ class Controller:
                 self.__safe_final_move_candidate(destination_root, relative) != destination or \
                 self.__safe_final_move_candidate(source_root, private_relative) != private_path or \
                 not self.__completed_owned_collision_claim_matches(source, destination) or \
-                self.__read_collision_claim_sidecar(sidecar) != (os.path.basename(source), file.path_pair_id):
+                collision_claim.read_sidecar(sidecar) != (os.path.basename(source), file.path_pair_id):
             return None
         return (relative, private_relative,
                 os.path.relpath(sidecar, source_root).replace(os.sep, "/"))
@@ -8896,12 +8894,12 @@ class Controller:
     def __completed_owned_collision_claim_matches(self, source: str, destination: str) -> bool:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         future = getattr(self, "_Controller__collision_compare_future", None)
-        if claim is None or future is None or not future.done() or len(claim) < 5:
+        if claim is None or future is None or not future.done():
             return False
-        claimed_source = claim[1]
-        sidecar_path = claim[4]
-        return os.path.normcase(os.path.abspath(claim[0])) == os.path.normcase(os.path.abspath(source)) \
-            and os.path.normcase(os.path.abspath(claim[2])) == os.path.normcase(os.path.abspath(destination)) \
+        claimed_source = claim.private
+        sidecar_path = claim.sidecar
+        return os.path.normcase(os.path.abspath(claim.original)) == os.path.normcase(os.path.abspath(source)) \
+            and os.path.normcase(os.path.abspath(claim.destination)) == os.path.normcase(os.path.abspath(destination)) \
             and os.path.lexists(claimed_source) \
             and isinstance(sidecar_path, str) and os.path.lexists(sidecar_path)
 
@@ -9410,290 +9408,14 @@ class Controller:
         path, context = self.__retirement_binding(name, path_pair_id, src, dst, resolved[:2])
         retirement_journal.reset_settled(path, context, placement_publication.sync_directory_if_supported)
 
-    @staticmethod
-    def __claimed_regular_file_matches_destination(
-            claimed_source: str, expected_source_stat: os.stat_result,
-            destination: str, expected_destination_stat: os.stat_result,
-            cancel_event: Optional[Event] = None,
-            compared_signatures: Optional[list[tuple[int, int, int, int, int, int]]] = None) -> bool:
-        """Compare claimed and final regular leaves without trusting metadata.
-
-        Both public leaves are opened without following symlinks where the
-        platform supports it, and their full descriptor identities are checked
-        before and after bounded byte reads.  A race or I/O error raises so no
-        source leaf is consumed on uncertain evidence.
-        """
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        source_fd: Optional[int] = None
-        destination_fd: Optional[int] = None
-        try:
-            source_fd = os.open(claimed_source, flags)
-            destination_fd = os.open(destination, flags)
-            source_before = os.fstat(source_fd)
-            destination_before = os.fstat(destination_fd)
-            source_before_signature = Controller.__regular_collision_stat_signature(source_before)
-            destination_before_signature = Controller.__regular_collision_stat_signature(destination_before)
-            if not Controller.__collision_stat_signatures_match(
-                    source_before_signature,
-                    Controller.__regular_collision_stat_signature(expected_source_stat),
-            ) or not Controller.__collision_stat_signatures_match(
-                    destination_before_signature,
-                    Controller.__regular_collision_stat_signature(expected_destination_stat),
-            ):
-                raise OSError(errno.EAGAIN, "collision leaf changed before content comparison")
-            if compared_signatures is not None:
-                compared_signatures.extend((source_before_signature, destination_before_signature))
-            if source_before.st_size != destination_before.st_size:
-                return False
-
-            remaining = source_before.st_size
-            while remaining:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise OSError(errno.ECANCELED, "collision comparison cancelled")
-                read_size = min(_COLLISION_COMPARE_CHUNK_BYTES, remaining)
-                source_chunk = Controller.__read_descriptor_chunk(source_fd, read_size)
-                destination_chunk = Controller.__read_descriptor_chunk(destination_fd, read_size)
-                if len(source_chunk) != read_size or len(destination_chunk) != read_size:
-                    raise OSError(errno.EIO, "collision leaf changed during content comparison")
-                if source_chunk != destination_chunk:
-                    return False
-                remaining -= read_size
-
-            source_after = os.fstat(source_fd)
-            destination_after = os.fstat(destination_fd)
-            if not Controller.__collision_stat_signatures_match(
-                    Controller.__regular_collision_stat_signature(source_after), source_before_signature,
-            ) or not Controller.__collision_stat_signatures_match(
-                    Controller.__regular_collision_stat_signature(destination_after), destination_before_signature,
-            ):
-                raise OSError(errno.EAGAIN, "collision leaf changed during content comparison")
-            return True
-        finally:
-            if destination_fd is not None:
-                os.close(destination_fd)
-            if source_fd is not None:
-                os.close(source_fd)
-
-    @staticmethod
-    def __read_descriptor_chunk(file_descriptor: int, size: int) -> bytes:
-        """Read exactly one bounded regular-file comparison chunk."""
-        chunks: list[bytes] = []
-        remaining = size
-        while remaining:
-            chunk = os.read(file_descriptor, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
-
-    @staticmethod
-    def __regular_collision_stat_signature(candidate: os.stat_result) -> tuple[int, int, int, int, int, int]:
-        if not stat.S_ISREG(candidate.st_mode):
-            raise OSError(errno.EAGAIN, "collision leaf is no longer regular")
-        return (
-            candidate.st_dev, candidate.st_ino, candidate.st_size,
-            candidate.st_mtime_ns, candidate.st_ctime_ns, candidate.st_mode,
-        )
-
-    @staticmethod
-    def __collision_signature(path: str) -> tuple[int, int, int, int, int, int]:
-        return Controller.__regular_collision_stat_signature(os.lstat(path))
-
-    @staticmethod
-    def __collision_stat_signatures_match(
-            actual: tuple[int, int, int, int, int, int],
-            expected: tuple[int, int, int, int, int, int]) -> bool:
-        """Compare stable descriptor evidence on every supported platform.
-
-        Windows changes the ctime reported through an open descriptor even for
-        a read-only open.  The job still captures and keys full lstat
-        signatures before and after the read; only the descriptor-local check
-        omits that platform artifact.
-        """
-        if os.name == "nt":
-            return actual[:4] + actual[5:] == expected[:4] + expected[5:]
-        return actual == expected
-
-    @staticmethod
-    def __collision_cache_signature(
-            signature: tuple[int, int, int, int, int, int]) -> tuple[int, int, int, int, int, int]:
-        """Keep the complete restored source identity in terminal cache keys."""
-        return signature
-
-    @staticmethod
-    def __compare_collision_leaf_job(
-            source: str, destination: str,
-            source_signature: tuple[int, int, int, int, int, int],
-            destination_signature: tuple[int, int, int, int, int, int],
-            cancel_event: Event) -> tuple[str, tuple[int, int, int, int, int, int],
-                                         tuple[int, int, int, int, int, int]]:
-        if source_signature[2] > _COLLISION_COMPARE_MAX_BYTES:
-            return "over_budget", source_signature, destination_signature
-        try:
-            source_stat = os.lstat(source)
-            destination_stat = os.lstat(destination)
-            if Controller.__regular_collision_stat_signature(source_stat) != source_signature or \
-                    Controller.__regular_collision_stat_signature(destination_stat) != destination_signature:
-                return "changed", source_signature, destination_signature
-            compared_signatures: list[tuple[int, int, int, int, int, int]] = []
-            outcome = "equal" if Controller.__claimed_regular_file_matches_destination(
-                source, source_stat, destination, destination_stat, cancel_event, compared_signatures,
-            ) else "mismatch"
-            if len(compared_signatures) != 2:
-                return "error", source_signature, destination_signature
-            compared_source_signature, compared_destination_signature = compared_signatures
-            if outcome == "equal" and (
-                    not Controller.__collision_stat_signatures_match(
-                        Controller.__collision_signature(source), compared_source_signature,
-                    ) or not Controller.__collision_stat_signatures_match(
-                        Controller.__collision_signature(destination), compared_destination_signature,
-                    )
-            ):
-                return "changed", compared_source_signature, compared_destination_signature
-            return outcome, compared_source_signature, compared_destination_signature
-        except OSError:
-            try:
-                return "error", Controller.__collision_signature(source), Controller.__collision_signature(destination)
-            except OSError:
-                return "error", source_signature, destination_signature
-
-    def __collision_cache_key(
-            self, original_source: str, destination: str,
-            source_signature: tuple[int, int, int, int, int, int],
-            destination_signature: tuple[int, int, int, int, int, int]) -> tuple[str, str, tuple[int, int, int, int, int, int],
-                                                                                tuple[int, int, int, int, int, int]]:
-        return (
-            original_source,
-            destination,
-            self.__collision_cache_signature(source_signature),
-            destination_signature,
-        )
-
     def __cached_collision_outcome(self, source: str, destination: str) -> Optional[str]:
         try:
-            key = self.__collision_cache_key(
-                source, destination, self.__collision_signature(source), self.__collision_signature(destination),
-            )
+            key = collision_claim.current_key(source, destination)
         except OSError:
             return None
         if getattr(self, "_Controller__collision_compare_key", None) == key:
             return getattr(self, "_Controller__collision_compare_result", None)
         return None
-
-    @staticmethod
-    def __collision_claim_sidecar_path(claimed_path: str) -> str:
-        return claimed_path + ".json"
-
-    @staticmethod
-    def __collision_claim_basename_is_valid(value: object) -> bool:
-        if not isinstance(value, str) or not value or len(value) > 255 or "\x00" in value:
-            return False
-        return value not in (".", "..") and "/" not in value and "\\" not in value
-
-    @staticmethod
-    def __collision_claim_owner_is_valid(value: object) -> bool:
-        return value is None or (isinstance(value, str) and 0 < len(value) <= 512 and "\x00" not in value)
-
-    @classmethod
-    def __read_collision_claim_sidecar(cls, sidecar_path: str) -> Optional[tuple[str, Optional[str]]]:
-        descriptor: Optional[int] = None
-        try:
-            sidecar_stat = os.lstat(sidecar_path)
-            if not stat.S_ISREG(sidecar_stat.st_mode) or sidecar_stat.st_size > _COLLISION_CLAIM_SIDECAR_MAX_BYTES:
-                return None
-            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(sidecar_path, flags)
-            opened_stat = os.fstat(descriptor)
-            if not stat.S_ISREG(opened_stat.st_mode) or \
-                    opened_stat.st_size > _COLLISION_CLAIM_SIDECAR_MAX_BYTES or \
-                    not retirement_journal.descriptor_identity_matches(sidecar_stat, opened_stat):
-                return None
-            payload = bytearray()
-            read_limit = _COLLISION_CLAIM_SIDECAR_MAX_BYTES + 1
-            while len(payload) < read_limit:
-                chunk = os.read(descriptor, read_limit - len(payload))
-                if not chunk:
-                    break
-                payload.extend(chunk)
-            if len(payload) > _COLLISION_CLAIM_SIDECAR_MAX_BYTES:
-                return None
-            data = json.loads(payload.decode("utf-8"))
-            if not isinstance(data, dict) or set(data) != {"version", "original_basename", "path_pair_id"} or \
-                    data["version"] != 1 or not cls.__collision_claim_basename_is_valid(data["original_basename"]) or \
-                    not cls.__collision_claim_owner_is_valid(data["path_pair_id"]):
-                return None
-            return data["original_basename"], data["path_pair_id"]
-        except (OSError, UnicodeDecodeError, ValueError, TypeError):
-            return None
-        finally:
-            if descriptor is not None:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
-
-    @classmethod
-    def __write_collision_claim_sidecar(
-            cls, sidecar_path: str, original_basename: str, path_pair_id: Optional[str],
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-    ) -> None:
-        if not cls.__collision_claim_basename_is_valid(original_basename) or \
-                not cls.__collision_claim_owner_is_valid(path_pair_id):
-            raise OSError(errno.EINVAL, "invalid collision claim ownership")
-        payload = json.dumps(
-            {"version": 1, "original_basename": original_basename, "path_pair_id": path_pair_id},
-            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-        ).encode("ascii")
-        if len(payload) > _COLLISION_CLAIM_SIDECAR_MAX_BYTES:
-            raise OSError(errno.E2BIG, "collision claim ownership metadata is too large")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        descriptor: Optional[int] = None
-        try:
-            descriptor = os.open(sidecar_path, flags, 0o600)
-            offset = 0
-            while offset < len(payload):
-                written = os.write(descriptor, payload[offset:])
-                if written <= 0:
-                    raise OSError(errno.EIO, "failed to write collision claim ownership metadata")
-                offset += written
-            os.fsync(descriptor)
-        except BaseException:
-            # The ownership sidecar may now be present but malformed or only
-            # partly durable. Its subsequent recovery is deliberately
-            # conservative, so this move cannot claim a proven no-mutation
-            # outcome.
-            if mutation_tracker is not None and descriptor is not None:
-                mutation_tracker.uncertain()
-            raise
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-        try:
-            placement_publication.sync_directory_if_supported(os.path.dirname(sidecar_path))
-        except BaseException:
-            if mutation_tracker is not None and descriptor is not None:
-                mutation_tracker.uncertain()
-            raise
-
-    @classmethod
-    def __remove_collision_claim_sidecar(
-            cls, sidecar_path: Optional[str], mutation_tracker: Optional[_MoveMutationTracker] = None,
-    ) -> None:
-        if sidecar_path is None:
-            return
-        try:
-            os.unlink(sidecar_path)
-        except FileNotFoundError:
-            return
-        try:
-            placement_publication.sync_directory_if_supported(os.path.dirname(sidecar_path))
-        except BaseException:
-            # ``unlink`` has changed the durable recovery record; a later
-            # sync failure cannot prove an untouched collision attempt.
-            if mutation_tracker is not None:
-                mutation_tracker.uncertain()
-            raise
 
     def __record_retirement_cleanup_breadcrumb(
             self, identity: str, outcome: str, reason: str,
@@ -9795,7 +9517,7 @@ class Controller:
                 if sidecar:
                     artifacts.add(sidecar)
                 continue
-            metadata = self.__read_collision_claim_sidecar(sidecar) if sidecar else None
+            metadata = collision_claim.read_sidecar(sidecar) if sidecar else None
             if claim is None:
                 self.logger.warning("Retaining unpaired private collision sidecar '%s'", sidecar)
                 artifacts.add(cast(str, sidecar))
@@ -9822,154 +9544,11 @@ class Controller:
                 artifacts.update((claim, cast(str, sidecar)))
                 continue
             try:
-                self.__restore_collision_source(claim, original, sidecar, owner, mutation_tracker)
-                placement_publication.sync_directory_if_supported(source_directory)
-                self.__remove_collision_claim_sidecar(sidecar, mutation_tracker)
+                collision_claim.restore_and_clear(original, claim, sidecar, owner, mutation_tracker)
             except OSError as error:
                 self.logger.warning("Retaining private collision claim '%s': restore failed: %s", claim, error)
                 artifacts.update((claim, cast(str, sidecar)))
         return artifacts, False
-
-    def __restore_collision_source(
-            self, claim: str, original: str, sidecar: Optional[str], owner: Optional[str],
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            *, claim_diagnostic: Optional[Callable[..., None]] = None) -> None:
-        """Restore an owned regular claim without replacing a public name.
-
-        Rename or link changes ctime; every other identity field must survive
-        that operation. A crash after link creation leaves both names; only
-        this exact owned inode may complete that interrupted restoration.
-        There is deliberately no copy or ordinary public-rename fallback.
-        """
-        if sidecar != self.__collision_claim_sidecar_path(claim) or \
-                os.path.dirname(claim) != os.path.dirname(original) or \
-                self.__read_collision_claim_sidecar(sidecar) != (os.path.basename(original), owner):
-            raise OSError(errno.EAGAIN, "collision claim ownership changed")
-        sidecar_signature = self.__collision_signature(sidecar)
-        before = self.__collision_signature(claim)
-        if type(before[0]) is not int or type(before[1]) is not int or before[1] <= 0:
-            raise OSError(errno.EAGAIN, "collision claim identity is unavailable")
-        stable_before = before[:4] + before[5:]
-        renamed = False
-        if os.path.lexists(original):
-            # An occupied foreign inode is never touched. The same inode is
-            # the durable intermediate state of our earlier exclusive link.
-            if self.__collision_signature(original)[:2] != before[:2]:
-                raise FileExistsError(errno.EEXIST, "collision restore destination is occupied")
-        else:
-            try:
-                placement_publication.rename_no_replace(claim, original)
-                renamed = True
-                if mutation_tracker is not None:
-                    mutation_tracker.mutated()
-            except OSError as error:
-                if not placement_publication.is_no_replace_capability_error(error):
-                    raise
-                if not self.__collision_stat_signatures_match(self.__collision_signature(claim), before) or \
-                        not self.__collision_stat_signatures_match(
-                            self.__collision_signature(sidecar), sidecar_signature):
-                    raise OSError(errno.EAGAIN, "collision claim changed before restore fallback")
-                os.link(claim, original, follow_symlinks=False)
-                if mutation_tracker is not None:
-                    mutation_tracker.mutated()
-        current_claim = self.__collision_signature(claim) if not renamed else None
-        current_original = self.__collision_signature(original)
-        if (current_claim is not None and current_claim[:4] + current_claim[5:] != stable_before) or \
-                current_original[:4] + current_original[5:] != stable_before or \
-                not self.__collision_stat_signatures_match(
-                    self.__collision_signature(sidecar), sidecar_signature):
-            raise OSError(errno.EAGAIN, "collision claim changed during restore")
-        try:
-            if claim_diagnostic is not None:
-                claim_diagnostic("restore_sync")
-        except Exception:
-            pass
-        placement_publication.sync_directory_if_supported(os.path.dirname(original))
-        # Keep the private name and sidecar if synchronization or identity
-        # validation fails. No public replacement is removed by this cleanup.
-        if (current_claim is not None and not self.__collision_stat_signatures_match(
-                    self.__collision_signature(claim), current_claim)) or \
-                not self.__collision_stat_signatures_match(self.__collision_signature(original), current_original) or \
-                not self.__collision_stat_signatures_match(
-                    self.__collision_signature(sidecar), sidecar_signature):
-            raise OSError(errno.EAGAIN, "collision claim changed before restore cleanup")
-        if not renamed:
-            os.unlink(claim)
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-            placement_publication.sync_directory_if_supported(os.path.dirname(original))
-
-    def __claim_collision_source(
-            self, source: str, mutation_tracker: Optional[_MoveMutationTracker] = None,
-            *, claim_diagnostic: Optional[Callable[..., None]] = None,
-    ) -> str:
-        step = "reserve"
-
-        def mark(value: str, error: Optional[Exception] = None, **outcomes) -> None:
-            nonlocal step
-            step = value
-            try:
-                if claim_diagnostic is not None:
-                    claim_diagnostic(value, error, **outcomes)
-            except Exception:
-                pass
-
-        mark("reserve")
-        source_parent = os.path.dirname(source)
-        for _ in range(16):
-            claimed_path = os.path.join(source_parent, ".seedsync-retire-" + secrets.token_hex(24))
-            sidecar_path = self.__collision_claim_sidecar_path(claimed_path)
-            if not os.path.lexists(claimed_path) and not os.path.lexists(sidecar_path):
-                break
-        else:
-            raise OSError(errno.EEXIST, "could not reserve private collision claim", source)
-        mark("sidecar_create")
-        self.__write_collision_claim_sidecar(
-            sidecar_path, os.path.basename(source), getattr(self, "_Controller__collision_claim_path_pair_id", None),
-            mutation_tracker,
-        )
-        try:
-            mark("claim_rename")
-            before = self.__collision_signature(source)
-            sidecar_signature = self.__collision_signature(sidecar_path)
-            try:
-                placement_publication.rename_no_replace(source, claimed_path)
-            except OSError as error:
-                if not placement_publication.is_no_replace_capability_error(error):
-                    raise
-                if type(before[0]) is not int or type(before[1]) is not int or before[1] <= 0 or \
-                        os.path.lexists(claimed_path) or \
-                        not self.__collision_stat_signatures_match(self.__collision_signature(source), before) or \
-                        not self.__collision_stat_signatures_match(
-                            self.__collision_signature(sidecar_path), sidecar_signature):
-                    raise OSError(errno.EAGAIN, "collision source changed before private claim")
-                # This nonce sibling is private, with an exclusively created
-                # ownership sidecar. As in retired-source cleanup, an external
-                # noncooperating writer can race the rename; it is not kernel
-                # no-clobber equivalence. Retain any mismatched moved object.
-                os.rename(source, claimed_path)
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-            mark("claim_sync")
-            placement_publication.sync_directory_if_supported(source_parent)
-            after = self.__collision_signature(claimed_path)
-            if after[:4] + after[5:] != before[:4] + before[5:]:
-                raise OSError(errno.EAGAIN, "collision source changed during private claim")
-        except Exception as error:
-            mark(step, error)
-            if os.path.lexists(claimed_path):
-                # Moved data must retain its durable recovery authority even
-                # when identity validation or parent synchronization failed.
-                raise
-            mark("sidecar_cleanup", cleanup="pending")
-            try:
-                self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
-            except Exception as cleanup_error:
-                mark("sidecar_cleanup", cleanup_error, cleanup="failed")
-                raise
-            mark("sidecar_cleanup", cleanup="completed")
-            raise
-        return claimed_path
 
     def __claim_and_compare_collision_leaf(
             self, source: str, destination: str, path_pair_id: Optional[str] = None,
@@ -9978,11 +9557,7 @@ class Controller:
             expected_destination_signature: Optional[tuple] = None,
             claim_diagnostic: Optional[Callable[..., None]] = None,
     ) -> str:
-        step = "not_started"
-
         def mark(value: str, error: Optional[Exception] = None, **outcomes) -> None:
-            nonlocal step
-            step = value
             try:
                 if claim_diagnostic is not None:
                     claim_diagnostic(value, error, **outcomes)
@@ -10001,71 +9576,11 @@ class Controller:
             if self.__collision_compare_future is not None or self.__collision_compare_claim is not None:
                 mark("busy")
                 return "pending"
-            mark("preclaim_source")
-            if expected_source_signature is not None and not self.__collision_stat_signatures_match(
-                    self.__collision_signature(source), expected_source_signature):
-                raise OSError(errno.EAGAIN, "collision source changed before claim")
-            mark("preclaim_destination")
-            if expected_destination_signature is not None and not self.__collision_stat_signatures_match(
-                    self.__collision_signature(destination), expected_destination_signature):
-                raise OSError(errno.EAGAIN, "collision destination changed before claim")
-            self.__collision_claim_path_pair_id = path_pair_id
-            try:
-                if claim_diagnostic is None:
-                    claimed_source = self.__claim_collision_source(source, mutation_tracker)
-                else:
-                    claimed_source = self.__claim_collision_source(
-                        source, mutation_tracker, claim_diagnostic=claim_diagnostic,
-                    )
-            finally:
-                self.__collision_claim_path_pair_id = None
-            sidecar_path = self.__collision_claim_sidecar_path(claimed_source)
-            try:
-                mark("postclaim_source")
-                source_signature = self.__collision_signature(claimed_source)
-                mark("postclaim_destination")
-                destination_signature = self.__collision_signature(destination)
-                # Claim rename changes ctime. All other source identity fields
-                # must still be those authorized by the root batch snapshot.
-                mark("postclaim_source_validation")
-                if expected_source_signature is not None and \
-                        source_signature[:4] + source_signature[5:] != \
-                        expected_source_signature[:4] + expected_source_signature[5:]:
-                    raise OSError(errno.EAGAIN, "collision source changed during claim")
-                mark("postclaim_destination_validation")
-                if expected_destination_signature is not None and not self.__collision_stat_signatures_match(
-                        destination_signature, expected_destination_signature):
-                    raise OSError(errno.EAGAIN, "collision destination changed during claim")
-            except OSError as error:
-                mark(step, error)
-                try:
-                    mark("restore_rename", restore="pending")
-                    self.__restore_collision_source(
-                        claimed_source, source, sidecar_path, path_pair_id, mutation_tracker,
-                        claim_diagnostic=mark,
-                    )
-                    mark("restore_sync")
-                    placement_publication.sync_directory_if_supported(os.path.dirname(source))
-                    mark("restore_sync", restore="completed")
-                    mark("sidecar_cleanup", cleanup="pending")
-                    self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
-                    mark("sidecar_cleanup", cleanup="completed")
-                except OSError as restore_error:
-                    if step == "sidecar_cleanup":
-                        mark(step, restore_error, cleanup="failed")
-                    else:
-                        mark(step, restore_error, restore="failed")
-                    self.logger.error(
-                        "Retained collision claim '%s' for '%s' versus '%s': %s",
-                        claimed_source, source, destination, restore_error,
-                    )
-                raise
-            mark("cache_key")
-            key = self.__collision_cache_key(source, destination, source_signature, destination_signature)
             owner_file_id = mutation_tracker.file_id if mutation_tracker is not None and \
                 isinstance(mutation_tracker.file_id, str) else None
-            claim = self.__collision_compare_claim = (
-                source, claimed_source, destination, key, sidecar_path, path_pair_id, owner_file_id,
+            claim = self.__collision_compare_claim = collision_claim.begin_comparison(
+                source, destination, path_pair_id, owner_file_id, mutation_tracker,
+                expected_source_signature, expected_destination_signature, self.logger, claim_diagnostic,
             )
             self.__collision_compare_key = None
             self.__collision_compare_result = None
@@ -10076,191 +9591,72 @@ class Controller:
             if self.__collision_compare_executor is None:
                 self.__collision_compare_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedsync-collision")
             mark("executor_submit")
-            self.__collision_compare_future = self.__collision_compare_executor.submit(
-                Controller.__compare_collision_leaf_job,
-                claimed_source, destination, source_signature, destination_signature,
-                cancel_event,
-            )
+            self.__collision_compare_future = self.__collision_compare_executor.submit(claim.compare, cancel_event)
             mark("executor_callbacks")
-            self.__collision_compare_future.add_done_callback(lambda _future: self.wake_process())
-            self.__collision_compare_future.add_done_callback(
-                lambda completed_future: self.__restore_cancelled_collision_claim(
-                    completed_future,
-                    source,
-                    claimed_source,
-                    destination,
-                    cancel_event,
-                    compare_epoch,
-                    sidecar_path,
-                    expected_claim=claim,
-                )
-            )
+
+            def completed(_future: Future) -> None:
+                try:
+                    self.__restore_cancelled_collision_claim(claim, cancel_event, compare_epoch)
+                finally:
+                    self.wake_process()
+
+            self.__collision_compare_future.add_done_callback(completed)
             return "pending"
 
-    def __restore_cancelled_collision_claim(
-            self, completed_future: Optional[Future], original_source: str, claimed_source: str,
-            destination: str, cancel_event: Event, compare_epoch: int,
-            sidecar_path: Optional[str] = None, *, expected_claim: Optional[tuple] = None) -> None:
-        """Return a cancelled private claim without blocking controller exit."""
-        if not cancel_event.is_set():
+    def __clear_collision_comparison(self) -> None:
+        self.__collision_compare_future = None
+        self.__collision_compare_claim = None
+        self.__collision_compare_key = None
+        self.__collision_compare_result = None
+        self.__collision_compare_cancel_event = None
+
+    def __restore_cancelled_collision_claim(self, claim: CollisionClaim, cancelled: Event, epoch: int) -> None:
+        """Return only the current claim from the generation that admitted it."""
+        if not cancelled.is_set():
             return
         if not hasattr(self, "_Controller__collision_compare_lock"):
             self.__collision_compare_lock = Lock()
         with self.__collision_compare_lock:
-            owns_current_generation = getattr(self, "_Controller__collision_compare_epoch", 0) == compare_epoch
-            if not owns_current_generation:
-                # A stale worker has no authority over a remapped generation.
-                # Keep its durable pair private for owner-aware merge recovery.
+            if getattr(self, "_Controller__collision_compare_epoch", 0) != epoch or \
+                    claim is not getattr(self, "_Controller__collision_compare_claim", None):
                 return
-            current_claim = getattr(self, "_Controller__collision_compare_claim", None)
-            if expected_claim is not None and current_claim is not expected_claim:
-                return
-            expected_source = None
-            if expected_claim is not None:
-                key = expected_claim[3]
-                if not isinstance(key, tuple) or len(key) != 4 or not isinstance(key[2], tuple) or len(key[2]) != 6:
-                    return
-                expected_source = key[2]
-            if completed_future is not None:
-                try:
-                    completed_future.result()
-                except Exception:
-                    pass
             try:
-                owner = current_claim[5] if current_claim is not None and len(current_claim) > 5 else None
-                if expected_source is not None:
-                    claimed_identity = self.__collision_signature(claimed_source)
-                    if claimed_identity[:2] != expected_source[:2]:
-                        raise OSError(errno.EAGAIN, "collision claim source identity changed")
-                self.__restore_collision_source(claimed_source, original_source, sidecar_path, owner)
-                placement_publication.sync_directory_if_supported(os.path.dirname(original_source))
-                self.__remove_collision_claim_sidecar(sidecar_path)
-                current_claim = getattr(self, "_Controller__collision_compare_claim", None)
-                if current_claim is not None and current_claim[1] == claimed_source:
-                    self.__collision_compare_future = None
-                    self.__collision_compare_claim = None
-                    self.__collision_compare_key = None
-                    self.__collision_compare_result = None
-                    self.__collision_compare_cancel_event = None
-            except OSError as restore_error:
-                returned = os.path.lexists(original_source) and not os.path.lexists(claimed_source)
-                if returned and expected_source is not None:
-                    try:
-                        returned = self.__verify_returned_collision_claim(
-                            original_source, claimed_source, sidecar_path, owner, expected_source,
-                        )
-                    except OSError:
-                        returned = False
-                if returned:
-                    self.__collision_compare_future = None
-                    self.__collision_compare_claim = None
-                    self.__collision_compare_key = None
-                    self.__collision_compare_result = None
-                    self.__collision_compare_cancel_event = None
-                    return
-                self.logger.error(
-                    "Retained cancelled collision claim '%s' for '%s' versus '%s': %s",
-                    claimed_source, original_source, destination, restore_error,
-                )
-
-    def __verify_returned_collision_claim(
-            self, original: str, claimed: str, sidecar: Optional[str], owner: Optional[str],
-            expected: tuple[int, int, int, int, int, int],
-    ) -> bool:
-        # A previous restore may have renamed the source before its directory
-        # sync failed. Only its exact stable identity authorizes completion.
-        original_signature = self.__collision_signature(original)
-        if original_signature[:4] + original_signature[5:] != expected[:4] + expected[5:]:
-            return False
-        if sidecar != self.__collision_claim_sidecar_path(claimed):
-            return False
-        sidecar_signature = None
-        if os.path.lexists(sidecar):
-            sidecar_signature = self.__collision_signature(sidecar)
-            if self.__read_collision_claim_sidecar(sidecar) != (os.path.basename(original), owner):
-                return False
-        placement_publication.sync_directory_if_supported(os.path.dirname(original))
-        if os.path.lexists(claimed) or self.__collision_signature(original) != original_signature:
-            return False
-        if sidecar_signature is not None:
-            if self.__collision_signature(sidecar) != sidecar_signature:
-                return False
-            self.__remove_collision_claim_sidecar(sidecar)
-        elif os.path.lexists(sidecar):
-            return False
-        return True
+                claim.restore_cancelled()
+            except OSError as error:
+                self.logger.error("Retained cancelled collision claim '%s' for '%s' versus '%s': %s",
+                                  claim.private, claim.original, claim.destination, error)
+            else:
+                self.__clear_collision_comparison()
 
     def __settle_collision_claim_for_tree(
             self, source_root: str, destination_root: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
     ) -> Optional[str]:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
-        if claim is None:
-            return None
-        original_source, claimed_source, destination, _ = claim[:4]
-        sidecar_path = claim[4] if len(claim) > 4 else None
-        if not path_is_within(original_source, source_root) or \
-                not path_is_within(destination, destination_root):
+        if claim is None or not path_is_within(claim.original, source_root) or \
+                not path_is_within(claim.destination, destination_root):
             return None
         with self.__collision_compare_lock:
+            if claim is not self.__collision_compare_claim:
+                return None
             future = self.__collision_compare_future
             if future is not None and not future.done():
                 return "pending"
             try:
-                outcome, source_signature, destination_signature = future.result() if future is not None else (
-                    "error", self.__collision_signature(claimed_source), self.__collision_signature(destination),
-                )
+                compared = future.result() if future is not None else None
             except Exception:
-                outcome, source_signature, destination_signature = "error", None, None
-            self.__collision_compare_future = None
-            if outcome == "equal" and source_signature is not None and destination_signature is not None:
-                try:
-                    if not self.__collision_stat_signatures_match(
-                            self.__collision_signature(claimed_source), source_signature,
-                    ) or not self.__collision_stat_signatures_match(
-                            self.__collision_signature(destination), destination_signature,
-                    ):
-                        outcome = "changed"
-                    else:
-                        os.unlink(claimed_source)
-                        if mutation_tracker is not None:
-                            mutation_tracker.mutated()
-                        placement_publication.sync_directory_if_supported(os.path.dirname(claimed_source))
-                        self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
-                        self.__collision_compare_claim = None
-                        self.__collision_compare_key = None
-                        self.__collision_compare_result = None
-                        return "equal"
-                except OSError:
-                    outcome = "changed"
+                compared = None
             try:
-                owner = claim[5] if len(claim) > 5 else None
-                self.__restore_collision_source(
-                    claimed_source, original_source, sidecar_path, owner, mutation_tracker,
-                )
-                placement_publication.sync_directory_if_supported(os.path.dirname(original_source))
-                self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
-                restored_signature = self.__collision_signature(original_source)
-                current_destination_signature = self.__collision_signature(destination)
-                if outcome in ("mismatch", "error", "over_budget"):
-                    self.__collision_compare_key = self.__collision_cache_key(
-                        original_source, destination, restored_signature, current_destination_signature,
-                    )
-                    self.__collision_compare_result = outcome
-                else:
-                    self.__collision_compare_key = None
-                    self.__collision_compare_result = None
-                self.__collision_compare_claim = None
-                return "terminal" if outcome in ("mismatch", "error", "over_budget") else "retry"
-            except OSError as restore_error:
-                self.logger.error(
-                    "Retained collision claim '%s' for '%s' versus '%s': %s",
-                    claimed_source, original_source, destination, restore_error,
-                )
-                self.__collision_compare_claim = None
-                self.__collision_compare_key = None
-                self.__collision_compare_result = None
+                result = collision_claim.settle_comparison(claim, compared, mutation_tracker)
+            except OSError as error:
+                self.logger.error("Retained collision claim '%s' for '%s' versus '%s': %s",
+                                  claim.private, claim.original, claim.destination, error)
+                self.__clear_collision_comparison()
                 return "failed"
+            self.__clear_collision_comparison()
+            self.__collision_compare_key = result.terminal_key
+            self.__collision_compare_result = result.terminal_outcome
+            return result.disposition
 
     def __shutdown_collision_compare_worker(self) -> None:
         if not hasattr(self, "_Controller__collision_compare_lock"):
@@ -10277,34 +9673,24 @@ class Controller:
             # or is fenced by reset's subsequent epoch change.
             settle_now = claim is not None and (future is None or future.done())
         if settle_now:
-            original_source, claimed_source, destination, _ = claim[:4]
-            sidecar_path = claim[4] if len(claim) > 4 else None
             restore_event = cancel_event if cancel_event is not None else Event()
             restore_event.set()
             self.__restore_cancelled_collision_claim(
-                future,
-                original_source, claimed_source, destination,
-                restore_event,
-                getattr(self, "_Controller__collision_compare_epoch", 0), sidecar_path,
-                expected_claim=claim,
+                claim, restore_event, getattr(self, "_Controller__collision_compare_epoch", 0),
             )
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
         with self.__collision_compare_lock:
             self.__collision_compare_executor = None
             if claim is None or settle_now:
-                self.__collision_compare_future = None
-                self.__collision_compare_key = None
-                self.__collision_compare_result = None
-                self.__collision_compare_claim = None
-                self.__collision_compare_cancel_event = None
+                self.__clear_collision_comparison()
 
     def _has_active_collision_comparison(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         if claim is None:
             return False
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
-        return resolved is not None and path_is_within(claim[0], resolved[2])
+        return resolved is not None and path_is_within(claim.original, resolved[2])
 
     has_active_collision_compare = _has_active_collision_comparison
 
@@ -10313,8 +9699,6 @@ class Controller:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         if claim is None:
             return True
-        original_source, claimed_source, destination, _ = claim[:4]
-        sidecar_path = claim[4] if len(claim) > 4 else None
         cancel_event = getattr(self, "_Controller__collision_compare_cancel_event", None)
         future = getattr(self, "_Controller__collision_compare_future", None)
         if cancel_event is not None:
@@ -10323,42 +9707,22 @@ class Controller:
             try:
                 future.result(timeout=5)
             except TimeoutError:
-                self.logger.error(
-                    "Deferring path-pair refresh while collision claim '%s' for '%s' is still active",
-                    claimed_source, original_source,
-                )
+                self.logger.error("Deferring path-pair refresh while collision claim '%s' for '%s' is still active",
+                                  claim.private, claim.original)
                 return False
             except Exception:
                 pass
         with self.__collision_compare_lock:
-            current_claim = getattr(self, "_Controller__collision_compare_claim", None)
+            current_claim = self.__collision_compare_claim
             if current_claim is not claim:
                 return current_claim is None
             try:
-                if os.path.lexists(claimed_source):
-                    owner = claim[5] if len(claim) > 5 else None
-                    self.__restore_collision_source(claimed_source, original_source, sidecar_path, owner)
-                    placement_publication.sync_directory_if_supported(os.path.dirname(original_source))
-                if os.path.lexists(original_source) and not os.path.lexists(claimed_source):
-                    self.__remove_collision_claim_sidecar(sidecar_path)
-            except OSError as restore_error:
-                if os.path.lexists(original_source) and not os.path.lexists(claimed_source):
-                    self.__collision_compare_future = None
-                    self.__collision_compare_claim = None
-                    self.__collision_compare_key = None
-                    self.__collision_compare_result = None
-                    self.__collision_compare_cancel_event = None
-                    return True
-                self.logger.error(
-                    "Deferring path-pair refresh; retained collision claim '%s' for '%s' versus '%s': %s",
-                    claimed_source, original_source, destination, restore_error,
-                )
+                claim.restore_cancelled()
+            except OSError as error:
+                self.logger.error("Deferring path-pair refresh; retained collision claim '%s' for '%s' versus '%s': %s",
+                                  claim.private, claim.original, claim.destination, error)
                 return False
-            self.__collision_compare_future = None
-            self.__collision_compare_claim = None
-            self.__collision_compare_key = None
-            self.__collision_compare_result = None
-            self.__collision_compare_cancel_event = None
+            self.__clear_collision_comparison()
             return True
 
     @staticmethod
@@ -11226,9 +10590,9 @@ class Controller:
             return self.__move_from_staging(file.full_path, file.path_pair_id, automatic_move_boundary=manual)
         return self.__move_from_staging(file.full_path, file.path_pair_id)
 
-    def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: Optional[tuple]) -> None:
+    def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: CollisionClaim | None) -> None:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
-        if claim is None or claim is prior_claim or len(claim) != 7 or claim[5:] != (file.path_pair_id, file.file_id):
+        if claim is None or claim is prior_claim or (claim.pair_id, claim.file_id) != (file.path_pair_id, file.file_id):
             return
         self.__retry_moves.collision_claim = claim
         if command.retry_move_guard is not None:
@@ -12477,14 +11841,14 @@ class Controller:
         if claim is None:
             future = getattr(self, "_Controller__collision_compare_future", None)
             return None if future is not None and not future.done() else False
-        if len(claim) < 4 or not all(isinstance(claim[index], str) for index in (0, 2)):
+        if not isinstance(claim, CollisionClaim):
             return None
-        claim_path_pair_id = claim[5] if len(claim) > 5 else None
+        claim_path_pair_id = claim.pair_id
         # Legacy/unscoped claims cannot be safely attributed to a deferred
         # intent, including another legacy intent.  Retain them fail-closed.
         if intent.path_pair_id is None or claim_path_pair_id is None:
             return None
-        claim_owner_file_id = claim[6] if len(claim) > 6 else None
+        claim_owner_file_id = claim.file_id
         if not isinstance(claim_owner_file_id, str):
             # Claims created before owner identity was recorded, or claims
             # assembled without it, are ambiguous when roots overlap.
@@ -12509,8 +11873,8 @@ class Controller:
             resolved = None
         if resolved is not None:
             source, destination = resolved[2], resolved[3]
-            source_matches = path_is_within(claim[0], source)
-            destination_matches = path_is_within(claim[2], destination)
+            source_matches = path_is_within(claim.original, source)
+            destination_matches = path_is_within(claim.destination, destination)
             return source_matches and destination_matches
         return None
 
@@ -12528,7 +11892,7 @@ class Controller:
             return False
         return self.__cancel_and_settle_collision_claim_for_refresh()
 
-    def __request_stop_collision_restore(self, intent: DeferredQueueIntent, claim: tuple) -> None:
+    def __request_stop_collision_restore(self, intent: DeferredQueueIntent, claim: CollisionClaim) -> None:
         """Return the exact claim on its worker while retaining the Stop fence."""
         now = time.monotonic()
         if now < intent.stop_restore_retry_at or (intent.stop_restore is not None and not intent.stop_restore.done()):
@@ -12543,13 +11907,10 @@ class Controller:
             )
         cancel_event = getattr(self, "_Controller__collision_compare_cancel_event", None) or Event()
         cancel_event.set()
-        original, claimed, destination = claim[:3]
-        sidecar = claim[4] if len(claim) > 4 else None
         epoch = getattr(self, "_Controller__collision_compare_epoch", 0)
         try:
             restore = executor.submit(
-                self.__restore_cancelled_collision_claim, None, original, claimed, destination,
-                cancel_event, epoch, sidecar, expected_claim=claim,
+                self.__restore_cancelled_collision_claim, claim, cancel_event, epoch,
             )
         except RuntimeError:
             return
@@ -13274,8 +12635,8 @@ class Controller:
         remote_identity = self.__model_builder.get_queue_collision_source_identity
         reconciled = frozenset(authority)
         return CollisionLeafReaders(
-            source, destination, self.__safe_final_move_candidate, self.__collision_signature,
-            self.__collision_stat_signatures_match,
+            source, destination, self.__safe_final_move_candidate, collision_claim.path_signature,
+            collision_claim.signatures_match,
             lambda leaf: remote_identity(file_id, leaf, reconciled),
             lambda path: self.__source_has_lftp_temp_artifact(staging_root, path, file_id),
         )
@@ -13319,7 +12680,7 @@ class Controller:
                 trace.gate = "snapshot"
                 batch = QueueCollisionBatch.capture(
                     readers, self.__model_builder.get_staging_collision_relative_paths(file.file_id), token,
-                    _COLLISION_CLAIM_SCAN_LIMIT, _COLLISION_COMPARE_MAX_BYTES,
+                    _COLLISION_CLAIM_SCAN_LIMIT, collision_claim.COMPARE_MAX_BYTES,
                     placement_publication.reject_nested_mounts_or_reparse_points, trace,
                 )
                 intent.collision_leaf_batch = batch
@@ -13333,7 +12694,7 @@ class Controller:
             claim = getattr(self, "_Controller__collision_compare_claim", None)
 
             def claimed_source(source: str, before: Signature) -> tuple[str, Signature]:
-                return (claim[1], claim[3][2]) if source == claim[0] else (source, before)
+                return (claim.private, claim.source_signature) if source == claim.original else (source, before)
 
             trace.gate = "revalidation"
             if not batch.is_current(readers, claimed_source if claim is not None else None, trace):
@@ -13357,8 +12718,8 @@ class Controller:
                 if claim is not None:
                     trace.gate = "claim_owner"
                     if self.__deferred_collision_claim_match(intent) is not True or \
-                            readers.candidate(source_root, leaf.relative) != claim[0] or \
-                            readers.candidate(destination_root, leaf.relative) != claim[2]:
+                            readers.candidate(source_root, leaf.relative) != claim.original or \
+                            readers.candidate(destination_root, leaf.relative) != claim.destination:
                         return outcome("reject", "collision_claim_identity_unknown")
                     trace.gate = "settlement"
                     disposition = self.__settle_collision_claim_for_tree(source_root, destination_root, tracker)
@@ -15312,7 +14673,7 @@ class Controller:
             and not statuses and self._has_current_complete_lftp_membership(statuses),
         }
 
-    def __held_retry_move_claim(self) -> Optional[tuple]:
+    def __held_retry_move_claim(self) -> CollisionClaim | None:
         retry_moves = getattr(self, "_Controller__retry_moves", None)
         return retry_moves.collision_claim if retry_moves is not None else None
 
@@ -15351,8 +14712,8 @@ class Controller:
             if claim is None and future is None:
                 return result("absent")
             if claim is not self.__held_retry_move_claim() or \
-                    not isinstance(claim, tuple) or len(claim) != 7 or not isinstance(claim[6], str) or \
-                    hashlib.sha256(claim[6].encode("utf-8")).hexdigest() != subject_sha256:
+                    not isinstance(claim, CollisionClaim) or claim.file_id is None or \
+                    hashlib.sha256(claim.file_id.encode("utf-8")).hexdigest() != subject_sha256:
                 return result("unknown")
             compare_lock = getattr(self, "_Controller__collision_compare_lock", None)
             if compare_lock is None:
@@ -15362,20 +14723,20 @@ class Controller:
             try:
                 if claim is not self.__collision_compare_claim or future is not self.__collision_compare_future or future is None:
                     return result("unknown")
-                token = hashlib.sha256(os.fsencode(os.path.basename(claim[1]))).hexdigest()
+                token = hashlib.sha256(os.fsencode(os.path.basename(claim.private))).hexdigest()
                 if not future.done():
                     return result("pending", token)
                 outcome, claimed_stat, final_stat = future.result()
                 if outcome in ("mismatch", "changed", "error", "over_budget"):
                     return result(outcome, token)
-                if outcome != "equal" or os.path.lexists(claim[0]) or \
-                        self.__read_collision_claim_sidecar(claim[4]) != (os.path.basename(claim[0]), claim[5]):
+                if outcome != "equal" or os.path.lexists(claim.original) or \
+                        collision_claim.read_sidecar(claim.sidecar) != (os.path.basename(claim.original), claim.pair_id):
                     return result("unknown")
-                current_claimed = self.__collision_signature(claim[1])
-                current_final = self.__collision_signature(claim[2])
-                if current_claimed != claim[3][2] or current_final != claim[3][3] or \
-                        not self.__collision_stat_signatures_match(current_claimed, claimed_stat) or \
-                        not self.__collision_stat_signatures_match(current_final, final_stat):
+                current_claimed = collision_claim.path_signature(claim.private)
+                current_final = collision_claim.path_signature(claim.destination)
+                if current_claimed != claim.source_signature or current_final != claim.destination_signature or \
+                        not collision_claim.signatures_match(current_claimed, claimed_stat) or \
+                        not collision_claim.signatures_match(current_final, final_stat):
                     return result("changed", token)
                 return result("equal", token)
             except Exception:

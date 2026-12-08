@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pexpect
 
-from controller import placement_publication
+from controller import collision_claim, placement_publication
 from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -8216,9 +8216,9 @@ class TestController(unittest.TestCase):
             self.assertTrue(self.controller._Controller__deferred_collision_claim_match(root_intent))
             self.assertFalse(self.controller._Controller__deferred_collision_claim_match(nested_intent))
 
-            self.controller._Controller__collision_compare_claim = (
+            self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
                 original, claimed, os.path.join(temp_dir.name, "final", "sample-directory", "same.bin"),
-                "claim-key", sidecar, file.path_pair_id,
+                None, sidecar, file.path_pair_id, None,
             )
             self.assertIsNone(self.controller._Controller__deferred_collision_claim_match(root_intent))
             self.assertFalse(self.controller._Controller__cancel_matching_deferred_collision_claim(root_intent))
@@ -14357,7 +14357,7 @@ class TestController(unittest.TestCase):
 
             with patch("controller.controller.os.write", side_effect=OSError(errno.EIO, "write failed")):
                 with self.assertRaises(OSError):
-                    Controller._Controller__write_collision_claim_sidecar(
+                    collision_claim.write_sidecar(
                         sidecar, "movie.mkv", None, tracker,
                     )
 
@@ -14368,12 +14368,12 @@ class TestController(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             tracker = _MoveMutationTracker()
             sidecar = os.path.join(temp_dir, ".seedsync-retire-" + "b" * 48 + ".json")
-            Controller._Controller__write_collision_claim_sidecar(sidecar, "movie.mkv", None)
+            collision_claim.write_sidecar(sidecar, "movie.mkv", None)
 
             with patch.object(placement_publication, "sync_directory_if_supported",
                               side_effect=OSError(errno.EIO, "sync failed")):
                 with self.assertRaises(OSError):
-                    Controller._Controller__remove_collision_claim_sidecar(sidecar, tracker)
+                    collision_claim.remove_sidecar(sidecar, tracker)
 
             self.assertEqual(_MoveMutationOutcome.UNCERTAIN, tracker.outcome)
             self.assertFalse(os.path.exists(sidecar))
@@ -15499,8 +15499,8 @@ class TestController(unittest.TestCase):
                 return False
 
             with patch.object(
-                    Controller,
-                    "_Controller__claimed_regular_file_matches_destination",
+                    collision_claim,
+                    "compare_regular_files",
                     side_effect=compare_in_worker,
             ):
                 self.assertEqual(
@@ -15525,14 +15525,14 @@ class TestController(unittest.TestCase):
                 )
                 self.assertEqual(1, calls)
 
-                source_signature = Controller._Controller__collision_signature(source_leaf)
+                source_signature = collision_claim.path_signature(source_leaf)
                 changed_ctime_signature = source_signature[:4] + (source_signature[4] + 1,) + source_signature[5:]
-                destination_signature = Controller._Controller__collision_signature(destination_leaf)
+                destination_signature = collision_claim.path_signature(destination_leaf)
                 self.assertNotEqual(
-                    self.controller._Controller__collision_cache_key(
+                    collision_claim.cache_key(
                         source_leaf, destination_leaf, source_signature, destination_signature,
                     ),
-                    self.controller._Controller__collision_cache_key(
+                    collision_claim.cache_key(
                         source_leaf, destination_leaf, changed_ctime_signature, destination_signature,
                     ),
                 )
@@ -15568,8 +15568,8 @@ class TestController(unittest.TestCase):
         source_signature = (1, 2, 16 * 1024 * 1024 * 1024 + 1, 4, 5, 6)
         destination_signature = (7, 8, source_signature[2], 10, 11, 12)
 
-        with patch.object(Controller, "_Controller__claimed_regular_file_matches_destination") as compare:
-            outcome, _, _ = Controller._Controller__compare_collision_leaf_job(
+        with patch.object(collision_claim, "compare_regular_files") as compare:
+            outcome, _, _ = collision_claim.compare_leaf(
                 "missing-source",
                 "missing-destination",
                 source_signature,
@@ -15593,8 +15593,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__legacy_local_path = final_root
 
             with patch.object(
-                    Controller,
-                    "_Controller__claimed_regular_file_matches_destination",
+                    collision_claim,
+                    "compare_regular_files",
                     side_effect=OSError(errno.EIO, "read failed"),
             ) as compare:
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
@@ -15630,8 +15630,8 @@ class TestController(unittest.TestCase):
                 raise OSError(errno.ECANCELED, "cancelled")
 
             with patch.object(
-                    Controller,
-                    "_Controller__claimed_regular_file_matches_destination",
+                    collision_claim,
+                    "compare_regular_files",
                     side_effect=wait_for_cancellation,
             ):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
@@ -15663,7 +15663,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"x" * (128 * 1024 + 1))
             Path(destination).write_bytes(b"x" * (128 * 1024 + 1))
             cancel_event = threading.Event()
-            original_read = Controller._Controller__read_descriptor_chunk
+            original_read = collision_claim._read_chunk
             original_close = os.close
             closed_descriptors = []
             reads = 0
@@ -15681,12 +15681,12 @@ class TestController(unittest.TestCase):
                 original_close(file_descriptor)
 
             with patch.object(
-                    Controller,
-                    "_Controller__read_descriptor_chunk",
+                    collision_claim,
+                    "_read_chunk",
                     side_effect=read_then_cancel,
             ), patch("controller.controller.os.close", side_effect=record_close):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__claimed_regular_file_matches_destination(
+                    collision_claim.compare_regular_files(
                         source,
                         os.lstat(source),
                         destination,
@@ -15752,19 +15752,19 @@ class TestController(unittest.TestCase):
             os.utime(destination_leaf, ns=(timestamp, timestamp))
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
-            original_claim = Controller._Controller__claim_collision_source
+            original_claim = collision_claim.claim_source
             claim_raced = False
 
-            def replace_then_claim(path, mutation_tracker=None):
+            def replace_then_claim(path, mutation_tracker=None, **authority):
                 nonlocal claim_raced
                 if path == source_leaf and not claim_raced:
                     claim_raced = True
                     os.replace(replacement_leaf, source_leaf)
-                return original_claim(self.controller, path, mutation_tracker)
+                return original_claim(path, mutation_tracker, **authority)
 
             with patch.object(
-                    Controller,
-                    "_Controller__claim_collision_source",
+                    collision_claim,
+                    "claim_source",
                     side_effect=replace_then_claim,
             ):
                 result = self.controller._Controller__move_from_staging("release")
@@ -15801,7 +15801,7 @@ class TestController(unittest.TestCase):
             os.utime(destination_leaf, ns=(timestamp, timestamp))
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
-            original_compare = Controller._Controller__claimed_regular_file_matches_destination
+            original_compare = collision_claim.compare_regular_files
             destination_replaced = False
 
             def compare_then_replace(*args, **kwargs):
@@ -15813,8 +15813,8 @@ class TestController(unittest.TestCase):
                 return result
 
             with patch.object(
-                    Controller,
-                    "_Controller__claimed_regular_file_matches_destination",
+                    collision_claim,
+                    "compare_regular_files",
                     side_effect=compare_then_replace,
             ):
                 result = self.controller._Controller__move_from_staging("release")
@@ -15848,7 +15848,7 @@ class TestController(unittest.TestCase):
             os.utime(destination_leaf, ns=(timestamp, timestamp))
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
-            original_compare = Controller._Controller__claimed_regular_file_matches_destination
+            original_compare = collision_claim.compare_regular_files
 
             def compare_then_mutate_claim(*args, **kwargs):
                 result = original_compare(*args, **kwargs)
@@ -15861,8 +15861,8 @@ class TestController(unittest.TestCase):
                 return result
 
             with patch.object(
-                    Controller,
-                    "_Controller__claimed_regular_file_matches_destination",
+                    collision_claim,
+                    "compare_regular_files",
                     side_effect=compare_then_mutate_claim,
             ):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
@@ -15883,7 +15883,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"a\r\nb\x1a")
             Path(destination).write_bytes(b"a\nb\x1a!")
 
-            self.assertFalse(Controller._Controller__claimed_regular_file_matches_destination(
+            self.assertFalse(collision_claim.compare_regular_files(
                 source, os.lstat(source), destination, os.lstat(destination), threading.Event(),
             ))
 
@@ -15901,7 +15901,7 @@ class TestController(unittest.TestCase):
             Path(destination).write_bytes(b"target")
             timestamp = 1_786_400_000_000_000_000
             os.utime(claim, ns=(timestamp, timestamp)); os.utime(destination, ns=(timestamp, timestamp))
-            Controller._Controller__write_collision_claim_sidecar(claim + ".json", "movie.mkv", None)
+            collision_claim.write_sidecar(claim + ".json", "movie.mkv", None)
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
 
@@ -15948,7 +15948,7 @@ class TestController(unittest.TestCase):
     def test_recovery_retains_unpaired_exact_token_sidecar_without_publishing_it(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             sidecar = os.path.join(temp_dir, ".seedsync-retire-" + "c" * 48 + ".json")
-            Controller._Controller__write_collision_claim_sidecar(sidecar, "movie.mkv", "movies")
+            collision_claim.write_sidecar(sidecar, "movie.mkv", "movies")
 
             retained, overflow = self.controller._Controller__recover_collision_claims(temp_dir, "movies")
             self.assertFalse(overflow)
@@ -15964,7 +15964,7 @@ class TestController(unittest.TestCase):
                 patch("controller.controller.os.fstat", return_value=replaced), \
                 patch("controller.controller.os.read") as read_mock, \
                 patch("controller.controller.os.close") as close_mock:
-            self.assertIsNone(Controller._Controller__read_collision_claim_sidecar("claim.json"))
+            self.assertIsNone(collision_claim.read_sidecar("claim.json"))
 
         read_mock.assert_not_called()
         close_mock.assert_called_once_with(17)
@@ -15981,7 +15981,7 @@ class TestController(unittest.TestCase):
                 patch("controller.controller.os.close"):
             self.assertEqual(
                 ("movie.mkv", None),
-                Controller._Controller__read_collision_claim_sidecar("claim.json"),
+                collision_claim.read_sidecar("claim.json"),
             )
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "O_NOFOLLOW requires POSIX")
@@ -15995,7 +15995,7 @@ class TestController(unittest.TestCase):
                 patch("controller.controller.os.close"):
             self.assertEqual(
                 ("movie.mkv", None),
-                Controller._Controller__read_collision_claim_sidecar("claim.json"),
+                collision_claim.read_sidecar("claim.json"),
             )
 
         self.assertTrue(open_mock.call_args.args[1] & os.O_NOFOLLOW)
@@ -16010,7 +16010,7 @@ class TestController(unittest.TestCase):
             )
             os.symlink(target, sidecar)
 
-            self.assertIsNone(Controller._Controller__read_collision_claim_sidecar(sidecar))
+            self.assertIsNone(collision_claim.read_sidecar(sidecar))
 
     def test_collision_claim_recovery_stops_at_exact_artifact_cap_before_publication(self):
         class StreamingEntries:
@@ -16040,15 +16040,14 @@ class TestController(unittest.TestCase):
         ]
         entries.append(SimpleNamespace(name=".seedsync-retire-user.mkv", path="user-file"))
         stream = StreamingEntries(entries)
-        placement_publication.rename_no_replace = MagicMock()
-
-        with patch("controller.controller.os.scandir", return_value=stream):
+        with patch("controller.controller.os.scandir", return_value=stream), \
+                patch.object(placement_publication, "rename_no_replace") as rename:
             retained, overflow = self.controller._Controller__recover_collision_claims("source", None)
 
         self.assertEqual(set(), retained)
         self.assertTrue(overflow)
         self.assertEqual(129, stream.next_calls)
-        placement_publication.rename_no_replace.assert_not_called()
+        rename.assert_not_called()
 
     def test_recovery_overflow_retains_private_artifacts_beyond_scan_limit(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -16061,7 +16060,7 @@ class TestController(unittest.TestCase):
                 token = "a" * 46 + "{:02x}".format(index)
                 claim = os.path.join(source_tree, ".seedsync-retire-" + token)
                 Path(claim).write_bytes(b"private")
-                Controller._Controller__write_collision_claim_sidecar(claim + ".json", "movie-{}.mkv".format(index), None)
+                collision_claim.write_sidecar(claim + ".json", "movie-{}.mkv".format(index), None)
             Path(os.path.join(source_tree, "ordinary.mkv")).write_bytes(b"ordinary")
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
@@ -16072,29 +16071,29 @@ class TestController(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(destination_tree, "ordinary.mkv")))
             self.assertEqual([], os.listdir(destination_tree))
 
-    def test_same_generation_callback_restores_owned_claim_without_mutating_state(self):
+    def test_same_generation_callback_retains_claim_when_slot_has_another_owner(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             original = os.path.join(temp_dir, "movie.mkv")
             claimed = os.path.join(temp_dir, ".seedsync-retire-" + "d" * 48)
             destination = os.path.join(temp_dir, "final.mkv")
             Path(claimed).write_bytes(b"old-generation")
             Path(destination).write_bytes(b"final")
-            Controller._Controller__write_collision_claim_sidecar(claimed + ".json", "movie.mkv", None)
+            collision_claim.write_sidecar(claimed + ".json", "movie.mkv", None)
             self.controller._Controller__collision_compare_epoch = 1
             future_sentinel = MagicMock()
-            claim_sentinel = ("new", "claim", "destination", None)
+            claim_sentinel = collision_claim.CollisionClaim("new", "claim", "destination", None, None, None, None)
             self.controller._Controller__collision_compare_future = future_sentinel
             self.controller._Controller__collision_compare_claim = claim_sentinel
             cancelled = threading.Event(); cancelled.set()
-            completed = MagicMock(); completed.result.return_value = None
-
-            self.controller._Controller__restore_cancelled_collision_claim(
-                completed, original, claimed, destination, cancelled, 1, claimed + ".json",
+            receipt = collision_claim.CollisionClaim(
+                original, claimed, destination, collision_claim.current_key(claimed, destination),
+                claimed + ".json", None, None,
             )
+            self.controller._Controller__restore_cancelled_collision_claim(receipt, cancelled, 1)
 
-            self.assertEqual(b"old-generation", Path(original).read_bytes())
-            self.assertFalse(os.path.exists(claimed))
-            self.assertFalse(os.path.exists(claimed + ".json"))
+            self.assertFalse(os.path.exists(original))
+            self.assertEqual(b"old-generation", Path(claimed).read_bytes())
+            self.assertTrue(os.path.exists(receipt.sidecar))
             self.assertIs(future_sentinel, self.controller._Controller__collision_compare_future)
             self.assertIs(claim_sentinel, self.controller._Controller__collision_compare_claim)
 
@@ -16105,18 +16104,18 @@ class TestController(unittest.TestCase):
             destination = os.path.join(temp_dir, "final.mkv")
             Path(claimed).write_bytes(b"old-generation")
             Path(destination).write_bytes(b"final")
-            Controller._Controller__write_collision_claim_sidecar(claimed + ".json", "movie.mkv", "movies")
+            collision_claim.write_sidecar(claimed + ".json", "movie.mkv", "movies")
             self.controller._Controller__collision_compare_epoch = 2
             future_sentinel = MagicMock()
-            claim_sentinel = ("new", "claim", "destination", None)
+            claim_sentinel = collision_claim.CollisionClaim("new", "claim", "destination", None, None, None, None)
             self.controller._Controller__collision_compare_future = future_sentinel
             self.controller._Controller__collision_compare_claim = claim_sentinel
             cancelled = threading.Event(); cancelled.set()
-            completed = MagicMock(); completed.result.return_value = None
-
-            self.controller._Controller__restore_cancelled_collision_claim(
-                completed, original, claimed, destination, cancelled, 1, claimed + ".json",
+            receipt = collision_claim.CollisionClaim(
+                original, claimed, destination, collision_claim.current_key(claimed, destination),
+                claimed + ".json", "movies", None,
             )
+            self.controller._Controller__restore_cancelled_collision_claim(receipt, cancelled, 1)
 
             self.assertFalse(os.path.exists(original))
             self.assertTrue(os.path.exists(claimed))
@@ -16234,7 +16233,7 @@ class TestController(unittest.TestCase):
             sidecar_claim = os.path.join(staging_root, ".seedsync-retire-" + "2" * 48)
             os.makedirs(nonempty_claim); os.makedirs(sidecar_claim); os.makedirs(destination)
             Path(os.path.join(nonempty_claim, "payload")).write_bytes(b"do-not-delete")
-            Controller._Controller__write_collision_claim_sidecar(sidecar_claim + ".json", "Example Directory", None)
+            collision_claim.write_sidecar(sidecar_claim + ".json", "Example Directory", None)
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
 
@@ -16321,7 +16320,7 @@ class TestController(unittest.TestCase):
                 cancel_event.wait(2)
                 raise OSError(errno.ECANCELED, "cancelled")
 
-            with patch.object(Controller, "_Controller__claimed_regular_file_matches_destination", side_effect=wait_for_cancel):
+            with patch.object(collision_claim, "compare_regular_files", side_effect=wait_for_cancel):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("release"))
                 self.assertTrue(started.wait(1))
@@ -16361,8 +16360,7 @@ class TestController(unittest.TestCase):
             future.result(timeout=5)
             cancel_event.set()
             self.controller._Controller__restore_cancelled_collision_claim(
-                future, claim[0], claim[1], claim[2], cancel_event,
-                getattr(self.controller, "_Controller__collision_compare_epoch", 0), claim[4],
+                claim, cancel_event, getattr(self.controller, "_Controller__collision_compare_epoch", 0),
             )
 
             tokens = accumulator._ProgressiveScanAccumulator__move_invalidations_by_root
@@ -16417,7 +16415,7 @@ class TestController(unittest.TestCase):
                 self.assertTrue(allow_finish.wait(2))
                 raise OSError(errno.ECANCELED, "cancelled")
 
-            with patch.object(Controller, "_Controller__claimed_regular_file_matches_destination", side_effect=wait_for_shutdown):
+            with patch.object(collision_claim, "compare_regular_files", side_effect=wait_for_shutdown):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("release"))
                 self.assertTrue(compare_started.wait(1))
@@ -16438,16 +16436,16 @@ class TestController(unittest.TestCase):
                 def record_restore(rename_source, rename_destination):
                     return original_rename(rename_source, rename_destination)
 
-                original_remove_sidecar = Controller._Controller__remove_collision_claim_sidecar
+                original_remove_sidecar = collision_claim.remove_sidecar
 
-                def record_sidecar_removal(sidecar_path):
-                    result = original_remove_sidecar(sidecar_path)
+                def record_sidecar_removal(sidecar_path, tracker=None):
+                    result = original_remove_sidecar(sidecar_path, tracker)
                     restore_finished.set()
                     return result
 
                 with patch.object(future, "done", side_effect=finish_after_done_observation), \
                         patch.object(placement_publication, "rename_no_replace", side_effect=record_restore), \
-                        patch.object(Controller, "_Controller__remove_collision_claim_sidecar", side_effect=record_sidecar_removal):
+                        patch.object(collision_claim, "remove_sidecar", side_effect=record_sidecar_removal):
                     self.controller.exit()
                     self.assertTrue(restore_finished.wait(1))
 
@@ -16456,11 +16454,11 @@ class TestController(unittest.TestCase):
                                   if entry.startswith(".seedsync-retire-")])
 
     def test_active_collision_compare_predicate_tracks_claimed_root(self):
-        self.controller._Controller__collision_compare_claim = (
+        self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
             os.path.join("C:\\temporary", "incomplete", "release", "movie.mkv"),
             os.path.join("C:\\temporary", "incomplete", "release", ".seedsync-retire-token"),
             os.path.join("C:\\temporary", "final", "release", "movie.mkv"),
-            None,
+            None, None, None, None,
         )
         with patch.object(
                 self.controller,
@@ -16479,11 +16477,10 @@ class TestController(unittest.TestCase):
             Path(destination).write_bytes(b"final")
             self.controller._Controller__collision_compare_epoch = 2
             cancelled = threading.Event(); cancelled.set()
-            completed = MagicMock(); completed.result.return_value = None
-
-            self.controller._Controller__restore_cancelled_collision_claim(
-                completed, original, claimed, destination, cancelled, 1,
+            receipt = collision_claim.CollisionClaim(
+                original, claimed, destination, collision_claim.current_key(claimed, destination), None, None, None,
             )
+            self.controller._Controller__restore_cancelled_collision_claim(receipt, cancelled, 1)
 
             self.assertEqual(b"new-generation", Path(original).read_bytes())
             self.assertEqual(b"old-generation", Path(claimed).read_bytes())
@@ -19300,7 +19297,7 @@ class TestController(unittest.TestCase):
                 def fail_claim_sync(directory):
                     nonlocal calls
                     calls += 1
-                    if failure == "sync" and calls == 1:
+                    if failure == "sync" and calls == 2:
                         raise OSError(errno.EIO, "fixture parent sync failure")
                     return sync(directory)
 
@@ -19309,7 +19306,7 @@ class TestController(unittest.TestCase):
                         patch.object(placement_publication, "sync_directory_if_supported",
                                      side_effect=fail_claim_sync):
                     with self.assertRaises(OSError) as error:
-                        self.controller._Controller__claim_collision_source(str(source))
+                        collision_claim.claim_source(str(source))
                 self.assertEqual(errno.EAGAIN if failure == "identity" else errno.EIO, error.exception.errno)
                 claims = [path for path in source.parent.iterdir()
                           if path.name.startswith(".seedsync-retire-") and not path.name.endswith(".json")]
@@ -19317,7 +19314,7 @@ class TestController(unittest.TestCase):
                 self.assertFalse(source.exists())
                 self.assertEqual(b"changed-source" if failure == "identity" else original, claims[0].read_bytes())
                 self.assertEqual((source.name, None),
-                                 Controller._Controller__read_collision_claim_sidecar(str(claims[0]) + ".json"))
+                                 collision_claim.read_sidecar(str(claims[0]) + ".json"))
 
     def test_collision_compatibility_noncapability_failure_does_not_fallback(self):
         _, _, _, _, _, staging = self._prepare_incomplete_collision_batch()
@@ -19327,7 +19324,7 @@ class TestController(unittest.TestCase):
                           side_effect=OSError(errno.EACCES, "fixture denied operation")), \
                 patch("controller.controller.os.rename") as ordinary:
             with self.assertRaises(OSError) as error:
-                self.controller._Controller__claim_collision_source(str(source))
+                collision_claim.claim_source(str(source))
         self.assertEqual(errno.EACCES, error.exception.errno)
         ordinary.assert_not_called()
         self.assertTrue(os.path.samestat(before, os.lstat(source)))
@@ -19339,7 +19336,7 @@ class TestController(unittest.TestCase):
         source = Path(staging, "release", "nested", "complete.bin")
         before = os.lstat(source)
         with self._unsupported_private_collision_claims():
-            claimed = self.controller._Controller__claim_collision_source(str(source))
+            claimed = collision_claim.claim_source(str(source))
         native = placement_publication.rename_no_replace
         unavailable = False
 
@@ -19354,7 +19351,7 @@ class TestController(unittest.TestCase):
         with patch.object(placement_publication, "rename_no_replace", side_effect=native_restore), \
                 patch("controller.controller.os.link", side_effect=OSError(errno.EACCES, "fixture hardlink denied")) as link:
             try:
-                self.controller._Controller__restore_collision_source(claimed, str(source), claimed + ".json", None)
+                collision_claim.restore_source(claimed, str(source), claimed + ".json", None)
             except OSError:
                 if unavailable:
                     self.skipTest("filesystem lacks native no-replace rename; fallback tested separately")
@@ -19370,7 +19367,7 @@ class TestController(unittest.TestCase):
                 _, _, _, _, _, staging = self._prepare_incomplete_collision_batch()
                 source = Path(staging, "release", "nested", "complete.bin")
                 with self._unsupported_private_collision_claims():
-                    claimed = self.controller._Controller__claim_collision_source(str(source))
+                    claimed = collision_claim.claim_source(str(source))
                 sidecar = claimed + ".json"
                 claim_stat = os.lstat(claimed)
                 if variant == "interrupted":
@@ -19384,7 +19381,7 @@ class TestController(unittest.TestCase):
                     with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "fixture unsupported rename")), \
                             patch("controller.controller.os.unlink", side_effect=interrupt_claim_unlink):
                         with self.assertRaises(OSError):
-                            self.controller._Controller__restore_collision_source(claimed, str(source), sidecar, None)
+                            collision_claim.restore_source(claimed, str(source), sidecar, None)
                     self.assertTrue(os.path.samestat(os.lstat(source), os.lstat(claimed)))
                     retained, overflow = self.controller._Controller__recover_collision_claims(str(source.parent), None)
                     self.assertFalse(overflow)
@@ -19397,12 +19394,12 @@ class TestController(unittest.TestCase):
                     source.write_bytes(b"new-public-source")
                     occupied_stat = os.lstat(source)
                     with self.assertRaises(FileExistsError):
-                        self.controller._Controller__restore_collision_source(claimed, str(source), sidecar, None)
+                        collision_claim.restore_source(claimed, str(source), sidecar, None)
                     self.assertEqual(b"new-public-source", source.read_bytes())
                     self.assertTrue(os.path.samestat(occupied_stat, os.lstat(source)))
                 elif variant == "foreign":
                     with self.assertRaises(OSError):
-                        self.controller._Controller__restore_collision_source(claimed, str(source), sidecar, "other-pair")
+                        collision_claim.restore_source(claimed, str(source), sidecar, "other-pair")
                     self.assertFalse(source.exists())
                 else:
                     link = os.link
@@ -19414,7 +19411,7 @@ class TestController(unittest.TestCase):
                     with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "fixture unsupported rename")), \
                             patch("controller.controller.os.link", side_effect=change_after_link):
                         with self.assertRaises(OSError) as error:
-                            self.controller._Controller__restore_collision_source(claimed, str(source), sidecar, None)
+                            collision_claim.restore_source(claimed, str(source), sidecar, None)
                     self.assertEqual(errno.EAGAIN, error.exception.errno)
                     self.assertEqual(b"changed-claim", Path(claimed).read_bytes())
                     self.assertTrue(os.path.samestat(os.lstat(claimed), os.lstat(source)))
@@ -19453,7 +19450,7 @@ class TestController(unittest.TestCase):
                         "size=8\n0.pos=8\n0.limit=8\n", encoding="utf-8")
                     outcome = self._drive_incomplete_collision_batch(root, intent)
                 elif variant == "budget":
-                    with patch("controller.controller._COLLISION_COMPARE_MAX_BYTES", 1):
+                    with patch("controller.collision_claim.COMPARE_MAX_BYTES", 1):
                         outcome = self._drive_incomplete_collision_batch(root, intent)
                 else:
                     self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
@@ -19590,7 +19587,7 @@ class TestController(unittest.TestCase):
         pair = PathPair(
             id="pair-a", name="Pair A", remote_path="/remote", local_path=final, enabled=True,
         )
-        self.controller._Controller__write_collision_claim_sidecar(sidecar, "same.bin", pair.id)
+        collision_claim.write_sidecar(sidecar, "same.bin", pair.id)
         file = ModelFile("sample-directory", True)
         file.path_pair_id = pair.id
         file.remote_size = 10
@@ -19610,8 +19607,9 @@ class TestController(unittest.TestCase):
         if future_done:
             future.set_result(("equal", None, None))
         self.controller._Controller__collision_compare_future = future
-        self.controller._Controller__collision_compare_claim = (
-            original, claimed, destination, "claim-key", sidecar, pair.id, file.file_id,
+        self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
+            original, claimed, destination, collision_claim.current_key(claimed, destination),
+            sidecar, pair.id, file.file_id,
         )
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         intent = DeferredQueueIntent(command, file.file_id, pair.id)
@@ -19918,9 +19916,9 @@ class TestController(unittest.TestCase):
             self.controller._Controller__deferred_queue_intents_map()[pair_file.file_id] = DeferredQueueIntent(
                 command, pair_file.file_id, pair_file.path_pair_id,
             )
-            self.controller._Controller__collision_compare_claim = (
+            self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
                 legacy_original, legacy_claimed, legacy_destination,
-                "legacy-key", None, None,
+                None, None, None, None,
             )
             self.controller._Controller__model.get_file.side_effect = ModelError("missing")
 
@@ -20048,8 +20046,8 @@ class TestController(unittest.TestCase):
             stop_command.add_callback(stop_callback)
             self.controller.queue_command(stop_command)
             with patch.object(
-                    self.controller,
-                    "_Controller__restore_collision_source",
+                    collision_claim,
+                    "restore_source",
                     side_effect=OSError(errno.EBUSY, "fixture restore denied"),
             ):
                 self.controller._Controller__process_commands()
@@ -23959,12 +23957,12 @@ class TestController(unittest.TestCase):
                         SimpleNamespace(file_id=release.file_id)
                     ]
                 elif case == "active_compare":
-                    self.controller._Controller__collision_compare_claim = (
+                    self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
                         os.path.join("/local/incomplete", "release", "episode.mkv"),
                         os.path.join("/local/incomplete", "release", ".seedsync-retire-token"),
                         os.path.join("/local", "release", "episode.mkv"),
-                        "collision-key",
-                        os.path.join("/local/incomplete", "release", ".seedsync-retire-token.json"),
+                        None, os.path.join("/local/incomplete", "release", ".seedsync-retire-token.json"),
+                        None, None,
                     )
                     self.controller._Controller__collision_compare_future = SimpleNamespace(
                         done=lambda: False

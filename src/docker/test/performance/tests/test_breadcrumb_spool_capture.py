@@ -48,7 +48,7 @@ try:
     )
     from model import Model, ModelFile
     from system import SystemFile
-    from controller import placement_publication
+    from controller import collision_claim, placement_publication
     from controller import Controller, ModelBuilder
     from controller.controller import DeferredQueueIntent, PendingQueueDispatch, _MoveMutationTracker
     from controller.scan import ScannerProcess, ScannerResult
@@ -1458,7 +1458,7 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                             change(producer, "_Controller__safe_final_move_candidate",
                                    side_effect=lambda base, name: None if "/" in name else original(base, name))
                         elif case in ("missing", "type", "permission"):
-                            original = producer._Controller__collision_signature
+                            original = collision_claim.path_signature
                             error = {"missing": FileNotFoundError, "type": NotADirectoryError, "permission": PermissionError}[case]
                             calls = []
                             def signature(path):
@@ -1466,14 +1466,14 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                                 if case != "permission" or len(calls) == 2:
                                     raise error("private-signature-path")
                                 return original(path)
-                            change(producer, "_Controller__collision_signature", side_effect=signature)
+                            change(collision_claim, "path_signature", side_effect=signature)
                         elif case == "temp": change(producer, "_Controller__source_has_lftp_temp_artifact", return_value=True)
                         elif case in ("identity", "size", "mtime"):
                             change(builder, "get_queue_collision_source_identity", return_value={
                                 "identity": ("unknown", None, None), "size": ("file", 999, 1_700_000_000_000_000_000),
                                 "mtime": ("file", 8, 1),
                             }[case])
-                        elif case == "budget": stack.enter_context(patch("controller.controller._COLLISION_COMPARE_MAX_BYTES", 1))
+                        elif case == "budget": stack.enter_context(patch("controller.collision_claim.COMPARE_MAX_BYTES", 1))
                         before = len(collector.snapshot()["entries"])
                         decision = producer._Controller__queue_collision_leaf_batch(root, intent)
                         decisions.append(decision[:2])
@@ -1575,7 +1575,7 @@ def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Pat
                                 raise
                             finally: in_claim = False
                         change(producer, "_Controller__claim_and_compare_collision_leaf", side_effect=run_claim)
-                        original_signature = producer._Controller__collision_signature
+                        original_signature = collision_claim.path_signature
                         def signature(path):
                             nonlocal signature_calls
                             if not in_claim: return original_signature(path)
@@ -1589,12 +1589,12 @@ def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Pat
                                                    "postclaim_destination_validation": 7}.get(case):
                                 return value[:2] + (value[2] + 1,) + value[3:]
                             return value
-                        change(producer, "_Controller__collision_signature", side_effect=signature)
+                        change(collision_claim, "path_signature", side_effect=signature)
                         if case == "reserve":
                             original_exists = os.path.lexists
                             stack.enter_context(patch("controller.controller.os.path.lexists",
                                 side_effect=lambda p: True if Path(p).name.startswith(".seedsync-retire-") else original_exists(p)))
-                        if case == "sidecar_create": change(producer, "_Controller__write_collision_claim_sidecar", side_effect=primary)
+                        if case == "sidecar_create": change(collision_claim, "write_sidecar", side_effect=primary)
                         original_rename = placement_publication.rename_no_replace
                         def rename(*args):
                             nonlocal rename_calls
@@ -1613,7 +1613,7 @@ def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Pat
                             return original_sync(path)
                         change(placement_publication, "sync_directory_if_supported", side_effect=sync)
                         if case in ("cleanup_after_rename", "cleanup_after_restore"):
-                            change(producer, "_Controller__remove_collision_claim_sidecar", side_effect=secondary)
+                            change(collision_claim, "remove_sidecar", side_effect=secondary)
                         if case == "executor_create": stack.enter_context(patch("controller.controller.ThreadPoolExecutor", side_effect=primary))
                         if case == "executor_submit": stack.enter_context(patch("controller.controller.ThreadPoolExecutor.submit", side_effect=primary))
                         if case == "executor_callbacks": stack.enter_context(patch("controller.controller.Future.add_done_callback", side_effect=primary))

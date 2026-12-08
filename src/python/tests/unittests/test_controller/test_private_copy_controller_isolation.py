@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from common.path_pair import PathPair
-from controller import placement_publication
+from controller import collision_claim, placement_publication
 from controller import Controller, ControllerPersist
 from controller.controller import DeferredQueueIntent, _MoveMutationTracker
 from controller.model_builder import ModelBuilder
@@ -264,7 +264,8 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires native descriptor-anchored collision restore")
 @pytest.mark.parametrize("held_phase", ["comparison", "restore_after_comparison", "superseded_while_restoring"])
-def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path, held_phase):
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
+def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path, held_phase, peer_pair):
     controller = _fixture_controller(tmp_path)
     entered, release = Event(), Event()
     stage, remote, final = (tmp_path / name for name in ("stage", "remote", "final"))
@@ -276,24 +277,40 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
     destination = final / "collision" / source.name
     destination.parent.mkdir()
     destination.write_bytes(contents)
-    (remote / "peer").mkdir()
-    (remote / "peer" / "payload.bin").write_bytes(b"x" * 100)
-
     pair_id = "pair-a"
+    roots = {pair_id: (stage, remote, final)}
+    if peer_pair != pair_id:
+        roots[peer_pair] = tuple(tmp_path / f"peer-{name}" for name in ("stage", "remote", "final"))
+        for path in roots[peer_pair]:
+            path.mkdir()
+    peer_remote = roots[peer_pair][1]
+    (peer_remote / "peer").mkdir()
+    (peer_remote / "peer" / "payload.bin").write_bytes(b"x" * 100)
+
     target_id = ModelFile.build_file_id("collision", pair_id)
-    peer_id = ModelFile.build_file_id("peer", pair_id)
-    controller._Controller__path_pairs_by_id = {pair_id: PathPair(str(remote), str(final), name=pair_id, id=pair_id)}
-    controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
-    active = MultiPathActiveScanner({pair_id: str(stage)}, use_temp_file=False)
-    local = MultiPathLocalScanner([LocalScanner(str(final), False, staging_path=str(stage), path_pair_id=pair_id)])
-    remote_scan = MultiPathLocalScanner([LocalScanner(str(remote), False, path_pair_id=pair_id)])
+    peer_id = ModelFile.build_file_id("peer", peer_pair)
+    controller._Controller__path_pairs_by_id = {
+        pair: PathPair(str(pair_remote), str(pair_final), name=pair, id=pair)
+        for pair, (_, pair_remote, pair_final) in roots.items()
+    }
+    staging_paths = {pair: str(pair_stage) for pair, (pair_stage, _, _) in roots.items()}
+    controller._Controller__path_pair_staging_paths = staging_paths
+    active = MultiPathActiveScanner(staging_paths, use_temp_file=False)
+    local = MultiPathLocalScanner([
+        LocalScanner(str(pair_final), False, staging_path=str(pair_stage), path_pair_id=pair)
+        for pair, (pair_stage, _, pair_final) in roots.items()
+    ])
+    remote_scan = MultiPathLocalScanner([
+        LocalScanner(str(pair_remote), False, path_pair_id=pair)
+        for pair, (_, pair_remote, _) in roots.items()
+    ])
     scans = [ScannerProcess(scanner, 0, False) for scanner in (active, local, remote_scan)]
     controller._Controller__active_scanner = active
     controller._Controller__active_scan_process, controller._Controller__local_scan_process, \
         controller._Controller__remote_scan_process = scans
     controller._Controller__lftp.status.return_value = []
-    comparison = Controller._Controller__compare_collision_leaf_job
-    restore = Controller._Controller__restore_collision_source
+    comparison = collision_claim.compare_leaf
+    restore = collision_claim.restore_source
     queue_failures, stop_results, peer_results, blocked_queue = [], [], [], []
 
     def held_compare(*args):
@@ -302,11 +319,11 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
             assert release.wait(8), "compare barrier expired"
         return comparison(*args)
 
-    def held_restore(self, claim, original, *args, **kwargs):
+    def held_restore(claim, original, *args, **kwargs):
         if held_phase != "comparison" and original == str(source):
             entered.set()
             assert release.wait(8), "restore barrier expired"
-        return restore(self, claim, original, *args, **kwargs)
+        return restore(claim, original, *args, **kwargs)
 
     def command(action, file_id, results):
         value = Controller.Command(action, file_id)
@@ -321,16 +338,17 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
             scan.run_init()
             scan.run_loop()
         controller.process()
-        assert controller.is_path_pair_reconciled(pair_id)
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
         source_id = source.stat()
         destination_id = destination.stat()
-        with patch.object(Controller, "_Controller__compare_collision_leaf_job", side_effect=held_compare), \
-                patch.object(Controller, "_Controller__restore_collision_source", held_restore):
+        with patch.object(collision_claim, "compare_leaf", side_effect=held_compare), \
+                patch.object(collision_claim, "restore_source", held_restore):
             assert controller._Controller__claim_and_compare_collision_leaf(
                 str(source), str(destination), pair_id, _MoveMutationTracker(target_id),
             ) == "pending"
             claim = controller._Controller__collision_compare_claim
-            assert claim[6] == target_id and not source.exists()
+            assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target_id
+            assert not source.exists()
             if held_phase != "comparison":
                 # The single worker has returned from both original compare
                 # callbacks, before cancellation is requested.
@@ -346,7 +364,7 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
                     assert entered.wait(2)
                     work.result(timeout=1)
                     assert not stop_results and target_id in controller._Controller__persist.stopped_file_names
-                    assert Path(claim[1]).read_bytes() == contents
+                    assert Path(claim.private).read_bytes() == contents
                     for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
                                  controller._Controller__command_flow_lock, controller._Controller__persist._ControllerPersist__lock):
                         assert lock.acquire(blocking=False), "a held Stop restore retained a shared lock"
@@ -358,11 +376,11 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
                     progress_times = []
                     for transferred in (15, 35, 60):
                         produced = time.monotonic()
-                        controller._Controller__lftp.status.return_value = [_status(2, pair_id, transferred)]
+                        controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
                         due = produced + 1
                         while time.monotonic() < due:
                             controller.process()
-                            scoped = controller.get_model_root_updates(pair_id, [peer_id])
+                            scoped = controller.get_model_root_updates(peer_pair, [peer_id])
                             if scoped["records"][0]["transferred_size"] == transferred:
                                 versions.append(scoped["model_version"])
                                 progress_times.append(time.monotonic() - produced)
@@ -373,7 +391,7 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
                         assert [code for code, _ in peer_results] == [200]
                         assert not stop_results and not blocked_queue and not release.is_set()
                     assert versions[0] < versions[1] < versions[2]
-                    print(f"{held_phase} queue_ms={(peer_results[0][1] - peer_queue_started) * 1000:.1f} "
+                    print(f"{held_phase} {peer_pair} queue_ms={(peer_results[0][1] - peer_queue_started) * 1000:.1f} "
                           f"scoped_progress_ms={[round(span * 1000, 1) for span in progress_times]}")
                     if held_phase == "superseded_while_restoring":
                         controller._Controller__advance_transfer_lifecycle(target_id)
@@ -390,7 +408,7 @@ def test_stop_collision_custody_keeps_same_pair_queue_and_progress_live(tmp_path
             assert peer_results[0][1] < stop_results[0][1]
             assert os.path.samestat(source_id, source.stat()) and source.read_bytes() == contents
             assert os.path.samestat(destination_id, destination.stat()) and destination.read_bytes() == contents
-            assert not Path(claim[1]).exists() and not Path(claim[4]).exists()
+            assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
             assert target_id not in controller._Controller__deferred_queue_intents
     finally:
         release.set()
