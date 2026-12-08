@@ -102,6 +102,10 @@ from .scan.intake import (
     completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
+from .scan.publication import (
+    ScanSidePublication, retained_scan_complete, scan_generation, scan_pair_count,
+    scan_result_final, scan_side_publication,
+)
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
@@ -7923,9 +7927,7 @@ class ModelUpdater(_ControllerCoreAccess):
 
         final_event_pair_ids: set[Optional[str]] = set()
         for result in (latest_local_scan, latest_remote_scan):
-            if result is not None and bool(getattr(result, "is_scan_final", True)) and \
-                    not bool(getattr(result, "failed", False)) and \
-                    not bool(getattr(result, "unknown_path_pair_ids", set())):
+            if result is not None and scan_result_final(result):
                 final_event_pair_ids.update(getattr(result, "completed_path_pair_ids", set()))
         scoped_final_pair_ids: Optional[set[Optional[str]]] = (
             final_event_pair_ids
@@ -8316,15 +8318,11 @@ class ModelUpdater(_ControllerCoreAccess):
             sides must not be coupled by generation number.
             """
             if result is not None:
-                return bool(getattr(result, "is_scan_final", True)) \
-                    and not bool(getattr(result, "failed", False)) \
-                    and not bool(getattr(result, "unknown_path_pair_ids", set()))
+                return scan_result_final(result)
             if not progressive_mode:
                 return False
             accumulator = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
-            if not isinstance(accumulator, _ProgressiveScanAccumulator):
-                return False
-            return not accumulator.incomplete_pairs() and bool(accumulator.completed_pairs())
+            return retained_scan_complete(accumulator)
 
         remote_scan_final_relevant = scan_final_relevant("remote", latest_remote_scan)
         local_scan_final_relevant = scan_final_relevant("local", latest_local_scan)
@@ -8337,9 +8335,7 @@ class ModelUpdater(_ControllerCoreAccess):
         def final_event_comparison_proven(
                 side: str, result: Optional[ScannerResult],
         ) -> bool:
-            if result is None or not bool(getattr(result, "is_scan_final", True)) or \
-                    bool(getattr(result, "failed", False)) or \
-                    bool(getattr(result, "unknown_path_pair_ids", set())):
+            if result is None or not scan_result_final(result):
                 return True
             pair_ids = set(getattr(result, "completed_path_pair_ids", set()))
             accumulator = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
@@ -8449,19 +8445,6 @@ class ModelUpdater(_ControllerCoreAccess):
         except Exception:
             if selected is not None:
                 _private_status_join_incomplete(controller, selected[0], "terminal_reconciliation")
-
-        def scan_generation(result: ScannerResult) -> int:
-            try:
-                return int(getattr(result, "generation", 0))
-            except (TypeError, ValueError):
-                return 0
-
-        def scan_pair_count(result: ScannerResult, field_name: str) -> int:
-            values = getattr(result, field_name, ())
-            try:
-                return len(values)
-            except TypeError:
-                return 0
 
         def record_scan_result_attribution(source: str, result: ScannerResult) -> None:
             """Expose fixed scan cardinalities without retaining scan identities."""
@@ -15244,35 +15227,19 @@ class ModelUpdater(_ControllerCoreAccess):
             scan_authority_trace_enabled = _controller_breadcrumb_effectively_enabled(
                 controller, "scan.authority", "info",
             )
-            def scan_full(side: str, result: Optional[ScannerResult]) -> bool:
-                # A current result owns its full marker.  When one side is
-                # absent from this tick, retain only that side's settled
-                # accumulator authority until its generation/session/failure
-                # state clears completion.
-                if result is not None:
-                    return bool(getattr(result, "is_full_snapshot", False))
-                accumulator = getattr(
-                    controller, "_Controller__progressive_{}_scan_state".format(side), None,
+            def side_publication(side: str, result: Optional[ScannerResult]) -> ScanSidePublication:
+                return scan_side_publication(
+                    result,
+                    getattr(controller, f"_Controller__progressive_{side}_scan_state", None),
+                    progressive=progressive_mode,
+                    previous_generation=previous_scan_authority_snapshot.get(f"{side}_scan_generation", 0),
+                    session_changed=bool(getattr(
+                        controller, f"_Controller__progressive_{side}_scan_session_changed", False,
+                    )),
                 )
-                return isinstance(accumulator, _ProgressiveScanAccumulator) and \
-                    bool(accumulator.completed_pairs()) and not accumulator.incomplete_pairs()
 
-            local_scanned_pair_count = scan_pair_count(latest_local_scan, "scanned_path_pair_ids") \
-                if latest_local_scan is not None else 0
-            remote_scanned_pair_count = scan_pair_count(latest_remote_scan, "scanned_path_pair_ids") \
-                if latest_remote_scan is not None else 0
-            local_completed_pair_count = scan_pair_count(latest_local_scan, "completed_path_pair_ids") \
-                if latest_local_scan is not None else 0
-            remote_completed_pair_count = scan_pair_count(latest_remote_scan, "completed_path_pair_ids") \
-                if latest_remote_scan is not None else 0
-            local_unknown_pair_count = scan_pair_count(latest_local_scan, "unknown_path_pair_ids") \
-                if latest_local_scan is not None else 0
-            remote_unknown_pair_count = scan_pair_count(latest_remote_scan, "unknown_path_pair_ids") \
-                if latest_remote_scan is not None else 0
-            local_full = scan_full("local", latest_local_scan)
-            remote_full = scan_full("remote", latest_remote_scan)
-            local_final = scan_final_relevant("local", latest_local_scan)
-            remote_final = scan_final_relevant("remote", latest_remote_scan)
+            local_scan_publication = side_publication("local", latest_local_scan)
+            remote_scan_publication = side_publication("remote", latest_remote_scan)
             joint_authoritative_before = joint_authoritative_before_event
             joint_authoritative_after = bool(
                 getattr(controller, "_Controller__progressive_joint_authoritative", False)
@@ -15318,7 +15285,7 @@ class ModelUpdater(_ControllerCoreAccess):
             adopted_bucket_count = staged_bucket_count if progressive_source_buckets_adopted \
                 or authoritative_pair_delta_applied else 0
             if not progressive_mode and full_build_triggered:
-                adopted_bucket_count = int(local_final) + int(remote_final)
+                adopted_bucket_count = int(local_scan_publication.final) + int(remote_scan_publication.final)
 
             pair_delta_authorized = bool(
                 authoritative_pair_delta_applied or authoritative_pair_candidate is not None
@@ -15383,38 +15350,15 @@ class ModelUpdater(_ControllerCoreAccess):
             adopted_pair_count = staged_pair_count if progressive_source_buckets_adopted \
                 or authoritative_pair_delta_applied else 0
 
-            def standing_scan_generation(
-                    side: str, result: Optional[ScannerResult],
-            ) -> int:
-                """Use the retained side authority when this tick has no row."""
-                if result is not None:
-                    generation = scan_generation(result)
-                    return generation if generation >= 0 else 0
-                if bool(getattr(
-                        controller,
-                        "_Controller__progressive_{}_scan_session_changed".format(side),
-                        False,
-                )):
-                    # A replacement session invalidates the prior side
-                    # authority even when its first result has not arrived.
-                    return 0
-                prior_generation = previous_scan_authority_snapshot.get(
-                    "{}_scan_generation".format(side), 0,
-                )
-                return prior_generation if type(prior_generation) is int and prior_generation >= 0 else 0
-
-            standing_snapshot = {
-                # These fields are filled at the publication boundary below.
-                # Scanner generations are safe aggregate versions; they are
-                # not collector sequence numbers and do not expose scope or
-                # file identities.
-                "local_scan_generation": standing_scan_generation("local", latest_local_scan),
-                "remote_scan_generation": standing_scan_generation("remote", latest_remote_scan),
+            # Keep the settled facts independent of identity stamped by the
+            # publisher. A breadcrumb reports the same decision and the
+            # actual publication identity, even through compatibility adapters.
+            publication_facts = {
                 "final": bool(joint_reconciliation_final),
-                "full": bool(local_full and remote_full),
-                "scanned_pair_count": local_scanned_pair_count + remote_scanned_pair_count,
-                "completed_pair_count": local_completed_pair_count + remote_completed_pair_count,
-                "unknown_pair_count": local_unknown_pair_count + remote_unknown_pair_count,
+                "full": bool(local_scan_publication.full and remote_scan_publication.full),
+                "scanned_pair_count": local_scan_publication.scanned_count + remote_scan_publication.scanned_count,
+                "completed_pair_count": local_scan_publication.completed_count + remote_scan_publication.completed_count,
+                "unknown_pair_count": local_scan_publication.unknown_count + remote_scan_publication.unknown_count,
                 "joint_final": bool(joint_reconciliation_final),
                 "joint_authoritative_after": joint_authoritative_after,
                 "joint_authoritative": joint_authoritative_after,
@@ -15431,6 +15375,11 @@ class ModelUpdater(_ControllerCoreAccess):
                 "effective_local_reconciliation_after_count": len(effective_local_reconciled_after_ids),
                 "pair_delta_allowed": pair_delta_authorized,
                 "pair_delta_fallback": pair_delta_fallback,
+            }
+            standing_snapshot = {
+                "local_scan_generation": local_scan_publication.generation,
+                "remote_scan_generation": remote_scan_publication.generation,
+                **publication_facts,
             }
             snapshot_publisher = getattr(controller, "_publish_scan_authority_snapshot", None)
             if callable(snapshot_publisher):
@@ -15560,7 +15509,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         model_roots=model_roots,
                         model_version=standing_snapshot["model_version"],
                         source_adoption="accepted_current" if local_scan_new_authority \
-                        and local_final and not local_scan_failed else "prior_authority",
+                        and local_scan_publication.final and not local_scan_failed else "prior_authority",
                         publication_outcome=outcome,
                         fast_path_rejection_reason=fast_path_rejection_reason,
                         local_scan_tick=current_local_scan_tick,
@@ -15572,44 +15521,48 @@ class ModelUpdater(_ControllerCoreAccess):
                 != _scan_authority_semantic_snapshot(previous_scan_authority_snapshot)
             )
             if scan_authority_trace_enabled:
+                # The collector retains a bounded prefix. Preserve the event
+                # order while taking shared values from the publication facts.
                 event_details = {
-                    "final": bool(joint_reconciliation_final),
-                    "full": bool(local_full and remote_full),
-                    "local_final": bool(local_final),
-                    "remote_final": bool(remote_final),
-                    "local_full": local_full,
-                    "remote_full": remote_full,
-                    "scanned_pair_count": local_scanned_pair_count + remote_scanned_pair_count,
-                    "completed_pair_count": local_completed_pair_count + remote_completed_pair_count,
-                    "unknown_pair_count": local_unknown_pair_count + remote_unknown_pair_count,
-                    "local_scanned_pair_count": local_scanned_pair_count,
-                    "remote_scanned_pair_count": remote_scanned_pair_count,
-                    "local_completed_pair_count": local_completed_pair_count,
-                    "remote_completed_pair_count": remote_completed_pair_count,
-                    "local_unknown_pair_count": local_unknown_pair_count,
-                    "remote_unknown_pair_count": remote_unknown_pair_count,
-                    "joint_final": bool(joint_reconciliation_final),
+                    "final": publication_facts["final"],
+                    "full": publication_facts["full"],
+                    "local_final": local_scan_publication.final,
+                    "remote_final": remote_scan_publication.final,
+                    "local_full": local_scan_publication.full,
+                    "remote_full": remote_scan_publication.full,
+                    "scanned_pair_count": publication_facts["scanned_pair_count"],
+                    "completed_pair_count": publication_facts["completed_pair_count"],
+                    "unknown_pair_count": publication_facts["unknown_pair_count"],
+                    "local_scanned_pair_count": local_scan_publication.scanned_count,
+                    "remote_scanned_pair_count": remote_scan_publication.scanned_count,
+                    "local_completed_pair_count": local_scan_publication.completed_count,
+                    "remote_completed_pair_count": remote_scan_publication.completed_count,
+                    "local_unknown_pair_count": local_scan_publication.unknown_count,
+                    "remote_unknown_pair_count": remote_scan_publication.unknown_count,
+                    "joint_final": publication_facts["joint_final"],
                     "joint_authoritative_before": joint_authoritative_before,
-                    "joint_authoritative_after": joint_authoritative_after,
-                    "joint_authoritative": joint_authoritative_after,
-                    "publication_required": bool(progressive_final_publication_required),
-                    "outcome": outcome,
-                    "reason": reason,
-                    "comparison_proven_count": comparison_proven_count,
-                    "delta_count": len(progressive_joint_delta_keys),
-                    "staged_bucket_count": staged_bucket_count,
-                    "adopted_bucket_count": adopted_bucket_count,
+                    "joint_authoritative_after": publication_facts["joint_authoritative_after"],
+                    "joint_authoritative": publication_facts["joint_authoritative"],
+                    "publication_required": publication_facts["publication_required"],
+                    "outcome": publication_facts["outcome"],
+                    "reason": publication_facts["reason"],
+                    "comparison_proven_count": publication_facts["comparison_proven_count"],
+                    "delta_count": publication_facts["delta_count"],
+                    "staged_bucket_count": publication_facts["staged_bucket_count"],
+                    "adopted_bucket_count": publication_facts["adopted_bucket_count"],
                     "staged_pair_count": staged_pair_count,
                     "adopted_pair_count": adopted_pair_count,
-                    "pair_delta_allowed": pair_delta_authorized,
-                    "pair_delta_fallback": pair_delta_fallback,
-                    "local_noop_count": len(local_noop_inventory_completion_ids),
+                    "pair_delta_allowed": publication_facts["pair_delta_allowed"],
+                    "pair_delta_fallback": publication_facts["pair_delta_fallback"],
+                    "local_noop_count": publication_facts["local_noop_count"],
                     "unknown_overlay_before_count": len(progressive_unknown_before_event),
                     "unknown_overlay_current_count": len(unknown_overlay_current_ids),
-                    "unknown_overlay_after_count": len(unknown_overlay_after_ids),
+                    "unknown_overlay_after_count": publication_facts["unknown_overlay_after_count"],
                     "raw_local_reconciliation_before_count": len(local_reconciled_before_ids),
-                    "raw_local_reconciliation_after_count": len(local_reconciled_after_ids),
-                    "effective_local_reconciliation_after_count": len(effective_local_reconciled_after_ids),
+                    "raw_local_reconciliation_after_count": publication_facts["raw_local_reconciliation_after_count"],
+                    "effective_local_reconciliation_after_count": publication_facts[
+                        "effective_local_reconciliation_after_count"
+                    ],
                     "publication_id": standing_snapshot["publication_id"],
                     "model_version": standing_snapshot["model_version"],
                     "local_scan_generation": standing_snapshot["local_scan_generation"],

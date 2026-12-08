@@ -3409,7 +3409,12 @@ class TestModelUpdater(unittest.TestCase):
             remote, local, authoritative=False,
         )
         controller._Controller__path_pairs_by_id = {"private-pair": MagicMock()}
-        trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
+        spool = tempfile.TemporaryDirectory()
+        self.addCleanup(spool.cleanup)
+        trace = BreadcrumbTraceCollector(
+            lambda: True, max_entries=16, durable_enabled=os.name == "posix", durable_path=spool.name,
+        )
+        self.addCleanup(trace.close)
         raw_authority_details = []
 
         def record_breadcrumb(**kwargs):
@@ -3483,18 +3488,23 @@ class TestModelUpdater(unittest.TestCase):
                 "private-remote-root", "private-local-root"):
             self.assertNotIn(private_value, str(all_entries))
         self.assertNotEqual("private-remote-session", entry["corr_id"])
-        self.assertEqual(
-            [
-                "final", "full", "local_final", "remote_final", "local_full", "remote_full",
-                "scanned_pair_count", "completed_pair_count", "unknown_pair_count",
-                "local_scanned_pair_count", "remote_scanned_pair_count",
-                "local_completed_pair_count", "remote_completed_pair_count",
-                "local_unknown_pair_count", "remote_unknown_pair_count", "joint_final",
-                "joint_authoritative_before", "joint_authoritative_after", "joint_authoritative",
-                "publication_required", "outcome", "reason", "comparison_proven_count", "delta_count",
-            ],
-            list(details),
+        expected_fields = (
+            "final", "full", "local_final", "remote_final", "local_full", "remote_full",
+            "scanned_pair_count", "completed_pair_count", "unknown_pair_count",
+            "local_scanned_pair_count", "remote_scanned_pair_count",
+            "local_completed_pair_count", "remote_completed_pair_count",
+            "local_unknown_pair_count", "remote_unknown_pair_count", "joint_final",
+            "joint_authoritative_before", "joint_authoritative_after", "joint_authoritative",
+            "publication_required", "outcome", "reason", "comparison_proven_count", "delta_count",
         )
+        self.assertEqual(expected_fields, tuple(details))
+        if os.name == "posix":
+            self.assertTrue(trace.flush_durable(2.0))
+            with (Path(spool.name) / "breadcrumbs.jsonl").open(encoding="utf-8") as handle:
+                durable = [json.loads(line) for line in handle if line.strip()]
+            durable_authority, = [row for row in durable if row.get("message") == "scan_authority"]
+            self.assertEqual(expected_fields, tuple(durable_authority["details"]))
+            self.assertEqual(details, durable_authority["details"])
         self.assertEqual("adopt", details["outcome"])
         self.assertEqual("source_buckets_adopted", details["reason"])
 
@@ -3540,13 +3550,8 @@ class TestModelUpdater(unittest.TestCase):
         summary = controller.get_model_summary()
         summary_snapshot = summary["scan_authority"]
         self.assertEqual("scan.authority", authority_call.kwargs["category"])
-        self.assertEqual(summary_snapshot["publication_id"], details["publication_id"])
-        self.assertEqual(summary_snapshot["model_version"], details["model_version"])
         self.assertEqual(
-            summary_snapshot["local_scan_generation"], details["local_scan_generation"],
-        )
-        self.assertEqual(
-            summary_snapshot["remote_scan_generation"], details["remote_scan_generation"],
+            summary_snapshot, {key: details[key] for key in summary_snapshot},
         )
         self.assertEqual(11, summary["model_version"])
         authority_handoff_call = controller._record_authority_handoff_publication.call_args
