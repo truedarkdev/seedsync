@@ -596,6 +596,41 @@ class TestModelBuilder(unittest.TestCase):
         builder.set_downloaded_files({child_id})
         self.assertIsNone(builder.snapshot_detached_local_renderer(pair, selected, _copy_local_sources))
 
+    def test_pending_local_file_render_matches_normal_publication_without_mutating_sources(self):
+        builder = self.model_builder
+        pair = "source"
+        builder.set_local_root_paths({pair: "/final/source"}, {pair: "/stage/source"})
+        existing = SystemFile("existing.bin", 50)
+        addition = SystemFile("new.bin", 123)
+        existing.path_pair_id = addition.path_pair_id = pair
+        file_id = ModelFile.build_file_id(addition.name, pair)
+        builder.set_local_files([existing])
+        builder.record_local_inventory_completion({pair})
+        live = builder.build_model()
+
+        renderer = builder.snapshot_new_local_file_renderer(addition, _copy_local_sources)
+        self.assertIsNotNone(renderer)
+        rendered = renderer.build_model()
+        self.assertTrue(renderer.new_local_render_matches(addition, rendered))
+        self.assertFalse(live.has_root_file(file_id))
+        self.assertEqual(builder.local_source_roots_snapshot(), (existing,))
+
+        result = rendered.get_file(file_id)
+        builder.install_new_local_file(addition)
+        plan = live.prepare_owner_additions(rendered, frozenset({file_id}), 0)
+        self.assertIsNotNone(plan)
+        live.install_prevalidated_owner_additions(plan)
+        _, inventories = builder.local_library_inventory_snapshot()
+        self.assertEqual((inventories[pair].file_count, inventories[pair].size, inventories[pair].state),
+                         (2, 173, "up_to_date"))
+        builder.request_rebuild()
+        self.assertEqual(result, builder.build_model().get_file(file_id))
+
+        zero_bytes = SystemFile("empty.bin", 0)
+        zero_bytes.path_pair_id = pair
+        self.assertIsNone(builder.snapshot_new_local_file_renderer(zero_bytes, _copy_local_sources))
+        self.assertIsNone(builder.snapshot_new_local_file_renderer(addition, _copy_local_sources))
+
     def test_split_root_positive_zero_percent_does_not_reset_same_job_floor(self):
         remote = SystemFile("sample-directory", 1000, True)
         previous = _RecentLiveTransferSnapshot(

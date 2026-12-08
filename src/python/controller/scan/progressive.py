@@ -1611,6 +1611,12 @@ class _ProgressiveScanAccumulator:
             return self.__session_token, generation
         return None
 
+    def completed_pair_root(self, pair_id: str, name: str, token: tuple[str, int]) -> SystemFile | None:
+        """Return the exact retained root of a still-complete source generation."""
+        if self.completed_pair_token(pair_id) != token:
+            return None
+        return self.__authoritative_by_pair.get(pair_id, {}).get(name)
+
     def completed_pairs(self) -> set[Optional[str]]:
         return set(self.__completed_pairs)
 

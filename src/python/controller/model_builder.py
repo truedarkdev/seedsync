@@ -7773,20 +7773,90 @@ class ModelBuilder:
             work.extend(((*path, child.name), child) for child in children)
         return tuple(sorted(entries))
 
+    def __owner_source_context_clear(self, pair: str) -> bool:
+        dynamic = (self.__active_files, self.__lftp_statuses, self.__transient_final_sources)
+        return (pair not in self.__unknown_local_path_pair_ids
+                and len(self.__local_root_paths) <= 16 and len(self.__local_staging_paths) <= 16
+                and sum(map(len, dynamic)) <= 64
+                and not any(self.__file_id_path_pair_id(key) in (None, pair)
+                            for group in dynamic for key in group))
+
+    def __owner_source_marker_clear(self, pair: str, path: str) -> bool:
+        file_id = ModelFile.build_file_id(path, pair)
+        groups = (
+            self.__downloaded_files or set(), self.__downloaded_timestamps, self.__extracted_files,
+            self.__stopped_files, self.__move_failed_files, self.__final_move_succeeded_files,
+            self.__extract_statuses, self.__validation_statuses, self.__persisted_display_progress_floors,
+            self.__lifecycle_revoked_status_identities,
+        )
+        return not any(file_id in group or path in group for group in groups)
+
+    def can_adopt_new_local_file(self, source: SystemFile, live: Model | None = None) -> bool:
+        """Check the selected, previously absent regular file against live Builder state."""
+        pair, name = source.path_pair_id, source.name
+        if (type(source) is not SystemFile or not isinstance(pair, str)
+                or source.is_dir or source.size <= 0 or source.is_staging or source.has_staging_origin
+                or source.has_staging_collision or source.status_sidecar_ready
+                or name in ("", ".", "..") or "/" in name or "\\" in name
+                or not self.__owner_source_context_clear(pair)
+                or live is not None and self.__cached_model not in (None, live)):
+            return False
+        key = self.__local_root_name_key(source, pair)
+        inventory = self.__local_library_inventory_by_pair.get(pair)
+        return (key is not None and not self.__local_root_name_counts.get(key)
+                and not self.__source_name_counts.get(name)
+                and not self.__active_only_name_counts.get(name)
+                and not self.__status_only_name_counts.get(name)
+                and self.__owner_source_marker_clear(pair, name)
+                and inventory is not None and inventory.state in ("scanning", "up_to_date")
+                and inventory.file_count is not None and inventory.size is not None)
+
+    def snapshot_new_local_file_renderer(self, source: SystemFile, copy_roots):
+        if not self.can_adopt_new_local_file(source):
+            return None
+        pair = source.path_pair_id
+        file_id = ModelFile.build_file_id(source.name, pair)
+        renderer = ModelBuilder()
+        renderer.logger = self.__build_dummy_model_logger()
+        renderer.__target_archive_trace_logger = renderer.logger
+        renderer.__local_root_paths = dict(self.__local_root_paths)
+        renderer.__local_staging_paths = dict(self.__local_staging_paths)
+        renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
+        renderer.__local_files_by_pair[pair] = copy_roots({file_id: source})
+        renderer.__refresh_local_root_name_counts()
+        return renderer
+
+    def install_new_local_file(self, source: SystemFile) -> None:
+        """Install the prevalidated source as one owner transaction with model publication."""
+        pair = source.path_pair_id
+        file_id = ModelFile.build_file_id(source.name, pair)
+        previous = self.__local_files_by_pair.get(pair, {})
+        current = dict(previous)
+        current[file_id] = source
+        self.__local_files_by_pair[pair] = current
+        self.__source_name_counts[source.name] = 1
+        self.__adjust_local_root_name_count(source, pair, 1)
+        inventory = self.__local_library_inventory_by_pair[pair]
+        self.__replace_local_library_inventory({
+            **self.__local_library_inventory_by_pair,
+            pair: _LocalLibraryInventory(inventory.file_count + 1, inventory.size + source.size, "up_to_date"),
+        })
+        self.__record_local_source_adoption(
+            {pair: previous}, {pair: current}, {pair: current}, "authoritative_pair_commit",
+        )
+
+    def new_local_render_matches(self, source: SystemFile, rendered: Model) -> bool:
+        file_id = ModelFile.build_file_id(source.name, source.path_pair_id)
+        snapshot = self.__local_file(file_id)
+        return (snapshot is not None and snapshot.same_entry_metadata(source)
+                and getattr(rendered, "_model_builder_candidate_local_source_origins", {}).get(file_id) == "final")
+
     def owner_source_shape(self, pair: str, selected_roots: frozenset[str]) -> Optional[tuple]:
         """Bounded structural witness only. Scan authority is a separate fence."""
         local = self.__local_files_by_pair.get(pair, {})
         if (not selected_roots or len(selected_roots) > 8 or not selected_roots <= local.keys()
                 or selected_roots.intersection(self.__remote_files_by_pair.get(pair, {}))
-                or self.__unknown_local_path_pair_ids or len(self.__local_root_paths) > 16
-                or len(self.__local_staging_paths) > 16):
-            return None
-        # A local-only addition has no live, transient, or legacy writer in
-        # the selected pair. These are owner working sets, not library roots.
-        dynamic_sources = (self.__active_files, self.__lftp_statuses, self.__transient_final_sources)
-        if (sum(map(len, dynamic_sources)) > 64
-                or any(self.__file_id_path_pair_id(key) in (None, pair)
-                       for group in dynamic_sources for key in group)):
+                or self.__unknown_local_path_pair_ids or not self.__owner_source_context_clear(pair)):
             return None
         root_keys = tuple(self.__local_root_name_key(local[key], pair) for key in selected_roots)
         if any(key is None or self.__local_root_name_counts.get(key) != 1 for key in root_keys):

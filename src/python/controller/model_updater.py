@@ -98,7 +98,7 @@ from .active_progress_publication import (
 )
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
-from .bounded_render import DetachedRender, PreparedRenderReturn
+from .bounded_render import DetachedRender, OrdinaryLocalAdditionRender, PreparedRenderReturn
 from .child_finalization import (
     ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
     child_finalization_authority, normalize_child_candidates,
@@ -4700,6 +4700,7 @@ class ModelUpdater(_ControllerCoreAccess):
             tuple[str, int, int, int, bool]
         ] = None
         self.__publication_retry_pending = False
+        self.__local_addition_render = OrdinaryLocalAdditionRender()
         self.__child_reconcile_batches: dict[str, _ChildReconcileBatch] = {}
         self.__child_reconcile_requested_this_cycle: set[str] = set()
         self.__remote_refresh_overlay_local_tokens: dict[str, tuple[str, int]] = {}
@@ -9270,6 +9271,40 @@ class ModelUpdater(_ControllerCoreAccess):
         authoritative_pair_delta_staged_count = 0
         authoritative_pair_fallback_required = False
         authoritative_pair_fallback_reason: Optional[str] = None
+        added_local_source_pair = None
+        local_source_render_waiting = False
+        local_source_render = self.__local_addition_render
+        if local_source_render.pending is not None:
+            if progressive_joint_publication_allowed or joint_unknown_local_ids:
+                # Changed/incomplete structural work keeps its ordinary route.
+                local_source_render.abandon(controller)
+            else:
+                added_local_source_pair = local_source_render.settle(controller, model, model_builder)
+                if local_source_render.pending is not None:
+                    local_noop_inventory_completion_ids.discard(local_source_render.pending.file.path_pair_id)
+        elif (render_lane is None and type(model_builder) is ModelBuilder and progressive_mode
+                and joint_authoritative_before_event and joint_reconciliation_final
+                and progressive_joint_publication_allowed and progressive_final_noop_proven
+                and latest_local_scan is not None and latest_remote_scan is None
+                and not joint_unknown_local_ids
+                and len(progressive_joint_delta_keys) == 1):
+            (addition_pair, addition_name), = progressive_joint_delta_keys
+            additions = [source for source in joint_local_files
+                         if (source.path_pair_id, source.name) == (addition_pair, addition_name)]
+            if (isinstance(addition_pair, str) and addition_pair in local_reconciled_before_ids
+                    and addition_pair not in unknown_overlay_before_ids
+                    and len(additions) == 1 and not any(
+                        (source.path_pair_id, source.name) == (addition_pair, addition_name)
+                        for source in joint_remote_files
+                    )):
+                local_source_render_waiting = local_source_render.start(
+                    controller, model, model_builder, additions[0], latest_local_scan, raw_lftp_statuses,
+                )
+                if local_source_render_waiting:
+                    local_noop_inventory_completion_ids.update(
+                        local_accumulator.final_comparison_proven_pairs() & latest_local_scan.completed_path_pair_ids
+                    )
+                    local_noop_inventory_completion_ids.discard(addition_pair)
         local_scan_failed = False
         remote_files: list[SystemFile] = []
         if latest_remote_scan is not None:
@@ -9494,7 +9529,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             local_pair_sources_committed_for_event[path_pair_id] = local_authority_tokens[path_pair_id]
                         if remote_completed:
                             remote_pair_sources_committed_for_event[path_pair_id] = remote_authority_tokens[path_pair_id]
-            if progressive_joint_publication_allowed:
+            if progressive_joint_publication_allowed and not local_source_render_waiting:
                 if joint_reconciliation_final:
                     # A later completed progressive scan can replace exactly
                     # one pair.  Stage that source replacement here; actual
@@ -14667,6 +14702,11 @@ class ModelUpdater(_ControllerCoreAccess):
                         detached_source_inputs if detached_source_inputs is not None
                         else local_accumulator.current_root_scan_sources()
                     )
+                    pending_local_addition = local_source_render.pending
+                    if pending_local_addition is not None:
+                        # The directory proof writer also adopts regular source
+                        # objects. Keep this reserved source under the same cut.
+                        local_root_sources.pop(pending_local_addition.file_id, None)
                     local_root_source_route = "progressive_root_sources" if local_root_sources else \
                         "progressive_root_sources_empty"
                     local_root_source_input_known = True
@@ -14765,7 +14805,7 @@ class ModelUpdater(_ControllerCoreAccess):
         # safety overlay have both settled.  This is diagnostic evidence only:
         # all values are aggregate booleans/counts or fixed enums, and the
         # correlation is an opaque process-local digest.
-        if latest_local_scan is not None or latest_remote_scan is not None:
+        if latest_local_scan is not None or latest_remote_scan is not None or added_local_source_pair is not None:
             scan_authority_trace_enabled = _controller_breadcrumb_effectively_enabled(
                 controller, "scan.authority", "info",
             )
@@ -14839,7 +14879,14 @@ class ModelUpdater(_ControllerCoreAccess):
             # attempt that was superseded later in this update.  A pair
             # fallback may commit source buckets successfully, and an active
             # delta rejection may deliberately fall through to a full build.
-            if authoritative_pair_delta_applied:
+            if added_local_source_pair is not None:
+                outcome = "adopt"
+                reason = "detached_local_addition_adopted"
+                staged_bucket_count = adopted_bucket_count = 1
+            elif local_source_render_waiting:
+                outcome = "no_op"
+                reason = "detached_local_addition_pending"
+            elif authoritative_pair_delta_applied:
                 outcome = "adopt"
                 reason = "pair_delta_adopted"
             elif progressive_source_buckets_adopted:
@@ -15585,5 +15632,5 @@ class ModelUpdater(_ControllerCoreAccess):
         except Exception:
             if selected is not None:
                 _private_status_join_incomplete(controller, selected[0], "terminal_retained_sources")
-        return full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
+        return added_local_source_pair is not None or full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
             active_transfer_delta_applied
