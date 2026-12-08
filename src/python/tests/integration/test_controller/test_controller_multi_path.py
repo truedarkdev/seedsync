@@ -511,6 +511,94 @@ class TestControllerMultiPath(unittest.TestCase):
             with open(path, "rb") as stream:
                 self.assertEqual(payload, stream.read())
 
+    def test_scanner_auto_purge_held_lookup_allows_authenticated_peer_queue(self):
+        name = self.duplicate_name
+        os.unlink(os.path.join(self.remote_movies, name))
+        self._write_file(self.remote_tv, name, 1024 * 1024)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self._start_controller()
+        self._process_until(
+            lambda: self._get_model_file_by_pair(self.tv_pair_id) is not None
+            and all(self.controller.is_path_pair_reconciled(pair) for pair in (
+                self.movies_pair_id, self.tv_pair_id,
+            )),
+            "The exact empty selected source and the peer must have reconciled scans",
+        )
+        self.assertIsNone(self._get_model_file_by_pair(self.movies_pair_id))
+        peer = self._get_model_file_by_pair(self.tv_pair_id)
+        target = os.path.join(self.local_movies, name)
+        app = self._authenticated_delete_app()
+        query = urlencode({"file_id": peer.file_id, "path_pair_id": self.tv_pair_id})
+        entered, release, stop = Event(), Event(), Event()
+
+        def held_lookup(native):
+            def lookup(path, *args, **kwargs):
+                if path == target:
+                    frame = sys._getframe(1)
+                    for _ in range(6):
+                        if frame is None:
+                            break
+                        if frame.f_code.co_filename.endswith("delete_plan.py"):
+                            entered.set()
+                            assert release.wait(10)
+                            break
+                        frame = frame.f_back
+                return native(path, *args, **kwargs)
+            return lookup
+
+        def run_controller():
+            while not stop.is_set():
+                self.controller.process()
+                stop.wait(0.03)
+
+        with patch.object(os, "stat", held_lookup(os.stat)), patch.object(os, "lstat", held_lookup(os.lstat)), \
+                ThreadPoolExecutor(max_workers=2) as executor:
+            self._write_file(self.local_movies, name, 0)
+            self.controller._Controller__local_scan_process.force_scan(self.movies_pair_id)
+            cycle = executor.submit(run_controller)
+            try:
+                self.assertTrue(entered.wait(7), "The native scanner did not authorize the selected auto-purge")
+                with self.controller_persist.try_state_transaction() as persist_available:
+                    pass
+                request = executor.submit(app.post, f"/server/command/queue/{name}?{query}")
+                try:
+                    self.assertEqual(200, request.result(timeout=3).status_int)
+                except TimeoutError:
+                    self.fail(f"Peer Queue waited for auto-purge lookup, persist={persist_available}")
+                persist_deadline = time.monotonic() + 1
+                while not persist_available and time.monotonic() < persist_deadline:
+                    with self.controller_persist.try_state_transaction() as persist_available:
+                        pass
+                    if not persist_available:
+                        time.sleep(0.01)
+                self.assertTrue(persist_available)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    if 0 < (self._get_model_file_by_pair(self.tv_pair_id).local_size or 0) < peer.remote_size:
+                        break
+                    time.sleep(0.03)
+                else:
+                    self.fail("Peer did not publish progress while auto-purge lookup was held")
+                self.assertEqual(0, os.path.getsize(target))
+            finally:
+                release.set()
+                try:
+                    deadline = time.monotonic() + 8
+                    peer_final = os.path.join(self.local_tv, name)
+                    while (os.path.exists(target) or not os.path.isfile(peer_final)
+                           or self._get_model_file_by_pair(self.movies_pair_id) is not None) \
+                            and time.monotonic() < deadline:
+                        time.sleep(0.03)
+                    self.assertFalse(os.path.exists(target))
+                    self.assertIsNone(self._get_model_file_by_pair(self.movies_pair_id))
+                    self.assertNotIn(ModelFile.build_file_id(name, self.movies_pair_id),
+                                     self.controller_persist.stopped_file_names)
+                    with open(peer_final, "rb") as stream:
+                        self.assertEqual(bytes([255]) * peer.remote_size, stream.read())
+                finally:
+                    stop.set()
+                    cycle.result(timeout=5)
+
     def test_pending_future_does_not_hold_same_and_other_pair_folder_settlement(self):
         root_name = "peer-folder"
         total_size = 1024 * 1024

@@ -47,7 +47,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .auxiliary_process import AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
-from .delete_ingress import DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
+from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from . import placement_publication
@@ -1428,6 +1428,7 @@ class Controller:
             self.callbacks: List[Controller.Command.ICallback] = []
             self.duplicate_waiter_count = 0
             self.delete_identity = filename
+            self.auto_purge: AutoPurgeRequest | None = None
             self.local_delete_preparation: LocalDeletePreparation | None = None
             self.lifecycle_token: Optional[tuple[int, int]] = None
             self.retry_move_guard: Optional[str] = None
@@ -7019,6 +7020,9 @@ class Controller:
 
         self.__command_timing_stamp(timing, "admission_complete_ns")
         if admission is not None and admission.kind is not DeleteAdmissionKind.ENQUEUE:
+            if command.auto_purge is not None and admission.kind is DeleteAdmissionKind.BACKLOG_FULL:
+                # The next healthy scan may retry this background candidate.
+                self.__pending_auto_purge_file_ids.add(command.delete_identity)
             self.__publish_delete_ingress_decision(command, admission)
             return
 
@@ -11218,8 +11222,8 @@ class Controller:
 
     def __defer_delete_command(self, command: Command, deferred_commands: list[Command]) -> None:
         with self.__command_state_lock():
-            self.__command_processes.admissions.park(command)
-            deferred_commands.append(command)
+            if self.__command_processes.admissions.park(command):
+                deferred_commands.append(command)
 
     def __requeue_deferred_commands(self, deferred_commands: list[Command]) -> None:
         with self.__command_state_lock():
@@ -11245,7 +11249,7 @@ class Controller:
             self, command: Command, deferred_commands: list[Command], *, preparing: bool = False,
     ) -> bool:
         with self.__command_state_lock():
-            preparations = len(self.__command_processes.admissions.parked_proofs())
+            preparations = self.__command_processes.admissions.proof_count()
             active = len(self.__command_processes) + preparations
         limit = self._MAX_CONCURRENT_COMMAND_PROCESSES
         # Leave one executor thread available to collect or dispose a native
@@ -11257,6 +11261,9 @@ class Controller:
         return True
 
     def __should_auto_purge_local_file(self, file: ModelFile) -> bool:
+        return self.__auto_purge_eligible(file) and not self.__has_pending_delete_local_command(file.file_id)
+
+    def __auto_purge_eligible(self, file: ModelFile) -> bool:
         if file.is_dir or file.remote_size is not None or file.local_size != 0:
             return False
         if file.state != ModelFile.State.DEFAULT:
@@ -11266,7 +11273,7 @@ class Controller:
             return False
         if file.file_id in self.__persist.extracted_file_names:
             return False
-        return not self.__has_pending_delete_local_command(file.file_id)
+        return True
 
     def __queue_delete_local_process(
         self,
@@ -11275,16 +11282,20 @@ class Controller:
         command: Optional["Controller.Command"] = None,
         proof: LocalDeleteProof | None = None,
     ) -> "Controller.CommandProcessWrapper | None":
-        planned_locations = 1 if proof is None else int(proof.plan.delete_primary) + len(proof.plan.additional_targets)
-        result, result_writer = multiprocessing.Pipe(duplex=False) if planned_locations > 1 else (None, None)
         if proof is None:
-            local_path, file_name = self.__local_delete_scope(file).auto_purge_target()
-            process = DeleteLocalProcess(local_path=local_path, file_name=file_name, allow_recursive=file.is_dir)
-        else:
-            process = DeleteLocalProcess(proof=proof, result_writer=result_writer)
+            # ModelUpdater supplies the authoritative candidate and its rescan.
+            command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id, origin="auto_purge")
+            command.auto_purge = AutoPurgeRequest(file.local_modified_timestamp, post_callback)
+            command.lifecycle_token = self.remote_delete_lifecycle_token(file)
+            self.queue_command(command)
+            return None
+        assert command is not None
+        planned_locations = int(proof.plan.delete_primary) + len(proof.plan.additional_targets)
+        result, result_writer = multiprocessing.Pipe(duplex=False) if planned_locations > 1 else (None, None)
+        process = DeleteLocalProcess(proof=proof, result_writer=result_writer)
         process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         command_wrapper = Controller.CommandProcessWrapper(
-            command=command or Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id),
+            command=command,
             file_id=file.file_id,
             file_name=file.name,
             process=process,
@@ -11294,7 +11305,7 @@ class Controller:
         )
         command_wrapper.delete_local_result = result
         command_wrapper.delete_local_planned_location_count = planned_locations if result is not None else None
-        if proof is not None and file.file_id not in self.__persist.stopped_file_names:
+        if command.auto_purge is None and file.file_id not in self.__persist.stopped_file_names:
             command_wrapper.provisional_stop_epoch = self.__transfer_lifecycle_epochs.get(file.file_id)
         return command_wrapper if self.__start_delete_worker(command_wrapper) else None
 
@@ -13484,7 +13495,7 @@ class Controller:
             return False
         with self.__command_state_lock():
             native = self.__command_processes.admissions.native_for(file.file_id, command.action)
-        if any(owner.disposal is not None for owner in native):
+        if native:
             self.__defer_delete_command(command, deferred_commands)
             return False
         if not self.__cancel_folder_resume_for(file):
@@ -13518,6 +13529,23 @@ class Controller:
             fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
         file_id = file.file_id
+        auto_purge = command.auto_purge
+        if auto_purge is not None:
+            pair = self.__get_path_pair(file.path_pair_id)
+            remote_covered = (
+                self.__last_remote_reconciliation_healthy if file.path_pair_id is None
+                else file.path_pair_id in self.__reconciled_remote_path_pair_ids
+            )
+            if (not self.__auto_purge_eligible(file) or file.local_modified_timestamp != auto_purge.modified_at
+                    or self.__path_pair_refresh_requested
+                    or command.lifecycle_token != self.remote_delete_lifecycle_token(file)
+                    or (file.path_pair_id is not None and (pair is None or not getattr(pair, "enabled", True)))):
+                fail(command, "Auto-purge no longer has current local and remote authority", 409, file)
+                return
+            if not remote_covered:
+                self.__pending_auto_purge_file_ids.add(file_id)
+                fail(command, "Auto-purge is waiting for remote reconciliation", 409, file)
+                return
         active_ids = {
             ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names
         }
@@ -13525,10 +13553,20 @@ class Controller:
             status.file_id for status in (self.__last_lftp_statuses or ())
             if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
         )
-        if (file_id in self.__pending_queues or file_id in self.__deferred_queue_intents_map()
+        deferred = self.__deferred_queue_intents_map()
+        if (file_id in self.__pending_queues or file_id in deferred
                 or self.__has_queued_queue_command(file_id) or file_id in active_ids):
             fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
             return
+        if auto_purge is not None:
+            owned_paths = self.__startup_recovery_relative_paths(
+                active_ids | self.__pending_queues.keys() | deferred.keys(), file.path_pair_id,
+            )
+            if (self.__has_pending_completion_transaction(file_id)
+                    or file_id in self.__pending_extract_file_ids or file_id in self.__pending_validation_file_ids
+                    or any(self.__pending_completion_overlaps_scope(path, file.full_path) for path in owned_paths)):
+                fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
+                return
         if not self.__has_pending_completion_transaction(file_id) and file.state not in (
                 ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED,
                 ModelFile.State.EXTRACTED, ModelFile.State.MOVE_FAILED,
@@ -13536,12 +13574,15 @@ class Controller:
             fail(command, "Local file '{}' cannot be deleted in state {}".format(command.filename, file.state),
                  409, file)
             return
+        if self._has_active_command_for_file(file_id, command.action):
+            self.__defer_delete_command(command, deferred_commands)
+            return
 
         # A selected collision claim can own Stage under its private name.
         # Settle it before observing the exact public paths for deletion.
         try:
             if (self._has_active_collision_comparison(file.full_path, file.path_pair_id)
-                    and not self.__cancel_and_settle_collision_claim_for_refresh()):
+                    and (auto_purge is not None or not self.__cancel_and_settle_collision_claim_for_refresh())):
                 cancellation = getattr(self, "_Controller__collision_settlement", None)
                 comparison = getattr(self, "_Controller__collision_compare_future", None)
                 if cancellation is not None and (comparison is None or comparison.done()) and \
@@ -13570,13 +13611,20 @@ class Controller:
             else:
                 if self.__defer_delete_at_capacity(command, deferred_commands, preparing=True):
                     return
-                receipt = self.__command_processes.submit(scope.prepare)
-                command.local_delete_preparation = LocalDeletePreparation(file_id, scope, lifecycle, receipt)
+                prepare = scope.prepare if auto_purge is None else partial(scope.prepare, auto_purge=True)
+                receipt = self.__command_processes.submit(prepare)
+                preparation = LocalDeletePreparation(file_id, scope, lifecycle, receipt)
+                command.local_delete_preparation = preparation
                 if not receipt.done():
                     with self.__command_state_lock():
-                        self.__command_processes.admissions.park(command)
+                        admissions = self.__command_processes.admissions
+                        if not admissions.park(command):
+                            admissions.cancel_proof(preparation)
                     return
                 plan = receipt.result()
+        except CancelledError:
+            CommandProcess.notify_unstarted(tuple(command.callbacks))
+            return
         except (LftpError, OSError) as error:
             fail(command, str(error), 409, file)
             return
@@ -13608,11 +13656,14 @@ class Controller:
             )
             return
 
-        if not self.__admit_delete_worker(command, file, deferred_commands, fail):
+        if auto_purge is None:
+            if not self.__admit_delete_worker(command, file, deferred_commands, fail):
+                return
+        elif self.__defer_delete_at_capacity(command, deferred_commands):
             return
         owner = self.__queue_delete_local_process(
             file,
-            lambda path_pair_id=file.path_pair_id: (
+            auto_purge.rescan if auto_purge is not None else lambda path_pair_id=file.path_pair_id: (
                 force_scan_with_caller(self.__local_scan_process, caller="delete_local")
                 if path_pair_id is None
                 else force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="delete_local")
@@ -13621,8 +13672,9 @@ class Controller:
         )
         if owner is None:
             return
-        self.__persist.stopped_file_names.add(file_id)
-        self.__validate_worker.control_process.clear(file_id)
+        if auto_purge is None:
+            self.__persist.stopped_file_names.add(file_id)
+            self.__validate_worker.control_process.clear(file_id)
         details: dict[str, object] = {"command": "DELETE_LOCAL", "mode": plan.mode.value, "await_completion": True}
         if owner.delete_local_planned_location_count is not None:
             details.update(
@@ -13702,7 +13754,8 @@ class Controller:
                 parked = {entry.file_id for entry in self.__auxiliary_start_dispatches.values()}
                 with self.__command_state_lock():
                     admissions = self.__command_processes.admissions
-                    parked.update(proof.file_id for _, proof in admissions.parked_proofs())
+                    parked.update(proof.file_id for command, proof in admissions.parked_proofs()
+                                  if command.auto_purge is None)
                     admissions.release_dispatches()
                 self.__pending_command_dispatch_file_ids.difference_update(drain_file_ids - parked)
             self.__command_dispatch_drain_file_ids = None
@@ -14032,7 +14085,12 @@ class Controller:
         # settles.  Do not turn a retained completion publication
         # into a new LFTP lifecycle while that delete can still
         # succeed or fail for this exact canonical file identity.
-        if self.__has_pending_delete_local_command(file.file_id):
+        with self.__command_state_lock():
+            admissions = self.__command_processes.admissions
+            action = Controller.Command.Action.DELETE_LOCAL
+            admissions.cancel_auto_purge(file.file_id, action)
+            deleting = admissions.pending(file.file_id, action)
+        if deleting:
             fail(
                 command,
                 "Local deletion is still pending; Queue was rejected",

@@ -25,7 +25,7 @@ import pexpect
 from controller import collision_claim, placement_publication
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
-from controller.delete.delete_plan import LocalDeleteScope
+from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess
 from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
@@ -7961,31 +7961,25 @@ class TestController(unittest.TestCase):
                 timestamp=object(),
                 files=[],
                 failed=False,
-                error_message=None
+                error_message=None,
+                scanned_path_pair_ids={"movies"},
             ),
         ]
         self.controller._Controller__model.get_file.return_value = file
         self.controller._Controller__model.get_file_ids.return_value = set()
         self.controller._Controller__model.get_file_names.return_value = set()
         diff_models.return_value = [SimpleNamespace(change=ModelDiff.Change.ADDED, new_file=file)]
-        self.controller._Controller__path_pairs_by_id = {
-            "movies": SimpleNamespace(local_path="/local/movies")
-        }
-        self.controller._Controller__path_pair_staging_paths = {
-            "movies": "/local/movies/incomplete"
-        }
+        selected = self._zero_byte_auto_purge_path(file)
 
         with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__update_model()
             delete_local_process.assert_not_called()
             self.controller._Controller__model_builder.has_changes.return_value = False
             self.controller._Controller__update_model()
+            delete_local_process.assert_not_called()
+            self.controller._Controller__process_commands()
 
-        delete_local_process.assert_called_once_with(
-            local_path="/local/movies",
-            file_name="stale",
-            allow_recursive=False,
-        )
+        self._assert_auto_purge_process(delete_local_process, selected)
         delete_local_process.return_value.start.assert_called_once_with()
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
         self.assertEqual(1, len(self.controller._Controller__command_processes))
@@ -8022,14 +8016,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file_ids.return_value = set()
         self.controller._Controller__model.get_file_names.return_value = set()
         diff_models.return_value = [SimpleNamespace(change=ModelDiff.Change.ADDED, new_file=file)]
-        self.controller._Controller__path_pairs_by_id = {
-            "pair-a": SimpleNamespace(local_path="/local/a"),
-            "pair-b": SimpleNamespace(local_path="/local/b"),
-        }
-        self.controller._Controller__path_pair_staging_paths = {
-            "pair-a": "/local/a/incomplete",
-            "pair-b": "/local/b/incomplete",
-        }
+        selected = self._zero_byte_auto_purge_path(file)
+        self.controller._Controller__path_pairs_by_id["pair-a"] = SimpleNamespace(local_path="/local/a")
+        self.controller._Controller__path_pair_staging_paths["pair-a"] = "/local/a/incomplete"
 
         with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__update_model()
@@ -8041,12 +8030,87 @@ class TestController(unittest.TestCase):
             self.assertEqual({file.file_id}, self.controller._Controller__pending_auto_purge_file_ids)
 
             self.controller._Controller__update_model()
+            delete_local_process.assert_not_called()
+            self.controller._Controller__process_commands()
 
-        delete_local_process.assert_called_once_with(
-            local_path="/local/b", file_name="stale", allow_recursive=False
-        )
+        self._assert_auto_purge_process(delete_local_process, selected)
         delete_local_process.return_value.start.assert_called_once_with()
         self.assertEqual(set(), self.controller._Controller__pending_auto_purge_file_ids)
+
+    def _zero_byte_auto_purge_path(self, file):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        final, stage = Path(fixture.name) / "final", Path(fixture.name) / "stage"
+        final.mkdir()
+        stage.mkdir()
+        selected = final / file.name
+        selected.touch()
+        self.controller._Controller__path_pairs_by_id = {
+            file.path_pair_id: PathPair(remote_path="/remote", local_path=str(final), id=file.path_pair_id)
+        }
+        self.controller._Controller__path_pair_staging_paths = {file.path_pair_id: str(stage)}
+        return selected
+
+    def _assert_auto_purge_process(self, factory, selected):
+        factory.assert_called_once_with(proof=ANY, result_writer=None)
+        proof = factory.call_args.kwargs["proof"]
+        self.assertIs(LocalDeleteMode.AUTO_PURGE, proof.plan.mode)
+        self.assertEqual(selected, Path(*proof.plan.primary_target))
+
+    def test_auto_purge_discards_a_late_proof_after_newer_queue_refresh_or_remote_unknown(self):
+        controller = self.controller
+        owners = controller._Controller__command_processes
+        for action in ("remote_unknown", "queue", "refresh"):
+            with self.subTest(action=action):
+                file = ModelFile(f"selected-{action}", False)
+                file.path_pair_id = "movies"
+                file.local_size = 0
+                selected = self._zero_byte_auto_purge_path(file)
+                controller._Controller__model.get_file.return_value = file
+                controller._Controller__last_remote_reconciliation_healthy = True
+                controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
+                controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+                controller._Controller__lftp.queue.return_value = True
+                receipt = Future()
+                self.assertTrue(receipt.set_running_or_notify_cancel())
+                with patch.object(owners, "submit", return_value=receipt) as submit, \
+                        patch("controller.controller.DeleteLocalProcess") as worker:
+                    controller._Controller__queue_delete_local_process(file, MagicMock())
+                    controller._Controller__process_commands()
+                    submit.assert_called_once()
+                    preparation = submit.call_args.args[0]
+                    self.assertTrue(owners.admissions.pending(file.file_id, Controller.Command.Action.DELETE_LOCAL))
+                    if action == "queue":
+                        file.remote_size = 42
+                        queue = Controller.Command(Controller.Command.Action.QUEUE, file.file_id, origin="manual")
+                        callback = MagicMock()
+                        queue.add_callback(callback)
+                        controller.queue_command(queue)
+                        controller._Controller__process_commands()
+                        callback.on_success.assert_called_once_with()
+                        callback.on_failure.assert_not_called()
+                    elif action == "refresh":
+                        controller._Controller__path_pair_refresh_generation += 1
+                    else:
+                        controller._Controller__remote_scan_process.pop_latest_result.return_value = SimpleNamespace(
+                            timestamp=object(), files=[], failed=True, error_message="selected root unavailable",
+                            is_scan_final=False, is_targeted_scan=True,
+                            scanned_path_pair_ids={file.path_pair_id},
+                            unknown_path_pair_ids={file.path_pair_id},
+                        )
+                        controller._Controller__update_model()
+                        controller._Controller__remote_scan_process.pop_latest_result.return_value = None
+                        self.assertTrue(controller._Controller__last_remote_reconciliation_healthy)
+                        self.assertNotIn(file.path_pair_id, controller._Controller__reconciled_remote_path_pair_ids)
+                        self.assertIsNone(file.remote_size)
+                    receipt.set_result(preparation())
+                    controller._Controller__process_commands()
+                    worker.assert_not_called()
+                self.assertFalse(owners.admissions.pending(file.file_id, Controller.Command.Action.DELETE_LOCAL))
+                self.assertEqual(b"", selected.read_bytes())
+                self.assertEqual(set(), controller._Controller__persist.stopped_file_names)
+                if action == "remote_unknown":
+                    self.assertIn(file.file_id, controller._Controller__pending_auto_purge_file_ids)
 
     def test_update_model_skips_auto_purge_for_tracked_zero_byte_local_only_file(self):
         file = ModelFile("stale", False)
@@ -12942,9 +13006,11 @@ class TestController(unittest.TestCase):
     def test_queue_delete_local_process_without_command_uses_synthetic_no_callback_command(self):
         file = ModelFile("dup", False)
         file.path_pair_id = "movies"
-        self.controller._Controller__path_pairs_by_id = {
-            "movies": SimpleNamespace(local_path="/local/movies")
-        }
+        file.local_size = 0
+        selected = self._zero_byte_auto_purge_path(file)
+        self.controller._Controller__model.get_file.return_value = file
+        self.controller._Controller__last_remote_reconciliation_healthy = True
+        self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
 
         with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
@@ -12952,14 +13018,19 @@ class TestController(unittest.TestCase):
             post_callback = MagicMock()
 
             self.controller._Controller__queue_delete_local_process(file, post_callback)
+            delete_local_process.assert_not_called()
+            self.controller._Controller__process_commands()
 
+        self._assert_auto_purge_process(delete_local_process, selected)
         self.assertEqual(1, len(self.controller._Controller__command_processes))
         command_wrapper = tuple(self.controller._Controller__command_processes)[0]
         self.assertEqual(Controller.Command.Action.DELETE_LOCAL, command_wrapper.command.action)
         self.assertEqual(file.file_id, command_wrapper.command.filename)
+        self.assertEqual("auto_purge", command_wrapper.command.origin)
         self.assertEqual([], command_wrapper.command.callbacks)
         self.assertTrue(command_wrapper.await_completion)
         self.assertIs(post_callback, command_wrapper.post_callback)
+        self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
 
     def test_process_commands_delete_local_preserves_callbacks_for_successful_cleanup(self):
         file = ModelFile("dup", False)

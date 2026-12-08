@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from .command_cleanup import CommandProcess
@@ -42,6 +43,12 @@ class LocalDeletePreparation:
     future: Future[LocalDeletePlan]
 
 
+@dataclass(frozen=True)
+class AutoPurgeRequest:
+    modified_at: datetime | None
+    rescan: Callable[[], None]
+
+
 def decide_delete_admission(
         pending: PendingDelete | None, backlog: int, *, waiters: int, origin: str, remote: bool,
         waiter_limit: int, backlog_limit: int,
@@ -76,6 +83,7 @@ class DeleteAdmissions:
     def __init__(self) -> None:
         self._waiting: dict[tuple[str, Controller.Command.Action], _Waiting] = {}
         self._native: dict[tuple[str, Controller.Command.Action], list[CommandProcess]] = {}
+        self._retiring_proofs: set[Future[LocalDeletePlan]] = set()
 
     def admit(
             self, command: Controller.Command, file_id: str, *, remote: bool,
@@ -83,8 +91,11 @@ class DeleteAdmissions:
     ) -> DeleteAdmission:
         command.delete_identity = file_id
         key = self._key(command)
+        if command.auto_purge is None:
+            self.cancel_auto_purge(file_id, command.action)
         representative = next((
             owner.command for owner in self._native.get(key, ()) if owner.accepts_callback_waiters
+            and (owner.command.auto_purge is None or command.auto_purge is not None)
         ), None)
         waiting = self._waiting.get(key)
         if representative is None and waiting is not None:
@@ -133,14 +144,38 @@ class DeleteAdmissions:
         self._waiting[key] = lease
         return True
 
-    def park(self, command: Controller.Command) -> None:
+    def owns(self, command: Controller.Command) -> bool:
+        lease = self._waiting.get(self._key(command))
+        return lease is not None and lease.command is command
+
+    def park(self, command: Controller.Command) -> bool:
         key = self._key(command)
-        lease = self._waiting[key]
-        assert lease.command is command
+        lease = self._waiting.get(key)
+        if lease is None or lease.command is not command:
+            return False
         # A retry reaches the parked list in arrival order for this attempt.
         del self._waiting[key]
         lease.phase = _Phase.PARKED
         self._waiting[key] = lease
+        return True
+
+    def cancel_auto_purge(self, file_id: str, action: Controller.Command.Action) -> None:
+        key = file_id, action
+        lease = self._waiting.get(key)
+        if lease is not None and lease.command.auto_purge is not None:
+            del self._waiting[key]
+            self.cancel_proof(lease.command.local_delete_preparation)
+
+    def cancel_proof(self, proof: LocalDeletePreparation | None) -> None:
+        if proof is not None and not proof.future.cancel() and not proof.future.done():
+            # Supersession releases path authority, but the worker still occupies a slot.
+            self._retiring_proofs.add(proof.future)
+
+    def proof_count(self) -> int:
+        self._retiring_proofs.difference_update(
+            tuple(future for future in self._retiring_proofs if future.done())
+        )
+        return len(self.parked_proofs()) + len(self._retiring_proofs)
 
     def requeue(self, command: Controller.Command) -> None:
         lease = self._waiting.get(self._key(command))

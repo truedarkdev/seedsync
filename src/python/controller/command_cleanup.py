@@ -160,7 +160,8 @@ class CommandProcesses:
         self.admissions.bind_process(owner)
 
     def start(self, owner: CommandProcess) -> bool:
-        if self._closing or self.admissions.native_for(owner.file_id, owner.command.action):
+        if (self._closing or self.admissions.native_for(owner.file_id, owner.command.action)
+                or (owner.command.auto_purge is not None and not self.admissions.owns(owner.command))):
             self.admissions.release(owner.command)
             return False
         self.register(owner)
@@ -412,7 +413,7 @@ class CommandProcessCleanup:
 
         if owner.await_completion:
             self._post_callback(owner)
-            if action == "DELETE_LOCAL":
+            if action == "DELETE_LOCAL" and owner.command.auto_purge is None:
                 with self._stage(owner, "delete_lifecycle", DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
                                  "controller_cleanup_delete_lifecycle_exceptions"):
                     details["invalidated_ancestor_count"] = self._complete_local(
@@ -447,7 +448,8 @@ class CommandProcessCleanup:
         details.update(message=breadcrumb, error_code=code, file_name=owner.file_name)
         self._record_command(command=owner.command, message="command_failed", details=details, event_type="failure")
         if owner.await_completion:
-            self._clear_stopped(owner.file_id)
+            if owner.command.auto_purge is None:
+                self._clear_stopped(owner.file_id)
             if self._is_multi_location_delete(owner):
                 try:
                     self._post_callback(owner)

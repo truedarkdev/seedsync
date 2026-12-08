@@ -13,7 +13,7 @@ class Action(Enum):
 def _command(file_id, action=Action.LOCAL, origin="manual"):
     return SimpleNamespace(
         action=action, delete_identity=file_id, origin=origin, callbacks=[],
-        duplicate_waiter_count=0, lifecycle_token=None, local_delete_preparation=None,
+        duplicate_waiter_count=0, lifecycle_token=None, local_delete_preparation=None, auto_purge=None,
     )
 
 
@@ -99,3 +99,43 @@ def test_late_identity_binding_keeps_current_canonical_lease():
     assert owner.pending(current.delete_identity, Action.LOCAL)
     owner.release_dispatches()
     assert not owner.pending(current.delete_identity, Action.LOCAL)
+
+
+def test_manual_delete_supersedes_waiting_auto_purge_but_retains_a_running_proof_slot():
+    admissions = DeleteAdmissions()
+    automatic = _command("selected", origin="auto_purge")
+    automatic.auto_purge = object()
+    assert _admit(admissions, automatic) is DeleteAdmissionKind.ENQUEUE
+    assert admissions.claim(automatic)
+    held = Future()
+    assert held.set_running_or_notify_cancel()
+    automatic.local_delete_preparation = SimpleNamespace(future=held, file_id="selected")
+    assert admissions.park(automatic)
+
+    manual = _command("selected")
+    assert _admit(admissions, manual) is DeleteAdmissionKind.ENQUEUE
+    assert not admissions.owns(automatic)
+    assert not admissions.park(automatic)
+    assert admissions.claim(manual)
+    assert admissions.proof_count() == 1
+    held.set_result(None)
+    assert admissions.proof_count() == 0
+    assert admissions.take_proofs(resume=True) == ()
+
+
+def test_manual_delete_waits_for_native_auto_purge_without_coalescing_its_callback():
+    admissions = DeleteAdmissions()
+    automatic = _command("selected", origin="auto_purge")
+    automatic.auto_purge = object()
+    assert _admit(admissions, automatic) is DeleteAdmissionKind.ENQUEUE
+    assert admissions.claim(automatic)
+    process = SimpleNamespace(command=automatic, file_id="selected", accepts_callback_waiters=True)
+    admissions.bind_process(process)
+
+    manual = _command("selected")
+    manual.callbacks.append(object())
+    assert _admit(admissions, manual) is DeleteAdmissionKind.ENQUEUE
+    assert not automatic.callbacks
+    assert admissions.native_for("selected", Action.LOCAL) == (process,)
+    admissions.retire_process(process)
+    assert admissions.claim(manual)
