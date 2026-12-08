@@ -76,7 +76,8 @@ from .retry_root_proof import (
     RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
 )
 from .storage_geometry import (
-    backing_directory, linux_mountinfo_roots, path_contains, path_is_within,
+    backing_directory, configured_transfer_paths, configured_transfers_overlap,
+    linux_mountinfo_roots, path_contains, path_is_within,
     move_path_parts, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
@@ -3039,7 +3040,7 @@ class Controller:
                 self, "_Controller__transfer_lifecycle_epochs", {}
             ).get(file.file_id)
             self.__persist.final_move_succeeded_file_names.discard(file.file_id)
-            self.__advance_transfer_lifecycle(file.file_id)
+            self.__advance_transfer_lifecycle(file.file_id, queued_file=file)
             final_move_marker_after = file.file_id in self.__persist.final_move_succeeded_file_names
             lifecycle_epoch_after = getattr(
                 self, "_Controller__transfer_lifecycle_epochs", {}
@@ -4503,7 +4504,48 @@ class Controller:
                 witness.invalidate()
         return {}
 
-    def __advance_transfer_lifecycle(self, file_id: str, *, explicit_stop: bool = False) -> None:
+    def __queue_progress_peers(self, queued_file: ModelFile) -> set[str]:
+        model = self.__model
+        overlays = model.active_progress_overlays_snapshot()
+        if not isinstance(overlays, dict) or not overlays:
+            return set()
+
+        def paths(file: ModelFile) -> Optional[tuple[str, str, str]]:
+            pair_id = file.path_pair_id
+            pair = self.__get_path_pair(pair_id)
+            if pair is None and (pair_id is not None or self.__path_pairs_by_id):
+                return None
+            if pair is not None and not getattr(pair, "enabled", False):
+                return None
+            try:
+                relative = self.__canonical_relative_transfer_path(file)
+            except LftpError:
+                return None
+            return configured_transfer_paths(
+                relative, self.__legacy_remote_path if pair is None else pair.remote_path,
+                self.__get_staging_path(pair_id), self.__legacy_local_path if pair is None else pair.local_path,
+            )
+
+        target = paths(queued_file)
+        if target is None:
+            return set()
+        identities = model.active_progress_overlay_job_identities_snapshot()
+        snapshots = {}
+        for file_id, overlay in overlays.items():
+            peer = model.published_file(file_id)
+            if peer is None or file_id not in identities or not self.is_path_pair_reconciled(peer.path_pair_id):
+                continue
+            source = paths(peer)
+            if source is not None and not configured_transfers_overlap(target, source):
+                snapshots[file_id] = (overlay, identities[file_id])
+        epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
+        return model.matching_active_progress_overlays(
+            snapshots, lambda file_id: epochs.get(file_id, 0), counterless_base_file_ids=snapshots.keys(),
+        )
+
+    def __advance_transfer_lifecycle(
+            self, file_id: str, *, explicit_stop: bool = False, queued_file: Optional[ModelFile] = None,
+    ) -> None:
         owner = getattr(self, "_Controller__copy_ownership", None)
         if owner is not None:
             owner.discard(file_id)
@@ -4544,6 +4586,8 @@ class Controller:
                 self.__model.withdraw_folder_progress_for_stop(
                     file_id, getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
                 )
+            elif queued_file is not None:
+                peers = self.__queue_progress_peers(queued_file)
             if peers:
                 self.__model.clear_active_progress_overlays_except(peers)
             else:
