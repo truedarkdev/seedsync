@@ -42,7 +42,7 @@ from controller.stop_settlement import StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
-from controller.path_pair_runtime import PathPairProgressHandoff
+from controller.path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -5138,7 +5138,8 @@ class TestController(unittest.TestCase):
         self.assertTrue(changed["path_pairs"][0]["reconciled_remote"])
 
         unchanged = self.controller.get_model_summary(max_age_seconds=60)
-        self.assertIs(changed, unchanged)
+        self.assertEqual(changed, unchanged)
+        self.assertEqual(2, self.controller._Controller__model.iter_files.call_count)
 
     def test_model_summary_exposes_current_scan_authority_and_invalidates_cache(self):
         self.controller._Controller__model.version = 1
@@ -5171,7 +5172,8 @@ class TestController(unittest.TestCase):
         self.assertIsNot(initial, changed)
         self.assertEqual("adopt", changed["scan_authority"]["outcome"])
         self.assertEqual(1, changed["scan_authority"]["effective_local_reconciliation_after_count"])
-        self.assertIs(changed, self.controller.get_model_summary(max_age_seconds=60))
+        self.assertEqual(changed, self.controller.get_model_summary(max_age_seconds=60))
+        self.assertEqual(2, self.controller._Controller__model.iter_files.call_count)
 
     def test_scan_authority_publication_id_is_monotonic_and_summary_aligned(self):
         self.controller._Controller__model.version = 4
@@ -5224,9 +5226,47 @@ class TestController(unittest.TestCase):
         })
         refreshed = self.controller.get_model_summary(max_age_seconds=60)
 
-        self.assertIs(initial, refreshed)
+        self.assertEqual(initial["path_pairs"], refreshed["path_pairs"])
+        self.assertEqual(first_publication_id, initial["scan_authority"]["publication_id"])
+        self.assertEqual(1, self.controller._Controller__model.iter_files.call_count)
         self.assertGreater(refreshed["scan_authority"]["publication_id"], first_publication_id)
         self.assertEqual("joint_not_final", refreshed["scan_authority"]["reason"])
+
+    def test_summary_cache_observes_runtime_pair_facts_without_a_model_version_change(self):
+        controller = self.controller
+        for change in ("reconciliation", "configured_name"):
+            with self.subTest(change=change):
+                model = controller._Controller__model = Model()
+                for pair_id in ("pair-a", "pair-b"):
+                    root = ModelFile("root", True)
+                    root.path_pair_id = pair_id
+                    model.add_file(root)
+                builder = controller._Controller__model_builder
+                builder.local_library_inventory_snapshot.return_value = (4, {})
+                builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
+                controller._publish_scan_authority_snapshot({"outcome": "no_op", "final": True})
+                controller._record_path_pair_reconciliation({"pair-a"}, {"pair-b"})
+
+                def install_name(name):
+                    pair = PathPair(id="pair-a", name=name, remote_path="/remote", local_path="/local")
+                    paths = PathPairRuntimePaths({"pair-a": pair}, {"pair-a": "/stage"}, ("/local", "/remote", "/stage"))
+                    controller._Controller__publish_path_pair_runtime_references(
+                        PathPairRuntime(paths, None, None, None, None, None, None)
+                    )
+
+                install_name("Old name")
+                warm = controller.get_model_summary()
+                if change == "reconciliation":
+                    controller._record_path_pair_reconciliation({"pair-b"}, {"pair-a"})
+                    expected = ("Old name", False, True)
+                else:
+                    install_name("New name")
+                    expected = ("New name", True, False)
+                current = controller.get_model_summary(max_age_seconds=60)
+                self.assertEqual(warm["model_version"], current["model_version"])
+                self.assertEqual(warm["scan_authority"], current["scan_authority"])
+                row = current["path_pairs"][0]
+                self.assertEqual(expected, (row["path_pair_name"], row["reconciled_local"], row["reconciled_remote"]))
 
     @patch("controller.controller.ScannerProcess")
     def test_refresh_path_pairs_rebuilds_runtime_state_and_forces_rescan(self, scanner_process_cls):

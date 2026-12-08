@@ -15,6 +15,7 @@ from multiprocessing.process import BaseProcess
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.parse import urlencode
+from wsgiref.util import setup_testing_defaults
 from zipfile import ZipFile
 
 import pytest
@@ -774,6 +775,74 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertEqual(2, len(observed))
         finally:
             trace.close()
+
+    def test_authenticated_compact_summary_stream_and_read_follow_normal_queue(self):
+        root, size = "summary-file.bin", 1024 * 1024
+        self._write_file(self.remote_tv, root, size)
+        self._allow_group_access(self.remote_tv)
+        self.context.config.lftp.rate_limit = 384 * 1024
+        self._start_controller()
+        self._process_until(lambda: all(self.controller.is_path_pair_reconciled(pair) for pair in (
+            self.movies_pair_id, self.tv_pair_id,
+        )), "Both local and remote pairs must reconcile before the Queue")
+        app = self._authenticated_delete_app()
+
+        def tv_row(summary):
+            return next(row for row in summary["path_pairs"] if row["path_pair_id"] == self.tv_pair_id)
+
+        def frame():
+            lines = next(events).decode().splitlines()
+            self.assertIn("event: model-summary", lines)
+            return json.loads(next(line[6:] for line in lines if line.startswith("data: ")))
+
+        environ = {"PATH_INFO": "/server/model/v1/summary/stream", **app.extra_environ}
+        setup_testing_defaults(environ)
+        response = []
+
+        def start_response(status, headers, _exc_info=None):
+            response.extend([status, dict(headers)])
+
+        body = app.app(environ, start_response)
+        events = iter(body)
+        try:
+            initial = frame()
+            self.assertEqual("200 OK", response[0])
+            self.assertIn("text/event-stream", response[1]["Content-Type"])
+            self.assertEqual(app.get("/server/model/v1/summary").json, initial)
+            self.assertEqual(0, tv_row(initial)["active_count"])
+            self.assertEqual(0, tv_row(initial)["transferred_size"])
+            file_id = ModelFile.build_file_id(root, self.tv_pair_id)
+            query = urlencode({"file_id": file_id, "path_pair_id": self.tv_pair_id})
+            with ThreadPoolExecutor(max_workers=1) as http:
+                queued = http.submit(app.post, f"/server/command/queue/{root}?{query}")
+                self._process_until(queued.done, "Authenticated Queue did not return")
+                self.assertEqual(200, queued.result().status_int)
+
+            def progress_published():
+                row = tv_row(self.controller.get_model_summary())
+                return row["active_count"] == 1 and 0 < row["transferred_size"] < size
+
+            self._process_until(progress_published, "No positive compact summary progress during the Queue")
+            active = frame()
+            self.assertGreater(active["model_version"], initial["model_version"])
+            self.assertEqual(1, tv_row(active)["active_count"])
+            self.assertTrue(0 < tv_row(active)["transferred_size"] < size)
+            self.assertEqual(tv_row(active), tv_row(app.get("/server/model/v1/summary").json))
+
+            final = os.path.join(self.local_tv, root)
+            self._process_until(lambda: os.path.isfile(final) and tv_row(self.controller.get_model_summary())[
+                "completed_count"
+            ] == 1, "The selected file never reached compact Final summary")
+            with open(final, "rb") as file:
+                self.assertEqual(bytes([255]) * size, file.read())
+            complete = frame()
+            self.assertGreater(complete["model_version"], active["model_version"])
+            self.assertEqual(0, tv_row(complete)["active_count"])
+            self.assertEqual(size, tv_row(complete)["transferred_size"])
+            self.assertEqual(1, tv_row(complete)["completed_count"])
+            self.assertNotIn(root, json.dumps(complete))
+        finally:
+            body.close()
 
     def test_authenticated_extract_and_held_validate_allow_peer_folder_queue(self):
         archive_name, leaf_name, peer_name = "bundle.zip", "contents.txt", "peer-folder"

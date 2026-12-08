@@ -21,6 +21,7 @@ from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller
 from controller.controller import MODEL_LEGACY_SCOPE_ID
 from controller.model_builder import ModelBuilder
+from controller.model_summary import ModelSummarySnapshot
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
@@ -1804,7 +1805,61 @@ class TestModelApi(unittest.TestCase):
         initial = self.controller.get_model_summary()
         with patch.object(Model, "iter_files", side_effect=AssertionError("summary rescan")):
             for _ in range(10):
-                self.assertIs(initial, self.controller.get_model_summary(max_age_seconds=0.5))
+                snapshot = self.controller.get_model_summary(max_age_seconds=0.5)
+                self.assertEqual(initial, snapshot)
+                self.assertIsNot(initial, snapshot)
+
+    def test_summary_snapshot_subscription_delivers_publication_during_payload_render(self):
+        self.model.add_file(self._file("one", "pair-a"))
+        version = self.model.version
+        listener = SummaryModelListener()
+        lock = self.controller._Controller__model_lock
+        capture_entered, release_capture = threading.Event(), threading.Event()
+        render_entered, release_render = threading.Event(), threading.Event()
+        publisher_blocked = threading.Event()
+        iter_files = self.model.iter_files
+        payload = ModelSummarySnapshot.payload
+
+        def held_capture():
+            capture_entered.set()
+            self.assertTrue(release_capture.wait(5))
+            return iter_files()
+
+        def held_payload(snapshot):
+            render_entered.set()
+            self.assertTrue(release_render.wait(5))
+            return payload(snapshot)
+
+        def publish():
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+            self.assertFalse(acquired)
+            publisher_blocked.set()
+            with lock:
+                updated = self._file("one", "pair-a")
+                updated.state = ModelFile.State.DOWNLOADING
+                self.model.update_file(updated)
+
+        with patch.object(self.model, "iter_files", side_effect=held_capture), \
+                patch.object(ModelSummarySnapshot, "payload", held_payload), ThreadPoolExecutor(max_workers=2) as pool:
+            snapshot = pool.submit(self.controller.get_model_summary_and_add_listener, listener)
+            try:
+                self.assertTrue(capture_entered.wait(2))
+                publication = pool.submit(publish)
+                self.assertTrue(publisher_blocked.wait(2))
+                release_capture.set()
+                self.assertTrue(render_entered.wait(2))
+                publication.result(timeout=2)
+                self.assertEqual("model-summary-update", listener.take_next_event()["event"])
+            finally:
+                release_capture.set()
+                release_render.set()
+            initial = snapshot.result(timeout=2)
+        self.assertEqual(version, initial["model_version"])
+        self.assertEqual(0, initial["path_pairs"][0]["active_count"])
+        self.assertGreater(self.controller.get_model_summary()["model_version"], version)
+        self.model.remove_listener(listener)
 
     def test_summary_stream_update_rebuilds_version_keyed_cache_after_one_mutation(self):
         initial_file = self._file("one", "pair-a")

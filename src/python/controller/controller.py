@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from queue import Queue
@@ -131,6 +131,7 @@ from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist
+from .model_summary import ModelProgressPresentation, ModelSummary, ModelSummaryRow, ModelSummarySnapshot
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
 from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope
 from system import SystemFile
@@ -421,13 +422,6 @@ def _authority_handoff_trace_enabled(controller: object) -> bool:
     )
 
 
-_SCAN_AUTHORITY_DIAGNOSTIC_ONLY_KEYS = frozenset({
-    "publication_id",
-    "model_version",
-    "local_scan_generation",
-    "remote_scan_generation",
-})
-
 _SCAN_AUTHORITY_STREAM_PROJECTION_KEY = "_scan_authority_projection"
 _SCAN_AUTHORITY_STREAM_MAX_COUNTER = 2_147_483_647
 _SCAN_AUTHORITY_STREAM_OUTCOMES = frozenset({
@@ -493,16 +487,6 @@ def _bounded_scan_authority_stream_projection(snapshot: object) -> dict[str, obj
         "remote_scan_generation": bounded_counter(source.get("remote_scan_generation")),
         "outcome": bounded_enum(source.get("outcome"), _SCAN_AUTHORITY_STREAM_OUTCOMES),
         "reason": bounded_enum(source.get("reason"), _SCAN_AUTHORITY_STREAM_REASONS),
-    }
-
-
-def _scan_authority_semantic_snapshot(snapshot: object) -> dict[str, object]:
-    """Exclude per-publication diagnostic identity from semantic comparisons."""
-    if not isinstance(snapshot, dict):
-        return {}
-    return {
-        key: value for key, value in snapshot.items()
-        if key not in _SCAN_AUTHORITY_DIAGNOSTIC_ONLY_KEYS
     }
 
 
@@ -1951,10 +1935,6 @@ class Controller:
         # replaces it atomically after each authoritative publication.
         self.__model_file_command_identities = ()
         self.__model_file_command_identity_generation = None
-        self.__model_summary_cache: Optional[dict[str, object]] = None
-        self.__model_summary_cache_at = 0.0
-        self.__model_summary_cache_inventory_revision = -1
-        self.__model_summary_cache_unknown_local_path_pair_ids: frozenset[Optional[str]] = frozenset()
         # Monotonic diagnostic identity for the standing scan-authority
         # publication.  This is deliberately separate from scanner result
         # sequence numbers, which identify collector activity rather than the
@@ -5853,7 +5833,7 @@ class Controller:
         record.update(self._model_file_progress_presentation(file))
         return record
 
-    def _model_file_progress_presentation(self, file: ModelFile) -> dict[str, object]:
+    def _model_file_progress_presentation(self, file: ModelFile) -> ModelProgressPresentation:
         """Return the one live-progress projection shared by pages and summaries.
 
         LFTP counters do not grant command authority. A saved folder Queue can
@@ -5867,7 +5847,7 @@ class Controller:
                 "downloading_speed": file.downloading_speed,
                 "eta": file.eta,
             }
-        presentation = {
+        presentation: ModelProgressPresentation = {
             "download_progress": published.download_progress,
             "transferred_size": published.transferred_size,
             "downloading_speed": published.downloading_speed,
@@ -6315,152 +6295,49 @@ class Controller:
                 covered=True,
             )
 
-    def get_model_summary(self, max_age_seconds: float = 0.0) -> dict[str, object]:
-        """Return compact root-only counts; deliberately no file tree records."""
-        with self.__model_lock:
-            now = time.monotonic()
-            inventory_snapshot = getattr(
-                getattr(self, "_Controller__model_builder", None), "local_library_inventory_snapshot", None,
-            )
-            inventory_revision, local_inventory = inventory_snapshot() if callable(inventory_snapshot) else (0, {})
-            unknown_snapshotter = getattr(
-                getattr(self, "_Controller__model_builder", None),
-                "unknown_local_path_pair_ids_snapshot",
-                None,
-            )
-            unknown_snapshot = unknown_snapshotter() if callable(unknown_snapshotter) else ()
-            if not isinstance(unknown_snapshot, (set, frozenset, list, tuple)):
-                unknown_snapshot = ()
-            unknown_local_path_pair_ids = frozenset(
-                value for value in unknown_snapshot
-                if value is None or isinstance(value, str)
-            )
-            cached_summary = getattr(self, "_Controller__model_summary_cache", None)
-            cached_at = getattr(self, "_Controller__model_summary_cache_at", 0.0)
-            scan_authority_snapshot = getattr(self, "_Controller__scan_authority_snapshot", {})
-            if not isinstance(scan_authority_snapshot, dict):
-                scan_authority_snapshot = {}
-            scan_authority_semantic_snapshot = _scan_authority_semantic_snapshot(
-                scan_authority_snapshot
-            )
-            if (
-                max_age_seconds > 0 and isinstance(cached_summary, dict)
-                and cached_summary.get("model_version") == self.__model.version
-                and getattr(self, "_Controller__model_summary_cache_inventory_revision", -1) == inventory_revision
-                and getattr(
-                    self, "_Controller__model_summary_cache_unknown_local_path_pair_ids", frozenset()
-                ) == unknown_local_path_pair_ids
-                and getattr(
-                    self, "_Controller__model_summary_cache_scan_authority_snapshot", {}
-                ) == scan_authority_semantic_snapshot
-                and now - cached_at < max_age_seconds
-            ):
-                # Keep the cached projection current for diagnostics-only
-                # publication identity changes without rebuilding or
-                # invalidating the semantic summary.
-                cached_summary["scan_authority"] = dict(scan_authority_snapshot)
-                self.__model_summary_cache_scan_authority_snapshot = dict(
-                    scan_authority_semantic_snapshot
-                )
-                return cached_summary
-            summaries: dict[str, dict[str, object]] = {}
+    def __capture_model_summary(self, max_age_seconds: float) -> ModelSummarySnapshot:
+        now = time.monotonic()
+        builder = getattr(self, "_Controller__model_builder", None)
+        inventory_snapshot = getattr(builder, "local_library_inventory_snapshot", None)
+        revision, inventory = inventory_snapshot() if callable(inventory_snapshot) else (0, {})
+        unknown_snapshot = getattr(builder, "unknown_local_path_pair_ids_snapshot", None)
+        summary = getattr(self, "_Controller__model_summary", None)
+        if summary is None:
+            summary = self.__model_summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
 
-            def summary_for(scope_id: str) -> dict[str, object]:
-                inventory = local_inventory.get(None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id)
-                path_pair = getattr(self, "_Controller__path_pairs_by_id", {}).get(scope_id)
-                return summaries.setdefault(scope_id, {
-                    "path_pair_id": scope_id,
-                    "path_pair_name": getattr(path_pair, "name", None),
-                    "root_count": 0,
-                    "remote_size": 0,
-                    "local_size": 0,
-                    "transferred_size": 0,
-                    "downloading_speed": 0,
-                    "remaining_bytes": 0,
-                    "active_eta_seconds_max": None,
-                    "active_count": 0,
-                    "queued_count": 0,
-                    "completed_count": 0,
-                    "state_counts": {},
-                    "visible_state_counts": {},
-                    "reconciled_local": scope_id in effective_reconciled_local_scopes,
-                    "reconciled_remote": scope_id in reconciled_remote_scopes,
-                    "local_library_file_count": getattr(inventory, "file_count", None),
-                    "local_library_size": getattr(inventory, "size", None),
-                    "local_library_state": getattr(inventory, "state", "waiting_for_scan"),
-                })
-
-            reconciled_local_scopes = {
-                self._model_scope_id(value) for value in self.__reconciled_local_path_pair_ids
-            }
-            reconciled_remote_scopes = {
-                self._model_scope_id(value) for value in self.__reconciled_remote_path_pair_ids
-            }
-            unknown_local_scopes = {
-                self._model_scope_id(value)
-                for value in unknown_local_path_pair_ids
-            }
-            effective_reconciled_local_scopes = reconciled_local_scopes - unknown_local_scopes
-            for inventory_pair_id in local_inventory:
-                summary_for(self._model_scope_id(inventory_pair_id))
+        def rows() -> Iterator[ModelSummaryRow]:
             for file in self.__model.iter_files():
-                scope_id = self._model_scope_id(file.path_pair_id)
-                summary = summary_for(scope_id)
-                presentation = self._model_file_progress_presentation(file)
-                if summary["path_pair_name"] is None and file.path_pair_name is not None:
-                    summary["path_pair_name"] = file.path_pair_name
-                summary["root_count"] = int(summary["root_count"]) + 1
-                # Match the legacy path-pair card: roots without a positive
-                # remote size still contribute state counts, but not byte
-                # totals. Completion prefers transferred bytes, then local.
-                display_total = file.display_size_total if file.display_size_total is not None else file.remote_size
-                display_completed = file.display_transferred_size if file.display_transferred_size is not None else presentation["transferred_size"]
-                if display_total is not None and display_total > 0:
-                    completed_bytes = display_completed
-                    if completed_bytes is None:
-                        completed_bytes = file.local_size
-                    completed_bytes = min(max(completed_bytes or 0, 0), display_total)
-                    summary["remote_size"] = int(summary["remote_size"]) + display_total
-                    summary["transferred_size"] = int(summary["transferred_size"]) + completed_bytes
-                    summary["local_size"] = int(summary["local_size"]) + completed_bytes
-                state_counts = cast(dict[str, int], summary["state_counts"])
-                state = presentation.get("state") or self._model_state_name(file)
-                state_counts[state] = state_counts.get(state, 0) + 1
-                visible_state_counts = cast(dict[str, int], summary["visible_state_counts"])
-                visible_state = presentation.get("state") or self._model_record_visible_state(file)
-                visible_state_counts[visible_state] = visible_state_counts.get(visible_state, 0) + 1
-                if file.state == ModelFile.State.DOWNLOADING or visible_state == "moving":
-                    summary["active_count"] = int(summary["active_count"]) + 1
-                    if file.state == ModelFile.State.DOWNLOADING:
-                        speed = presentation["downloading_speed"]
-                        summary["downloading_speed"] = int(summary["downloading_speed"]) + (speed if isinstance(speed, int) else 0)
-                        if file.remote_size is not None:
-                            summary["remaining_bytes"] = int(summary["remaining_bytes"]) + max(
-                                0, file.remote_size - (presentation["transferred_size"] or 0)
-                            )
-                        eta = presentation["eta"]
-                        if isinstance(eta, int):
-                            current_eta = summary["active_eta_seconds_max"]
-                            summary["active_eta_seconds_max"] = max(
-                                current_eta if isinstance(current_eta, int) else 0, eta
-                            )
-                elif state == "queued":
-                    summary["queued_count"] = int(summary["queued_count"]) + 1
-                elif visible_state in {"downloaded", "extracted"}:
-                    summary["completed_count"] = int(summary["completed_count"]) + 1
-            summary = {
-                "model_version": self.__model.version,
-                "path_pairs": [summaries[key] for key in sorted(summaries)],
-                "scan_authority": dict(scan_authority_snapshot),
-            }
-            self.__model_summary_cache = summary
-            self.__model_summary_cache_at = now
-            self.__model_summary_cache_inventory_revision = inventory_revision
-            self.__model_summary_cache_unknown_local_path_pair_ids = unknown_local_path_pair_ids
-            self.__model_summary_cache_scan_authority_snapshot = dict(
-                scan_authority_semantic_snapshot
-            )
-            return summary
+                progress = self._model_file_progress_presentation(file)
+                published_state = progress.get("state")
+                remote_size = file.remote_size
+                total = file.display_size_total
+                completed = file.display_transferred_size
+                transferred = progress["transferred_size"]
+                if completed is None:
+                    completed = transferred if transferred is not None else file.local_size
+                yield ModelSummaryRow(
+                    file.path_pair_id, file.path_pair_name, published_state or self._model_state_name(file),
+                    published_state or self._model_record_visible_state(file), file.state == ModelFile.State.DOWNLOADING,
+                    remote_size, total if total is not None else remote_size, completed, transferred,
+                    progress["downloading_speed"], progress["eta"],
+                )
+
+        return summary.capture(
+            model_version=self.__model.version, now=now, max_age_seconds=max_age_seconds,
+            inventory_revision=revision, inventory=inventory,
+            configured_pairs=getattr(self, "_Controller__path_pairs_by_id", {}),
+            reconciled_local=self.__reconciled_local_path_pair_ids,
+            reconciled_remote=self.__reconciled_remote_path_pair_ids,
+            unknown_local=unknown_snapshot() if callable(unknown_snapshot) else (),
+            scan_authority=getattr(self, "_Controller__scan_authority_snapshot", {}),
+            rows=rows,
+        )
+
+    def get_model_summary(self, max_age_seconds: float = 0.0) -> dict[str, object]:
+        """Return compact root-only counts from one model snapshot."""
+        with self.__model_lock:
+            summary = Controller.__capture_model_summary(self, max_age_seconds)
+        return summary.payload()
 
     def notify_model_summary_changed(self) -> None:
         """Publish a bounded summary-only state change without altering roots."""
@@ -6473,9 +6350,9 @@ class Controller:
         if diagnostics is not None:
             diagnostics.increment("model_summary_snapshot_registrations")
         with self.__model_lock:
-            summary = self.get_model_summary()
+            summary = self.__capture_model_summary(0.0)
             self.__model.add_listener(listener)
-            return summary
+        return summary.payload()
 
     def is_scoped_model_stream_breadcrumb_enabled(self) -> bool:
         """Return the fail-closed gate for opt-in scoped-stream timing."""
