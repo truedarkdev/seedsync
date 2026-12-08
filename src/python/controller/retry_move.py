@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from logging import Logger
     from .collision_claim import CollisionClaim
     from .controller import Controller, _ManualRetryMove
+    from .retry_collision_admission import RetryCollisionPaths
 
 
 _COVERAGE_REQUIRED = "Final move requires current collision-free coverage"
@@ -69,9 +70,13 @@ class RetryMoveCensus:
 class RetryMoveCollision:
     prior_claim: CollisionClaim | None
     owned_claim: CollisionClaim | None
-    claimed_paths: tuple[str, ...] | None
+    paths: RetryCollisionPaths | None
     conflicts: bool
     unresolved: bool
+
+    @property
+    def claimed_paths(self) -> tuple[str, ...] | None:
+        return self.paths.claimed if self.paths is not None else None
 
 
 @dataclass(frozen=True)
@@ -119,7 +124,7 @@ class _GuardedStatusPoll:
 class RetryMoveOperations:
     observe_claim: Callable[[str], Mapping[str, object]]
     has_failed_move: Callable[[ModelFile], bool]
-    inspect_collision: Callable[[ModelFile], RetryMoveCollision]
+    inspect_collision: Callable[[ModelFile, bool], RetryMoveCollision]
     collision_evidence: Callable[[ModelFile, RetryMoveCollision, str | None], RetryMoveCollisionEvidence]
     complete_membership: Callable[[list[LftpJobStatus] | None], bool]
     idle_for_collision: Callable[[ModelFile], bool]
@@ -461,7 +466,7 @@ class RetryMoveCoordinator:
             return RetryMoveFailure("Retry Move comparison changed", reason="claim_changed")
         if not operations.has_failed_move(file):
             return RetryMoveFailure("Final move is not failed for this file", reason="terminal_state_unavailable")
-        collision = operations.inspect_collision(file)
+        collision = operations.inspect_collision(file, command.retry_collision_fallback)
         if collision.conflicts:
             return RetryMoveFailure.coverage("claim_conflict")
         copy = command.retry_move_copy

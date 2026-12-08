@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import errno
 import hashlib
-import hashlib
 import inspect
 import json
 import os
@@ -418,9 +417,9 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
         scans[1].run_loop()
         controller.process()
         file = controller._Controller__model.get_file(target_id)
-        claimed_paths = controller._Controller__manual_retry_collision_paths(file, claim)
-        assert claimed_paths is not None and builder.has_verified_staging_collision_remote_identity(
-            target_id, claimed_paths=claimed_paths,
+        paths = controller._Controller__manual_retry_collision_paths(file, claim)
+        assert paths is not None and builder.has_verified_staging_collision_remote_identity(
+            target_id, claimed_paths=paths.claimed,
         )
 
         with patch.object(collision_claim, operation, side_effect=held_operation), \

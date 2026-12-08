@@ -58,7 +58,7 @@ class CollisionClaim(NamedTuple):
 
 
 class CollisionSettlement(NamedTuple):
-    disposition: Literal["equal", "terminal", "retry", "cancelled", "fallback"]
+    disposition: Literal["equal", "terminal", "retry", "cancelled", "fallback", "proof_refused"]
     terminal_key: ClaimKey | None = None
     terminal_outcome: str | None = None
 

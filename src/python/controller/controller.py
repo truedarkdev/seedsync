@@ -61,6 +61,7 @@ from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
+from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths
 from .retry_move import (
@@ -72,7 +73,7 @@ from .retry_root_proof import (
 )
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, path_contains, path_is_within,
-    retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
+    move_path_parts, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
@@ -1068,6 +1069,7 @@ class _QueueCollisionTerminal(_CollisionTerminalFence):
 class _RetryCollisionTerminal(_CollisionTerminalFence):
     command: Controller.Command | None
     retired: RetiredRetryCollision
+    admission: RetryCollisionAdmission | None = None
     scan_deadline: float | None = None
 
 
@@ -1326,7 +1328,7 @@ class Controller:
 
     # ModelUpdater intentionally shares this controller-owned runtime state.
     # The explicit mangled aliases describe that combined strict boundary
-    # without adding a public façade or changing the runtime representation.
+    # without adding a public faÃ§ade or changing the runtime representation.
     _Controller__context: Context
     _Controller__persist: ControllerPersist
     _Controller__model: Model
@@ -8372,18 +8374,7 @@ class Controller:
         except (OSError, ValueError):
             return None
 
-    @staticmethod
-    def __staging_collision_is_verified_equivalent(
-            source_stat: os.stat_result, destination_stat: os.stat_result) -> bool:
-        """Recognize the same portable source identity without overwriting.
-
-        LFTP preserves mtimes at second precision.  Matching regular-file
-        size and that precision is only a prefilter; claimed leaves receive a
-        bounded descriptor-level byte comparison before staging cleanup.
-        """
-        return stat.S_ISREG(source_stat.st_mode) and stat.S_ISREG(destination_stat.st_mode) and \
-            source_stat.st_size == destination_stat.st_size and \
-            source_stat.st_mtime_ns // 1_000_000_000 == destination_stat.st_mtime_ns // 1_000_000_000
+    __staging_collision_is_verified_equivalent = staticmethod(equivalent_leaf)
 
     def __merge_staging_directory_no_replace(
             self, src: str, dst: str, path_pair_id: Optional[str] = None,
@@ -8544,15 +8535,17 @@ class Controller:
                 return False
         return True
 
-    def __collision_move_required_sources(self, src: str, file_id: str) -> Optional[set[str]]:
+    def __collision_move_relative_paths(self, file_id: str) -> tuple[str, ...] | None:
         collision_paths = getattr(self.__model_builder, "get_staging_collision_relative_paths", None)
-        if not callable(collision_paths):
-            return None
         try:
-            required_paths = collision_paths(file_id)
+            paths = collision_paths(file_id) if callable(collision_paths) else None
         except Exception:
             return None
-        if not isinstance(required_paths, tuple):
+        return paths if isinstance(paths, tuple) else None
+
+    def __collision_move_required_sources(self, src: str, file_id: str) -> Optional[set[str]]:
+        required_paths = self.__collision_move_relative_paths(file_id)
+        if required_paths is None:
             return None
         required_sources: set[str] = set()
         for relative_path in required_paths:
@@ -8574,27 +8567,25 @@ class Controller:
             return claim
         return None
 
-    def __manual_retry_collision_paths(self, file: ModelFile, claim: CollisionClaim) -> Optional[tuple[str, str, str]]:
-        """Bind the original, private payload and sidecar to the current move roots."""
-        resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-        if resolved is None or claim.pair_id != file.path_pair_id:
+    def __manual_retry_collision_paths(
+            self, file: ModelFile, claim: CollisionClaim, *, native: bool = True,
+    ) -> RetryCollisionPaths | None:
+        if native:
+            resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
+            if resolved is None:
+                return None
+            _, _, source, final = resolved
+        else:
+            pair = self.__get_path_pair(file.path_pair_id)
+            staging = self.__get_staging_path(file.path_pair_id)
+            parts = move_path_parts(file.name)
+            if not getattr(pair, "enabled", False) or not staging or not pair.local_path or not parts or len(parts) != 1:
+                return None
+            source, final = os.path.join(staging, *parts), os.path.join(pair.local_path, *parts)
+        binding = RetryCollisionPaths.bind(source, final, claim, file.path_pair_id)
+        if native and binding is not None and not binding.owns_claim(claim):
             return None
-        _, _, source_root, destination_root = resolved
-        source, private_path, destination, sidecar = claim.original, claim.private, claim.destination, claim.sidecar
-        if not path_is_within(source, source_root) or os.path.lexists(source) or \
-                os.path.dirname(private_path) != os.path.dirname(source) or \
-                sidecar != collision_claim.claim_sidecar_path(private_path):
-            return None
-        relative = os.path.relpath(source, source_root).replace(os.sep, "/")
-        private_relative = os.path.relpath(private_path, source_root).replace(os.sep, "/")
-        if self.__safe_final_move_candidate(source_root, relative) != source or \
-                self.__safe_final_move_candidate(destination_root, relative) != destination or \
-                self.__safe_final_move_candidate(source_root, private_relative) != private_path or \
-                not self.__completed_owned_collision_claim_matches(source, destination) or \
-                collision_claim.read_sidecar(sidecar) != (os.path.basename(source), file.path_pair_id):
-            return None
-        return (relative, private_relative,
-                os.path.relpath(sidecar, source_root).replace(os.sep, "/"))
+        return binding
 
     def __completed_owned_collision_claim_matches(self, source: str, destination: str) -> bool:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
@@ -9576,10 +9567,16 @@ class Controller:
                 )
             except (OSError, ValueError):
                 disjoint = False
+            admission = scope.admission
+            permitted = disjoint
+            if permitted and admission is not None:
+                witness = admission.inspect_retry_collision_admission(settlement.claim)
+                permitted = witness is not None and self.__retry_collision_commit_allowed(settlement, scope) and \
+                    witness.is_current(admission.paths)
             if settlement.cancelled.is_set():
                 return self.__restore_cancelled_collision_claim(settlement)
-            if not disjoint:
-                return collision_claim.CollisionSettlement("fallback")
+            if not permitted:
+                return collision_claim.CollisionSettlement("proof_refused" if disjoint else "fallback")
         try:
             comparison = compared.result()
         except Exception:
@@ -9591,6 +9588,31 @@ class Controller:
         if result.disposition == "equal" and not collision_claim.retired_collision_is_current(settlement.claim):
             return collision_claim.CollisionSettlement("retry")
         return result
+
+    def __retry_collision_commit_allowed(self, settlement: _CollisionSettlement, scope: _RetryCollisionTerminal) -> bool:
+        authority = scope.retired.authority
+        target = authority.target
+        # Match Controller.process ordering. This checkpoint only touches
+        # in-memory authorities. The collision worker owns all native I/O.
+        with self.__persist.state_transaction(), self.__work_state_lock:
+            with self.__command_queue.mutex:
+                superseded = any(
+                    command.action != Controller.Command.Action.RETRY_MOVE and self.__retry_root_overlaps(authority, command.filename)
+                    for command in self.__command_queue.queue
+                )
+            if superseded:
+                settlement.cancelled.set()
+            if settlement.cancelled.is_set() or time.monotonic() >= authority.deadline or \
+                    self.__local_scan_process is not scope.scanner or target.selected_scan is None:
+                return False
+            try:
+                file = self.__model.get_file(target.file_id)
+            except ModelError:
+                return False
+            snapshot = scope.scanner.root_scan_authority_snapshot(scope.pair_id)
+            return self.__collision_settlement_is_current(settlement) and \
+                self.__retry_collision_target_is_current(file, target) and snapshot is not None and \
+                snapshot[0] == target.selected_scan[0] and snapshot[2] <= target.selected_scan[1]
 
     def __harvest_collision_settlement(self) -> None:
         settlement = getattr(self, "_Controller__collision_settlement", None)
@@ -9636,7 +9658,8 @@ class Controller:
 
         if result is None:
             return
-        if result.disposition == "fallback" and (settlement.cancelled.is_set() or self.__path_pair_refresh_requested):
+        if result.disposition in ("fallback", "proof_refused") and \
+                (settlement.cancelled.is_set() or self.__path_pair_refresh_requested):
             settlement.attempt = None
             self.__request_collision_restore(claim)
             return
@@ -9683,6 +9706,11 @@ class Controller:
             if scope.command is not None:
                 scope.command.retry_collision_fallback = True
             self.__release_retry_collision_terminal(settlement, scope, None, retain_claim=True)
+            return
+        if result.disposition == "proof_refused":
+            self.__release_retry_collision_terminal(
+                settlement, scope, RetryMoveFailure.coverage("collision_native_proof_unavailable"), retain_claim=True,
+            )
             return
         if result.disposition == "equal" and scope.command is not None and not settlement.cancelled.is_set() and \
                 not self.__path_pair_refresh_requested:
@@ -10633,17 +10661,20 @@ class Controller:
     def __retry_move_census_current(self, pair_id: str) -> bool:
         return pair_id in self.__reconciled_remote_path_pair_ids and self.__has_current_lftp_ownership_census()
 
-    def __retry_move_collision(self, file: ModelFile) -> RetryMoveCollision:
+    def __retry_move_collision(self, file: ModelFile, fallback: bool) -> RetryMoveCollision:
         prior_claim = getattr(self, "_Controller__collision_compare_claim", None)
-        in_scope = self._has_active_collision_comparison(file.full_path, file.path_pair_id)
         owned_claim = self.__completed_manual_retry_collision_claim(file.file_id)
-        claimed_paths = self.__manual_retry_collision_paths(file, owned_claim) \
-            if owned_claim is not None and file.is_dir else None
-        conflicts = in_scope and (owned_claim is None or file.is_dir and claimed_paths is None)
+        paths = None
+        if owned_claim is not None and file.is_dir:
+            defer_reads = not fallback and file.path_pair_id is not None and file.full_path == file.name and \
+                os.name == "posix" and isinstance(self.__local_scan_process, ScannerProcess) and \
+                getattr(self.__get_path_pair(file.path_pair_id), "enabled", False)
+            paths = self.__manual_retry_collision_paths(file, owned_claim, native=not defer_reads)
+        conflicts = file.is_dir and paths is None if owned_claim is not None else \
+            self._has_active_collision_comparison(file.full_path, file.path_pair_id)
         unresolved = not conflicts and (
-            claimed_paths is not None or self.__model_builder.has_unresolved_staging_collision(file.file_id)
-        )
-        return RetryMoveCollision(prior_claim, owned_claim, claimed_paths, conflicts, unresolved)
+            paths is not None or self.__model_builder.has_unresolved_staging_collision(file.file_id))
+        return RetryMoveCollision(prior_claim, owned_claim, paths, conflicts, unresolved)
 
     def __retry_move_collision_evidence(
             self, file: ModelFile, collision: RetryMoveCollision, guard: Optional[str],
@@ -10728,15 +10759,30 @@ class Controller:
                 self.__path_pair_refresh_requested:
             return False
         pair = self.__get_path_pair(pair_id)
-        resolved = self.__resolve_safe_final_move_paths(file.name, pair_id)
-        if not getattr(pair, "enabled", False) or resolved is None:
+        staging = self.__get_staging_path(pair_id)
+        if not getattr(pair, "enabled", False) or not staging or not pair.local_path:
             return False
-        staging, final, src, dst = resolved
-        sources = self.__collision_move_required_sources(src, file.file_id)
+        final = pair.local_path
+        admission = None
+        if collision.paths is not None:
+            relatives = self.__collision_move_relative_paths(file.file_id)
+            admission = RetryCollisionAdmission.capture(collision.paths, relatives) if relatives is not None else None
+            if admission is None:
+                return RetryMoveFailure.coverage("collision_identity_unverified")
+            remaining = admission.remaining
+        else:
+            resolved = self.__resolve_safe_final_move_paths(file.name, pair_id)
+            if resolved is None:
+                return False
+            _, _, src, dst = resolved
+            sources = self.__collision_move_required_sources(src, file.file_id)
+            if sources is None or claim.original not in sources or \
+                    not self.__collision_move_source_has_physical_proof(src, dst, file.file_id, sources):
+                return False
+            remaining = frozenset(sources - {claim.original})
         remote = self.__model_builder.get_remote_source_root(file.file_id)
         token = read_scan_token(self.__scan_authority_tokens.get("remote", {}).get(pair_id))
-        if sources is None or claim.original not in sources or remote is None or token is None or \
-                not self.__collision_move_source_has_physical_proof(src, dst, file.file_id, sources):
+        if remote is None or token is None:
             return False
         peers = tuple(
             path for key, other in self.__path_pairs_by_id.items() if key != pair_id and getattr(other, "enabled", False)
@@ -10759,11 +10805,11 @@ class Controller:
             self._release_move_attempt(file.file_id, authority)
             return False
         retired = RetiredRetryCollision(
-            claim, authority, frozenset(sources - {claim.original}), collision.claimed_paths or ("",),
+            claim, authority, remaining, collision.claimed_paths or ("",),
         )
         scope = _RetryCollisionTerminal(
             root=file.name, pair_id=pair_id, scanner=scanner, invalidation=invalidation,
-            tracker=_MoveMutationTracker(file.file_id), command=command, retired=retired,
+            tracker=_MoveMutationTracker(file.file_id), command=command, retired=retired, admission=admission,
         )
         if self.__start_collision_terminal(claim, scope):
             return True

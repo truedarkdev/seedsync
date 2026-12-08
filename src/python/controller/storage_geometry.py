@@ -14,12 +14,18 @@ def path_contains(parent: str, child: str) -> bool:
     return os.path.commonpath((parent, child)) == parent
 
 
-def safe_local_candidate(root: str, name: str) -> str | None:
-    normalized_name = name.replace("\\", "/")
-    if not normalized_name or os.path.isabs(name) or ntpath.isabs(name):
+def move_path_parts(name: str) -> tuple[str, ...] | None:
+    if not isinstance(name, str) or os.path.isabs(name) or ntpath.isabs(name):
         return None
-    parts = normalized_name.split("/")
+    parts = tuple(name.replace("\\", "/").split("/"))
     if any(part in ("", ".", "..") for part in parts):
+        return None
+    return parts
+
+
+def safe_local_candidate(root: str, name: str) -> str | None:
+    parts = move_path_parts(name)
+    if parts is None:
         return None
     try:
         canonical_root = os.path.realpath(root)
