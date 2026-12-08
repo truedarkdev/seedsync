@@ -54,6 +54,9 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
 from .extract import ExtractStatus, Extract
+from .final_leaf_inventory import (
+    QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
+)
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
     build_retained_transfer_state, coalesce_resumed_progress, normalize_download_progress,
@@ -1306,48 +1309,6 @@ class ModelBuilder:
                 self.__stop_resume_trace_last_signatures.pop(signature_key, None)
         self.__model_publication_trace_last_enabled = enabled
         return enabled
-
-    @staticmethod
-    def __queue_exclusion_mtime_category(
-            remote_file: SystemFile, local_file: Optional[SystemFile],
-    ) -> str:
-        """Classify the mtime comparison used by Queue's exact exclusion gate."""
-        if local_file is None or remote_file.is_dir != local_file.is_dir:
-            return "missing"
-        local_mtime_ns = local_file.mtime_ns
-        remote_mtime_ns = remote_file.mtime_ns
-        if type(local_mtime_ns) is not int or type(remote_mtime_ns) is not int:
-            return "missing"
-        if local_mtime_ns == remote_mtime_ns:
-            return "exact"
-        if local_mtime_ns % 1_000_000_000 == 0 and \
-                local_mtime_ns // 1_000_000_000 == remote_mtime_ns // 1_000_000_000:
-            return "portable_second_match"
-        return "raw_mismatch"
-
-    @staticmethod
-    def __queue_exclusion_trace_empty_counts() -> dict[str, int]:
-        return {
-            "remote_leaf_count": 0,
-            "local_leaf_count": 0,
-            "remote_only_leaf_count": 0,
-            "local_only_leaf_count": 0,
-            "staging_sibling_leaf_count": 0,
-            "staging_candidate_leaf_count": 0,
-            "excluded_leaf_count": 0,
-            "rejected_leaf_count": 0,
-            "collision_rejected_leaf_count": 0,
-            "size_mismatch_leaf_count": 0,
-            "type_mismatch_leaf_count": 0,
-            "status_sidecar_leaf_count": 0,
-        }
-
-    @staticmethod
-    def __queue_trace_presence(counts: dict[str, int]) -> dict[str, bool]:
-        return {
-            "{}_present".format(key.removesuffix("_count")): value > 0
-            for key, value in counts.items()
-        }
 
     def __record_queue_exclusion_trace(
             self, file_id: str, details: dict[str, object],
@@ -2799,30 +2760,9 @@ class ModelBuilder:
     def __trusted_final_leaf_bytes(remote_file: Optional[SystemFile],
                                    local_file: Optional[SystemFile],
                                    ancestor_has_staging_collision: bool = False) -> int:
-        """Return the unique remote-covered bytes held below the final root.
-
-        ``LocalScanner`` represents a split-root directory as one tree: final
-        leaves are non-staging and incomplete leaves are staging.  A running
-        backend reports only the latter, so directory progress needs the two
-        disjoint sources.  The location tag, not a size comparison, decides
-        whether a leaf is final-authoritative.
-        """
-        if remote_file is None or local_file is None or remote_file.is_dir != local_file.is_dir:
-            return 0
-        has_staging_collision = ancestor_has_staging_collision or \
-            getattr(local_file, "has_staging_collision", False)
-        if not remote_file.is_dir:
-            if ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(remote_file, local_file) and \
-                    not has_staging_collision:
-                return min(local_file.size, remote_file.size)
-            return 0
-        remote_children = {child.name: child for child in remote_file.iter_children()}
-        return sum(
-            ModelBuilder.__trusted_final_leaf_bytes(
-                remote_children.get(child.name), child, has_staging_collision
-            )
-            for child in local_file.iter_children()
-        )
+        return portable_final_inventory(
+            remote_file, local_file, ancestor_has_collision=ancestor_has_staging_collision,
+        ).byte_count
 
     @staticmethod
     def __mtime_epoch_second(system_file: SystemFile) -> Optional[int]:
@@ -2865,27 +2805,7 @@ class ModelBuilder:
             type(remote_mtime_ns) is int and \
             local_mtime_ns == remote_mtime_ns
 
-    @staticmethod
-    def __leaf_matches_remote_queue_exclusion_identity(remote_file: SystemFile,
-                                                       candidate_file: SystemFile) -> bool:
-        """Whether a final leaf is safe to omit from a Queue transfer.
-
-        Queue exclusions may account for LFTP's loss of source mtime
-        precision at the final destination.  The local final leaf must still
-        have the same size and whole epoch second as the remote leaf, and the
-        local mtime must be exactly whole-second aligned.  Thus two distinct
-        fractional scanner mtimes in one second remain downloadable.
-        """
-        local_mtime_ns = candidate_file.mtime_ns
-        remote_mtime_ns = remote_file.mtime_ns
-        if not remote_file.is_dir and not candidate_file.is_dir and \
-                ModelBuilder.__is_authoritative_local_file(candidate_file) and \
-                candidate_file.size == remote_file.size and \
-                type(local_mtime_ns) is int and type(remote_mtime_ns) is int:
-            return local_mtime_ns == remote_mtime_ns or \
-                local_mtime_ns % 1_000_000_000 == 0 and \
-                local_mtime_ns // 1_000_000_000 == remote_mtime_ns // 1_000_000_000
-        return False
+    __leaf_matches_remote_queue_exclusion_identity = staticmethod(matches_portable_final_identity)
 
     @staticmethod
     def __leaf_matches_remote_collision_identity(remote_file: SystemFile,
@@ -3204,297 +3124,48 @@ class ModelBuilder:
             self, file_id: str, *, local_scan_session: object = None,
             local_scan_generation: object = None, remote_path_pair_ready: bool = False,
     ) -> tuple[str, ...]:
-        """Return root-relative final leaves safe to omit from Queue.
-
-        Only paths present in both the current remote and local scan are
-        returned.  This uses a Queue-specific final identity rule because
-        LFTP can publish a source mtime at whole-second precision.  It does
-        not establish completion, progress, or collision identity.
-        """
+        """Return portable Final paths from the admitted pair or exact target scan."""
         trace_enabled = self.__is_stop_resume_trace_enabled("queue.exclusion", "info")
-        if not trace_enabled:
-            pair_id = self.__file_id_path_pair_id(file_id)
-            pair_local_unknown = pair_id in self.__unknown_local_path_pair_ids
-            root_proof_current = pair_local_unknown and remote_path_pair_ready is True and \
-                self.has_current_local_root_scan_proof(
-                    file_id, local_scan_session, local_scan_generation,
-                )
-            paths = self.__get_trusted_final_leaf_paths_without_trace(
-                file_id, allow_unknown_pair=root_proof_current,
-            )
-            local_root = self.__local_file(file_id)
-            if paths and local_root is not None:
-                self.__remember_verified_mirror_final_view(file_id, local_root)
-            return paths
         remote_root = self.__remote_file(file_id)
         local_root = self.__local_file(file_id)
-        counts = self.__queue_exclusion_trace_empty_counts() if trace_enabled else None
-        mtime_counts = {
-            "exact": 0,
-            "raw_mismatch": 0,
-            "portable_second_match": 0,
-            "missing": 0,
-        } if trace_enabled else None
-        readiness_counts = {"local": 0, "remote": 0, "unknown": 0} if trace_enabled else None
-        rejection_reasons = {
-            "remote_only": 0,
-            "local_only": 0,
-            "type_mismatch": 0,
-            "staging": 0,
-            "collision": 0,
-            "status_sidecar": 0,
-            "size_mismatch": 0,
-            "mtime_raw_mismatch": 0,
-            "mtime_missing": 0,
-            "not_ready": 0,
-        } if trace_enabled else None
-
-        def trace_increment(counter: Optional[dict[str, int]], key: str) -> None:
-            if counter is not None:
-                counter[key] += 1
-
         pair_id = self.__file_id_path_pair_id(file_id)
         pair_local_unknown = pair_id in self.__unknown_local_path_pair_ids
-        root_proof_current = pair_local_unknown and remote_path_pair_ready is True and \
-            self.has_current_local_root_scan_proof(
-                file_id, local_scan_session, local_scan_generation,
-            )
+        root_proof_current = (
+            pair_local_unknown and remote_path_pair_ready is True and
+            self.has_current_local_root_scan_proof(file_id, local_scan_session, local_scan_generation)
+        )
         unknown_local = pair_local_unknown and not root_proof_current
-        if remote_root is None:
-            readiness_reason = "remote"
-        elif local_root is None:
-            readiness_reason = "unknown" if unknown_local else "local"
-        elif root_proof_current:
-            readiness_reason = "target_root_proven"
-        elif unknown_local:
-            readiness_reason = "unknown"
-        else:
-            readiness_reason = "local"
-        # The updater keeps retained source snapshots visible while a local
-        # or joint (local+remote) scan is incomplete.  Its one consolidated
-        # unknown-pair overlay is the authority boundary for Queue: never
-        # turn a retained stale leaf into a typed exclusion until that pair's
-        # scan has completed authoritatively.
-        if remote_root is None or local_root is None or not remote_root.is_dir or not local_root.is_dir:
-            if trace_enabled:
-                self.__record_queue_exclusion_trace(file_id, {
-                    "schema": self.__QUEUE_EXCLUSION_TRACE_SCHEMA,
-                    "readiness_reason": readiness_reason,
-                    "readiness": {
-                        "local_present": local_root is not None,
-                        "remote_present": remote_root is not None,
-                        "local_readiness_unknown": unknown_local,
-                        "pair_local_readiness_unknown": pair_local_unknown,
-                        "target_root_proof_current": root_proof_current,
-                    },
-                    "leaf_observations_present": self.__queue_trace_presence(counts),
-                    "mtime_categories_present": self.__queue_trace_presence(mtime_counts),
-                    "readiness_reasons": self.__queue_trace_presence(readiness_counts),
-                    "decisions": {
-                        "excluded": False,
-                        "rejected": False,
-                    },
-                    "rejection_reasons": self.__queue_trace_presence(rejection_reasons),
-                    "exclusions_present": False,
-                })
-            return ()
-
-        if unknown_local:
-            # Preserve the fail-closed authority boundary while still making
-            # the reason and the currently visible tree explicit.
-            if trace_enabled:
-                def count_remote_leaves(remote_file: SystemFile) -> None:
-                    if remote_file.is_dir:
-                        for child in remote_file.iter_children():
-                            count_remote_leaves(child)
-                        return
-                    trace_increment(counts, "remote_leaf_count")
-                    trace_increment(counts, "remote_only_leaf_count")
-                    trace_increment(mtime_counts, "missing")
-                    trace_increment(readiness_counts, "unknown")
-                    trace_increment(rejection_reasons, "not_ready")
-
-                count_remote_leaves(remote_root)
-                self.__record_queue_exclusion_trace(file_id, {
-                    "schema": self.__QUEUE_EXCLUSION_TRACE_SCHEMA,
-                    "readiness_reason": "unknown",
-                    "readiness": {
-                        "local_present": True,
-                        "remote_present": True,
-                        "local_readiness_unknown": True,
-                        "pair_local_readiness_unknown": True,
-                        "target_root_proof_current": False,
-                    },
-                    "leaf_observations_present": self.__queue_trace_presence(counts),
-                    "mtime_categories_present": self.__queue_trace_presence(mtime_counts),
-                    "readiness_reasons": self.__queue_trace_presence(readiness_counts),
-                    "decisions": {
-                        "excluded": False,
-                        "rejected": counts["remote_leaf_count"] > 0,
-                    },
-                    "rejection_reasons": self.__queue_trace_presence(rejection_reasons),
-                    "exclusions_present": False,
-                })
-            return ()
-
-        paths: list[str] = []
-
-        def count_local_only(local_file: SystemFile, ancestor_staging: bool = False) -> None:
-            has_staging = ancestor_staging or local_file.is_staging
-            if local_file.is_dir:
-                for child in local_file.iter_children():
-                    count_local_only(child, has_staging)
-                return
-            trace_increment(counts, "local_leaf_count")
-            trace_increment(counts, "local_only_leaf_count")
-            if has_staging:
-                trace_increment(counts, "staging_sibling_leaf_count")
-            trace_increment(rejection_reasons, "local_only")
-
-        def count_remote_type_mismatch(remote_file: SystemFile) -> None:
-            if remote_file.is_dir:
-                for child in remote_file.iter_children():
-                    count_remote_type_mismatch(child)
-                return
-            trace_increment(counts, "remote_leaf_count")
-            trace_increment(counts, "type_mismatch_leaf_count")
-            trace_increment(counts, "rejected_leaf_count")
-            trace_increment(mtime_counts, "missing")
-            trace_increment(readiness_counts, "unknown")
-            trace_increment(rejection_reasons, "type_mismatch")
-
-        def visit(remote_file: SystemFile, local_file: SystemFile, relative: str,
-                  ancestor_has_staging_collision: bool = False) -> None:
-            if remote_file.is_dir != local_file.is_dir:
-                if trace_enabled:
-                    count_remote_type_mismatch(remote_file)
-                return
-            has_staging_collision = ancestor_has_staging_collision or \
-                getattr(local_file, "has_staging_collision", False)
-            if not remote_file.is_dir:
-                trace_increment(counts, "remote_leaf_count")
-                trace_increment(counts, "local_leaf_count")
-                if local_file.is_staging:
-                    trace_increment(counts, "staging_candidate_leaf_count")
-                mtime_category = self.__queue_exclusion_mtime_category(remote_file, local_file)
-                trace_increment(mtime_counts, mtime_category)
-                if mtime_category == "missing":
-                    trace_increment(readiness_counts, "unknown")
-                else:
-                    trace_increment(readiness_counts, "local")
-                size_matches = local_file.size == remote_file.size
-                if not size_matches:
-                    trace_increment(counts, "size_mismatch_leaf_count")
-                if local_file.status_sidecar_ready:
-                    trace_increment(counts, "status_sidecar_leaf_count")
-                if has_staging_collision:
-                    trace_increment(counts, "collision_rejected_leaf_count")
-                    trace_increment(rejection_reasons, "collision")
-                elif local_file.is_staging:
-                    trace_increment(rejection_reasons, "staging")
-                elif local_file.status_sidecar_ready:
-                    trace_increment(rejection_reasons, "status_sidecar")
-                elif not size_matches:
-                    trace_increment(rejection_reasons, "size_mismatch")
-                elif mtime_category == "missing":
-                    trace_increment(rejection_reasons, "mtime_missing")
-                elif mtime_category == "raw_mismatch":
-                    trace_increment(rejection_reasons, "mtime_raw_mismatch")
-                if ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
-                    remote_file, local_file) and not has_staging_collision:
-                    paths.append(relative)
-                    trace_increment(counts, "excluded_leaf_count")
-                else:
-                    trace_increment(counts, "rejected_leaf_count")
-                return
-            remote_children = {child.name: child for child in remote_file.iter_children()}
-            local_children = {child.name: child for child in local_file.iter_children()}
-            for remote_child in remote_file.iter_children():
-                local_child = local_children.get(remote_child.name)
-                if local_child is None:
-                    if trace_enabled:
-                        def count_remote_only(remote_only: SystemFile) -> None:
-                            if remote_only.is_dir:
-                                for child in remote_only.iter_children():
-                                    count_remote_only(child)
-                                return
-                            trace_increment(counts, "remote_leaf_count")
-                            trace_increment(counts, "remote_only_leaf_count")
-                            trace_increment(mtime_counts, "missing")
-                            trace_increment(readiness_counts, "remote")
-                            trace_increment(rejection_reasons, "remote_only")
-                            trace_increment(counts, "rejected_leaf_count")
-                        count_remote_only(remote_child)
-                    continue
-                child_relative = local_child.name if not relative else relative + "/" + local_child.name
-                visit(remote_child, local_child, child_relative, has_staging_collision)
-            for local_child_name, local_child in local_children.items():
-                if local_child_name not in remote_children:
-                    if trace_enabled:
-                        count_local_only(local_child, has_staging_collision)
-
-        visit(remote_root, local_root, "")
-        paths = sorted(set(paths))
-        if paths:
-            self.__remember_verified_mirror_final_view(file_id, local_root)
-        if trace_enabled:
+        observations = QueueExclusionObservations() if trace_enabled else None
+        paths: tuple[str, ...] = ()
+        if remote_root is not None and local_root is not None and remote_root.is_dir and local_root.is_dir:
+            if not unknown_local:
+                paths = portable_final_inventory(
+                    remote_root, local_root, include_paths=True, observations=observations,
+                ).paths
+                if paths:
+                    self.__remember_verified_mirror_final_view(file_id, local_root)
+            elif observations is not None:
+                observations.remote_subtree(remote_root, "not_ready")
+        if observations is not None:
+            if remote_root is None:
+                readiness_reason = "remote"
+            elif root_proof_current and local_root is not None:
+                readiness_reason = "target_root_proven"
+            else:
+                readiness_reason = "unknown" if unknown_local else "local"
             self.__record_queue_exclusion_trace(file_id, {
                 "schema": self.__QUEUE_EXCLUSION_TRACE_SCHEMA,
                 "readiness_reason": readiness_reason,
                 "readiness": {
-                    "local_present": True,
-                    "remote_present": True,
-                    "local_readiness_unknown": False,
+                    "local_present": local_root is not None,
+                    "remote_present": remote_root is not None,
+                    "local_readiness_unknown": unknown_local,
                     "pair_local_readiness_unknown": pair_local_unknown,
                     "target_root_proof_current": root_proof_current,
                 },
-                "leaf_observations_present": self.__queue_trace_presence(counts),
-                "mtime_categories_present": self.__queue_trace_presence(mtime_counts),
-                "readiness_reasons": self.__queue_trace_presence(readiness_counts),
-                "decisions": {
-                    "excluded": counts["excluded_leaf_count"] > 0,
-                    "rejected": counts["rejected_leaf_count"] > 0,
-                },
-                "rejection_reasons": self.__queue_trace_presence(rejection_reasons),
-                "exclusions_present": bool(paths),
+                **observations.details(has_paths=bool(paths)),
             })
-        return tuple(paths)
-
-    def __get_trusted_final_leaf_paths_without_trace(
-            self, file_id: str, *, allow_unknown_pair: bool = False,
-    ) -> tuple[str, ...]:
-        """Preserve Queue's pre-trace traversal when diagnostics are disabled."""
-        remote_root = self.__remote_file(file_id)
-        local_root = self.__local_file(file_id)
-        if remote_root is None or local_root is None or not remote_root.is_dir or not local_root.is_dir:
-            return ()
-        if self.__file_id_path_pair_id(file_id) in self.__unknown_local_path_pair_ids and \
-                not allow_unknown_pair:
-            return ()
-
-        paths: list[str] = []
-
-        def visit(remote_file: SystemFile, local_file: SystemFile, relative: str,
-                  ancestor_has_staging_collision: bool = False) -> None:
-            if remote_file.is_dir != local_file.is_dir:
-                return
-            has_staging_collision = ancestor_has_staging_collision or \
-                getattr(local_file, "has_staging_collision", False)
-            if not remote_file.is_dir:
-                if ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
-                        remote_file, local_file) and not has_staging_collision:
-                    paths.append(relative)
-                return
-            remote_children = {child.name: child for child in remote_file.iter_children()}
-            for local_child in local_file.iter_children():
-                remote_child = remote_children.get(local_child.name)
-                if remote_child is None:
-                    continue
-                child_relative = local_child.name if not relative else relative + "/" + local_child.name
-                visit(remote_child, local_child, child_relative, has_staging_collision)
-
-        visit(remote_root, local_root, "")
-        return tuple(sorted(set(paths)))
+        return paths
 
     def has_complete_local_coverage(
             self, file_id: str, *, local_scan_session: object = None,

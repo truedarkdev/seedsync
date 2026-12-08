@@ -5047,14 +5047,9 @@ class TestModelBuilder(unittest.TestCase):
 
         disabled_collector = self.__enable_trace(False)
         self.model_builder.set_unknown_local_path_pair_ids(set())
-        with patch.object(
-                self.model_builder,
-                "_ModelBuilder__queue_exclusion_trace_empty_counts",
-                side_effect=AssertionError("disabled Queue trace allocated a census"),
-        ), patch.object(
-                self.model_builder,
-                "_ModelBuilder__queue_exclusion_mtime_category",
-                side_effect=AssertionError("disabled Queue trace classified mtimes"),
+        with patch(
+                "controller.model_builder.QueueExclusionObservations",
+                side_effect=AssertionError("disabled Queue trace allocated observations"),
         ), patch.object(
                 self.model_builder,
                 "_ModelBuilder__record_queue_exclusion_trace",

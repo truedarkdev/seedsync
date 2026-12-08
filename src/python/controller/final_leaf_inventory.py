@@ -1,0 +1,193 @@
+"""Portable Final-tree proof for Queue and split-root transfer credit."""
+
+from typing import Literal, NamedTuple
+
+from system.file import SystemFile
+
+
+_MtimeCategory = Literal["exact", "raw_mismatch", "portable_second_match", "missing"]
+
+
+class FinalLeafInventory(NamedTuple):
+    paths: tuple[str, ...]
+    byte_count: int
+
+
+def _mtime_category(remote: SystemFile, local: SystemFile) -> _MtimeCategory:
+    remote_ns, local_ns = remote.mtime_ns, local.mtime_ns
+    if type(remote_ns) is not int or type(local_ns) is not int:
+        return "missing"
+    if remote_ns == local_ns:
+        return "exact"
+    second = 1_000_000_000
+    if local_ns % second == 0 and local_ns // second == remote_ns // second:
+        return "portable_second_match"
+    return "raw_mismatch"
+
+
+def _matches_final_leaf(remote: SystemFile, local: SystemFile, mtime: _MtimeCategory) -> bool:
+    return not local.is_staging and not local.has_staging_collision and local.size == remote.size and \
+        mtime in ("exact", "portable_second_match")
+
+
+def matches_portable_final_identity(remote: SystemFile, local: SystemFile) -> bool:
+    """Accept exact mtimes or a Final mtime truncated by LFTP to whole seconds."""
+    return not remote.is_dir and not local.is_dir and _matches_final_leaf(remote, local, _mtime_category(remote, local))
+
+
+_LeafObservation = (
+    "remote_leaf", "local_leaf", "remote_only_leaf", "local_only_leaf", "staging_sibling_leaf",
+    "staging_candidate_leaf", "excluded_leaf", "rejected_leaf", "collision_rejected_leaf",
+    "size_mismatch_leaf", "type_mismatch_leaf", "status_sidecar_leaf",
+)
+_MtimeObservation = ("exact", "raw_mismatch", "portable_second_match", "missing")
+_ReadinessObservation = ("local", "remote", "unknown")
+_RejectionObservation = (
+    "remote_only", "local_only", "type_mismatch", "staging", "collision", "status_sidecar",
+    "size_mismatch", "mtime_raw_mismatch", "mtime_missing", "not_ready",
+)
+
+
+def _presence(keys: tuple[str, ...], observed: set[str]) -> dict[str, bool]:
+    return {f"{key}_present": key in observed for key in keys}
+
+
+def _has_leaf(node: SystemFile) -> bool:
+    return not node.is_dir or any(_has_leaf(child) for child in node.iter_children())
+
+
+class QueueExclusionObservations:
+    """Bounded observations of the proof. Only the inventory authorizes exclusion."""
+
+    def __init__(self) -> None:
+        self.leaves: set[str] = set()
+        self.mtimes: set[str] = set()
+        self.readiness: set[str] = set()
+        self.rejections: set[str] = set()
+
+    def matched_leaf(self, remote: SystemFile, local: SystemFile, *, mtime: _MtimeCategory,
+                     collision: bool, accepted: bool) -> None:
+        self.leaves.update(("remote_leaf", "local_leaf", "excluded_leaf" if accepted else "rejected_leaf"))
+        self.mtimes.add(mtime)
+        self.readiness.add("unknown" if mtime == "missing" else "local")
+        size_matches = local.size == remote.size
+        if not size_matches:
+            self.leaves.add("size_mismatch_leaf")
+        if local.is_staging:
+            self.leaves.add("staging_candidate_leaf")
+        if local.status_sidecar_ready:
+            self.leaves.add("status_sidecar_leaf")
+        if collision:
+            self.leaves.add("collision_rejected_leaf")
+            self.rejections.add("collision")
+        elif local.is_staging:
+            self.rejections.add("staging")
+        elif local.status_sidecar_ready:
+            self.rejections.add("status_sidecar")
+        elif not size_matches:
+            self.rejections.add("size_mismatch")
+        elif mtime in ("missing", "raw_mismatch"):
+            self.rejections.add(f"mtime_{mtime}")
+
+    def remote_subtree(self, remote: SystemFile, reason: Literal["remote_only", "type_mismatch", "not_ready"]) -> None:
+        if not _has_leaf(remote):
+            return
+        self.leaves.add("remote_leaf")
+        self.leaves.add("type_mismatch_leaf" if reason == "type_mismatch" else "remote_only_leaf")
+        if reason != "not_ready":
+            self.leaves.add("rejected_leaf")
+        self.mtimes.add("missing")
+        self.readiness.add("remote" if reason == "remote_only" else "unknown")
+        self.rejections.add(reason)
+
+    def local_only_subtree(self, local: SystemFile, ancestor_staging: bool) -> None:
+        staging = ancestor_staging or local.is_staging
+        if local.is_dir:
+            for child in local.iter_children():
+                self.local_only_subtree(child, staging)
+            return
+        self.leaves.update(("local_leaf", "local_only_leaf"))
+        if staging:
+            self.leaves.add("staging_sibling_leaf")
+        self.rejections.add("local_only")
+
+    def ambiguous_path(self) -> None:
+        self.leaves.add("rejected_leaf")
+        self.readiness.add("unknown")
+        self.rejections.add("not_ready")
+
+    def details(self, *, has_paths: bool) -> dict[str, object]:
+        return {
+            "leaf_observations_present": _presence(_LeafObservation, self.leaves),
+            "mtime_categories_present": _presence(_MtimeObservation, self.mtimes),
+            "readiness_reasons": _presence(_ReadinessObservation, self.readiness),
+            "decisions": {
+                "excluded": "excluded_leaf" in self.leaves,
+                "rejected": "rejected_leaf" in self.leaves or "not_ready" in self.rejections,
+            },
+            "rejection_reasons": _presence(_RejectionObservation, self.rejections),
+            "exclusions_present": has_paths,
+        }
+
+
+def _children_by_identity(node: SystemFile) -> dict[str, SystemFile | None]:
+    children: dict[str, SystemFile | None] = {}
+    for child in node.iter_children():
+        # A scanner can normalize distinct filesystem names to one decoded
+        # name. Neither ordering nor a matching witness resolves ambiguity.
+        children[child.name] = None if child.name in children else child
+    return children
+
+
+def portable_final_inventory(
+        remote_root: SystemFile | None, local_root: SystemFile | None, *,
+        include_paths: bool = False, observations: QueueExclusionObservations | None = None,
+        ancestor_has_collision: bool = False,
+) -> FinalLeafInventory:
+    paths: set[str] | None = set() if include_paths else None
+
+    def visit(remote: SystemFile, local: SystemFile, relative: str, collision: bool) -> int:
+        if remote.is_dir != local.is_dir:
+            if observations is not None:
+                observations.remote_subtree(remote, "type_mismatch")
+            return 0
+        collision = collision or local.has_staging_collision
+        if not remote.is_dir:
+            mtime = _mtime_category(remote, local)
+            accepted = not collision and _matches_final_leaf(remote, local, mtime)
+            if observations is not None:
+                observations.matched_leaf(remote, local, mtime=mtime, collision=collision, accepted=accepted)
+            if not accepted:
+                return 0
+            if paths is not None:
+                paths.add(relative)
+            return remote.size
+        if collision and observations is None:
+            return 0
+
+        remote_children = _children_by_identity(remote)
+        local_children = _children_by_identity(local)
+        byte_count = 0
+        for name, local_child in local_children.items():
+            if name not in remote_children:
+                if observations is not None and local_child is not None:
+                    # The prior local-only observer carries ancestor collision
+                    # as well as a node's own Stage marker into this census.
+                    observations.local_only_subtree(local_child, collision)
+                continue
+            remote_child = remote_children[name]
+            if remote_child is None or local_child is None:
+                if observations is not None:
+                    observations.ambiguous_path()
+                continue
+            child_path = (f"{relative}/{name}" if relative else name) if paths is not None else ""
+            byte_count += visit(remote_child, local_child, child_path, collision)
+        if observations is not None:
+            for name in remote_children.keys() - local_children.keys():
+                if (remote_child := remote_children[name]) is not None:
+                    observations.remote_subtree(remote_child, "remote_only")
+        return byte_count
+
+    byte_count = visit(remote_root, local_root, "", ancestor_has_collision) \
+        if remote_root is not None and local_root is not None else 0
+    return FinalLeafInventory(tuple(sorted(paths)) if paths else (), byte_count)
