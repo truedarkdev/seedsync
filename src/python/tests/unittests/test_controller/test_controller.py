@@ -31,6 +31,8 @@ from controller.model_updater import (
 )
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
+from controller.queue_dispatch_registry import QueueStatusRows
+from controller.stop_settlement import StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
@@ -353,7 +355,7 @@ class TestController(unittest.TestCase):
             self.addCleanup(trace.close)
             self.controller._Controller__context.breadcrumb_trace = trace
             file = ModelFile("sample", False)
-            self.controller._Controller__pending_queue_dispatches = {
+            self.controller._Controller__pending_queues._pending = {
                 file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
             }
             status = LftpJobStatus(
@@ -406,7 +408,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
         file = ModelFile("filtered", False)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         status = LftpJobStatus(
@@ -433,7 +435,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "info"}, max_entries=8)
         self.controller._Controller__context.breadcrumb_trace = trace
         file = ModelFile("duplicate", False)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         first = LftpJobStatus(
@@ -461,7 +463,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "info"}, max_entries=8)
         self.controller._Controller__context.breadcrumb_trace = trace
         file = ModelFile("getter-failure", False)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         status = LftpJobStatus(
@@ -486,13 +488,13 @@ class TestController(unittest.TestCase):
         self.assertEqual("get", membership["details"]["job_type"])
         self.assertNotIn("job_correlation", membership["details"])
         self.assertEqual("lftp-poll:0123456789abcdef", membership["details"]["poll_correlation"])
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_queue_lifecycle_ordinary_status_log_is_once_per_pending_flow(self):
         trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "info"}, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         file = ModelFile("repeat", False)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         status = LftpJobStatus(
@@ -517,7 +519,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller.logger.info.side_effect = RuntimeError("log sink unavailable")
         file = ModelFile("logger-failure", False)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         status = LftpJobStatus(
@@ -528,7 +530,7 @@ class TestController(unittest.TestCase):
             [status], diagnostic_statuses=[status],
         )
 
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertEqual(
             "status_membership",
             trace.snapshot()["entries"][0]["details"]["event"],
@@ -659,7 +661,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = trace
         first = ModelFile.build_file_id("first", None)
         second = ModelFile.build_file_id("second", None)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             first: PendingQueueDispatch(1.0, "first", None, False, 1),
             second: PendingQueueDispatch(2.0, "second", None, False, 1),
         }
@@ -724,11 +726,11 @@ class TestController(unittest.TestCase):
         }
         self.assertTrue(self.controller.is_owned_incomplete_transfer(partial_root))
 
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             partial_root.file_id: object(),
         }
         self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_root))
-        self.controller._Controller__pending_queue_dispatches.clear()
+        self.controller._Controller__pending_queues._pending.clear()
 
         # Completion (or an accepted replacement lifecycle) removes the
         # controller-owned retry identity; local presence alone is not enough.
@@ -772,7 +774,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(generation + 1, self.controller.process_wake_generation())
 
     def test_idle_process_delay_uses_health_deadline_without_polling(self):
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__lftp_idle_status_authoritative = True
 
@@ -781,7 +783,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller._IDLE_HEALTH_INTERVAL_SECONDS, self.controller.next_process_delay_seconds())
 
     def test_active_transfer_process_delay_remains_100ms(self):
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__active_downloading_file_names = [("active.bin", None, None)]
 
@@ -829,7 +831,7 @@ class TestController(unittest.TestCase):
         process._ScannerProcess__publish_result(final)
         self.controller._Controller__active_scan_process = process
         self.controller._Controller__lftp_idle_status_authoritative = True
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
 
         self.assertTrue(self.controller.has_active_runtime_work())
@@ -859,7 +861,7 @@ class TestController(unittest.TestCase):
             ))
             setattr(self.controller, attribute, process)
             processes.append(process)
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__lftp_idle_status_authoritative = True
 
@@ -869,7 +871,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(index < len(processes) - 1, self.controller.has_active_runtime_work())
 
     def test_pending_async_lftp_status_future_keeps_bounded_scheduler_cadence(self):
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
@@ -890,7 +892,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_owner._status_future = None
 
     def test_pending_async_lftp_operations_keep_bounded_scheduler_cadence(self):
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
@@ -945,7 +947,7 @@ class TestController(unittest.TestCase):
         self.assertLess(time.monotonic() - started_at, 0.2)
         self.assertTrue(queued.wait(1))
         callback.on_success.assert_called_once_with()
-        pending = self.controller._Controller__pending_queue_dispatches[file.file_id]
+        pending = self.controller._Controller__pending_queues._pending[file.file_id]
         self.assertEqual(file.name, pending.name)
         synthetic = self.controller._lftp_statuses_with_pending_dispatches([])
         self.assertEqual([file.file_id], [status.file_id for status in synthetic])
@@ -1957,10 +1959,10 @@ class TestController(unittest.TestCase):
         file_id = ModelFile.build_file_id("movie.mkv", None)
         operation_future = Future()
         operation_future.set_exception(RuntimeError("queue failed"))
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 1),
         }
-        self.controller._Controller__lftp_operation_sequences = {file_id: 1}
+        self.controller._Controller__pending_queues._revisions = {file_id: 1}
         self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="queue",
@@ -1972,14 +1974,14 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__drain_lftp_operations()
 
-        self.assertNotIn(file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file_id, self.controller._Controller__pending_queues._pending)
 
     def test_stale_stop_failure_cannot_clear_newer_stopped_intent(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
         operation_future = Future()
         operation_future.set_exception(RuntimeError("stale stop failed"))
         self.controller._Controller__persist.stopped_file_names.add(file_id)
-        self.controller._Controller__lftp_operation_sequences = {file_id: 2}
+        self.controller._Controller__pending_queues._revisions = {file_id: 2}
         self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="stop",
@@ -1999,7 +2001,7 @@ class TestController(unittest.TestCase):
         operation_future = Future()
         operation_future.set_exception(RuntimeError("stop failed"))
         self.controller._Controller__persist.stopped_file_names.add(file_id)
-        self.controller._Controller__lftp_operation_sequences = {file_id: 2}
+        self.controller._Controller__pending_queues._revisions = {file_id: 2}
         self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="stop",
@@ -2013,7 +2015,37 @@ class TestController(unittest.TestCase):
         self.controller._Controller__drain_lftp_operations()
 
         self.assertNotIn(file_id, self.controller._Controller__persist.stopped_file_names)
-        self.assertIs(prior_dispatch, self.controller._Controller__pending_queue_dispatches[file_id])
+        self.assertIs(prior_dispatch, self.controller._Controller__pending_queues._pending[file_id])
+        self.assertTrue(self.controller._Controller__pending_queues.record_membership(file_id, 1))
+        self.assertFalse(self.controller._Controller__pending_queues.record_membership(file_id, 1))
+
+    def test_failed_stop_and_old_status_cannot_settle_a_newer_queue_attempt(self):
+        controller = self.controller
+        registry = controller._Controller__pending_queues
+        file_id = ModelFile.build_file_id("movie.mkv", None)
+        prior = PendingQueueDispatch(0.0, "movie.mkv", operation_sequence=registry.next_sequence(file_id))
+        registry.admit(file_id, prior)
+        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, prior.name, "")
+        old_status, = registry.observe(QueueStatusRows.bind([running]), (), None)
+
+        self.assertIs(registry.detach(file_id), prior)
+        callback = MagicMock()
+        stop = _LftpOperation(
+            "stop", Future(), file_id, registry.next_sequence(file_id),
+            pending_dispatch=prior, stop=StopSettlement([callback]),
+        )
+        controller._Controller__lftp_owner._operations = [stop]
+        current = PendingQueueDispatch(1.0, prior.name, operation_sequence=registry.next_sequence(file_id))
+        registry.admit(file_id, current)
+        stop.future.set_result(False)
+
+        controller._Controller__drain_lftp_operations()
+        controller._Controller__drain_lftp_operations()
+        self.assertFalse(registry.settle_status(old_status))
+        self.assertFalse(registry.record_membership(file_id, prior.operation_sequence))
+        self.assertIs(registry[file_id], current)
+        callback.on_failure.assert_called_once_with("Stop was superseded", 409)
+        callback.on_success.assert_not_called()
 
     def test_stale_queue_and_current_stop_failures_do_not_restore_synthetic_queue(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
@@ -2022,9 +2054,9 @@ class TestController(unittest.TestCase):
         queue_future.set_exception(RuntimeError("queue failed"))
         stop_future = Future()
         stop_future.set_exception(RuntimeError("stop failed"))
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__persist.stopped_file_names.add(file_id)
-        self.controller._Controller__lftp_operation_sequences = {file_id: 2}
+        self.controller._Controller__pending_queues._revisions = {file_id: 2}
         self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="queue",
@@ -2044,15 +2076,15 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__drain_lftp_operations()
 
-        self.assertNotIn(file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file_id, self.controller._Controller__pending_queues._pending)
 
     def test_repeated_queue_failures_keep_one_failed_sequence_per_file(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
-        self.controller._Controller__lftp_failed_operation_sequences = set()
+        self.controller._Controller__pending_queues._failed = {}
         for sequence in range(1, 21):
             operation_future = Future()
             operation_future.set_exception(RuntimeError("queue failed"))
-            self.controller._Controller__lftp_operation_sequences = {file_id: sequence}
+            self.controller._Controller__pending_queues._revisions = {file_id: sequence}
             self.controller._Controller__lftp_owner._operations = [
                 SimpleNamespace(
                     action="queue",
@@ -2065,8 +2097,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__drain_lftp_operations()
 
         self.assertEqual(
-            {(file_id, 20)},
-            self.controller._Controller__lftp_failed_operation_sequences,
+            {file_id: 20},
+            self.controller._Controller__pending_queues._failed,
         )
 
     def test_async_stop_failure_restores_eligible_start_lifecycle_for_running_status(self):
@@ -2079,11 +2111,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model = model
         self.controller._Controller__lftp.backend_name = "lftp"
         self.controller._Controller__lftp.kill.return_value = False
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         listener = MagicMock()
         self.controller.add_download_start_listener(listener)
         self.controller._Controller__arm_download_start_lifecycle(file.file_id)
-        self.controller._Controller__pending_queue_dispatches[file.file_id] = PendingQueueDispatch(
+        self.controller._Controller__pending_queues._pending[file.file_id] = PendingQueueDispatch(
             0.0, file.name, file.path_pair_id, file.is_dir, 1
         )
 
@@ -2161,10 +2193,10 @@ class TestController(unittest.TestCase):
         operation_future.set_exception(RuntimeError("stale queue failed"))
         newer_lifecycle = DownloadStartLifecycleEntry("eligible", None, datetime.now())
         self.controller._Controller__download_start_state[file_id] = newer_lifecycle
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 2),
         }
-        self.controller._Controller__lftp_operation_sequences = {file_id: 2}
+        self.controller._Controller__pending_queues._revisions = {file_id: 2}
         self.controller._Controller__lftp_owner._operations = [
             SimpleNamespace(
                 action="queue",
@@ -2178,7 +2210,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(
             2,
-            self.controller._Controller__pending_queue_dispatches[file_id].operation_sequence,
+            self.controller._Controller__pending_queues._pending[file_id].operation_sequence,
         )
         self.assertIs(newer_lifecycle, self.controller._Controller__download_start_state[file_id])
 
@@ -3770,7 +3802,7 @@ class TestController(unittest.TestCase):
         self.assertGreater(self.controller.process_wake_generation(), wake_generation)
         self.controller._Controller__process_commands()
 
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertIsNone(self.controller._Controller__next_lftp_status_poll_at)
         self.assertFalse(self.controller._Controller__lftp_idle_status_authoritative)
 
@@ -8125,8 +8157,8 @@ class TestController(unittest.TestCase):
         temp_dir, file, _, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         file.state = ModelFile.State.DOWNLOADING
         self.controller._Controller__persist.stopped_file_names.add(file.file_id)
-        self.controller._Controller__pending_queue_dispatches = {}
-        self.controller._Controller__pending_queue_dispatches[file.file_id] = PendingQueueDispatch(
+        self.controller._Controller__pending_queues._pending = {}
+        self.controller._Controller__pending_queues._pending[file.file_id] = PendingQueueDispatch(
             time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, 1,
         )
         callback = MagicMock()
@@ -8147,7 +8179,7 @@ class TestController(unittest.TestCase):
             retained = self.controller._Controller__deferred_queue_intents.get(file.file_id)
             self.assertIsNotNone(retained)
             self.assertTrue(retained.stop_requested)
-            self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+            self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
             self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
             self.assertTrue(os.path.exists(claimed))
             self.assertTrue(os.path.exists(sidecar))
@@ -8160,7 +8192,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.QUEUED
         self.controller._Controller__persist.stopped_file_names.add(file.file_id)
         self.controller._Controller__deferred_queue_intents.clear()
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(
                 time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, 1,
             ),
@@ -8456,7 +8488,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
         file_id = ModelFile.build_file_id("preflight-rejection", None)
-        self.controller._Controller__lftp_operation_sequences = {file_id: 1}
+        self.controller._Controller__pending_queues._revisions = {file_id: 1}
         command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
         command.add_callback(MagicMock())
 
@@ -8828,7 +8860,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
         file_id = ModelFile.build_file_id("private-wait.bin", None)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file_id: PendingQueueDispatch(0.0, "private-wait.bin", None, False, 7),
         }
         command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
@@ -8865,7 +8897,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
         file_id = ModelFile.build_file_id("private-retired-wait.bin", None)
-        self.controller._Controller__lftp_operation_sequences = {file_id: 4}
+        self.controller._Controller__pending_queues._revisions = {file_id: 4}
 
         self.controller.record_queue_http_wait_trace(file_id, False, None)
 
@@ -8879,7 +8911,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__lftp.backend_name = "lftp"
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
 
@@ -8894,7 +8926,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
         time.sleep(0.05)
         entry = next(
             entry for entry in trace.snapshot()["entries"] if entry["message"] == "queue_status_ack"
@@ -8939,15 +8971,15 @@ class TestController(unittest.TestCase):
         identity = (100, 1700000000)
         missing_id = ModelFile.build_file_id("root/missing.bin", "pair-a")
         self.controller._Controller__persist.resume_source_identities = {}
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             item.file_id: PendingQueueDispatch(0.0, item.full_path, item.path_pair_id, False, 1, identity)
             for item in (child, sibling, other_child)
         }
-        self.controller._Controller__pending_queue_dispatches[missing_id] = PendingQueueDispatch(
+        self.controller._Controller__pending_queues._pending[missing_id] = PendingQueueDispatch(
             0.0, "root/missing.bin", "pair-a", False, 1, identity,
         )
         self.controller._Controller__reconcile_queue_dispatch_pending()
-        pending = self.controller._Controller__pending_queue_dispatches
+        pending = self.controller._Controller__pending_queues._pending
         self.assertEqual({child.file_id, sibling.file_id, other_child.file_id}, set(pending))
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
         queued = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED,
@@ -8966,8 +8998,8 @@ class TestController(unittest.TestCase):
     def test_resume_source_binding_waits_for_running_get_or_pget_status(self):
         file = ModelFile("resume.bin", False)
         self.controller._Controller__persist.resume_source_identities = {}
-        self.controller._Controller__pending_queue_dispatches = {}
-        self.controller._Controller__pending_queue_dispatches[file.file_id] = PendingQueueDispatch(
+        self.controller._Controller__pending_queues._pending = {}
+        self.controller._Controller__pending_queues._pending[file.file_id] = PendingQueueDispatch(
             0.0, file.name, None, False, 1, (100, 1700000000),
         )
 
@@ -8978,7 +9010,7 @@ class TestController(unittest.TestCase):
             self.controller._reconcile_pending_queue_dispatches_from_fresh_status(set()),
         )
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
-        self.controller._Controller__pending_queue_dispatches[file.file_id] = PendingQueueDispatch(
+        self.controller._Controller__pending_queues._pending[file.file_id] = PendingQueueDispatch(
             0.0, file.name, None, False, 1, (100, 1700000000),
         )
 
@@ -8986,7 +9018,7 @@ class TestController(unittest.TestCase):
             1, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, file.name, "/remote/resume.bin",
         )
         self.controller._reconcile_pending_queue_dispatches_from_fresh_status([queued_status])
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
 
         status = LftpJobStatus(
@@ -8996,7 +9028,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({file.file_id: (100, 1700000000)},
                          self.controller._Controller__persist.resume_source_identities)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_raw_queued_status_keeps_identityless_dispatch_until_idle_or_running(self):
         file_dispatches = {
@@ -9007,7 +9039,7 @@ class TestController(unittest.TestCase):
                 0.0, "directory", "pair-a", True, 2,
             ),
         }
-        self.controller._Controller__pending_queue_dispatches = file_dispatches
+        self.controller._Controller__pending_queues._pending = file_dispatches
         queued_statuses = [
             LftpJobStatus(
                 1, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED,
@@ -9020,12 +9052,12 @@ class TestController(unittest.TestCase):
         ]
 
         self.assertEqual(set(), self.controller._reconcile_pending_queue_dispatches_from_fresh_status(queued_statuses))
-        self.assertEqual(file_dispatches, self.controller._Controller__pending_queue_dispatches)
+        self.assertEqual(file_dispatches, self.controller._Controller__pending_queues._pending)
 
         retired = self.controller._reconcile_pending_queue_dispatches_from_fresh_status([])
 
         self.assertEqual({("file", None, None), ("directory", "pair-a", None)}, retired)
-        self.assertEqual({}, self.controller._Controller__pending_queue_dispatches)
+        self.assertEqual({}, self.controller._Controller__pending_queues._pending)
 
     def test_fresh_idle_queue_handoff_preserves_scoped_directory_identity_without_binding(self):
         file_dispatches = {
@@ -9034,13 +9066,13 @@ class TestController(unittest.TestCase):
                 0.0, "directory", "pair-a", True, 2,
             ),
         }
-        self.controller._Controller__pending_queue_dispatches = file_dispatches
+        self.controller._Controller__pending_queues._pending = file_dispatches
         self.controller._Controller__persist.resume_source_identities = {}
 
         retired = self.controller._reconcile_pending_queue_dispatches_from_fresh_status([])
 
         self.assertEqual({("file", None, None), ("directory", "pair-a", None)}, retired)
-        self.assertEqual({}, self.controller._Controller__pending_queue_dispatches)
+        self.assertEqual({}, self.controller._Controller__pending_queues._pending)
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
 
     def test_fresh_idle_accepted_queue_future_handoffs_completion_identity(self):
@@ -9049,7 +9081,7 @@ class TestController(unittest.TestCase):
         future.set_result(None)
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         self.controller._Controller__lftp_owner._operations = [
@@ -9060,7 +9092,7 @@ class TestController(unittest.TestCase):
         retired = self.controller._reconcile_pending_queue_dispatches_from_fresh_status([])
 
         self.assertEqual({(file.name, None, None)}, retired)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
         time.sleep(0.05)
         entries = trace.snapshot()["entries"]
         self.assertEqual(
@@ -9089,7 +9121,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__lftp.backend_name = "lftp"
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
 
@@ -9165,7 +9197,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = trace
         future = Future()
         self.assertTrue(future.cancel())
-        self.controller._Controller__lftp_operation_sequences = {file.file_id: 1}
+        self.controller._Controller__pending_queues._revisions = {file.file_id: 1}
         self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", future, file.file_id, 1),
         ]
@@ -9208,7 +9240,7 @@ class TestController(unittest.TestCase):
         operation = self.controller._Controller__lftp_owner._operations[0]
         operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
-        self.controller._Controller__pending_queue_dispatches.clear()
+        self.controller._Controller__pending_queues._pending.clear()
         self.controller._Controller__record_queue_callback_trace(command, 0, "success")
         self.controller.record_queue_http_wait_trace(
             file.file_id, True, True, flow_id=command.callbacks[0].queue_trace_flow_id,
@@ -9352,7 +9384,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__lftp.backend_name = "lftp"
-        self.controller._Controller__lftp_operation_sequences = {file.file_id: 1}
+        self.controller._Controller__pending_queues._revisions = {file.file_id: 1}
         self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", future, file.file_id, 1),
         ]
@@ -9408,7 +9440,7 @@ class TestController(unittest.TestCase):
 
     def test_pending_autoqueue_dispatch_with_other_active_status_stays_ambiguous(self):
         file = ModelFile("fallback-autoqueue", False)
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
         }
         unrelated = LftpJobStatus(
@@ -9418,7 +9450,7 @@ class TestController(unittest.TestCase):
         retired = self.controller._reconcile_pending_queue_dispatches_from_fresh_status([unrelated])
 
         self.assertEqual(set(), retired)
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_idle_queue_reconciliation_indexes_exact_receipts_once_and_keeps_held_peer(self):
         class OperationCensus(list):
@@ -9442,7 +9474,7 @@ class TestController(unittest.TestCase):
             file.file_id: PendingQueueDispatch(0.0, file.name, file.path_pair_id, False, 2)
             for file in (held, failed, complete)
         }
-        controller._Controller__pending_queue_dispatches = pending
+        controller._Controller__pending_queues._pending = pending
         held_future, cancelled, accepted = HeldReceipt(), Future(), Future()
         cancelled.cancel()
         accepted.set_result(True)
@@ -9474,7 +9506,7 @@ class TestController(unittest.TestCase):
                     future.cancel()
                 else:
                     future.set_exception(LftpError("queue failed"))
-                self.controller._Controller__pending_queue_dispatches = {
+                self.controller._Controller__pending_queues._pending = {
                     file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1),
                 }
                 self.controller._Controller__lftp_owner._operations = [
@@ -9484,7 +9516,7 @@ class TestController(unittest.TestCase):
                 retired = self.controller._reconcile_pending_queue_dispatches_from_fresh_status([])
 
                 self.assertEqual(set(), retired)
-                self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+                self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_resume_source_identity_requires_exact_size_and_portable_mtime(self):
         file_id = ModelFile.build_file_id("resume.bin", "pair-a")
@@ -9608,7 +9640,7 @@ class TestController(unittest.TestCase):
     def test_failed_fresh_queue_never_commits_resume_source_binding(self):
         file = ModelFile("resume.bin", False)
         self.controller._Controller__persist.resume_source_identities = {}
-        self.controller._Controller__pending_queue_dispatches = {
+        self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1, (100, 1700000001)),
         }
         failed = Future()
@@ -9616,13 +9648,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", failed, file.file_id, 1),
         ]
-        self.controller._Controller__lftp_operation_sequences = {file.file_id: 1}
-        self.controller._Controller__lftp_failed_operation_sequences = set()
+        self.controller._Controller__pending_queues._revisions = {file.file_id: 1}
+        self.controller._Controller__pending_queues._failed = {}
 
         self.controller._Controller__drain_lftp_operations()
 
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_process_commands_queue_pending_guard_clears_when_file_is_missing(self):
         file = ModelFile("removed", False)
@@ -9633,7 +9665,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__model.get_file.side_effect = ModelError("removed")
         self.controller._Controller__process_commands()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_process_commands_queue_unobserved_acceptance_expires_for_explicit_retry(self):
         file = ModelFile("ambiguous", False)
@@ -9642,7 +9674,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        pending = self.controller._Controller__pending_queue_dispatches[file.file_id]
+        pending = self.controller._Controller__pending_queues._pending[file.file_id]
         pending.accepted_at_monotonic -= (
             self.controller._Controller__lftp_status_cache_max_age_seconds + 1
         )
@@ -9681,7 +9713,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_process_commands_queue_successful_ambiguous_retry_resets_deadline(self):
         file = ModelFile("retry-once", False)
@@ -9690,7 +9722,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__pending_queue_dispatches[file.file_id].accepted_at_monotonic -= 4
+        self.controller._Controller__pending_queues._pending[file.file_id].accepted_at_monotonic -= 4
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
@@ -9706,7 +9738,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__pending_queue_dispatches[file.file_id].accepted_at_monotonic -= 4
+        self.controller._Controller__pending_queues._pending[file.file_id].accepted_at_monotonic -= 4
         failed = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         failed.add_callback(failed_callback)
         self.controller.queue_command(failed)
@@ -9723,11 +9755,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file.return_value = file
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.controller._Controller__pending_queue_dispatches[file.file_id].accepted_at_monotonic -= 4
+        self.controller._Controller__pending_queues._pending[file.file_id].accepted_at_monotonic -= 4
 
         self.controller._Controller__model.get_file.side_effect = ModelError("removed")
         self.controller._Controller__process_commands()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.controller._Controller__model.get_file.side_effect = None
         file.state = ModelFile.State.DOWNLOADING
         self.controller._Controller__model.get_file.return_value = file
@@ -9749,7 +9781,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file.side_effect = ModelError("removed")
         self.controller._Controller__process_commands()
 
-        self.assertEqual({}, self.controller._Controller__pending_queue_dispatches)
+        self.assertEqual({}, self.controller._Controller__pending_queues._pending)
 
     def test_process_commands_stop_then_queue_redispatches_despite_stale_active_model(self):
         file = ModelFile("resume", False)
@@ -9779,7 +9811,7 @@ class TestController(unittest.TestCase):
         queue_callback.on_success.assert_called_once_with()
         duplicate_callback.on_success.assert_called_once_with()
         self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         # Resume preserves the existing download-start listener contract: it
         # must not create a second fresh-download notification lifecycle.
         self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
@@ -9802,7 +9834,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.queue.assert_called_once()
         self.controller._Controller__lftp.kill.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
         queue_callback.on_success.assert_called_once_with()
         stop_callback.on_success.assert_called_once_with()
@@ -9820,7 +9852,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.queue.assert_called_once()
         self.controller._Controller__lftp.kill.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
 
     def test_process_commands_queue_then_failed_stop_preserves_pending_identity(self):
@@ -9838,7 +9870,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.kill.assert_called_once()
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
         stop_callback.on_failure.assert_called_once_with(
             "File '{}' could not be stopped".format(file.file_id), 409
@@ -9867,7 +9899,7 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_called_once_with(
             "File '{}' is not Queued or Downloading".format(tv.file_id), 409
         )
-        self.assertIn(movies.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(movies.file_id, self.controller._Controller__pending_queues._pending)
 
     def test_process_commands_queue_pending_guard_has_no_lossy_capacity_eviction(self):
         files = []
@@ -9883,7 +9915,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.assertEqual(1025, self.controller._Controller__lftp.queue.call_count)
-        self.assertEqual(set(files_by_id), set(self.controller._Controller__pending_queue_dispatches))
+        self.assertEqual(set(files_by_id), set(self.controller._Controller__pending_queues._pending))
 
     def test_process_commands_queue_keeps_same_name_path_pairs_independent(self):
         movies_file = ModelFile("duplicate", False)
@@ -10660,7 +10692,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.assertIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
 
         blocked = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         blocked_callback = MagicMock()
@@ -10671,7 +10703,7 @@ class TestController(unittest.TestCase):
         blocked_callback.on_failure.assert_called_once_with(
             "Transfer is still pending or active; Delete Local was rejected", 409,
         )
-        self.controller._Controller__pending_queue_dispatches.pop(file.file_id)
+        self.controller._Controller__pending_queues._pending.pop(file.file_id)
         with patch.object(self.controller, "_Controller__queue_delete_local_process") as queue_delete:
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
             self.controller._Controller__process_commands()
@@ -12591,7 +12623,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_idle_status_authoritative = True
         self.controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=30)
         self.controller._Controller__last_lftp_statuses = []
-        self.controller._Controller__pending_queue_dispatches = {}
+        self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.return_value = set()
         return file
 
@@ -14603,8 +14635,8 @@ class TestController(unittest.TestCase):
                     child_resume_phase="retired", child_resume_retired_at=now - timedelta(seconds=2),
                 )
                 controller._Controller__accepted_child_resumes = {child_id: dispatch}
-                controller._Controller__lftp_operation_sequences = {child_id: dispatch.operation_sequence}
-                controller._Controller__pending_queue_dispatches = {}
+                controller._Controller__pending_queues._revisions = {child_id: dispatch.operation_sequence}
+                controller._Controller__pending_queues._pending = {}
                 controller._Controller__deferred_queue_intents = {}
                 controller._Controller__reconciled_local_path_pair_ids = {pair_id}
                 controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
@@ -17084,7 +17116,7 @@ class TestController(unittest.TestCase):
             is_effectively_enabled=lambda category, level="info": False,
         )
         self.controller._Controller__lftp_owner._operations = []
-        self.controller._Controller__lftp_operation_sequences = {}
+        self.controller._Controller__pending_queues._revisions = {}
         futures = {}
 
         def submit(action, _operation, file_id, operation_sequence, *args, **kwargs):
@@ -17097,7 +17129,7 @@ class TestController(unittest.TestCase):
                 pending_dispatch=kwargs.get("pending_dispatch"),
                 download_start_lifecycle_before=kwargs.get("download_start_lifecycle_before"),
             ))
-            self.controller._Controller__lftp_operation_sequences[file_id] = operation_sequence
+            self.controller._Controller__pending_queues._revisions[file_id] = operation_sequence
             return True
 
         queue = Controller.Command(Controller.Command.Action.QUEUE, root.file_id)
@@ -17183,7 +17215,7 @@ class TestController(unittest.TestCase):
         peer_callbacks = [enqueue(same_pair), enqueue(other_pair)]
         controller._Controller__process_commands()
         self.assertIs(intent, controller._Controller__deferred_queue_intents[waiting.file_id])
-        self.assertNotIn(waiting.file_id, controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(waiting.file_id, controller._Controller__pending_queues._pending)
         self.assertEqual(
             [(same_pair.name, "/remote"), (other_pair.name, "/remote/b")],
             [(call.args[0], call.kwargs["remote_base_dir_path"])
@@ -18344,7 +18376,7 @@ class TestController(unittest.TestCase):
                         controller._Controller__process_commands()
                     submit.assert_not_called()
                     self.assertEqual(local.generation, 2)
-                    self.assertNotIn(file.file_id, controller._Controller__queue_dispatch_pending())
+                    self.assertNotIn(file.file_id, controller._pending_queue_attempts())
                 assert_original_pending()
                 local.prioritize_scan(pair_id)
                 local.run_loop()
@@ -19555,7 +19587,7 @@ class TestController(unittest.TestCase):
 
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
-            self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+            self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
             self.assertEqual(0, self.controller._Controller__lftp.queue.call_count)
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
@@ -22685,7 +22717,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_not_called()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
         self.assertEqual(3, self.controller._Controller__has_current_local_root_scan_proof.call_count)
         local_process.prioritize_scan.assert_called_once_with("pair-a", require_successor=True)
         intent = self.controller._Controller__deferred_queue_intents[file.file_id]
@@ -24599,7 +24631,7 @@ class TestController(unittest.TestCase):
         self.assertLess(time.monotonic() - started_at, 0.2)
         self.assertTrue(queued.wait(1))
         file_id = ModelFile.build_file_id("movie.mkv", None)
-        self.assertIn(file_id, self.controller._Controller__pending_queue_dispatches)
+        self.assertIn(file_id, self.controller._Controller__pending_queues._pending)
         release.set()
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
@@ -24769,7 +24801,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
         self.controller._Controller__lftp.queue.assert_not_called()
-        self.assertEqual({}, getattr(self.controller, "_Controller__pending_queue_dispatches", {}))
+        self.assertFalse(self.controller._pending_queue_attempts())
 
     def test_recover_interrupted_downloads_reloads_unscoped_resume_source_binding(self):
         remote_file = SystemFile("movie.mkv", 100, False, mtime_ns=1700000000000000000)
@@ -24817,7 +24849,7 @@ class TestController(unittest.TestCase):
             controller._Controller__lftp_owner._executor.shutdown(wait=True)
             self.assertEqual(b"valid partial", target.read_bytes())
 
-        self.assertIn(file_id, controller._Controller__pending_queue_dispatches)
+        self.assertIn(file_id, controller._Controller__pending_queues._pending)
         controller._Controller__lftp.queue.assert_called_once_with(
             source.name, False, remote_base_dir_path=None, local_base_dir_path=staging_path,
             allow_resume=True, expected_size=100,
@@ -24983,7 +25015,7 @@ class TestController(unittest.TestCase):
             lftp._Lftp__run_command.assert_called_once()
             self.assertTrue(lftp._Lftp__run_command.call_args.args[0].startswith("queue pget -c "))
             self.assertIn(ModelFile.build_file_id("resume.bin", "pair-a"),
-                          controller._Controller__pending_queue_dispatches)
+                          controller._Controller__pending_queues._pending)
 
             with patch("system.scanner.os.scandir", side_effect=deny_peer):
                 local.run_loop()
@@ -25011,7 +25043,7 @@ class TestController(unittest.TestCase):
         controller._Controller__active_downloading_file_names = [("active", pair_id, None)]
         file_id = ModelFile.build_file_id("pending/owned.bin", pair_id)
         dispatch = PendingQueueDispatch(time.monotonic(), "pending/owned.bin", pair_id, False, 7, None)
-        controller._Controller__pending_queue_dispatches = {file_id: dispatch}
+        controller._Controller__pending_queues._pending = {file_id: dispatch}
         controller._Controller__persist.stopped_file_names = {ModelFile.build_file_id("stopped/payload.lftp", pair_id)}
         with tempfile.TemporaryDirectory() as temp_dir:
             controller._Controller__path_pairs_by_id[pair_id] = SimpleNamespace(
@@ -25037,7 +25069,7 @@ class TestController(unittest.TestCase):
             controller._Controller__recover_interrupted_downloads(remote_files, path_pair_ids={pair_id})
 
         controller._Controller__lftp.queue.assert_not_called()
-        self.assertIs(dispatch, controller._Controller__pending_queue_dispatches[file_id])
+        self.assertIs(dispatch, controller._Controller__pending_queues._pending[file_id])
         controller.logger.info.assert_any_call(
             "Startup recovery attempted %d scope(s), submitted %d checkpoint(s), "
             "skipped %d stopped and %d owned candidate(s); %d scope(s) await reconciliation",
@@ -25077,7 +25109,7 @@ class TestController(unittest.TestCase):
             controller._Controller__path_pair_staging_paths[pair_id] = str(staging)
             controller._Controller__recover_interrupted_downloads([remote_root], path_pair_ids={pair_id})
             submit.assert_called_once()
-            self.assertIn(leaf_id, controller._Controller__pending_queue_dispatches)
+            self.assertIn(leaf_id, controller._Controller__pending_queues._pending)
 
             def demand_ancestor():
                 command = Controller.Command(Controller.Command.Action.QUEUE, root_id)
@@ -25091,7 +25123,7 @@ class TestController(unittest.TestCase):
                 submit.assert_called_once()
 
             demand_ancestor()
-            controller._Controller__pending_queue_dispatches[leaf_id].accepted_at_monotonic = time.monotonic() - 60
+            controller._Controller__pending_queues._pending[leaf_id].accepted_at_monotonic = time.monotonic() - 60
             duplicate = Controller.Command(Controller.Command.Action.QUEUE, leaf_id)
             duplicate_callback = MagicMock()
             duplicate.add_callback(duplicate_callback)
@@ -25105,7 +25137,7 @@ class TestController(unittest.TestCase):
             controller._reconcile_pending_queue_dispatches_from_fresh_status(
                 [running], diagnostic_statuses=[running],
             )
-            self.assertNotIn(leaf_id, controller._Controller__pending_queue_dispatches)
+            self.assertNotIn(leaf_id, controller._Controller__pending_queues._pending)
             demand_ancestor()
             controller._reconcile_pending_queue_dispatches_from_fresh_status([])
             demand_ancestor()
@@ -25290,7 +25322,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
         self.controller._Controller__lftp.queue.assert_not_called()
-        self.assertEqual({}, getattr(self.controller, "_Controller__pending_queue_dispatches", {}))
+        self.assertFalse(self.controller._pending_queue_attempts())
 
     def test_recovery_staging_entry_rejects_windows_reparse_directory(self):
         root_stat = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0)

@@ -99,7 +99,7 @@ def test_guarded_child_queue_requires_clear_current_census(case):
         if case == "queued_stop":
             controller.queue_command(Controller.Command(Controller.Command.Action.STOP, root.file_id))
         if case == "expired":
-            dispatch = controller._Controller__pending_queue_dispatches[child.file_id]
+            dispatch = controller._Controller__pending_queues._pending[child.file_id]
             dispatch.guarded_child.command.queue_deadline_monotonic = time.monotonic() - 1
         if case == "duplicate_pending":
             duplicate = Controller.Command(Controller.Command.Action.QUEUE, child.file_id)
@@ -125,7 +125,7 @@ def test_guarded_child_queue_requires_clear_current_census(case):
         else:
             assert replies[0].status_code == 409
             backend.queue.assert_not_called()
-            assert child.file_id not in controller._Controller__pending_queue_dispatches
+            assert child.file_id not in controller._Controller__pending_queues._pending
             assert persist.move_failure_counts[child.file_id] == 1
     finally:
         release.set()

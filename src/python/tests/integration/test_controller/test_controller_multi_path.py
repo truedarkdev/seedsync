@@ -348,7 +348,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertTrue(held.set_running_or_notify_cancel())
         held_file = ModelFile.build_file_id(self.duplicate_name, self.movies_pair_id)
         operation = _LftpOperation("queue", held, held_file, operation_sequence=1)
-        self.controller._Controller__lftp_operation_sequences[held_file] = 1
+        self.controller._Controller__pending_queues._revisions[held_file] = 1
         self.controller._Controller__lftp_owner._operations.append(operation)
 
         def find(file_id):

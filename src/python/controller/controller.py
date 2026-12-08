@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from types import MappingProxyType
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
@@ -56,9 +57,8 @@ from .placement_observation import (
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
 from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
-from .queue_status_reconciliation import (
-    QueueDisposition, acknowledge_queue_status, latest_queue_operations,
-)
+from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
+from .queue_status_reconciliation import QueueDisposition
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths
@@ -936,33 +936,6 @@ class DownloadStartLifecycleEntry:
     transitioned_at: datetime
 
 
-@dataclass
-class PendingQueueDispatch:
-    accepted_at_monotonic: float
-    name: str = ""
-    path_pair_id: Optional[str] = None
-    is_dir: bool = False
-    operation_sequence: int = 0
-    resume_source_identity: Optional[tuple[int, int]] = None
-    # Volatile provenance for an explicit nested-leaf Queue under a stopped
-    # parent. Submission alone does not grant publication authority.
-    child_resume_parent: Optional[str] = None
-    child_resume_parent_epoch: Optional[int] = None
-    child_resume_source_identity: Optional[tuple[int, int]] = None
-    child_resume_refresh_generation: Optional[int] = None
-    child_resume_scan_tokens: Optional[tuple[tuple[str, int], tuple[str, int]]] = None
-    child_resume_accepted_at: Optional[datetime] = None
-    child_resume_phase: str = "admitted"
-    child_resume_job: Optional[tuple[int, str]] = None
-    child_resume_retired_at: Optional[datetime] = None
-    guarded_child: Optional[_GuardedChildQueue] = None
-    guarded_staging: Optional[_GuardedStagingQueue] = None
-    # Diagnostic-only marker for the one historical status membership log in
-    # this dispatch lifecycle. It never participates in Queue decisions.
-    status_lifecycle_recorded: bool = field(default=False, compare=False)
-    folder_resume_intent: Optional[tuple[str, str]] = None
-
-
 @dataclass(frozen=True)
 class _GuardedChildQueue:
     command: Controller.Command
@@ -1537,7 +1510,7 @@ class Controller:
 
         queued_ids = set(self.__deferred_queue_intents_map()) | self.__pending_command_dispatch_file_ids
         queued_ids.discard(file_id)
-        queued_ids.update(self.__queue_dispatch_pending())
+        queued_ids.update(self.__pending_queues)
         queued_ids.update(self.__accepted_child_resumes)
         if own_dispatch:
             queued_ids.discard(file_id)
@@ -1574,8 +1547,7 @@ class Controller:
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 return _QueueStagingAuthority.EXPIRED
-            current = self.__queue_dispatch_pending().get(file_id) is pending and \
-                self.__lftp_operation_sequences.get(file_id) == pending.operation_sequence and \
+            current = self.__pending_queues.owns(file_id, pending) and \
                 self.__path_pair_refresh_generation == refresh_generation and not self.__path_pair_refresh_requested and \
                 not self.__lftp_owner.closing and \
                 pending.path_pair_id in self.__reconciled_remote_path_pair_ids and \
@@ -1827,8 +1799,6 @@ class Controller:
         self.__startup_failed = False
         self.__lftp_reconfigure_lock = Lock()
         self.__lftp_reconfigure_requested = False
-        self.__lftp_operation_sequences: dict[str, int] = {}
-        self.__lftp_failed_operation_sequences: set[tuple[str, int]] = set()
         self.__lftp_status_future_correlation: Optional[str] = None
         self.__lftp_status_future_publication_epoch: Optional[int] = None
 
@@ -1843,6 +1813,7 @@ class Controller:
         self.__process_wake_condition = Condition()
         self.__process_wake_generation = 0
         self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
+        self.__queue_registry = QueueDispatchRegistry()
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
         if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
@@ -1863,7 +1834,6 @@ class Controller:
         self.__command_queue = Queue()
         self.__command_flow_sequence = 0
         self.__command_flow_lock = ObservedLock("command_flow", self.logger)
-        self.__pending_queue_dispatches: Dict[str, PendingQueueDispatch] = {}
         # Runtime-only Queue intents waiting for collision comparison or a
         # generation-fenced scoped rescan.  The map is bounded by file id and
         # is never persisted as transfer intent.
@@ -2094,9 +2064,7 @@ class Controller:
         # Diagnostic-only lineage for the current PTY status poll.  It is
         # intentionally ephemeral and never participates in transfer state.
         self.__lftp_status_poll_correlation = None
-        self.__lftp_operation_sequences = {}
         self.__accepted_child_resumes: dict[str, PendingQueueDispatch] = {}
-        self.__lftp_failed_operation_sequences = set()
         self.__lftp_status_future_correlation = None
 
         # Keep track of active command processes
@@ -2575,16 +2543,7 @@ class Controller:
                     "warning" if failure else "info",
                 )
                 if ordinary_log_allowed and event == "status_membership":
-                    # One historical status boundary is sufficient for a
-                    # pending Queue lifecycle. Reuse the dispatch's existing
-                    # diagnostic marker; no new registry or rate cache is
-                    # introduced, and this marker never affects Queue state.
-                    pending = getattr(self, "_Controller__pending_queue_dispatches", None)
-                    dispatch = pending.get(file_id) if isinstance(pending, dict) else None
-                    if isinstance(dispatch, PendingQueueDispatch):
-                        ordinary_log_allowed = not dispatch.status_lifecycle_recorded
-                        if ordinary_log_allowed:
-                            dispatch.status_lifecycle_recorded = True
+                    ordinary_log_allowed = self.__pending_queues.record_membership(file_id, operation_sequence)
                 if ordinary_log_allowed:
                     logger = getattr(self, "logger", None)
                     log_method = getattr(logger, "warning" if level == "warning" else "info", None)
@@ -2606,15 +2565,6 @@ class Controller:
 
         return record
 
-    def __next_lftp_operation_sequence(self, file_id: str) -> int:
-        sequences = getattr(self, "_Controller__lftp_operation_sequences", None)
-        if not isinstance(sequences, dict):
-            sequences = {}
-            self.__lftp_operation_sequences = sequences
-        sequence = sequences.get(file_id, 0) + 1
-        sequences[file_id] = sequence
-        return sequence
-
     def __guarded_child_queue_current(
             self, file_id: str, dispatch: PendingQueueDispatch,
             guarded: _GuardedChildQueue,
@@ -2627,8 +2577,7 @@ class Controller:
         with self.__persist.state_transaction():
             deadline = guarded.command.queue_deadline_monotonic
             return (
-                self.__lftp_operation_sequences.get(file_id) == dispatch.operation_sequence
-                and self.__pending_queue_dispatches.get(file_id) is dispatch
+                self.__pending_queues.owns(file_id, dispatch)
                 and dispatch.guarded_child is guarded
                 and dispatch.child_resume_parent is not None
                 and self.__is_explicitly_stopped(dispatch.child_resume_parent, dispatch.path_pair_id)
@@ -2642,7 +2591,7 @@ class Controller:
 
     def __lftp_operation_is_current(self, operation: _LftpOperation) -> bool:
         return operation.file_id is None or (
-            self.__lftp_operation_sequences.get(operation.file_id, 0) == operation.operation_sequence
+            self.__pending_queues.sequence(operation.file_id) == operation.operation_sequence
         )
 
     def __child_census_roots(self) -> dict:
@@ -2672,7 +2621,7 @@ class Controller:
         for file_id, dispatch in tuple(intents.items()):
             matches = _child_census_matches_from_inventory(inventory, dispatch.name, dispatch.path_pair_id) \
                 if inventory is not None and dispatch.path_pair_id in roots else None
-            if matches is None or self.__lftp_operation_sequences.get(file_id) != dispatch.operation_sequence or \
+            if matches is None or self.__pending_queues.sequence(file_id) != dispatch.operation_sequence or \
                     time.monotonic() - dispatch.accepted_at_monotonic > 3600:
                 intents.pop(file_id, None)
                 continue
@@ -2705,8 +2654,7 @@ class Controller:
             return
         epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
         parent_id = ModelFile.build_file_id(dispatch.child_resume_parent, dispatch.path_pair_id)
-        if (self.__lftp_operation_sequences.get(file_id, 0) != dispatch.operation_sequence or
-                self.__queue_dispatch_pending().get(file_id) is not dispatch or
+        if (not self.__pending_queues.owns(file_id, dispatch) or
                 epochs.get(parent_id, 0) != dispatch.child_resume_parent_epoch or
                 getattr(self, "_Controller__path_pair_refresh_generation", None) != dispatch.child_resume_refresh_generation or
                 not self.__is_explicitly_stopped(dispatch.child_resume_parent, dispatch.path_pair_id)):
@@ -2752,9 +2700,9 @@ class Controller:
         if not isinstance(path, str):
             return
         accepted = getattr(self, "_Controller__accepted_child_resumes", {})
-        pending = getattr(self, "_Controller__pending_queue_dispatches", {})
+        pending = self.__pending_queues
         for mapping in (accepted, pending):
-            if not isinstance(mapping, dict):
+            if not isinstance(mapping, Mapping):
                 continue
             for child_id, dispatch in tuple(mapping.items()):
                 if (not isinstance(dispatch, PendingQueueDispatch) or dispatch.path_pair_id != pair_id or
@@ -2763,7 +2711,7 @@ class Controller:
                 if dispatch.name == path or dispatch.name.startswith(path.rstrip("/") + "/"):
                     dispatch.child_resume_parent = None
                     if mapping is accepted:
-                        mapping.pop(child_id, None)
+                        accepted.pop(child_id, None)
 
     def __invalidate_child_resumes_for_command(self, command: "Controller.Command") -> None:
         """A dequeued control supersedes even if model resolution later fails."""
@@ -2771,9 +2719,9 @@ class Controller:
                 "QUEUE", "STOP", "DELETE_LOCAL", "DELETE_REMOTE"}:
             return
         accepted = getattr(self, "_Controller__accepted_child_resumes", {})
-        pending = getattr(self, "_Controller__pending_queue_dispatches", {})
+        pending = self.__pending_queues
         for mapping in (accepted, pending):
-            if not isinstance(mapping, dict):
+            if not isinstance(mapping, Mapping):
                 continue
             for child_id, dispatch in tuple(mapping.items()):
                 if not isinstance(dispatch, PendingQueueDispatch) or not isinstance(dispatch.child_resume_parent, str):
@@ -2783,7 +2731,7 @@ class Controller:
                 if boundary._overlaps(command):
                     dispatch.child_resume_parent = None
                     if mapping is accepted:
-                        mapping.pop(child_id, None)
+                        accepted.pop(child_id, None)
 
     def __child_resume_root_proof(
             self, root: str, pair_id: Optional[str], dispatch: PendingQueueDispatch,
@@ -2839,7 +2787,7 @@ class Controller:
         parent_id = ModelFile.build_file_id(root, pair_id)
         intents = getattr(self, "_Controller__accepted_child_resumes", {})
         epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
-        pending = getattr(self, "_Controller__pending_queue_dispatches", {})
+        pending = self.__pending_queues
         deferred = getattr(self, "_Controller__deferred_queue_intents", {})
         command_pending = getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
         statuses = getattr(self, "_Controller__last_lftp_statuses", None)
@@ -2847,11 +2795,11 @@ class Controller:
         expires = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
         if (not isinstance(intents, dict) or intents.get(file_id) is not dispatch or
                 dispatch.child_resume_parent != root or dispatch.name != child or dispatch.path_pair_id != pair_id or
-                self.__lftp_operation_sequences.get(file_id, 0) != dispatch.operation_sequence or
+                self.__pending_queues.sequence(file_id) != dispatch.operation_sequence or
                 epochs.get(parent_id, 0) != dispatch.child_resume_parent_epoch or
                 getattr(self, "_Controller__path_pair_refresh_generation", None) != dispatch.child_resume_refresh_generation or
                 not self.__is_explicitly_stopped(root, pair_id) or self.__is_explicitly_stopped(child, pair_id) or
-                not isinstance(pending, dict) or file_id in pending or
+                file_id in pending or
                 not isinstance(deferred, dict) or file_id in deferred or
                 not isinstance(command_pending, set) or file_id in command_pending or statuses is None or
                 pair_id not in self.__reconciled_remote_path_pair_ids or
@@ -2933,7 +2881,7 @@ class Controller:
         tokens = self.__scan_authority_tokens
         scanner = self.__local_scan_process
         if (self.__accepted_child_resumes.get(file_id) is not dispatch or
-                self.__lftp_operation_sequences.get(file_id, 0) != dispatch.operation_sequence or
+                self.__pending_queues.sequence(file_id) != dispatch.operation_sequence or
                 self.__transfer_lifecycle_epochs.get(parent_id, 0) != dispatch.child_resume_parent_epoch or
                 self.__path_pair_refresh_generation != dispatch.child_resume_refresh_generation or
                 self.__private_status_census_snapshot is not census or self.__last_lftp_statuses is not statuses or
@@ -2943,7 +2891,7 @@ class Controller:
                 dispatch.child_resume_phase != "retired" or dispatch.child_resume_retired_at != retired_at or
                 time.monotonic() - dispatch.accepted_at_monotonic > 3600 or
                 scanner.session_token != session or scanner.generation != generation or
-                file_id in self.__pending_queue_dispatches or file_id in self.__deferred_queue_intents or
+                file_id in self.__pending_queues or file_id in self.__deferred_queue_intents or
                 file_id in self.__pending_command_dispatch_file_ids or
                 pair_id not in self.__reconciled_remote_path_pair_ids or
                 getattr(self.__lftp, "last_status_poll_healthy", False) is not True or
@@ -3246,8 +3194,7 @@ class Controller:
 
     def __expire_stop_observation(self, operation: _LftpOperation) -> None:
         if operation.pending_dispatch is not None and operation.file_id is not None:
-            pending = self.__queue_dispatch_pending()
-            pending.setdefault(operation.file_id, operation.pending_dispatch)
+            self.__pending_queues.restore(operation.file_id, operation.pending_dispatch)
         self.__settle_stop_callbacks(operation, False, "Stop outcome remains unknown; retry Stop", 504)
 
     def __settle_stops_from_snapshot(self, rows: tuple, healthy: bool,
@@ -3282,12 +3229,8 @@ class Controller:
                 self.__settle_stop_callbacks(operation, True)
 
     def __drain_lftp_operations(self) -> None:
-        failed_sequences = getattr(self, "_Controller__lftp_failed_operation_sequences", None)
-        if not isinstance(failed_sequences, set):
-            failed_sequences = self.__lftp_failed_operation_sequences = set()
         actions = LftpSettlementActions(
             is_current=self.__lftp_operation_is_current,
-            read_pending=lambda file_id: self.__pending_queue_dispatches.get(file_id),
             read_dispatch=Controller.__lftp_completion_dispatch,
             executor_closing=lambda: self.__lftp_owner.closing,
             invalidate_queue_status=lambda: self.__invalidate_lftp_status_for_queue(),
@@ -3303,7 +3246,7 @@ class Controller:
             ),
             rollback=partial(Controller.__rollback_lftp_operation, self),
         )
-        retired = self.__lftp_owner.settle(failed_sequences, actions)
+        retired = self.__lftp_owner.settle(self.__pending_queues, actions)
         for operation, completion in retired:
             recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence, create=False)
             if recorder is not None:
@@ -3368,8 +3311,8 @@ class Controller:
     def __reject_lftp_guarded_queue(self, operation: _LftpOperation, dispatch: PendingQueueDispatch,
                                     guarded: _GuardedChildQueue | _GuardedStagingQueue,
                                     completion: LftpCompletion, message: str, status: int) -> None:
-        if completion.failed and self.__pending_queue_dispatches.get(operation.file_id) is dispatch:
-            self.__pending_queue_dispatches.pop(operation.file_id, None)
+        if completion.failed and operation.file_id is not None:
+            self.__pending_queues.retire(operation.file_id, dispatch)
         self.__notify_queue_failure_callbacks(guarded.command, message, status)
 
     def __retain_lftp_child_resume(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
@@ -3398,12 +3341,9 @@ class Controller:
         file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
         previous_lifecycle = getattr(operation, "download_start_lifecycle_before", None)
         if operation.action == "queue" and file_id is not None:
-            pending = self.__queue_dispatch_pending()
-            dispatch = pending.get(file_id)
-            if dispatch is not None and dispatch.operation_sequence == operation.operation_sequence:
-                pending.pop(file_id, None)
-                if completion.outcome == "rejected" and dispatch.folder_resume_intent is not None:
-                    self.__write_folder_resume_intent(file_id, None)
+            dispatch = self.__pending_queues.retire_sequence(file_id, operation.operation_sequence)
+            if dispatch is not None and completion.outcome == "rejected" and dispatch.folder_resume_intent is not None:
+                self.__write_folder_resume_intent(file_id, None)
             self.__restore_failed_queue_lifecycle(file_id, previous_lifecycle)
             if file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
                 self.__retire_startup_folder_presentation(file_id)
@@ -3418,7 +3358,7 @@ class Controller:
                 if folder_id not in self.__persist.folder_resume_intents:
                     self.__write_folder_resume_intent(folder_id, identity)
             if operation.pending_dispatch is not None and not predecessor_failed:
-                self.__queue_dispatch_pending().setdefault(file_id, operation.pending_dispatch)
+                self.__pending_queues.restore(file_id, operation.pending_dispatch)
             self.__restore_failed_stop_lifecycle(file_id, previous_lifecycle)
             self.__record_transfer_stop_breadcrumb(
                 file_id, source="rollback", marker_before=marker_before, marker_after=file_id in stopped,
@@ -3697,13 +3637,7 @@ class Controller:
             nonlocal pending_dispatch_count
             nonlocal lftp_queue_operation_pending_count
             nonlocal lftp_queue_operation_done_count
-            pending_dispatches = getattr(self, "_Controller__pending_queue_dispatches", None)
-            if isinstance(pending_dispatches, dict):
-                for dispatch in pending_dispatches.values():
-                    if isinstance(dispatch, PendingQueueDispatch):
-                        pending_dispatch_count += 1
-                        if pending_dispatch_count >= _LFTP_STATUS_AUTHORITY_COUNT_LIMIT:
-                            break
+            pending_dispatch_count = min(len(self.__pending_queues), _LFTP_STATUS_AUTHORITY_COUNT_LIMIT)
 
             for operation in self.__lftp_owner.operations():
                 if getattr(operation, "action", None) != "queue":
@@ -3744,7 +3678,7 @@ class Controller:
         """Make accepted queue intent visible before LFTP can acknowledge its prompt."""
         result = list(statuses)
         seen = {status.file_id for status in result}
-        for file_id, dispatch in self.__queue_dispatch_pending().items():
+        for file_id, dispatch in self.__pending_queues.items():
             if file_id in seen or self.__is_explicitly_stopped(dispatch.name, dispatch.path_pair_id):
                 continue
             status = LftpJobStatus(
@@ -4820,7 +4754,7 @@ class Controller:
                 file_id = ModelFile.build_file_id(name, entry_pair_id)
                 if file_id != ignored_pending_completion_file_id:
                     file_ids.add(file_id)
-        file_ids.update(file_id for file_id in self.__queue_dispatch_pending() if self.__file_id_targets_path_pair(file_id, pair_id))
+        file_ids.update(file_id for file_id in self.__pending_queues if self.__file_id_targets_path_pair(file_id, pair_id))
         file_ids.update(
             file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
             if file_id != ignored_dispatch_file_id and self.__file_id_targets_path_pair(file_id, pair_id)
@@ -5016,7 +4950,7 @@ class Controller:
         """Return whether progress or command state needs the 100 ms cadence."""
         try:
             with self.__work_state_lock:
-                if self.__pending_completion_file_names or self.__pending_queue_dispatches or \
+                if self.__pending_completion_file_names or self.__pending_queues or \
                         self.__pending_command_dispatch_file_ids or self.__pending_extract_file_ids or \
                         self.__pending_validation_file_ids or self.__move_attempt_reservations:
                     return True
@@ -6574,7 +6508,7 @@ class Controller:
         if work_state_lock is None:
             return True
         with work_state_lock:
-            pending_dispatches = getattr(self, "_Controller__pending_queue_dispatches", {})
+            pending_dispatches = self.__pending_queues
             return file.file_id not in pending_dispatches
 
     def get_stop_resume_trace_metadata(self, file: Optional[ModelFile]) -> Optional[dict[str, object]]:
@@ -7991,8 +7925,7 @@ class Controller:
         """Reuse the existing pending dispatch identity when it is available."""
         if not isinstance(file_id, str):
             return None
-        pending = getattr(self, "_Controller__pending_queue_dispatches", None)
-        dispatch = pending.get(file_id) if isinstance(pending, dict) else None
+        dispatch = self.__pending_queues.get(file_id)
         operation_sequence = getattr(dispatch, "operation_sequence", None)
         if dispatch is None or type(operation_sequence) is not int or operation_sequence < 1:
             return None
@@ -10348,9 +10281,7 @@ class Controller:
                       if isinstance(file_id, str) and file_id != file.file_id)
         for attribute in ("_Controller__pending_extract_file_ids", "_Controller__pending_validation_file_ids"):
             active.update(file_id for file_id in getattr(self, attribute, ()) if isinstance(file_id, str))
-        pending_dispatches = getattr(self, "_Controller__pending_queue_dispatches", None)
-        if isinstance(pending_dispatches, dict):
-            active.update(file_id for file_id in pending_dispatches if isinstance(file_id, str))
+        active.update(self.__pending_queues)
         pending_intents = getattr(self, "_Controller__deferred_queue_intents", None)
         if isinstance(pending_intents, dict):
             active.update(pending_intents)
@@ -10814,7 +10745,7 @@ class Controller:
             self, path_pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
     ) -> set[str]:
         busy_ids = self.__path_pair_busy_file_ids_locked(path_pair_id, ignored_dispatch_file_id)
-        busy_ids.update(self.__queue_dispatch_pending())
+        busy_ids.update(self.__pending_queues)
         busy_ids.update(self.__deferred_queue_intents_map())
         busy_ids.update(getattr(self, "_Controller__accepted_child_resumes", {}))
         busy_ids.update(
@@ -11129,7 +11060,7 @@ class Controller:
                     pass
                 try:
                     file_id = ModelFile.build_file_id(file_name, path_pair_id)
-                    operation_sequence = self.__next_lftp_operation_sequence(file_id)
+                    operation_sequence = self.__pending_queues.next_sequence(file_id)
                     source_identity = self.__resume_source_identity(remote_file)
                     permission = self.__file_resume_permission(file_id, is_dir, source_identity)
                     self.__log_stop_resume_trace(
@@ -11182,18 +11113,16 @@ class Controller:
                             **diagnostic_kwargs,
                         )
                     if self.__uses_async_lftp_owner():
-                        self.__queue_dispatch_pending()[file_id] = PendingQueueDispatch(
+                        dispatch = PendingQueueDispatch(
                             time.monotonic(), file_name, path_pair_id, is_dir, operation_sequence,
                             source_identity if permission is not FileResumePermission.SOURCE_BOUND else None,
                         )
+                        self.__pending_queues.admit(file_id, dispatch)
                         if not self.__submit_lftp_operation(
                                 "queue", queue_lftp, file_id, operation_sequence,
                                 diagnostic_recorder=queue_diagnostic_recorder,
                                 diagnostic_admission_attempted=True):
-                            pending = self.__queue_dispatch_pending()
-                            dispatch = pending.get(file_id)
-                            if dispatch is not None and dispatch.operation_sequence == operation_sequence:
-                                pending.pop(file_id, None)
+                            self.__pending_queues.retire(file_id, dispatch)
                             self.logger.warning(
                                 "Failed to recover interrupted download '%s' from '%s': "
                                 "transfer backend is shutting down",
@@ -11264,28 +11193,22 @@ class Controller:
             len(enabled_scopes - self.__startup_recovered_path_pair_ids),
         )
 
-    def __queue_dispatch_pending(self) -> Dict[str, PendingQueueDispatch]:
-        with self.__work_state_lock:
-            pending = getattr(self, "_Controller__pending_queue_dispatches", None)
-            if not isinstance(pending, dict):
-                pending = {}
-                self.__pending_queue_dispatches = pending
-            pending_items = cast(dict[object, object], pending)
-            if not all(
-                isinstance(file_id, str) and isinstance(dispatch, PendingQueueDispatch)
-                for file_id, dispatch in pending_items.items()
-            ):
-                self.__pending_queue_dispatches = {}
-                return self.__pending_queue_dispatches
-            return cast(dict[str, PendingQueueDispatch], pending_items)
+    @property
+    def __pending_queues(self) -> QueueDispatchRegistry:
+        registry = getattr(self, "_Controller__queue_registry", None)
+        if registry is None:
+            registry = self.__queue_registry = QueueDispatchRegistry()
+        return registry
+
+    def _pending_queue_attempts(self) -> Mapping[str, PendingQueueDispatch]:
+        return MappingProxyType(self.__pending_queues)
 
     def __reconcile_queue_dispatch_pending(self) -> None:
-        pending = self.__queue_dispatch_pending()
-        for file_id in list(pending):
+        pending = self.__pending_queues
+        for file_id, dispatch in tuple(pending.items()):
             try:
                 self.__model.get_file(file_id)
             except ModelError:
-                dispatch = pending[file_id]
                 # Model indexes roots only. Resolve a nested dispatch inside
                 # its exact pair/root, rather than scanning unrelated trees.
                 parts = dispatch.name.split("/")
@@ -11308,7 +11231,8 @@ class Controller:
                         current = None
                 if current is not None and current.file_id == file_id:
                     continue
-                del pending[file_id]
+                if not pending.retire(file_id, dispatch):
+                    continue
                 _record_fractional_queue_trace(
                     self, file_id, "queue_pending_dispatch_retired", lambda: {
                         "schema": "fractional_mtime_redownload.queue_pending.v1",
@@ -11348,34 +11272,17 @@ class Controller:
         already-consumed opaque correlation for this exact status poll; it is
         projected only alongside one exact, retained target row.
         """
-        pending = self.__queue_dispatch_pending()
+        pending = self.__pending_queues
         recovery_owners = self.__startup_recovery_owners
         if not pending and not recovery_owners:
             return set()
 
-        status_counts: dict[str, int] = {}
-        membership_is_exact = diagnostic_statuses is not None
-        membership_statuses = diagnostic_statuses if diagnostic_statuses is not None else statuses
-        membership_statuses_by_file_id = {}
-        for status in membership_statuses:
-            if isinstance(status, LftpJobStatus):
-                file_id = status.file_id
-                membership_statuses_by_file_id[file_id] = status
-                if isinstance(file_id, str):
-                    status_counts[file_id] = status_counts.get(file_id, 0) + 1
-        statuses_by_file_id = {
-            status.file_id: status for status in statuses if isinstance(status, LftpJobStatus)
-        }
-        active_file_ids = set(statuses_by_file_id) if statuses_by_file_id else {
-            file_id for file_id in statuses if isinstance(file_id, str)
-        }
+        operational_rows = QueueStatusRows.bind(statuses)
+        membership_rows = operational_rows if diagnostic_statuses is None else QueueStatusRows.bind(diagnostic_statuses)
+        status_counts = membership_rows.counts
         retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
-        idle_operations = None
-        for file_id, dispatch in list(pending.items()):
-            if dispatch.guarded_staging is not None:
-                # The staged-folder admission still owns its HTTP callback
-                # and restart intent until the exact worker result is harvested.
-                continue
+        for observation in pending.observe(operational_rows, self.__lftp_owner.operations(), idle_completion_proven_file_ids):
+            file_id, dispatch = observation.file_id, observation.dispatch
             # This is the only Queue lifecycle status-membership attribution.
             # The caller invokes this method only after a fresh healthy poll,
             # and the file-specific pending dispatch supplies the exact flow.
@@ -11386,9 +11293,9 @@ class Controller:
                     file_id, dispatch.operation_sequence, create=False,
                 )
                 if membership_recorder is not None:
-                    status_count = status_counts.get(file_id, 1 if file_id in active_file_ids else 0)
+                    status_count = status_counts.get(file_id, 1 if file_id in operational_rows.active_ids else 0)
                     filtered = isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids
-                    if not membership_is_exact:
+                    if diagnostic_statuses is None:
                         # A caller that has no raw snapshot cannot establish
                         # exact membership; the supplied status list may have
                         # already been filtered.
@@ -11404,7 +11311,7 @@ class Controller:
                         status_state = "none"
                         membership_reason = "none"
                     elif status_count == 1:
-                        status = membership_statuses_by_file_id.get(file_id)
+                        status = membership_rows.by_id.get(file_id)
                         status_state = (
                             "queued" if status is not None and status.state == LftpJobStatus.State.QUEUED
                             else "running" if status is not None and status.state == LftpJobStatus.State.RUNNING
@@ -11423,7 +11330,7 @@ class Controller:
                         "membership_reason": membership_reason,
                         "status_state": status_state,
                         "status_count_bucket": (
-                            "unknown" if not membership_is_exact else
+                            "unknown" if diagnostic_statuses is None else
                             "0" if status_count == 0 else "1" if status_count == 1 else "2+"
                         ),
                         "fresh": True,
@@ -11448,30 +11355,20 @@ class Controller:
                     membership_recorder("status_membership", membership_fields)
             except Exception:
                 pass
-            if not active_file_ids and idle_operations is None:
-                idle_operations = latest_queue_operations(self.__lftp_owner.operations())
-            operation = idle_operations.get((file_id, dispatch.operation_sequence)) if idle_operations else None
-            acknowledgement = acknowledge_queue_status(
-                statuses_by_file_id.get(file_id),
-                target_present=file_id in active_file_ids,
-                any_active_work=bool(active_file_ids),
-                resume_binding_required=dispatch.resume_source_identity is not None,
-                operation=operation,
-                completion_proven=idle_completion_proven_file_ids is None or
-                file_id in idle_completion_proven_file_ids,
-            )
+            acknowledgement = observation.acknowledgement
+            if pending.get(file_id) is not dispatch:
+                continue
             disposition = acknowledgement.disposition
             if disposition is QueueDisposition.RUNNING and dispatch.resume_source_identity is not None:
                 self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
             if disposition is QueueDisposition.IDLE_COMPLETION:
-                del pending[file_id]
+                pending.settle_status(observation)
             _record_fractional_queue_trace(
                 self, file_id, "queue_status_ack", acknowledgement.trace_details,
                 flow_id=_fractional_queue_flow_id(self, file_id, dispatch.operation_sequence),
             )
-            if disposition in (QueueDisposition.RUNNING, QueueDisposition.FUTURE_REJECTED):
-                # The command drain still owns rollback for a failed receipt.
-                del pending[file_id]
+            if disposition is not QueueDisposition.IDLE_COMPLETION:
+                pending.settle_status(observation)
             if disposition is QueueDisposition.IDLE_COMPLETION and not self.__is_explicitly_stopped(
                     dispatch.name, dispatch.path_pair_id,
             ):
@@ -11779,7 +11676,7 @@ class Controller:
             self, intent: DeferredQueueIntent, file: Optional[ModelFile] = None,
             *, allow_recoverable_local_root_proof: bool = False,
             diagnostic: Optional[dict[str, object]] = None,
-            dispatch_reservation: Optional[tuple[dict[str, PendingQueueDispatch], PendingQueueDispatch]] = None,
+            dispatch_reservation: Optional[PendingQueueDispatch] = None,
     ) -> bool:
         proof_state = "not_checked"
 
@@ -11922,8 +11819,7 @@ class Controller:
                     if proof is None or proof[1:] != scan_tokens.get("local", {}).get(intent.path_pair_id):
                         return reject("joined_local_root_unproven", pair_ready=True)
                 if dispatch_reservation is not None:
-                    pending, dispatch = dispatch_reservation
-                    pending[file.file_id] = dispatch
+                    self.__pending_queues.admit(file.file_id, dispatch_reservation)
         elif dispatch_reservation is not None:
             return reject("joined_scan_reservation_unavailable")
         if ready:
@@ -12719,11 +12615,8 @@ class Controller:
     def __incoming_recovery_downloading_roots(self) -> list[tuple[str, int]]:
         snapshot: list[tuple[str, int]] = []
         try:
-            pending = getattr(self, "_Controller__pending_queue_dispatches", None)
-            candidates = tuple(
-                (file_id, getattr(dispatch, "operation_sequence", None))
-                for file_id, dispatch in pending.items()
-            ) if isinstance(pending, dict) else ()
+            candidates = tuple((file_id, dispatch.operation_sequence)
+                               for file_id, dispatch in self.__pending_queues.items())
             with self.__model_lock:
                 for file_id, sequence in candidates:
                     file = self.__model.get_file(file_id)
@@ -12744,8 +12637,7 @@ class Controller:
         observations: list[tuple[str, int, dict[str, object]]] = []
         retirements: list[tuple[str, int]] = []
         try:
-            pending = getattr(self, "_Controller__pending_queue_dispatches", None)
-            pending_ids = set(pending) if isinstance(pending, dict) else set()
+            pending_ids = set(self.__pending_queues)
             with self.__model_lock:
                 for file_id, sequence in roots:
                     # A retained Queue dispatch still owns this lifecycle;
@@ -12792,13 +12684,13 @@ class Controller:
 
     def __accept_stop_marker(
             self, file: ModelFile, stopped_queue_ids: set[str],
-            pending_dispatches: Optional[dict[str, PendingQueueDispatch]] = None,
+            pending_dispatches: Optional[QueueDispatchRegistry] = None,
     ) -> bool:
         if not self.__cancel_folder_resume_for(file, stopped=True):
             return False
         self.__persist.stopped_file_names.add(file.file_id)
         if pending_dispatches is not None:
-            pending_dispatches.pop(file.file_id, None)
+            pending_dispatches.detach(file.file_id)
         stopped_queue_ids.add(file.file_id)
         self.__suppress_download_start_lifecycle(file.file_id)
         return True
@@ -12811,7 +12703,7 @@ class Controller:
         )
 
     def __process_stop_command(
-            self, command: Command, file: ModelFile, pending_dispatches: dict[str, PendingQueueDispatch],
+            self, command: Command, file: ModelFile, pending_dispatches: QueueDispatchRegistry,
             stopped_queue_ids: set[str], fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
         file_id = file.file_id
@@ -12893,7 +12785,7 @@ class Controller:
         self.__finish_immediate_stop(command, file, route.value)
 
     def __dispatch_transfer_stop(
-            self, command: Command, file: ModelFile, pending_dispatches: dict[str, PendingQueueDispatch],
+            self, command: Command, file: ModelFile, pending_dispatches: QueueDispatchRegistry,
             stopped_queue_ids: set[str], completion: bool, fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
         file_id, pair_id = file.file_id, file.path_pair_id
@@ -12919,7 +12811,7 @@ class Controller:
                 fail(command, "Folder restart intent could not be revoked", 503, file)
                 return
 
-            sequence = self.__next_lftp_operation_sequence(file_id)
+            sequence = self.__pending_queues.next_sequence(file_id)
             poll_correlation = None
             try:
                 from lftp.lftp import _lftp_private_status_frame_capture_enabled
@@ -12956,7 +12848,7 @@ class Controller:
                 if folder_resume is not None:
                     self.__write_folder_resume_intent(*folder_resume)
                 if previous_dispatch is not None:
-                    pending_dispatches[file_id] = previous_dispatch
+                    pending_dispatches.restore(file_id, previous_dispatch)
                 self.__restore_failed_stop_lifecycle(file_id, lifecycle_before)
                 marker_after = file_id in self.__persist.stopped_file_names
                 self.__record_transfer_stop_breadcrumb(
@@ -13025,7 +12917,7 @@ class Controller:
             status.file_id for status in (self.__last_lftp_statuses or ())
             if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
         )
-        if (file_id in self.__queue_dispatch_pending() or file_id in self.__deferred_queue_intents_map()
+        if (file_id in self.__pending_queues or file_id in self.__deferred_queue_intents_map()
                 or self.__has_queued_queue_command(file_id) or file_id in active_ids):
             fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
             return
@@ -13382,7 +13274,7 @@ class Controller:
 
     def __admit_queue_command(
             self, command: Command, joined_handoff: tuple[DeferredQueueIntent, bool] | None,
-            pending_queue_dispatches: dict[str, PendingQueueDispatch], stopped_queue_lifecycle_ids: set[str],
+            pending_queue_dispatches: QueueDispatchRegistry, stopped_queue_lifecycle_ids: set[str],
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> _QueueAdmission | None:
         """Resolve pre-transport Queue ownership or consume the command in this turn."""
@@ -13466,7 +13358,7 @@ class Controller:
             return None
         stop_boundary = file.file_id in stopped_queue_lifecycle_ids or stopped_marked
         if stop_boundary:
-            pending_queue_dispatches.pop(file.file_id, None)
+            pending_queue_dispatches.detach(file.file_id)
         trace_origin = "auto_queue" if command.origin == "auto_queue" else "manual"
         if deferred_queue_intent is not None and command is not deferred_queue_intent.command:
             # A duplicate Queue waiter inherits the one bounded
@@ -13680,7 +13572,7 @@ class Controller:
         # (or bounded reconciliation expires an unobserved acknowledgement).
         self.__reconcile_queue_dispatch_pending()
         joined_queue_commands = self.__prepare_deferred_queue_retries()
-        pending_queue_dispatches = self.__queue_dispatch_pending()
+        pending_queue_dispatches = self.__pending_queues
         stopped_queue_lifecycle_ids: set[str] = set()
         # Commands already queued keep precedence over proof and copy settlement.
         retry_moves = self.__retry_moves
@@ -13810,7 +13702,7 @@ class Controller:
                         # Allocate the operation identity before exclusion
                         # serialization so its causal evidence joins the
                         # eventual manual Queue dispatch/future/status flow.
-                        operation_sequence = self.__next_lftp_operation_sequence(file.file_id)
+                        operation_sequence = self.__pending_queues.next_sequence(file.file_id)
                         queue_trace_flow_id = _fractional_queue_flow_id(
                             self, file.file_id, operation_sequence,
                         )
@@ -13944,7 +13836,7 @@ class Controller:
                             if not self.__queue_scoped_rescan_ready(
                                     joined_intent, file,
                                     allow_recoverable_local_root_proof=allow_local_root_proof,
-                                    dispatch_reservation=(pending_queue_dispatches, dispatch),
+                                    dispatch_reservation=dispatch,
                             ):
                                 self.__deferred_queue_intents_map()[file.file_id] = joined_intent
                                 self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
@@ -13971,7 +13863,7 @@ class Controller:
                                         absence_token == self.__queue_missing_root_token(file, probe=False)
                                     )
                                     if proof_current:
-                                        pending_queue_dispatches[file.file_id] = dispatch
+                                        pending_queue_dispatches.admit(file.file_id, dispatch)
                             # If work was admitted before this check, retain
                             # the command for the normal deferred-rescan path.
                             # Queue insertion happens after releasing the
@@ -13990,7 +13882,7 @@ class Controller:
                                 self.wake_process()
                                 continue
                         else:
-                            pending_queue_dispatches[file.file_id] = dispatch
+                            pending_queue_dispatches.admit(file.file_id, dispatch)
                         if command.origin == "manual" and file.is_dir and \
                                 getattr(self, "_Controller__persist_controller_state", None) is not None:
                             try:
@@ -14069,7 +13961,7 @@ class Controller:
                                     download_start_lifecycle_before=lifecycle_before_queue,
                                     diagnostic_recorder=queue_diagnostic_recorder,
                                     diagnostic_admission_attempted=queue_diagnostic_enabled):
-                                pending_queue_dispatches.pop(file.file_id, None)
+                                pending_queue_dispatches.retire(file.file_id, dispatch)
                                 if dispatch.folder_resume_intent is not None and dispatch.guarded_staging is None:
                                     self.__write_folder_resume_intent(file.file_id, None)
                                 self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
@@ -14163,15 +14055,9 @@ class Controller:
                         )
                     except (LftpError, RcloneTransferError) as e:
                         self.__retire_deferred_queue_intent(file.file_id, "backend_error")
-                        dispatch = pending_queue_dispatches.get(file.file_id)
-                        if (
-                            dispatch is not None
-                            and (operation_sequence is None or
-                                 dispatch.operation_sequence == operation_sequence)
-                        ):
-                            pending_queue_dispatches.pop(file.file_id, None)
-                            if sync_backend_rejected and dispatch.folder_resume_intent is not None:
-                                self.__write_folder_resume_intent(file.file_id, None)
+                        dispatch = pending_queue_dispatches.retire_sequence(file.file_id, operation_sequence)
+                        if dispatch is not None and sync_backend_rejected and dispatch.folder_resume_intent is not None:
+                            self.__write_folder_resume_intent(file.file_id, None)
                         self.__restore_failed_queue_lifecycle(
                             file.file_id,
                             lifecycle_before_queue,
@@ -14616,13 +14502,12 @@ class Controller:
         work_state_lock = getattr(self, "_Controller__work_state_lock", None)
 
         def read_dispatch() -> object:
-            pending = getattr(self, "_Controller__pending_queue_dispatches", None)
             deferred = getattr(self, "_Controller__deferred_queue_intents", None)
             command_dispatches = getattr(self, "_Controller__pending_command_dispatch_file_ids", None)
-            if not isinstance(pending, dict) or not isinstance(deferred, dict) or not isinstance(command_dispatches, set):
+            if not isinstance(deferred, dict) or not isinstance(command_dispatches, set):
                 return "dispatch_state_unavailable"
             return {
-                "pending_queue_dispatches": len(pending),
+                "pending_queue_dispatches": len(self.__pending_queues),
                 "deferred_queue_intents": len(deferred),
                 "pending_command_dispatches": len(command_dispatches),
             }

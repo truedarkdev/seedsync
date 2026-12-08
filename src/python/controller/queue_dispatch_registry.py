@@ -1,0 +1,165 @@
+"""Own pending Queue attempts until a matching backend outcome settles them."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from lftp import LftpJobStatus
+
+from .queue_status_reconciliation import (
+    QueueAcknowledgement, QueueDisposition, acknowledge_queue_status, latest_queue_operations,
+)
+
+if TYPE_CHECKING:
+    from .controller import _GuardedChildQueue, _GuardedStagingQueue
+    from .lftp_operation_settlement import LftpOperation
+
+
+@dataclass
+class PendingQueueDispatch:
+    accepted_at_monotonic: float
+    name: str = ""
+    path_pair_id: str | None = None
+    is_dir: bool = False
+    operation_sequence: int = 0
+    resume_source_identity: tuple[int, int] | None = None
+    # Submission alone does not grant nested-leaf publication authority.
+    child_resume_parent: str | None = None
+    child_resume_parent_epoch: int | None = None
+    child_resume_source_identity: tuple[int, int] | None = None
+    child_resume_refresh_generation: int | None = None
+    child_resume_scan_tokens: tuple[tuple[str, int], tuple[str, int]] | None = None
+    child_resume_accepted_at: datetime | None = None
+    child_resume_phase: str = "admitted"
+    child_resume_job: tuple[int, str] | None = None
+    child_resume_retired_at: datetime | None = None
+    guarded_child: _GuardedChildQueue | None = None
+    guarded_staging: _GuardedStagingQueue | None = None
+    status_lifecycle_recorded: bool = field(default=False, compare=False)
+    folder_resume_intent: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class QueueStatusRows:
+    by_id: dict[str, LftpJobStatus]
+    counts: dict[str, int]
+    active_ids: set[str]
+
+    @classmethod
+    def bind(cls, statuses: Iterable[LftpJobStatus | str]) -> QueueStatusRows:
+        rows: dict[str, LftpJobStatus] = {}
+        counts: dict[str, int] = {}
+        ids: set[str] = set()
+        for status in statuses:
+            if isinstance(status, LftpJobStatus):
+                file_id = status.file_id
+                rows[file_id] = status
+                counts[file_id] = counts.get(file_id, 0) + 1
+            elif isinstance(status, str):
+                ids.add(status)
+        return cls(rows, counts, set(rows) if rows else ids)
+
+
+@dataclass(frozen=True)
+class QueueStatusObservation:
+    file_id: str
+    dispatch: PendingQueueDispatch
+    acknowledgement: QueueAcknowledgement
+
+
+class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
+    """The Controller serializes mutations; other callers read standing attempts."""
+
+    def __init__(self) -> None:
+        self._pending: dict[str, PendingQueueDispatch] = {}
+        self._revisions: dict[str, int] = {}
+        self._failed: dict[str, int] = {}
+
+    def __getitem__(self, file_id: str) -> PendingQueueDispatch:
+        return self._pending[file_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._pending)
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def next_sequence(self, file_id: str) -> int:
+        sequence = self.sequence(file_id) + 1
+        self._revisions[file_id] = sequence
+        return sequence
+
+    def sequence(self, file_id: str) -> int:
+        return self._revisions.get(file_id, 0)
+
+    def owns(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
+        return self._pending.get(file_id) is dispatch and self.sequence(file_id) == dispatch.operation_sequence
+
+    def admit(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
+        self._pending[file_id] = dispatch
+
+    def detach(self, file_id: str) -> PendingQueueDispatch | None:
+        return self._pending.pop(file_id, None)
+
+    def retire(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
+        if self._pending.get(file_id) is not dispatch:
+            return False
+        del self._pending[file_id]
+        return True
+
+    def retire_sequence(self, file_id: str, sequence: int | None) -> PendingQueueDispatch | None:
+        dispatch = self._pending.get(file_id)
+        if dispatch is not None and (sequence is None or dispatch.operation_sequence == sequence):
+            return self.detach(file_id)
+        return None
+
+    def restore(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
+        self._pending.setdefault(file_id, dispatch)
+
+    def record_failure(self, file_id: str, sequence: int) -> None:
+        self._failed[file_id] = sequence
+
+    def take_failure(self, file_id: str, sequence: int) -> bool:
+        if self._failed.get(file_id) != sequence:
+            return False
+        del self._failed[file_id]
+        return True
+
+    def record_membership(self, file_id: str, sequence: int) -> bool:
+        dispatch = self._pending.get(file_id)
+        if dispatch is None:
+            return True
+        if dispatch.operation_sequence != sequence or dispatch.status_lifecycle_recorded:
+            return False
+        dispatch.status_lifecycle_recorded = True
+        return True
+
+    def observe(
+            self, statuses: QueueStatusRows, operations: Iterable[LftpOperation],
+            proven: set[str] | None,
+    ) -> Iterator[QueueStatusObservation]:
+        idle_operations = None
+        for file_id, dispatch in tuple(self._pending.items()):
+            if dispatch.guarded_staging is not None:
+                continue
+            if idle_operations is None:
+                idle_operations = latest_queue_operations(operations) if not statuses.active_ids else {}
+            acknowledgement = acknowledge_queue_status(
+                statuses.by_id.get(file_id),
+                target_present=file_id in statuses.active_ids,
+                any_active_work=bool(statuses.active_ids),
+                resume_binding_required=dispatch.resume_source_identity is not None,
+                operation=idle_operations.get((file_id, dispatch.operation_sequence)),
+                completion_proven=proven is None or file_id in proven,
+            )
+            yield QueueStatusObservation(file_id, dispatch, acknowledgement)
+
+    def settle_status(self, observation: QueueStatusObservation) -> bool:
+        file_id, dispatch = observation.file_id, observation.dispatch
+        if observation.acknowledgement.disposition in (
+                QueueDisposition.RUNNING, QueueDisposition.FUTURE_REJECTED, QueueDisposition.IDLE_COMPLETION):
+            return self.retire(file_id, dispatch)
+        return self._pending.get(file_id) is dispatch

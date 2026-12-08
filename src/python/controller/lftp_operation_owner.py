@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Callable, Iterator, Literal
 from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
 
 if TYPE_CHECKING:
-    from .controller import DownloadStartLifecycleEntry, PendingQueueDispatch
+    from .controller import DownloadStartLifecycleEntry
+    from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from .stop_settlement import StopSettlement
 
 
@@ -167,9 +168,9 @@ class LftpOperationOwner:
             return "pending"
 
     def settle(
-            self, failed_sequences: set[tuple[str, int]], actions: LftpSettlementActions,
+            self, registry: QueueDispatchRegistry, actions: LftpSettlementActions,
     ) -> list[tuple[LftpOperation, LftpCompletion]]:
-        self._operations, retired = drain_lftp_operations(self._operations, failed_sequences, actions)
+        self._operations, retired = drain_lftp_operations(self._operations, registry, actions)
         return retired
 
     def shutdown(

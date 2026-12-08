@@ -1749,13 +1749,19 @@ def _run_local_root_proof_writer(
     return value
 
 
+def _pending_queue_attempts(controller: object) -> Mapping:
+    read = getattr(controller, "_pending_queue_attempts", None)
+    pending = read() if callable(read) else None
+    return pending if isinstance(pending, Mapping) else {}
+
+
 def _queue_flow_ids_for_files(
         controller: object, file_ids: Iterable[object],
 ) -> list[str]:
     """Resolve opaque Queue flows from currently pending Queue dispatches."""
-    pending = getattr(controller, "_Controller__pending_queue_dispatches", None)
+    pending = _pending_queue_attempts(controller)
     flow_factory = getattr(controller, "_Controller__fractional_queue_flow_id", None)
-    if not isinstance(pending, dict) or not callable(flow_factory):
+    if not pending or not callable(flow_factory):
         return []
     result: list[str] = []
     for file_id in sorted(
@@ -1795,9 +1801,9 @@ def _record_pending_queue_overlay_publications(
     category = "queue.exclusion"
     if not _controller_breadcrumb_effectively_enabled(controller, category, "info"):
         return
-    pending = getattr(controller, "_Controller__pending_queue_dispatches", None)
+    pending = _pending_queue_attempts(controller)
     recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-    if not isinstance(pending, dict) or not callable(recorder):
+    if not pending or not callable(recorder):
         return
     authoritative_ids = {
         status.file_id for status in authoritative_statuses
@@ -9147,27 +9153,26 @@ class ModelUpdater(_ControllerCoreAccess):
             if callable(reconcile_pending_queues):
                 idle_completion_proven_file_ids: Optional[set[str]] = None
                 if not lftp_statuses:
-                    pending_dispatches = getattr(controller, "_Controller__pending_queue_dispatches", {})
-                    if isinstance(pending_dispatches, dict):
-                        idle_completion_proven_file_ids = set()
-                        is_reconciled = getattr(controller, "is_path_pair_reconciled", None)
-                        has_complete_coverage = getattr(model_builder, "has_complete_local_coverage", None)
-                        has_verified_staging_identity = getattr(
-                            model_builder, "has_verified_complete_staging_remote_identity", None,
-                        )
-                        if callable(is_reconciled) and callable(has_complete_coverage) and \
-                                callable(has_verified_staging_identity):
-                            for file_id, dispatch in pending_dispatches.items():
-                                if not isinstance(file_id, str):
-                                    continue
-                                path_pair_id = getattr(dispatch, "path_pair_id", None)
-                                try:
-                                    if is_reconciled(path_pair_id) and \
-                                            has_complete_coverage(file_id) is True and \
-                                            has_verified_staging_identity(file_id) is True:
-                                        idle_completion_proven_file_ids.add(file_id)
-                                except Exception:
-                                    continue
+                    pending_dispatches = _pending_queue_attempts(controller)
+                    idle_completion_proven_file_ids = set()
+                    is_reconciled = getattr(controller, "is_path_pair_reconciled", None)
+                    has_complete_coverage = getattr(model_builder, "has_complete_local_coverage", None)
+                    has_verified_staging_identity = getattr(
+                        model_builder, "has_verified_complete_staging_remote_identity", None,
+                    )
+                    if callable(is_reconciled) and callable(has_complete_coverage) and \
+                            callable(has_verified_staging_identity):
+                        for file_id, dispatch in pending_dispatches.items():
+                            if not isinstance(file_id, str):
+                                continue
+                            path_pair_id = getattr(dispatch, "path_pair_id", None)
+                            try:
+                                if is_reconciled(path_pair_id) and \
+                                        has_complete_coverage(file_id) is True and \
+                                        has_verified_staging_identity(file_id) is True:
+                                    idle_completion_proven_file_ids.add(file_id)
+                            except Exception:
+                                continue
                 reconciled_dispatches = reconcile_pending_queues(
                     lftp_statuses, idle_completion_proven_file_ids,
                     diagnostic_statuses=raw_lftp_statuses,
@@ -9182,9 +9187,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         if isinstance(entry, tuple) and len(entry) == 3 and
                         isinstance(entry[0], str)
                     }
-                if not lftp_statuses and isinstance(
-                        getattr(controller, "_Controller__pending_queue_dispatches", None), dict
-                ) and controller._Controller__pending_queue_dispatches:
+                if not lftp_statuses and pending_dispatches:
                     # No completion proof means the optimistic Queue remains
                     # the owner. Reuse the existing status cadence until LFTP
                     # reports a lifecycle row or scanners prove completion.
@@ -9272,9 +9275,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 previous_running_entries = getattr(
                     controller, "_Controller__prev_downloading_file_names", set(),
                 )
-                pending_dispatches = getattr(
-                    controller, "_Controller__pending_queue_dispatches", {},
-                )
+                pending_dispatches = _pending_queue_attempts(controller)
 
                 def status_states_by_file_id(statuses) -> dict[str, set[str]]:
                     result: dict[str, set[str]] = {}
@@ -9327,8 +9328,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         "displayed_status_state": status_membership_state(
                             displayed_status_states, file_id,
                         ),
-                        "pending_dispatch_member": isinstance(pending_dispatches, dict) and
-                            file_id in pending_dispatches,
+                        "pending_dispatch_member": file_id in pending_dispatches,
                         "raw_duplicate_member": file_id in raw_duplicate_status_file_ids,
                         "duplicate_retained_running": duplicate_running_retained,
                         "completion_consumed_running": True,
@@ -11931,7 +11931,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 )
             )) and not bool(
                 getattr(controller, "_Controller__pending_completion_file_names", set())
-            ) and not bool(getattr(controller, "_Controller__pending_queue_dispatches", {})) and \
+            ) and not _pending_queue_attempts(controller) and \
             overlay_admission_outcome != "status_identity"
         full_build_triggered = candidate_lifecycle_triggered or late_older_overlay_reconciliation_required or (
             model_builder.has_changes() and (not progressive_delta_eligible or active_transfer_delta_rejected) and \

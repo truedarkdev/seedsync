@@ -30,7 +30,7 @@ def _controller() -> Controller:
     controller._Controller__process_wake_condition = Condition()
     controller._Controller__process_wake_generation = 0
     controller._Controller__work_state_lock = RLock()
-    controller._Controller__pending_queue_dispatches = {}
+    controller._Controller__pending_queues._pending = {}
     controller._Controller__deferred_queue_intents = {}
     controller._Controller__pending_command_dispatch_file_ids = set()
     controller._Controller__command_flow_lock = Lock()
@@ -71,7 +71,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller = _controller()
         command = Controller.Command(Controller.Command.Action.QUEUE, "private-file-id")
         controller.queue_command(command)
-        controller._Controller__pending_queue_dispatches = {"pending": object()}
+        controller._Controller__pending_queues._pending = {"pending": object()}
         controller._Controller__deferred_queue_intents = {"deferred": object()}
 
         with patch.object(controller._Controller__command_queue, "qsize", side_effect=AssertionError("qsize used")):

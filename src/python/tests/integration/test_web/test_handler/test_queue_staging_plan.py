@@ -121,13 +121,13 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             assert local.generation > proof[2]
             assert local.root_scan_authority_snapshot(pair)[2] <= proof[2]
             peer_id = ModelFile.build_file_id(name, peer)
-            controller._Controller__pending_queue_dispatches[peer_id] = PendingQueueDispatch(0, name, peer)
+            controller._Controller__pending_queues._pending[peer_id] = PendingQueueDispatch(0, name, peer)
         if case == "no-proof":
             builder.adopt_local_root_scan_sources({})
         elif case == "stopped-leaf":
             controller._Controller__persist.stopped_file_names.add(child_id)
         elif case == "active-leaf":
-            controller._Controller__pending_queue_dispatches[child_id] = PendingQueueDispatch(0, child_name, pair)
+            controller._Controller__pending_queues._pending[child_id] = PendingQueueDispatch(0, child_name, pair)
 
         if case in ("no-proof", "stopped-leaf", "active-leaf"):
             assert controller._Controller__queue_staging_plan(selected) is None
@@ -175,7 +175,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                         controller._Controller__drain_lftp_operations()
                         return
                     assert operation.future is not future
-                    assert controller._Controller__pending_queue_dispatches[file_id] is operation.pending_dispatch
+                    assert controller._Controller__pending_queues._pending[file_id] is operation.pending_dispatch
                     assert operation.pending_dispatch.guarded_staging is not None
                     assert controller._Controller__lftp_owner.status_future is None
                 results.append(operation.future.result(timeout=15))
@@ -192,7 +192,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         verify = controller._Controller__queue_staging_plan_has_custody
 
         def publish_before_mirror(*args):
-            assert file_id in controller._Controller__pending_queue_dispatches
+            assert file_id in controller._Controller__pending_queues._pending
             assert release_verifier.wait(timeout=5)
             custody_checks.append(None)
             if retry and len(custody_checks) == 1:

@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Callable, Literal
 from .stop_settlement import StopSettlement
 
 if TYPE_CHECKING:
-    from .controller import PendingQueueDispatch, DownloadStartLifecycleEntry, _GuardedChildQueue, _GuardedStagingQueue
+    from .controller import DownloadStartLifecycleEntry, _GuardedChildQueue, _GuardedStagingQueue
+    from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 
 
 class QueueStagingAuthority(Enum):
@@ -127,7 +128,6 @@ class LftpSettlementActions:
     """Controller effects that apply settlement to transfer and publication state."""
 
     is_current: Callable[[LftpOperation], bool]
-    read_pending: Callable[[str | None], PendingQueueDispatch | None]
     read_dispatch: Callable[[LftpOperation], PendingQueueDispatch | None]
     executor_closing: Callable[[], bool]
     invalidate_queue_status: Callable[[], None]
@@ -144,7 +144,7 @@ class LftpSettlementActions:
 
 
 def drain_lftp_operations(
-        operations: list[LftpOperation], failed_sequences: set[tuple[str, int]], actions: LftpSettlementActions,
+        operations: list[LftpOperation], registry: QueueDispatchRegistry, actions: LftpSettlementActions,
 ) -> tuple[list[LftpOperation], list[tuple[LftpOperation, LftpCompletion]]]:
     remaining: list[LftpOperation] = []
     retired_queues: list[tuple[LftpOperation, LftpCompletion]] = []
@@ -173,7 +173,7 @@ def drain_lftp_operations(
         retry = getattr(operation, "retry_staged_queue", None)
         file_id = getattr(operation, "file_id", None)
         if (staging is not None and retry is not None and authority is QueueStagingAuthority.WORK_LOCK_BUSY and
-                actions.is_current(operation) and actions.read_pending(file_id) is dispatch and
+                actions.is_current(operation) and registry.get(file_id) is dispatch and
                 not actions.executor_closing()):
             deadline = staging.command.queue_deadline_monotonic
             if deadline is not None and time.monotonic() < deadline:
@@ -193,12 +193,12 @@ def drain_lftp_operations(
             if isinstance(file_id, str) and type(operation.operation_sequence) is int and operation.operation_sequence > 0:
                 retired_queues.append((operation, completion))
             if completion.failed and file_id is not None:
-                failed_sequences.difference_update({entry for entry in failed_sequences if entry[0] == file_id})
-                failed_sequences.add((file_id, operation.operation_sequence))
-            if dispatch is not None and _settle_guarded(operation, dispatch, completion, actions):
+                registry.record_failure(file_id, operation.operation_sequence)
+            if dispatch is not None and _settle_guarded(operation, dispatch, completion, registry, actions):
                 continue
 
-        predecessor_failed = _take_failed_predecessor(operation, failed_sequences)
+        predecessor_failed = operation.action == "stop" and file_id is not None and dispatch is not None and \
+            registry.take_failure(file_id, dispatch.operation_sequence)
         if stop is not None and stop.callbacks is not None:
             if not actions.is_current(operation):
                 actions.settle_stop(operation, False, "Stop was superseded", 409)
@@ -215,7 +215,7 @@ def drain_lftp_operations(
 
 
 def _settle_guarded(operation: LftpOperation, dispatch: PendingQueueDispatch, completion: LftpCompletion,
-                    actions: LftpSettlementActions) -> bool:
+                    registry: QueueDispatchRegistry, actions: LftpSettlementActions) -> bool:
     guarded = dispatch.guarded_child or dispatch.guarded_staging
     if guarded is None:
         return False
@@ -224,7 +224,7 @@ def _settle_guarded(operation: LftpOperation, dispatch: PendingQueueDispatch, co
     staged_folder = dispatch.guarded_staging is not None
     dispatch.guarded_child = None
     dispatch.guarded_staging = None
-    current = (actions.is_current(operation) and actions.read_pending(file_id) is dispatch and
+    current = (actions.is_current(operation) and registry.get(file_id) is dispatch and
                (staged_folder or dispatch.child_resume_parent is not None))
     if current and completion.definitively_accepted:
         actions.publish_guarded(operation, dispatch, guarded, staged_folder)
@@ -232,14 +232,3 @@ def _settle_guarded(operation: LftpOperation, dispatch: PendingQueueDispatch, co
         target = "folder" if staged_folder else "child"
         actions.reject_guarded(operation, dispatch, guarded, completion, *completion.guarded_failure(target, current))
     return True
-
-
-def _take_failed_predecessor(operation: LftpOperation, failed_sequences: set[tuple[str, int]]) -> bool:
-    dispatch = getattr(operation, "pending_dispatch", None)
-    file_id = getattr(operation, "file_id", None)
-    if operation.action != "stop" or file_id is None or dispatch is None:
-        return False
-    key = file_id, dispatch.operation_sequence
-    failed = key in failed_sequences
-    failed_sequences.discard(key)
-    return failed
