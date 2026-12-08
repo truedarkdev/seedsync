@@ -4988,7 +4988,9 @@ def test_status_input_snapshot_survives_finalized_reader_and_sink(tmp_path: Path
         for output, health in ((healthy, True), (partial, False), ("jobs -v\n", True)):
             backend._Lftp__run_command = MagicMock(return_value=output)
             assert producer._get_lftp_status_snapshot() is None
-            producer._Controller__lftp_status_future.result(timeout=2)
+            future = producer._Controller__lftp_owner.status_future
+            assert future is not None
+            future.result(timeout=2)
             snapshot = producer._get_lftp_status_snapshot()
             assert snapshot[1] is health
         assert collector.wait_for_ingress(2.0) and collector.flush_durable(2.0)

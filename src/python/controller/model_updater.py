@@ -99,6 +99,10 @@ from .child_finalization import (
     ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
     child_finalization_authority, normalize_child_candidates,
 )
+from .lftp_status_intake import (
+    LftpStatusObservation, accepted_status_poll_deadline, select_status_intake,
+    select_status_poll_request, status_retry_delay,
+)
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
 from .pending_completion_floor import (
     PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence,
@@ -439,12 +443,6 @@ if TYPE_CHECKING:
     from .controller import Controller
 
 
-# A 100 ms healthy-active cadence keeps transfer updates responsive. The earlier
-# one-second backoff gave LFTP more time to service SFTP response pipes through
-# its single PTY between interactive ``jobs -v`` status commands.
-_ACTIVE_LFTP_STATUS_POLL_INTERVAL = timedelta(milliseconds=100)
-_FIRST_ACTIVE_STATUS_RETRY = timedelta(seconds=5)
-_REPEATED_ACTIVE_STATUS_RETRY = timedelta(seconds=10)
 _COMPLETION_GATE_LFTP_SOURCES = frozenset({
     "cached_error", "cached_idle", "cached_inflight", "cached_retry",
     "cached_unhealthy", "error_empty", "fresh_healthy", "fresh_unhealthy",
@@ -2024,28 +2022,6 @@ def _lftp_status_poll_failure_reason(
     if error is not None:
         return "command_error"
     return "unhealthy_snapshot"
-
-
-def _schedule_lftp_status_retry(
-        controller: "_ControllerCoreAccess", finished_at: datetime,
-        *, allow_early_retry: bool = False, repeat_from_healthy_cache: bool = False,
-) -> timedelta:
-    delay = timedelta(seconds=controller._Controller__lftp_status_poll_retry_seconds)
-    expires_at = controller._Controller__lftp_status_cache_expires_at
-    # Keep the first fast retry. Further retries back off and need a
-    # previous healthy running snapshot that will still be current when due.
-    # The same LFTP owner settles the prior PTY response before each poll.
-    if allow_early_retry and expires_at is not None and expires_at > finished_at and \
-            any(status.state == LftpJobStatus.State.RUNNING
-                for status in (controller._Controller__last_lftp_statuses or ())):
-        if not controller._Controller__lftp_status_poll_retry_active:
-            delay = min(delay, _FIRST_ACTIVE_STATUS_RETRY)
-        elif repeat_from_healthy_cache and expires_at > finished_at + _REPEATED_ACTIVE_STATUS_RETRY:
-            delay = min(delay, _REPEATED_ACTIVE_STATUS_RETRY)
-    controller._Controller__lftp_idle_status_authoritative = False
-    controller._Controller__lftp_status_poll_retry_active = True
-    controller._Controller__next_lftp_status_poll_at = finished_at + delay
-    return delay
 
 
 def _lftp_status_trace_level(source: str, healthy: bool) -> str:
@@ -8329,16 +8305,8 @@ class ModelUpdater(_ControllerCoreAccess):
         )
 
         stage_timer.switch(DURATION_MODEL_UPDATE_STATUS_INGESTION)
-        # Grab the Lftp status.
-        lftp_statuses: list[LftpJobStatus] = []
-        lftp_status_poll_healthy = True
-        lftp_status_snapshot_fresh = True
-        lftp_status_source = "fresh_healthy"
-        lftp_status_poll_error: Optional[BaseException] = None
         lftp_status_retry_delay: Optional[timedelta] = None
         lftp_status_poll_correlation: Optional[str] = None
-        lftp_status_snapshot_completed = False
-        polled_lftp_statuses: Optional[list[LftpJobStatus]] = None
         pre_poll_lftp_statuses = list(controller._Controller__last_lftp_statuses or [])
         # Fence a status request at submission time.  A Queue/Stop/reconfigure
         # can complete while an async owner is still obtaining this snapshot.
@@ -8412,158 +8380,120 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__active_scan_lftp_roots_seen.update(active_scan_awaiting_lftp_file_ids)
         take_manual_refresh = getattr(controller, "take_manual_retry_status_refresh", None)
         manual_refresh_due = callable(take_manual_refresh) and take_manual_refresh(now) is True
-        lftp_status_poll_due = (
-            manual_refresh_due
-            or (
-                controller._Controller__next_lftp_status_poll_at is None
-                and not controller._Controller__lftp_idle_status_authoritative
-            )
-            or (
-                controller._Controller__next_lftp_status_poll_at is not None
-                and now >= controller._Controller__next_lftp_status_poll_at
-            )
-            or (
-                controller._Controller__last_lftp_statuses
-                and not current_lftp_status_poll_healthy
-                and not controller._Controller__lftp_status_poll_retry_active
-            )
-            or active_scan_poll_wakeup
+        request = select_status_poll_request(
+            now, manual_refresh=manual_refresh_due, scan_wake=active_scan_poll_wakeup,
+            idle_authoritative=controller._Controller__lftp_idle_status_authoritative,
+            next_poll_at=controller._Controller__next_lftp_status_poll_at,
+            has_cached_rows=bool(controller._Controller__last_lftp_statuses),
+            backend_healthy=current_lftp_status_poll_healthy,
+            retry_active=controller._Controller__lftp_status_poll_retry_active,
         )
-        if manual_refresh_due:
-            poll_due_reason = "manual_retry_claim"
-        elif active_scan_poll_wakeup:
-            poll_due_reason = "active_scan_lftp_transition"
-        elif controller._Controller__next_lftp_status_poll_at is None and \
-                not controller._Controller__lftp_idle_status_authoritative:
-            poll_due_reason = "no_idle_authority"
-        elif controller._Controller__next_lftp_status_poll_at is not None and \
-                now >= controller._Controller__next_lftp_status_poll_at:
-            poll_due_reason = "cadence_due"
-        else:
-            poll_due_reason = "unhealthy_cached_status"
+        lftp_status_poll_due = request.due
         # Snapshot the decision inputs before a fresh poll can change cache,
         # idle authority, retry state, or its next cadence.  This remains
         # diagnostic-only and is built only under the existing debug gate.
         if _active_delta_rejection_trace_enabled(controller):
             poll_decision_diagnostics = _active_delta_poll_decision_diagnostics(
                 controller, model_builder, latest_active_scan, poll_due=lftp_status_poll_due,
-                poll_due_reason=poll_due_reason,
+                poll_due_reason=request.reason,
             )
-        if not lftp_status_poll_due:
-            lftp_status_snapshot_fresh = False
-            if controller._Controller__last_lftp_statuses:
-                lftp_statuses = controller._Controller__last_lftp_statuses
-                lftp_status_source = "cached_retry"
-            elif controller._Controller__lftp_idle_status_authoritative:
-                lftp_status_source = "cached_idle"
-            else:
-                lftp_status_poll_healthy = False
-                lftp_status_source = "retry_empty"
-        else:
+        observation = LftpStatusObservation("not_due")
+        finished_at = None
+        if request.due:
+            completed = False
+            polled_rows = None
+            reported_healthy = True
             try:
                 get_status_snapshot = getattr(controller, "_get_lftp_status_snapshot", None)
-                snapshot = (
-                    get_status_snapshot() if callable(get_status_snapshot) else
-                    (list(controller._Controller__lftp.status() or []),
-                     bool(getattr(controller._Controller__lftp, "last_status_poll_healthy", True)))
+                snapshot = get_status_snapshot() if callable(get_status_snapshot) else (
+                    list(controller._Controller__lftp.status() or []),
+                    bool(getattr(controller._Controller__lftp, "last_status_poll_healthy", True)),
                 )
                 if snapshot is None:
-                    # The controller-owned LFTP worker is still waiting for a
-                    # prompt. Never make this updater tick wait for it.
-                    lftp_status_snapshot_fresh = False
-                    lftp_status_poll_healthy = False
-                    lftp_statuses = list(controller._Controller__last_lftp_statuses or [])
-                    lftp_status_source = "cached_inflight" if lftp_statuses else "inflight_empty"
-                    if lftp_statuses:
-                        is_explicitly_stopped = getattr(
-                            controller, "_Controller__is_explicitly_stopped", None,
-                        )
-                        if callable(is_explicitly_stopped):
-                            lftp_statuses = [
-                                status for status in lftp_statuses
-                                if not is_explicitly_stopped(status.name, status.path_pair_id)
-                            ]
-                    controller._Controller__lftp_idle_status_authoritative = False
-                    controller._Controller__next_lftp_status_poll_at = None
-                    raise StopIteration
-                lftp_status_snapshot_completed = True
-                polled_lftp_statuses, lftp_status_poll_healthy = snapshot
-                lftp_statuses = polled_lftp_statuses if polled_lftp_statuses is not None else []
-                if lftp_status_poll_healthy and not lftp_statuses and isinstance(controller._Controller__lftp, Lftp):
-                    # PTY health does not prove that the parsed inventory was exhaustive.
-                    # Keep cached owners and retry when this exact native poll cannot prove absence.
-                    verifies_membership = getattr(controller, "_has_current_complete_lftp_membership", None)
-                    lftp_status_poll_healthy = (
-                        callable(verifies_membership) and verifies_membership(polled_lftp_statuses) is True
-                    )
-                poll_finished_at = datetime.now()
-                if lftp_status_poll_healthy:
-                    recovering_from_unhealthy_poll = controller._Controller__lftp_status_poll_retry_active
-                    controller._Controller__lftp_status_poll_retry_active = False
-                    controller._Controller__last_lftp_statuses = lftp_statuses
-                    controller._Controller__lftp_status_cache_expires_at = poll_finished_at + timedelta(
-                        seconds=controller._Controller__lftp_status_cache_max_age_seconds
-                    )
-                    self.__healthy_status_retry_cache = (
-                        controller._Controller__lftp_status_cache_expires_at, lftp_status_publication_epoch,
-                    )
-                    # Progress needs a short cadence; an idle controller does
-                    # not.  The cached model remains clean between idle polls,
-                    # so this avoids both lftp polling and full-model churn.
-                    active_transfer = any(
-                        status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                        for status in lftp_statuses
-                    )
-                    controller._Controller__lftp_idle_status_authoritative = not lftp_statuses
-                    controller._Controller__next_lftp_status_poll_at = (
-                        poll_finished_at + _ACTIVE_LFTP_STATUS_POLL_INTERVAL if active_transfer else None
-                    )
-                    if not lftp_statuses and pre_poll_active_lftp_file_ids:
-                        controller._Controller__active_scan_lftp_roots_awaiting = set(
-                            pre_poll_active_lftp_file_ids,
-                        )
-                        controller._Controller__active_scan_lftp_roots_seen.clear()
-                    lftp_status_source = "fresh_healthy"
+                    observation = LftpStatusObservation("inflight")
                 else:
-                    lftp_status_retry_delay = _schedule_lftp_status_retry(
-                        controller, poll_finished_at, allow_early_retry=True,
-                        repeat_from_healthy_cache=self.__healthy_status_retry_cache == (
-                            controller._Controller__lftp_status_cache_expires_at,
-                            getattr(controller, "_Controller__progress_publication_epoch", 0),
-                        ),
-                    )
-                    if controller._Controller__last_lftp_statuses:
-                        lftp_statuses = controller._Controller__last_lftp_statuses
-                        lftp_status_snapshot_fresh = False
-                        lftp_status_source = "cached_unhealthy"
-                    elif lftp_statuses:
-                        controller._Controller__last_lftp_statuses = lftp_statuses
-                        controller._Controller__lftp_status_cache_expires_at = poll_finished_at + timedelta(
-                            seconds=controller._Controller__lftp_status_cache_max_age_seconds
-                        )
-                        lftp_status_source = "fresh_unhealthy"
+                    completed = True
+                    polled_rows, reported_healthy = snapshot
+                    if reported_healthy and not polled_rows and isinstance(controller._Controller__lftp, Lftp):
+                        # Only this exact native inventory can prove absence.
+                        verifies_membership = getattr(controller, "_has_current_complete_lftp_membership", None)
+                        membership_complete = callable(verifies_membership) and verifies_membership(polled_rows) is True
+                        kind = "healthy" if membership_complete else "incomplete_membership"
                     else:
-                        lftp_status_source = "unhealthy_empty"
+                        kind = "healthy" if reported_healthy else "unhealthy"
+                    finished_at = datetime.now()
+                    observation = LftpStatusObservation(kind, polled_rows, completed=True)
             except StopIteration:
-                pass
-            except (LftpError, LftpJobStatusParserError) as e:
-                controller.logger.warning("Caught transfer backend error: {}".format(str(e)))
-                lftp_statuses = []
-                lftp_status_poll_healthy = False
-                lftp_status_poll_error = e
-                lftp_status_retry_delay = _schedule_lftp_status_retry(controller, datetime.now())
-                if controller._Controller__last_lftp_statuses:
-                    lftp_statuses = controller._Controller__last_lftp_statuses
-                    lftp_status_snapshot_fresh = False
-                    lftp_status_source = "cached_error"
-                else:
-                    lftp_status_source = "error_empty"
+                # Preserve the legacy adapter's lack of a completed result.
+                observation = LftpStatusObservation("legacy_stop", polled_rows, completed,
+                                                     legacy_healthy=reported_healthy)
+            except (LftpError, LftpJobStatusParserError) as error:
+                controller.logger.warning("Caught transfer backend error: {}".format(str(error)))
+                finished_at = datetime.now()
+                observation = LftpStatusObservation("error", polled_rows, completed, error)
+
+        intake = select_status_intake(
+            observation, controller._Controller__last_lftp_statuses,
+            idle_authoritative=controller._Controller__lftp_idle_status_authoritative,
+        )
+        lftp_statuses = intake.rows
+        lftp_status_source = intake.source
+        lftp_status_snapshot_fresh = intake.fresh
+        lftp_status_poll_healthy = intake.healthy
+        lftp_status_snapshot_completed = observation.completed
+        lftp_status_poll_error = observation.error
+        polled_lftp_statuses = observation.polled_rows
+        fresh_healthy_status = intake.fresh_healthy
+        accepted_status_snapshot = intake.accepted_snapshot
+        recovering_from_unhealthy_poll = False
+        if intake.action == "wait":
+            is_explicitly_stopped = getattr(controller, "_Controller__is_explicitly_stopped", None)
+            if lftp_statuses and callable(is_explicitly_stopped):
+                lftp_statuses = [row for row in lftp_statuses if not is_explicitly_stopped(row.name, row.path_pair_id)]
+            controller._Controller__lftp_idle_status_authoritative = False
+            controller._Controller__next_lftp_status_poll_at = None
+        elif intake.action != "keep":
+            assert finished_at is not None
+            if intake.action == "accept":
+                recovering_from_unhealthy_poll = controller._Controller__lftp_status_poll_retry_active
+                controller._Controller__lftp_status_poll_retry_active = False
+                controller._Controller__last_lftp_statuses = lftp_statuses
+                controller._Controller__lftp_status_cache_expires_at = finished_at + timedelta(
+                    seconds=controller._Controller__lftp_status_cache_max_age_seconds,
+                )
+                self.__healthy_status_retry_cache = (
+                    controller._Controller__lftp_status_cache_expires_at, lftp_status_publication_epoch,
+                )
+                controller._Controller__lftp_idle_status_authoritative = not lftp_statuses
+                controller._Controller__next_lftp_status_poll_at = accepted_status_poll_deadline(finished_at, lftp_statuses)
+                if not lftp_statuses and pre_poll_active_lftp_file_ids:
+                    controller._Controller__active_scan_lftp_roots_awaiting = set(pre_poll_active_lftp_file_ids)
+                    controller._Controller__active_scan_lftp_roots_seen.clear()
+            else:
+                status_failed = intake.action == "retry_status"
+                expires_at = controller._Controller__lftp_status_cache_expires_at
+                lftp_status_retry_delay = status_retry_delay(
+                    finished_at, controller._Controller__lftp_status_poll_retry_seconds,
+                    alive_until=expires_at if status_failed else None,
+                    cached=controller._Controller__last_lftp_statuses or (),
+                    retry_active=controller._Controller__lftp_status_poll_retry_active,
+                    repeat_from_healthy_cache=status_failed and self.__healthy_status_retry_cache == (
+                        expires_at, getattr(controller, "_Controller__progress_publication_epoch", 0),
+                    ),
+                )
+                controller._Controller__lftp_idle_status_authoritative = False
+                controller._Controller__lftp_status_poll_retry_active = True
+                controller._Controller__next_lftp_status_poll_at = finished_at + lftp_status_retry_delay
+                if intake.source == "fresh_unhealthy":
+                    controller._Controller__last_lftp_statuses = lftp_statuses
+                    controller._Controller__lftp_status_cache_expires_at = finished_at + timedelta(
+                        seconds=controller._Controller__lftp_status_cache_max_age_seconds,
+                    )
 
         render_lane = getattr(controller, "_Controller__detached_render", None)
         if not isinstance(render_lane, DetachedRender):
             render_lane = None
-        if (render_lane is not None and lftp_status_snapshot_fresh and lftp_status_poll_healthy
-                and lftp_status_source == "fresh_healthy"):
+        if render_lane is not None and fresh_healthy_status:
             render_lane.accept_status_snapshot(lftp_statuses)
         elif render_lane is None and (lftp_status_snapshot_completed or lftp_status_poll_error is not None):
             accept_display_status = getattr(controller, "_accept_ordinary_stop_display_status", None)
@@ -8642,14 +8572,11 @@ class ModelUpdater(_ControllerCoreAccess):
         active_status_file_ids = {status.file_id for status in lftp_statuses}
         # Only a fresh healthy snapshot can prove a marked job disappeared.
         # An empty error or an in-flight poll is not a lifecycle transition.
-        if lftp_status_snapshot_completed and lftp_status_snapshot_fresh and lftp_status_poll_healthy and \
-                lftp_status_source == "fresh_healthy":
+        if accepted_status_snapshot:
             controller._Controller__malformed_status_only_file_ids.intersection_update(active_status_file_ids)
         ownership_only_statuses = self._reconcile_malformed_status_rechecks(
             pre_poll_lftp_statuses, raw_lftp_statuses, previous_malformed_status_only_file_ids,
-            latest_active_scan, lftp_status_source, bool(lftp_status_snapshot_completed and
-                                     lftp_status_snapshot_fresh and lftp_status_poll_healthy and
-                                     lftp_status_source == "fresh_healthy"),
+            latest_active_scan, lftp_status_source, accepted_status_snapshot,
         )
         lftp_statuses = [
             ownership_only_statuses.get(status.file_id, status) for status in lftp_statuses
@@ -8980,7 +8907,7 @@ class ModelUpdater(_ControllerCoreAccess):
             controller, lftp_statuses, displayed_lftp_statuses,
         )
         retired_queue_dispatches: set[tuple[str, Optional[str], Optional[str]]] = set()
-        if lftp_status_snapshot_fresh and lftp_status_poll_healthy:
+        if fresh_healthy_status:
             reconcile_pending_queues = getattr(
                 controller, "_reconcile_pending_queue_dispatches_from_fresh_status", None
             )
@@ -10074,8 +10001,7 @@ class ModelUpdater(_ControllerCoreAccess):
             valid_deadline = isinstance(expiry, datetime) and expiry.tzinfo is None and expiry > datetime.now()
             fresh_witnesses = _fresh_lftp_ownership_witnesses(
                 controller, post_filter_lftp_statuses, raw_status_id_counts, lftp_status_publication_epoch,
-            ) if lftp_status_source == "fresh_healthy" and lftp_status_snapshot_completed and \
-                lftp_status_snapshot_fresh and lftp_status_poll_healthy else {}
+            ) if accepted_status_snapshot else {}
             if type(session) is str and session and type(epoch) is int and isinstance(lifecycle_epochs, dict) and \
                     valid_deadline and retry is False:
                 for row in lftp_statuses:
@@ -10580,8 +10506,7 @@ class ModelUpdater(_ControllerCoreAccess):
             _request_model_rebuild(
                 model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
             )
-        if recovering_from_unhealthy_poll and lftp_status_poll_healthy and \
-                lftp_status_snapshot_fresh and lftp_status_source == "fresh_healthy":
+        if recovering_from_unhealthy_poll and fresh_healthy_status:
             deferred_recovery_ids = controller._Controller__move_retry_rebuild_gate.deferred_recovery_ids(
                 persist.move_failure_counts,
                 controller._Controller__move_retry_due,
@@ -10637,9 +10562,7 @@ class ModelUpdater(_ControllerCoreAccess):
             except Exception:
                 pass
 
-        if collision_trace_enabled() and not (
-                lftp_status_poll_healthy and lftp_status_snapshot_fresh and
-                lftp_status_source == "fresh_healthy"):
+        if collision_trace_enabled() and not fresh_healthy_status:
             try:
                 for collision_file_id in model_builder.get_terminalizable_staging_collision_file_ids():
                     record_collision_decision(collision_file_id, "cached_rebuild_gate",
@@ -10649,8 +10572,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         break
             except Exception:
                 pass
-        if lftp_status_poll_healthy and lftp_status_snapshot_fresh and \
-                lftp_status_source == "fresh_healthy":
+        if fresh_healthy_status:
             live_lftp_file_ids = {status.file_id for status in (lftp_statuses or [])}
             for collision_file_id in model_builder.get_terminalizable_staging_collision_file_ids():
                 if collision_file_id in live_lftp_file_ids or \
@@ -11106,8 +11028,7 @@ class ModelUpdater(_ControllerCoreAccess):
         # The direct path does not run for an empty fresh poll, but its
         # diagnostic retirement record still needs the one model-owned prior
         # target. Capture only the unambiguous overlay/identity pair.
-        if not lftp_statuses and lftp_status_poll_healthy and lftp_status_snapshot_fresh and \
-                lftp_status_source == "fresh_healthy" and \
+        if not lftp_statuses and fresh_healthy_status and \
                 _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             with controller._Controller__model_lock:
                 prior_overlays = model.active_progress_overlays_snapshot()
@@ -11176,13 +11097,11 @@ class ModelUpdater(_ControllerCoreAccess):
         # fresh owner render publish retained active-scan metadata. A
         # counter-only projection cannot discharge this separate obligation.
         metadata_due = (lane.deferred_scan_metadata if lane is not None and
-                        lane.terminal == "committed" and lftp_status_snapshot_fresh and
-                        lftp_status_poll_healthy and lftp_status_source == "fresh_healthy" else None)
+                        lane.terminal == "committed" and fresh_healthy_status else None)
         if metadata_due:
             active_scan_progress_safe = False
         disjoint_progress_projection = False
-        if projection_token is not None and not active_scan_progress_safe and lftp_status_snapshot_fresh and \
-                lftp_status_poll_healthy and lftp_status_source == "fresh_healthy":
+        if projection_token is not None and not active_scan_progress_safe and fresh_healthy_status:
             with controller._Controller__model_lock:
                 projection_ids = frozenset(status.file_id for status in lftp_statuses)
                 relatable = (len(projection_ids) == len(lftp_statuses) == len(raw_lftp_statuses)
@@ -11204,8 +11123,7 @@ class ModelUpdater(_ControllerCoreAccess):
             return file_id in model.get_file_ids()
 
         read_only_counter_builder = getattr(model_builder, "build_read_only_lftp_root_counter_overlays", None)
-        if lftp_status_poll_healthy and lftp_status_snapshot_fresh and \
-                lftp_status_source == "fresh_healthy" and active_scan_progress_safe and \
+        if fresh_healthy_status and active_scan_progress_safe and \
                 callable(read_only_counter_builder):
             try:
                 overlay_lock_started_ns = time.monotonic_ns()
@@ -11509,8 +11427,7 @@ class ModelUpdater(_ControllerCoreAccess):
         active_transfer_delta_rejected = late_older_overlay_only or \
             overlay_admission_outcome in {"lifecycle_epoch", "job_identity"} or \
             (overlay_admission_outcome == "status_identity" and not late_older_overlay_preserved) or \
-            not (lftp_status_poll_healthy and lftp_status_snapshot_fresh and
-                 lftp_status_source == "fresh_healthy")
+            not fresh_healthy_status
         active_delta_selection_rejected = False
         active_delta_selector = getattr(model_builder, "active_transfer_delta_file_ids", None)
         active_delta_pending = getattr(model_builder, "has_pending_active_transfer_delta", None)
@@ -11725,10 +11642,7 @@ class ModelUpdater(_ControllerCoreAccess):
             not active_delta_authorization_rejected and callable(active_only_change) and \
             not (joint_reconciliation_final and progressive_final_publication_required) and \
             (bool(active_only_change()) or (
-                unknown_overlay_only and not (
-                    lftp_status_poll_healthy and lftp_status_snapshot_fresh and
-                    lftp_status_source == "fresh_healthy"
-                )
+                unknown_overlay_only and not fresh_healthy_status
             )) and not bool(
                 getattr(controller, "_Controller__pending_completion_file_names", set())
             ) and not _pending_queue_attempts(controller) and \
@@ -11932,7 +11846,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 and lane.current_status_snapshot() is not None
             )
             current_census = retained_owner_census or (
-                lftp_status_snapshot_fresh and lftp_status_poll_healthy and lftp_status_source == "fresh_healthy"
+                fresh_healthy_status
             )
             if (global_full_build_triggered and current_census and render_source_current
                     and detached_source_obligations_known and retained_history_current
@@ -12002,8 +11916,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         # uses the established full-render route.
                         if (global_full_build_triggered and render_state == "ready"
                                 and private_effective_join is None and not full_diagnostic_kwargs
-                                and lftp_status_poll_healthy and lftp_status_snapshot_fresh
-                                and lftp_status_source == "fresh_healthy"
+                                and fresh_healthy_status
                                 and not deferred_rejected_overlay_clear and not late_older_overlay_preserved
                                 and (not progressive_scan_event_arrived or
                                      render_state == "ready" and detached_source_obligations_known)):
@@ -13173,16 +13086,14 @@ class ModelUpdater(_ControllerCoreAccess):
                             record_collision_decision(collision_file_id, "candidate_park_gate",
                                 "skip_not_lifecycle_candidate", candidate=True, lifecycle=False,
                                 terminalizable=collision_file_id in terminalizable_collision_file_ids)
-                        elif not (lftp_status_poll_healthy and lftp_status_snapshot_fresh and
-                                  lftp_status_source == "fresh_healthy"):
+                        elif not fresh_healthy_status:
                             record_collision_decision(collision_file_id, "candidate_park_gate",
                                 "skip_status_unhealthy" if not lftp_status_poll_healthy else
                                 "skip_status_not_fresh", candidate=True, lifecycle=True,
                                 terminalizable=collision_file_id in terminalizable_collision_file_ids)
                         if collision_trace_remaining <= 0:
                             break
-                if lftp_status_poll_healthy and lftp_status_snapshot_fresh and \
-                        lftp_status_source == "fresh_healthy":
+                if fresh_healthy_status:
                     live_lftp_file_ids = {
                         status.file_id for status in (lftp_statuses or [])
                     }
@@ -15760,8 +15671,7 @@ class ModelUpdater(_ControllerCoreAccess):
             current_display_floors = persisted_floors_getter()
             if isinstance(current_display_floors, dict):
                 controller._Controller__persist.display_progress_floors = current_display_floors
-        if lftp_status_snapshot_completed and lftp_status_snapshot_fresh and lftp_status_poll_healthy and \
-                lftp_status_source == "fresh_healthy":
+        if accepted_status_snapshot:
             # Commit this witness only after the complete update succeeds.
             # Cached reads can reuse it but cannot create or extend it.
             witnesses = _fresh_lftp_ownership_witnesses(
