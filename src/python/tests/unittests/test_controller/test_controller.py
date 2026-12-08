@@ -3427,6 +3427,34 @@ class TestController(unittest.TestCase):
         self.assertEqual(1, first_command.duplicate_waiter_count)
         self.assertEqual(1, self.controller._Controller__command_queue.qsize())
 
+    def test_delete_ingress_uses_first_accepting_exact_action_and_preserves_fifo(self):
+        controller = self.controller
+        action = Controller.Command.Action
+        name = ModelFile.build_file_id("same", "pair-a")
+        peer = ModelFile.build_file_id("same", "pair-b")
+        old = Controller.Command(action.DELETE_LOCAL, name)
+        active = Controller.Command(action.DELETE_LOCAL, name)
+        first_callback = MagicMock()
+        active.add_callback(first_callback)
+        controller._Controller__active_command_processes = [
+            SimpleNamespace(command=old, file_id=name, accepts_callback_waiters=False),
+            SimpleNamespace(command=active, file_id=name, accepts_callback_waiters=True),
+        ]
+        queued = Controller.Command(action.DELETE_LOCAL, name)
+        controller._Controller__command_queue.put(queued)
+        duplicate = Controller.Command(action.DELETE_LOCAL, name)
+        callbacks = [MagicMock(), MagicMock()]
+        duplicate.callbacks.extend(callbacks)
+        local_peer = Controller.Command(action.DELETE_LOCAL, peer)
+        remote = Controller.Command(action.DELETE_REMOTE, name)
+        for request in (duplicate, local_peer, remote):
+            controller.queue_command(request)
+        self.assertEqual([first_callback, *callbacks], active.callbacks)
+        self.assertEqual(2, active.duplicate_waiter_count)
+        self.assertEqual([], old.callbacks)
+        self.assertEqual([], queued.callbacks)
+        self.assertEqual([queued, local_peer, remote], list(controller._Controller__command_queue.queue))
+
     def test_queue_command_manual_remote_delete_upgrades_pending_auto_authority(self):
         file = ModelFile("dup", False)
         file.remote_size = 10

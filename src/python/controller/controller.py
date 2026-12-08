@@ -48,6 +48,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .auxiliary_process import AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
+from .delete_ingress import DeleteAdmission, DeleteAdmissionKind, PendingDelete, decide_delete_admission
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from . import placement_publication
@@ -6971,169 +6972,40 @@ class Controller:
                 self.__record_queue_callback_trace(command, callback_index, "failure", 409)
                 callback.on_failure("Path pair relocation is in progress", 409)
             return
-        is_delete_command = self.__is_delete_command_action(command.action)
-        duplicate_delete_command: Optional[Controller.Command] = None
-        delete_backpressure = False
-        duplicate_waiter_backpressure = False
-        queued_delete_count = 0
-        duplicate_waiter_count = 0
+        admission = None
         queue_size = None
-
-        if is_delete_command:
+        if self.__is_delete_command_action(command.action):
             delete_identity = self.__canonical_delete_command_identity(command)
             self.__command_timing_stamp(timing, "flow_lock_attempt_ns")
             with self.__command_admission_lock(command) as admitted:
                 if not admitted:
                     return
                 self.__command_timing_stamp(timing, "flow_lock_acquired_ns")
-                duplicate_delete_command = self.__find_pending_delete_command_unlocked(
-                    delete_identity,
-                    command.action,
-                    for_coalescing=True,
+                duplicate, backlog = self.__find_pending_delete_command_unlocked(
+                    delete_identity, command.action, for_coalescing=True,
                 )
-                if not duplicate_delete_command:
-                    queued_delete_count = self.__pending_delete_command_count_unlocked()
-                    delete_backpressure = queued_delete_count >= Controller._MAX_PENDING_DELETE_COMMANDS
-                if not duplicate_delete_command and not delete_backpressure:
-                    self.__command_timing_stamp(timing, "queue_put_start_ns")
-                    self.__command_queue.put(command)
-                    self.__command_timing_stamp(timing, "queue_put_ns")
-                    queue_size = self.__safe_command_queue_size()
-                if duplicate_delete_command:
-                    duplicate_waiter_count = getattr(duplicate_delete_command, "duplicate_waiter_count", 0)
-                    requested_waiters = len(command.callbacks)
-                    duplicate_waiter_backpressure = (
-                        duplicate_waiter_count + requested_waiters >
-                        Controller._MAX_DUPLICATE_DELETE_WAITERS
-                    )
-                    if not duplicate_waiter_backpressure:
-                        # A user-initiated delete must not inherit an
-                        # auto-queue command's lifecycle-only authority when
-                        # the requests coalesce.  The pending command remains
-                        # the queue representative, but its authority becomes
-                        # manual.  An auto-queue request behind a manual one
-                        # deliberately leaves that manual authority intact.
-                        if (
-                                command.action == Controller.Command.Action.DELETE_REMOTE
-                                and getattr(command, "origin", "manual") != "auto_queue"
-                                and getattr(duplicate_delete_command, "origin", "manual") == "auto_queue"
-                        ):
-                            duplicate_delete_command.origin = command.origin
-                            duplicate_delete_command.lifecycle_token = None
-                        duplicate_delete_command.callbacks.extend(command.callbacks)
-                        duplicate_delete_command.duplicate_waiter_count = \
-                            duplicate_waiter_count + requested_waiters
+                pending = None if duplicate is None else PendingDelete(
+                    getattr(duplicate, "duplicate_waiter_count", 0), getattr(duplicate, "origin", "manual"),
+                )
+                admission = decide_delete_admission(
+                    pending, backlog, waiters=len(command.callbacks), origin=getattr(command, "origin", "manual"),
+                    remote=command.action == Controller.Command.Action.DELETE_REMOTE,
+                    waiter_limit=self._MAX_DUPLICATE_DELETE_WAITERS, backlog_limit=self._MAX_PENDING_DELETE_COMMANDS,
+                )
+                if admission.kind is DeleteAdmissionKind.ENQUEUE:
+                    queue_size = self.__put_ingress_command(command, timing)
+                elif duplicate is not None and admission.kind is DeleteAdmissionKind.COALESCE:
+                    if admission.promote_origin:
+                        duplicate.origin = command.origin
+                        duplicate.lifecycle_token = None
+                    duplicate.callbacks.extend(command.callbacks)
+                    duplicate.duplicate_waiter_count = admission.count
         else:
-            self.__command_timing_stamp(timing, "queue_put_start_ns")
-            self.__command_queue.put(command)
-            if command.action == Controller.Command.Action.QUEUE:
-                try:
-                    self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "queue_put")
-                except BaseException:
-                    pass
-            self.__command_timing_stamp(timing, "queue_put_ns")
-            queue_size = self.__safe_command_queue_size()
-            if command.action == Controller.Command.Action.QUEUE:
-                readiness_started_ns = (
-                    self.__command_monotonic_ns() if timing is not None else None
-                )
-                self.__command_timing_recording_started(
-                    timing, "queue_readiness", readiness_started_ns,
-                )
-                try:
-                    self.__record_queue_readiness_trace(command.filename, "queue_admission", {
-                        "schema": "queue_readiness.v1",
-                        "phase": "admission",
-                        "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                        "accepted": True,
-                        "queue_depth": queue_size if type(queue_size) is int else 0,
-                        "queue_depth_known": type(queue_size) is int,
-                    })
-                finally:
-                    self.__command_timing_recorded(
-                        timing, "queue_readiness", readiness_started_ns,
-                    )
+            queue_size = self.__put_ingress_command(command, timing)
 
         self.__command_timing_stamp(timing, "admission_complete_ns")
-
-        if duplicate_waiter_backpressure:
-            self.logger.warning(
-                "Rejecting duplicate %s for '%s': %d duplicate delete waiters at limit %d",
-                command.action,
-                command.filename,
-                duplicate_waiter_count,
-                Controller._MAX_DUPLICATE_DELETE_WAITERS
-            )
-            self.__record_command_breadcrumb(
-                command=command,
-                message="command_failed",
-                details={
-                    "command": getattr(command.action, "name", str(command.action)),
-                    "origin": getattr(command, "origin", "manual"),
-                    "file_name": command.filename,
-                    "queue_size": self.__safe_command_queue_size(),
-                    "error_code": 429,
-                    "reason": "duplicate_delete_waiters_full",
-                    "duplicate_waiter_count": duplicate_waiter_count,
-                    "limit": Controller._MAX_DUPLICATE_DELETE_WAITERS,
-                },
-                event_type="failure",
-            )
-            for callback in command.callbacks:
-                callback.on_failure(
-                    "Controller is busy with too many duplicate delete waiters",
-                    429
-                )
-            return
-
-        if duplicate_delete_command:
-            self.logger.info(
-                "Coalescing duplicate %s command for '%s'",
-                command.action,
-                command.filename
-            )
-            self.__record_command_breadcrumb(
-                command=command,
-                message="command_coalesced",
-                details={
-                    "command": getattr(command.action, "name", str(command.action)),
-                    "origin": getattr(command, "origin", "manual"),
-                    "file_name": command.filename,
-                    "queue_size": self.__safe_command_queue_size(),
-                    "reason": "duplicate_pending",
-                },
-                event_type="state_transition",
-            )
-            return
-
-        if delete_backpressure:
-            self.logger.warning(
-                "Rejecting %s for '%s': %d queued delete commands at limit %d",
-                command.action,
-                command.filename,
-                queued_delete_count,
-                Controller._MAX_PENDING_DELETE_COMMANDS
-            )
-            self.__record_command_breadcrumb(
-                command=command,
-                message="command_failed",
-                details={
-                    "command": getattr(command.action, "name", str(command.action)),
-                    "origin": getattr(command, "origin", "manual"),
-                    "file_name": command.filename,
-                    "queue_size": self.__safe_command_queue_size(),
-                    "error_code": 429,
-                    "reason": "delete_backlog_full",
-                    "queued_delete_count": queued_delete_count,
-                    "limit": Controller._MAX_PENDING_DELETE_COMMANDS,
-                },
-                event_type="failure",
-            )
-            for callback in command.callbacks:
-                callback.on_failure(
-                    "Controller is busy with too many pending delete commands",
-                    429
-                )
+        if admission is not None and admission.kind is not DeleteAdmissionKind.ENQUEUE:
+            self.__publish_delete_ingress_decision(command, admission)
             return
 
         self.wake_process()
@@ -7148,6 +7020,73 @@ class Controller:
             },
             event_type="state_transition",
         )
+
+    def __put_ingress_command(self, command: Command, timing: dict[str, object] | None) -> int | None:
+        self.__command_timing_stamp(timing, "queue_put_start_ns")
+        self.__command_queue.put(command)
+        if command.action == Controller.Command.Action.QUEUE:
+            try:
+                self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "queue_put")
+            except BaseException:
+                pass
+        self.__command_timing_stamp(timing, "queue_put_ns")
+        queue_size = self.__safe_command_queue_size()
+        if command.action == Controller.Command.Action.QUEUE:
+            readiness_started_ns = self.__command_monotonic_ns() if timing is not None else None
+            self.__command_timing_recording_started(timing, "queue_readiness", readiness_started_ns)
+            try:
+                self.__record_queue_readiness_trace(command.filename, "queue_admission", {
+                    "schema": "queue_readiness.v1",
+                    "phase": "admission",
+                    "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
+                    "accepted": True,
+                    "queue_depth": queue_size if type(queue_size) is int else 0,
+                    "queue_depth_known": type(queue_size) is int,
+                })
+            finally:
+                self.__command_timing_recorded(timing, "queue_readiness", readiness_started_ns)
+        return queue_size
+
+    def __publish_delete_ingress_decision(self, command: Command, admission: DeleteAdmission) -> None:
+        details: dict[str, object] = {
+            "command": getattr(command.action, "name", str(command.action)),
+            "origin": getattr(command, "origin", "manual"),
+            "file_name": command.filename,
+            "reason": admission.kind.value,
+        }
+        if admission.kind is DeleteAdmissionKind.COALESCE:
+            self.logger.info("Coalescing duplicate %s command for '%s'", command.action, command.filename)
+            details["queue_size"] = self.__safe_command_queue_size()
+            self.__record_command_breadcrumb(
+                command=command, message="command_coalesced", details=details, event_type="state_transition",
+            )
+            return
+
+        if admission.kind is DeleteAdmissionKind.WAITERS_FULL:
+            self.logger.warning(
+                "Rejecting duplicate %s for '%s': %d duplicate delete waiters at limit %d",
+                command.action, command.filename, admission.count, admission.limit,
+            )
+            error = "Controller is busy with too many duplicate delete waiters"
+            count_field = "duplicate_waiter_count"
+        else:
+            self.logger.warning(
+                "Rejecting %s for '%s': %d queued delete commands at limit %d",
+                command.action, command.filename, admission.count, admission.limit,
+            )
+            error = "Controller is busy with too many pending delete commands"
+            count_field = "queued_delete_count"
+        details.update({
+            "queue_size": self.__safe_command_queue_size(),
+            "error_code": 429,
+            count_field: admission.count,
+            "limit": admission.limit,
+        })
+        self.__record_command_breadcrumb(
+            command=command, message="command_failed", details=details, event_type="failure",
+        )
+        for callback in command.callbacks:
+            callback.on_failure(error, 429)
 
     def __get_model_files(self) -> List[ModelFile]:
         diagnostics = getattr(self.__context, "performance_diagnostics", None)
@@ -10916,22 +10855,28 @@ class Controller:
         action: Optional["Controller.Command.Action"] = None,
         *,
         for_coalescing: bool = False,
-    ) -> Optional["Controller.Command"]:
+    ) -> tuple[Command | None, int]:
+        """Find the exact representative or count the queued and deferred Delete backlog."""
         for command_process in self.__active_command_processes:
             if for_coalescing and not getattr(command_process, "accepts_callback_waiters", True):
                 continue
             if self.__active_command_matches_delete(command_process, file_id, action):
-                return command_process.command
+                return command_process.command, 0
 
+        queued_count = 0
         with self.__command_queue.mutex:
             for command in self.__command_queue.queue:
+                if not self.__is_delete_command_action(command.action):
+                    continue
                 if self.__queued_command_matches_delete(command, file_id, action):
-                    return command
+                    return command, 0
+                queued_count += 1
 
-        for command in self.__deferred_delete_commands():
+        deferred = self.__deferred_delete_commands()
+        for command in deferred:
             if self.__queued_command_matches_delete(command, file_id, action):
-                return command
-        return None
+                return command, 0
+        return None, queued_count + len(deferred)
 
     def __has_active_command_for_file_unlocked(self, file_id: str, action: Optional["Controller.Command.Action"] = None) -> bool:
         return any(
@@ -10950,7 +10895,8 @@ class Controller:
         file_id: str,
         action: Optional["Controller.Command.Action"] = None
     ) -> bool:
-        return self.__find_pending_delete_command_unlocked(file_id, action) is not None
+        pending, _ = self.__find_pending_delete_command_unlocked(file_id, action)
+        return pending is not None
 
     def __has_pending_delete_command(
         self,
@@ -10971,15 +10917,6 @@ class Controller:
                 command.filename == file_id
                 for command in self.__command_queue.queue
             )
-
-    def __pending_delete_command_count_unlocked(self) -> int:
-        with self.__command_queue.mutex:
-            queued_count = sum(
-                1
-                for command in self.__command_queue.queue
-                if self.__is_delete_command_action(command.action)
-            )
-        return queued_count + len(self.__deferred_delete_commands())
 
     def __defer_delete_command(
         self,

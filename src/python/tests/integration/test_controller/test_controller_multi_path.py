@@ -10,17 +10,21 @@ import unittest
 import shlex
 import time
 from queue import Empty
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import MagicMock, PropertyMock, patch
+from urllib.parse import urlencode
 
 import pytest
+from webtest import TestApp as WebTestApp
 
 from common import Args, Config, Context, Status, overrides
 from common.path_pair import PathPair, PathPairManager
-from controller import Controller, ControllerPersist
+from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
+from web import WebAppBuilder
+from web.auth_store import ApiKeyStore
 
 
 pytestmark = pytest.mark.timeout(30)
@@ -410,19 +414,34 @@ class TestControllerMultiPath(unittest.TestCase):
         )
         self.assertEqual(1024, os.path.getsize(os.path.join(self.local_movies, self.duplicate_name)))
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, tv_file.file_id))
         self._process_until(
-            lambda: not os.path.exists(os.path.join(self.local_tv, self.duplicate_name)),
-            "Timed out waiting for tv local duplicate to delete",
+            lambda: self._get_model_file_by_pair(self.tv_pair_id).state == ModelFile.State.DOWNLOADED,
+            "Timed out waiting for tv download publication before Delete Local",
         )
-        self.assertTrue(os.path.exists(os.path.join(self.local_movies, self.duplicate_name)))
-
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_REMOTE, tv_file.file_id))
-        self._process_until(
-            lambda: not os.path.exists(os.path.join(self.remote_tv, self.duplicate_name)),
-            "Timed out waiting for tv remote duplicate to delete",
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "delete-api-keys.json"))
+        key = store.create_api_key("delete-test", ["admin"])
+        app = WebTestApp(
+            WebAppBuilder(self.context, self.controller, AutoQueuePersist(), store).build(),
+            extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]},
         )
-        self.assertTrue(os.path.exists(os.path.join(self.remote_movies, self.duplicate_name)))
+        query = urlencode({"file_id": tv_file.file_id, "path_pair_id": self.tv_pair_id})
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for scope, selected, peer in (
+                    ("local", self.local_tv, self.local_movies), ("remote", self.remote_tv, self.remote_movies)):
+                pending = executor.submit(app.delete, f"/server/command/delete_{scope}/{self.duplicate_name}?{query}")
+                self._process_until(
+                    pending.done, f"Timed out waiting for the authenticated Delete {scope} response",
+                )
+                response = pending.result()
+                self.assertEqual(200, response.status_int)
+                self.assertEqual(f"Requested {scope} delete for file '{self.duplicate_name}'", response.text)
+                self._process_until(
+                    lambda: not os.path.exists(os.path.join(selected, self.duplicate_name)),
+                    f"Timed out waiting for tv {scope} duplicate to delete",
+                )
+                with open(os.path.join(peer, self.duplicate_name), "rb") as peer_file:
+                    self.assertEqual(bytes([255]) * 1024, peer_file.read())
 
     def test_refresh_path_pairs_picks_up_newly_enabled_pair_without_restart(self):
         self.context.path_pair_manager.update_pair(
