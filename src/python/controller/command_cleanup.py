@@ -23,6 +23,7 @@ from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
 from .delete.delete_process import DeleteProcess
+from .delete_ingress import DeleteAdmissions
 
 if TYPE_CHECKING:
     from .controller import Controller
@@ -144,22 +145,23 @@ class CommandProcesses:
     """Track physical ownership until the exact native disposal is confirmed."""
 
     def __init__(self, wake: Callable[[], None], limit: int) -> None:
-        self._active: list[CommandProcess] = []
+        self.admissions = DeleteAdmissions()
         self._closing = False
         self._wake = wake
         self._executor = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="seedsync-delete-cleanup")
 
     def __len__(self) -> int:
-        return len(self._active)
+        return self.admissions.native_count()
 
     def __iter__(self) -> Iterator[CommandProcess]:
-        return iter(tuple(self._active))
+        return iter(self.admissions.native())
 
     def register(self, owner: CommandProcess) -> None:
-        self._active.append(owner)
+        self.admissions.bind_process(owner)
 
     def start(self, owner: CommandProcess) -> bool:
-        if self._closing:
+        if self._closing or self.admissions.native_for(owner.file_id, owner.command.action):
+            self.admissions.release(owner.command)
             return False
         self.register(owner)
         startup: Future[_DeleteStartReceipt] = Future()
@@ -188,7 +190,7 @@ class CommandProcesses:
         return None
 
     def retire(self, owner: CommandProcess) -> None:
-        self._active.remove(owner)
+        self.admissions.retire_process(owner)
 
     def submit(self, collect: Callable[[], _Receipt], *, wake: bool = True) -> Future[_Receipt]:
         future = self._executor.submit(collect)
@@ -197,9 +199,8 @@ class CommandProcesses:
         return future
 
     def preserve_stop_marker(self, file_id: str) -> None:
-        for owner in self._active:
-            if owner.file_id == file_id:
-                owner.provisional_stop_epoch = None
+        for owner in self.admissions.native_for(file_id):
+            owner.provisional_stop_epoch = None
 
     def begin_close(
             self, command_lock: ContextManager[object],
@@ -230,7 +231,7 @@ class CommandProcesses:
                 teardown(f"active command process {getattr(owner.process, 'name', '?')}", owner.process)
                 owner.close_result()
         with command_lock:
-            self._active.clear()
+            self.admissions.clear()
 
 
 class CommandProcessCleanup:

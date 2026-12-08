@@ -1,7 +1,16 @@
 """Admission policy for local and remote Delete requests."""
 
+from __future__ import annotations
+
+from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .command_cleanup import CommandProcess
+    from .controller import Controller
+    from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
 
 
 class DeleteAdmissionKind(Enum):
@@ -25,6 +34,14 @@ class DeleteAdmission:
     promote_origin: bool = False
 
 
+@dataclass(frozen=True)
+class LocalDeletePreparation:
+    file_id: str
+    scope: LocalDeleteScope
+    lifecycle: int
+    future: Future[LocalDeletePlan]
+
+
 def decide_delete_admission(
         pending: PendingDelete | None, backlog: int, *, waiters: int, origin: str, remote: bool,
         waiter_limit: int, backlog_limit: int,
@@ -39,3 +56,152 @@ def decide_delete_admission(
         DeleteAdmissionKind.COALESCE, pending.waiters + waiters,
         promote_origin=remote and pending.origin == "auto_queue" and origin != "auto_queue",
     )
+
+
+class _Phase(Enum):
+    QUEUED = "queued"
+    DISPATCH = "dispatch"
+    PARKED = "parked"
+
+
+@dataclass
+class _Waiting:
+    command: Controller.Command
+    phase: _Phase = _Phase.QUEUED
+
+
+class DeleteAdmissions:
+    """Keep waiting and physical leases under the caller's command-state lock."""
+
+    def __init__(self) -> None:
+        self._waiting: dict[tuple[str, Controller.Command.Action], _Waiting] = {}
+        self._native: dict[tuple[str, Controller.Command.Action], list[CommandProcess]] = {}
+
+    def admit(
+            self, command: Controller.Command, file_id: str, *, remote: bool,
+            waiter_limit: int, backlog_limit: int,
+    ) -> DeleteAdmission:
+        command.delete_identity = file_id
+        key = self._key(command)
+        representative = next((
+            owner.command for owner in self._native.get(key, ()) if owner.accepts_callback_waiters
+        ), None)
+        waiting = self._waiting.get(key)
+        if representative is None and waiting is not None:
+            representative = waiting.command
+        pending = None if representative is None else PendingDelete(
+            representative.duplicate_waiter_count, representative.origin,
+        )
+        backlog = 0 if pending is not None else sum(lease.phase is not _Phase.DISPATCH for lease in self._waiting.values())
+        decision = decide_delete_admission(
+            pending, backlog, waiters=len(command.callbacks), origin=command.origin, remote=remote,
+            waiter_limit=waiter_limit, backlog_limit=backlog_limit,
+        )
+        if decision.kind is DeleteAdmissionKind.ENQUEUE:
+            self._waiting[key] = _Waiting(command)
+        elif decision.kind is DeleteAdmissionKind.COALESCE and representative is not None:
+            if decision.promote_origin:
+                representative.origin = command.origin
+                representative.lifecycle_token = None
+            representative.callbacks.extend(command.callbacks)
+            representative.duplicate_waiter_count = decision.count
+        return decision
+
+    @staticmethod
+    def _key(command: Controller.Command) -> tuple[str, Controller.Command.Action]:
+        return command.delete_identity, command.action
+
+    def claim(self, command: Controller.Command) -> bool:
+        lease = self._waiting.get(self._key(command))
+        if lease is None or lease.command is not command or lease.phase is not _Phase.QUEUED:
+            return False
+        lease.phase = _Phase.DISPATCH
+        return True
+
+    def bind_file(self, command: Controller.Command, file_id: str) -> bool:
+        old_key = self._key(command)
+        lease = self._waiting.get(old_key)
+        if lease is None or lease.command is not command or lease.phase is not _Phase.DISPATCH:
+            return False
+        key = file_id, command.action
+        if key == old_key:
+            return True
+        if key in self._waiting or any(owner.accepts_callback_waiters for owner in self._native.get(key, ())):
+            return False
+        del self._waiting[old_key]
+        command.delete_identity = file_id
+        self._waiting[key] = lease
+        return True
+
+    def park(self, command: Controller.Command) -> None:
+        key = self._key(command)
+        lease = self._waiting[key]
+        assert lease.command is command
+        # A retry reaches the parked list in arrival order for this attempt.
+        del self._waiting[key]
+        lease.phase = _Phase.PARKED
+        self._waiting[key] = lease
+
+    def requeue(self, command: Controller.Command) -> None:
+        lease = self._waiting.get(self._key(command))
+        if lease is not None and lease.command is command and lease.phase is _Phase.PARKED:
+            lease.phase = _Phase.QUEUED
+
+    def parked_commands(self) -> tuple[Controller.Command, ...]:
+        return tuple(lease.command for lease in self._waiting.values() if lease.phase is _Phase.PARKED)
+
+    def parked_proofs(self) -> tuple[tuple[Controller.Command, LocalDeletePreparation], ...]:
+        return tuple((command, proof) for command in self.parked_commands()
+                     if (proof := command.local_delete_preparation) is not None)
+
+    def take_proofs(self, *, resume: bool) -> tuple[tuple[Controller.Command, LocalDeletePreparation], ...]:
+        proofs = tuple((command, proof) for command, proof in self.parked_proofs() if not resume or proof.future.done())
+        transition = self.requeue if resume else self.release
+        for command, _ in proofs:
+            transition(command)
+        return proofs
+
+    def release(self, command: Controller.Command) -> None:
+        key = self._key(command)
+        lease = self._waiting.get(key)
+        if lease is not None and lease.command is command:
+            del self._waiting[key]
+
+    def release_dispatches(self) -> None:
+        for key, lease in tuple(self._waiting.items()):
+            if lease.phase is _Phase.DISPATCH:
+                del self._waiting[key]
+
+    def pending(self, file_id: str, action: Controller.Command.Action) -> bool:
+        key = file_id, action
+        return key in self._waiting or key in self._native
+
+    def file_ids(self) -> set[str]:
+        return {file_id for file_id, _ in self._waiting.keys() | self._native.keys()}
+
+    def bind_process(self, owner: CommandProcess) -> None:
+        self.release(owner.command)
+        owner.command.delete_identity = owner.file_id
+        self._native.setdefault(self._key(owner.command), []).append(owner)
+
+    def native_for(self, file_id: str, action: Controller.Command.Action | None = None) -> tuple[CommandProcess, ...]:
+        if action is not None:
+            return tuple(self._native.get((file_id, action), ()))
+        return tuple(owner for (identity, _), owners in self._native.items() if identity == file_id for owner in owners)
+
+    def native(self) -> tuple[CommandProcess, ...]:
+        return tuple(owner for owners in self._native.values() for owner in owners)
+
+    def native_count(self) -> int:
+        return sum(map(len, self._native.values()))
+
+    def retire_process(self, owner: CommandProcess) -> None:
+        key = owner.file_id, owner.command.action
+        owners = self._native[key]
+        owners.remove(owner)
+        if not owners:
+            del self._native[key]
+
+    def clear(self) -> None:
+        self._waiting.clear()
+        self._native.clear()

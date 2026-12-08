@@ -2459,12 +2459,38 @@ class TestController(unittest.TestCase):
                 active_command, "active", "active", MagicMock(), MagicMock(), True
             )
         ])
-        self.controller._Controller__command_queue.put(queued_command)
-        self.controller._Controller__deferred_delete_command_refs = [deferred_command]
+        self.controller.queue_command(queued_command)
+        self.controller.queue_command(deferred_command)
+        queue = self.controller._Controller__command_queue
+        with queue.mutex:
+            queue.queue.remove(deferred_command)
+        admissions = self.controller._Controller__command_processes.admissions
+        self.assertTrue(admissions.claim(deferred_command))
+        admissions.park(deferred_command)
 
         protected = self.controller._snapshot_delete_command_file_ids()
 
         self.assertEqual({"active", "queued", "deferred"}, protected)
+
+    def test_parked_delete_protects_exact_legacy_and_configured_paths(self):
+        controller = self.controller
+        legacy = ModelFile("same", False)
+        scoped = ModelFile("same", False)
+        scoped.path_pair_id = "movies"
+        files = {file.file_id: file for file in (legacy, scoped)}
+        controller._Controller__model.get_file.side_effect = files.__getitem__
+        admissions = controller._Controller__command_processes.admissions
+        queue = controller._Controller__command_queue
+        for file in (legacy, scoped):
+            command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+            controller.queue_command(command)
+            self.assertIs(command, queue.get_nowait())
+            self.assertTrue(admissions.claim(command))
+            admissions.park(command)
+
+        self.assertEqual({legacy.file_id}, controller._Controller__path_pair_busy_file_ids_locked(None))
+        self.assertEqual({scoped.file_id}, controller._Controller__path_pair_busy_file_ids_locked("movies"))
+        self.assertEqual(set(), controller._Controller__path_pair_busy_file_ids_locked("peer"))
 
     def _make_auxiliary_worker(self, name):
         def build():
@@ -3435,9 +3461,7 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "dup")
         callback = MagicMock()
         command.add_callback(callback)
-        self.controller._Controller__command_queue.put(
-            first_command
-        )
+        self.controller.queue_command(first_command)
 
         self.controller.queue_command(command)
 
@@ -3458,10 +3482,12 @@ class TestController(unittest.TestCase):
         active.add_callback(first_callback)
         self._set_command_processes([
             SimpleNamespace(command=old, file_id=name, accepts_callback_waiters=False),
-            SimpleNamespace(command=active, file_id=name, accepts_callback_waiters=True),
         ])
         queued = Controller.Command(action.DELETE_LOCAL, name)
-        controller._Controller__command_queue.put(queued)
+        controller.queue_command(queued)
+        controller._Controller__command_processes.register(
+            SimpleNamespace(command=active, file_id=name, accepts_callback_waiters=True),
+        )
         duplicate = Controller.Command(action.DELETE_LOCAL, name)
         callbacks = [MagicMock(), MagicMock()]
         duplicate.callbacks.extend(callbacks)
@@ -3503,6 +3529,48 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
         process.start.assert_called_once_with()
 
+    def test_dequeued_auto_remote_delete_joins_a_manual_request_during_authority_check(self):
+        controller = self.controller
+        file = ModelFile("selected", False)
+        file.remote_size = 8
+        controller._Controller__model.get_file.return_value = file
+        auto_delete = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id, origin="auto_queue")
+        auto_delete.lifecycle_token = controller.remote_delete_lifecycle_token(file)
+        manual = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id)
+        callback = MagicMock()
+        manual.add_callback(callback)
+        entered, release = threading.Event(), threading.Event()
+
+        def held_proof(current):
+            self.assertIs(current, file)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return False
+
+        controller.queue_command(auto_delete)
+        with patch.object(controller, "is_remote_delete_eligible", side_effect=held_proof), \
+                patch("controller.controller.DeleteRemoteProcess") as worker, ThreadPoolExecutor(max_workers=1) as executor:
+            process = worker.return_value
+            process.is_alive.return_value = False
+            process.propagate_exception.return_value = None
+            drain = executor.submit(controller._Controller__process_commands)
+            try:
+                self.assertTrue(entered.wait(3))
+                controller.queue_command(manual)
+                self.assertTrue(controller._Controller__command_queue.empty())
+                self.assertEqual([callback], auto_delete.callbacks)
+                self.assertEqual("manual", auto_delete.origin)
+                callback.on_success.assert_not_called()
+                callback.on_failure.assert_not_called()
+            finally:
+                release.set()
+            drain.result(timeout=5)
+            controller._Controller__cleanup_commands()
+        worker.assert_called_once()
+        process.start.assert_called_once_with()
+        callback.on_success.assert_called_once_with()
+        callback.on_failure.assert_not_called()
+
     def test_queue_command_auto_remote_delete_keeps_pending_manual_authority(self):
         manual_command = Controller.Command(Controller.Command.Action.DELETE_REMOTE, "dup")
         auto_command = Controller.Command(
@@ -3532,7 +3600,7 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "dup")
         callback = MagicMock()
         command.add_callback(callback)
-        self.controller._Controller__command_queue.put(first_command)
+        self.controller.queue_command(first_command)
 
         self.controller.queue_command(command)
 
@@ -3578,7 +3646,7 @@ class TestController(unittest.TestCase):
 
     def test_queue_command_rejects_delete_requests_when_delete_backlog_is_full(self):
         for index in range(Controller._MAX_PENDING_DELETE_COMMANDS):
-            self.controller._Controller__command_queue.put(
+            self.controller.queue_command(
                 Controller.Command(Controller.Command.Action.DELETE_LOCAL, "dup{}".format(index))
             )
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "dup-next")
@@ -3717,7 +3785,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__pending_completion_file_names = {("pending", None, None)}
         self.controller._Controller__persist.stopped_file_names = {"stopped"}
-        self.controller._Controller__command_queue.put(
+        self.controller.queue_command(
             Controller.Command(Controller.Command.Action.DELETE_REMOTE, "deleting")
         )
         self.controller._Controller__startup_recovery_done = True
@@ -8009,7 +8077,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file_ids.return_value = set()
         self.controller._Controller__model.get_file_names.return_value = set()
         diff_models.return_value = [SimpleNamespace(change=ModelDiff.Change.ADDED, new_file=file)]
-        self.controller._Controller__command_queue.put(
+        self.controller.queue_command(
             Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         )
 
@@ -12587,6 +12655,9 @@ class TestController(unittest.TestCase):
         self.assertTrue(controller._has_active_command_for_file(file.file_id))
         self.assertFalse(owner.accepts_callback_waiters)
         later = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+        controller.queue_command(later)
+        self.assertIs(later, controller._Controller__command_queue.get_nowait())
+        self.assertTrue(controller._Controller__command_processes.admissions.claim(later))
         deferred = []
         fail = MagicMock()
         self.assertFalse(controller._Controller__admit_delete_worker(later, file, deferred, fail))
@@ -24721,8 +24792,11 @@ class TestController(unittest.TestCase):
                 elif case == "retry_status":
                     self.controller._Controller__lftp_status_poll_retry_active = True
                 elif case == "active_command":
+                    active = Controller.Command(Controller.Command.Action.DELETE_LOCAL, release.file_id)
                     self._set_command_processes([
-                        SimpleNamespace(file_id=release.file_id)
+                        Controller.CommandProcessWrapper(
+                            active, release.file_id, release.name, MagicMock(), MagicMock(), True,
+                        )
                     ])
                 elif case == "active_compare":
                     self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
@@ -26440,7 +26514,7 @@ class TestController(unittest.TestCase):
             with patch.object(
                 self.controller, "_Controller__queue_delete_local_process", side_effect=delete_side_effect
             ):
-                self.controller._Controller__command_queue.put(
+                self.controller.queue_command(
                     Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
                 )
                 self.controller._Controller__process_commands()
@@ -26760,7 +26834,7 @@ class TestController(unittest.TestCase):
         stale_delete.lifecycle_token = self.controller.remote_delete_lifecycle_token(file)
         stale_delete.add_callback(callback)
         self.controller._Controller__command_queue.put(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
-        self.controller._Controller__command_queue.put(stale_delete)
+        self.controller.queue_command(stale_delete)
         self.controller._Controller__process_commands()
         callback.on_failure.assert_called_once()
         self.assertEqual(409, callback.on_failure.call_args.args[1])

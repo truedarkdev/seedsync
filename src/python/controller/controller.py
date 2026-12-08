@@ -47,7 +47,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .auxiliary_process import AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
-from .delete_ingress import DeleteAdmission, DeleteAdmissionKind, PendingDelete, decide_delete_admission
+from .delete_ingress import DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from . import placement_publication
@@ -127,7 +127,7 @@ from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
-from .delete.delete_plan import LocalDeleteMode, LocalDeletePlan, LocalDeleteProof, LocalDeleteScope
+from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
@@ -775,14 +775,6 @@ class _PendingFinalVerification:
     invalidation: tuple[str, int] | None = None
 
 
-@dataclass(frozen=True)
-class _LocalDeletePreparation:
-    file_id: str
-    scope: LocalDeleteScope
-    lifecycle: int
-    future: Future[LocalDeletePlan]
-
-
 class _ManualRetryMove(_ChildPublicationBoundary):
     """Use the native publisher's private-copy path for one fully staged root."""
 
@@ -1317,7 +1309,6 @@ class Controller:
     __remote_delete_success_listeners: list[Callable[[ModelFile], None]]
     __download_start_listeners: list[Callable[[ModelFile], None]]
     __download_start_state: dict[str, DownloadStartLifecycleEntry]
-    __deferred_delete_command_refs: list[Controller.Command]
     __startup_validation_error: Optional[str]
     __path_pair_runtime_error: Optional[str]
     __stop_resume_trace_cycle_id: int
@@ -1328,7 +1319,7 @@ class Controller:
 
     # ModelUpdater intentionally shares this controller-owned runtime state.
     # The explicit mangled aliases describe that combined strict boundary
-    # without adding a public faÃ§ade or changing the runtime representation.
+    # without adding a public interface or changing the runtime representation.
     _Controller__context: Context
     _Controller__persist: ControllerPersist
     _Controller__model: Model
@@ -1419,7 +1410,7 @@ class Controller:
             self.callbacks: List[Controller.Command.ICallback] = []
             self.duplicate_waiter_count = 0
             self.delete_identity = filename
-            self.local_delete_preparation: _LocalDeletePreparation | None = None
+            self.local_delete_preparation: LocalDeletePreparation | None = None
             self.lifecycle_token: Optional[tuple[int, int]] = None
             self.retry_move_guard: Optional[str] = None
             self.retry_collision_result: RetiredRetryCollision | RetryMoveFailure | None = None
@@ -4826,9 +4817,9 @@ class Controller:
             for command in queued_commands:
                 if self.__command_targets_path_pair(command, pair_id):
                     file_ids.add(command.filename)
-            for command in self.__deferred_delete_commands():
+            for command in self.__command_processes.admissions.parked_commands():
                 if self.__command_targets_path_pair(command, pair_id):
-                    file_ids.add(command.filename)
+                    file_ids.add(command.delete_identity)
         return file_ids
 
     def _record_worker_dispatch(self, kind: str, file_id: str) -> None:
@@ -6823,23 +6814,7 @@ class Controller:
 
     def _snapshot_delete_command_file_ids(self) -> Set[str]:
         with self.__command_state_lock():
-            protected = {
-                command_process.file_id
-                for command_process in self.__command_processes
-                if self.__is_delete_command_action(command_process.command.action)
-            }
-            with self.__command_queue.mutex:
-                protected.update(
-                    self.__delete_command_identity(command)
-                    for command in self.__command_queue.queue
-                    if self.__is_delete_command_action(command.action)
-                )
-            protected.update(
-                self.__delete_command_identity(command)
-                for command in self.__deferred_delete_commands()
-                if self.__is_delete_command_action(command.action)
-            )
-        return protected
+            return self.__command_processes.admissions.file_ids()
 
     def _prune_download_start_lifecycles(
         self,
@@ -7009,25 +6984,12 @@ class Controller:
                 if not admitted:
                     return
                 self.__command_timing_stamp(timing, "flow_lock_acquired_ns")
-                duplicate, backlog = self.__find_pending_delete_command_unlocked(
-                    delete_identity, command.action, for_coalescing=True,
-                )
-                pending = None if duplicate is None else PendingDelete(
-                    getattr(duplicate, "duplicate_waiter_count", 0), getattr(duplicate, "origin", "manual"),
-                )
-                admission = decide_delete_admission(
-                    pending, backlog, waiters=len(command.callbacks), origin=getattr(command, "origin", "manual"),
-                    remote=command.action == Controller.Command.Action.DELETE_REMOTE,
+                admission = self.__command_processes.admissions.admit(
+                    command, delete_identity, remote=command.action == Controller.Command.Action.DELETE_REMOTE,
                     waiter_limit=self._MAX_DUPLICATE_DELETE_WAITERS, backlog_limit=self._MAX_PENDING_DELETE_COMMANDS,
                 )
                 if admission.kind is DeleteAdmissionKind.ENQUEUE:
                     queue_size = self.__put_ingress_command(command, timing)
-                elif duplicate is not None and admission.kind is DeleteAdmissionKind.COALESCE:
-                    if admission.promote_origin:
-                        duplicate.origin = command.origin
-                        duplicate.lifecycle_token = None
-                    duplicate.callbacks.extend(command.callbacks)
-                    duplicate.duplicate_waiter_count = admission.count
         else:
             queue_size = self.__put_ingress_command(command, timing)
 
@@ -11055,113 +11017,26 @@ class Controller:
             Controller.Command.Action.DELETE_REMOTE,
         )
 
-    def __canonical_delete_command_identity(self, command: "Controller.Command") -> str:
-        identity = command.filename
+    def __canonical_delete_command_identity(self, command: Command) -> str:
         try:
             file = self.__model.get_file(command.filename)
         except Exception:
             file = None
         file_id = getattr(file, "file_id", None)
-        if isinstance(file_id, str) and file_id:
-            identity = file_id
-        command.delete_identity = identity
-        return identity
+        return file_id if isinstance(file_id, str) and file_id else command.filename
 
-    @staticmethod
-    def __delete_command_identity(command: "Controller.Command") -> str:
-        return getattr(command, "delete_identity", command.filename)
+    @property
+    def __deferred_delete_command_refs(self) -> list[Command]:
+        # Publication gates still inspect parked commands under the command lock.
+        return list(self.__command_processes.admissions.parked_commands())
 
-    def __deferred_delete_commands(self) -> List["Controller.Command"]:
-        commands = getattr(self, "_Controller__deferred_delete_command_refs", None)
-        if not isinstance(commands, list):
-            commands = []
-            self.__deferred_delete_command_refs = commands
-        command_items = cast(list[object], commands)
-        if not all(isinstance(command, Controller.Command) for command in command_items):
-            self.__deferred_delete_command_refs = []
-            return self.__deferred_delete_command_refs
-        return cast(list[Controller.Command], command_items)
-
-    def __active_command_matches_delete(
-        self,
-        command_process: "Controller.CommandProcessWrapper",
-        file_id: str,
-        action: Optional["Controller.Command.Action"] = None
-    ) -> bool:
-        if action is not None and command_process.command.action != action:
-            return False
-        return command_process.file_id == file_id or \
-            self.__delete_command_identity(command_process.command) == file_id
-
-    def __queued_command_matches_delete(
-        self,
-        command: "Controller.Command",
-        file_id: str,
-        action: Optional["Controller.Command.Action"] = None
-    ) -> bool:
-        return self.__is_delete_command_action(command.action) and \
-            (action is None or command.action == action) and \
-            self.__delete_command_identity(command) == file_id
-
-    def __find_pending_delete_command_unlocked(
-        self,
-        file_id: str,
-        action: Optional["Controller.Command.Action"] = None,
-        *,
-        for_coalescing: bool = False,
-    ) -> tuple[Command | None, int]:
-        """Find the exact representative or count the queued and deferred Delete backlog."""
-        for command_process in self.__command_processes:
-            if for_coalescing and not getattr(command_process, "accepts_callback_waiters", True):
-                continue
-            if self.__active_command_matches_delete(command_process, file_id, action):
-                return command_process.command, 0
-
-        queued_count = 0
-        with self.__command_queue.mutex:
-            for command in self.__command_queue.queue:
-                if not self.__is_delete_command_action(command.action):
-                    continue
-                if self.__queued_command_matches_delete(command, file_id, action):
-                    return command, 0
-                queued_count += 1
-
-        deferred = self.__deferred_delete_commands()
-        for command in deferred:
-            if self.__queued_command_matches_delete(command, file_id, action):
-                return command, 0
-        return None, queued_count + len(deferred)
-
-    def __has_active_command_for_file_unlocked(self, file_id: str, action: Optional["Controller.Command.Action"] = None) -> bool:
-        return any(
-            self.__active_command_matches_delete(command_process, file_id, action)
-            for command_process in self.__command_processes
-        )
-
-    def _has_active_command_for_file(self, file_id: str, action: Optional["Controller.Command.Action"] = None) -> bool:
+    def _has_active_command_for_file(self, file_id: str, action: Command.Action | None = None) -> bool:
         with self.__command_state_lock():
-            return self.__has_active_command_for_file_unlocked(file_id, action)
-
-    __has_active_command_for_file = _has_active_command_for_file
-
-    def __has_pending_delete_command_unlocked(
-        self,
-        file_id: str,
-        action: Optional["Controller.Command.Action"] = None
-    ) -> bool:
-        pending, _ = self.__find_pending_delete_command_unlocked(file_id, action)
-        return pending is not None
-
-    def __has_pending_delete_command(
-        self,
-        file_id: str,
-        action: Optional["Controller.Command.Action"] = None
-    ) -> bool:
-        with self.__command_state_lock():
-            return self.__has_pending_delete_command_unlocked(file_id, action)
+            return bool(self.__command_processes.admissions.native_for(file_id, action))
 
     def __has_pending_delete_local_command(self, file_id: str) -> bool:
-        return self.__has_pending_delete_command(file_id, Controller.Command.Action.DELETE_LOCAL)
+        with self.__command_state_lock():
+            return self.__command_processes.admissions.pending(file_id, Controller.Command.Action.DELETE_LOCAL)
 
     def __has_queued_queue_command(self, file_id: str) -> bool:
         """Whether an exact Queue command owns the next command handoff."""
@@ -11172,57 +11047,36 @@ class Controller:
                 for command in self.__command_queue.queue
             )
 
-    def __defer_delete_command(
-        self,
-        command: "Controller.Command",
-        deferred_commands: List["Controller.Command"]
-    ) -> None:
+    def __defer_delete_command(self, command: Command, deferred_commands: list[Command]) -> None:
         with self.__command_state_lock():
+            self.__command_processes.admissions.park(command)
             deferred_commands.append(command)
-            self.__deferred_delete_commands().append(command)
 
-    def __requeue_deferred_commands(self, deferred_commands: List["Controller.Command"]) -> None:
+    def __requeue_deferred_commands(self, deferred_commands: list[Command]) -> None:
         with self.__command_state_lock():
-            deferred_refs = self.__deferred_delete_commands()
-            for deferred_command in deferred_commands:
-                if deferred_command in deferred_refs:
-                    deferred_refs.remove(deferred_command)
-                self.__command_queue.put(deferred_command)
+            for command in deferred_commands:
+                self.__command_processes.admissions.requeue(command)
+                self.__command_queue.put(command)
 
     def __requeue_ready_delete_proofs(self, drain_file_ids: set[str]) -> None:
         with self.__command_state_lock():
-            pending = self.__deferred_delete_commands()
-            for command in tuple(pending):
-                proof = command.local_delete_preparation
-                if proof is not None and proof.future.done():
-                    drain_file_ids.add(proof.file_id)
-                    pending.remove(command)
-                    self.__command_queue.put(command)
+            for command, proof in self.__command_processes.admissions.take_proofs(resume=True):
+                drain_file_ids.add(proof.file_id)
+                self.__command_queue.put(command)
 
     def __cancel_local_delete_proofs(self) -> None:
-        proofs: list[tuple[Controller.Command, _LocalDeletePreparation]] = []
         with self.__command_state_lock():
-            pending = self.__deferred_delete_commands()
-            for command in tuple(pending):
-                proof = command.local_delete_preparation
-                if proof is not None:
-                    pending.remove(command)
-                    self.__pending_command_dispatch_file_ids.discard(proof.file_id)
-                    proofs.append((command, proof))
+            proofs = self.__command_processes.admissions.take_proofs(resume=False)
+            self.__pending_command_dispatch_file_ids.difference_update(proof.file_id for _, proof in proofs)
         for command, proof in proofs:
             proof.future.cancel()
-            for callback in command.callbacks:
-                self.__best_effort_teardown(
-                    "Delete Local proof callback", lambda: callback.on_failure("Controller is busy", 503),
-                )
+            CommandProcess.notify_unstarted(tuple(command.callbacks))
 
     def __defer_delete_at_capacity(
             self, command: Command, deferred_commands: list[Command], *, preparing: bool = False,
     ) -> bool:
         with self.__command_state_lock():
-            preparations = sum(
-                command.local_delete_preparation is not None for command in self.__deferred_delete_commands()
-            )
+            preparations = len(self.__command_processes.admissions.parked_proofs())
             active = len(self.__command_processes) + preparations
         limit = self._MAX_CONCURRENT_COMMAND_PROCESSES
         # Leave one executor thread available to collect or dispose a native
@@ -13458,9 +13312,9 @@ class Controller:
     ) -> bool:
         if self.__defer_delete_at_capacity(command, deferred_commands):
             return False
-        if any(
-                owner.disposal is not None and self.__active_command_matches_delete(owner, file.file_id, command.action)
-                for owner in self.__command_processes):
+        with self.__command_state_lock():
+            native = self.__command_processes.admissions.native_for(file.file_id, command.action)
+        if any(owner.disposal is not None for owner in native):
             self.__defer_delete_command(command, deferred_commands)
             return False
         if not self.__cancel_folder_resume_for(file):
@@ -13547,10 +13401,10 @@ class Controller:
                 if self.__defer_delete_at_capacity(command, deferred_commands, preparing=True):
                     return
                 receipt = self.__command_processes.submit(scope.prepare)
-                command.local_delete_preparation = _LocalDeletePreparation(file_id, scope, lifecycle, receipt)
+                command.local_delete_preparation = LocalDeletePreparation(file_id, scope, lifecycle, receipt)
                 if not receipt.done():
                     with self.__command_state_lock():
-                        self.__deferred_delete_commands().append(command)
+                        self.__command_processes.admissions.park(command)
                     return
                 plan = receipt.result()
         except (LftpError, OSError) as error:
@@ -13572,6 +13426,8 @@ class Controller:
             self.__persist.stopped_file_names.add(file_id)
             self.__validate_worker.control_process.clear(file_id)
             self.__complete_delete_local_lifecycle(file_id, file.path_pair_id, file.name)
+            with self.__command_state_lock():
+                self.__command_processes.admissions.release(command)
             for callback in command.callbacks:
                 callback.on_success()
             self.__record_command_breadcrumb(
@@ -13610,12 +13466,19 @@ class Controller:
             self, command: Command, file: ModelFile, deferred_commands: list[Command],
             fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
-        if getattr(command, "origin", "manual") == "auto_queue" and (
-                getattr(command, "lifecycle_token", None) != self.remote_delete_lifecycle_token(file)
+        with self.__command_state_lock():
+            origin, token = command.origin, command.lifecycle_token
+        if origin == "auto_queue" and (
+                token != self.remote_delete_lifecycle_token(file)
                 or not self.is_remote_delete_eligible(file)
         ):
-            fail(command, "Auto-queue remote delete no longer has current lifecycle authority", 409, file)
-            return
+            with self.__command_state_lock():
+                refused = command.origin == "auto_queue"
+                if refused:
+                    self.__command_processes.admissions.release(command)
+            if refused:
+                fail(command, "Auto-queue remote delete no longer has current lifecycle authority", 409, file)
+                return
         if file.state not in (
                 ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED, ModelFile.State.DELETED,
         ):
@@ -13668,8 +13531,9 @@ class Controller:
             with self.__work_state_lock:
                 parked = {entry.file_id for entry in self.__auxiliary_start_dispatches.values()}
                 with self.__command_state_lock():
-                    parked.update(command.local_delete_preparation.file_id for command in self.__deferred_delete_commands()
-                                  if command.local_delete_preparation is not None)
+                    admissions = self.__command_processes.admissions
+                    parked.update(proof.file_id for _, proof in admissions.parked_proofs())
+                    admissions.release_dispatches()
                 self.__pending_command_dispatch_file_ids.difference_update(drain_file_ids - parked)
             self.__command_dispatch_drain_file_ids = None
 
@@ -14187,6 +14051,9 @@ class Controller:
             if isinstance(retired, RetiredRetryCollision):
                 _command.retry_collision_result = None
                 self._release_move_attempt(retired.authority.target.file_id, retired.authority)
+            if self.__is_delete_command_action(_command.action):
+                with self.__command_state_lock():
+                    self.__command_processes.admissions.release(_command)
             if _command.retry_move_copy is not None:
                 self.__retry_moves.finish(_command)
             if _command.origin == "startup_recovery":
@@ -14259,6 +14126,10 @@ class Controller:
                 command = next(resumed_commands, None)
                 if command is None:
                     break
+            if self.__is_delete_command_action(command.action):
+                with self.__command_state_lock():
+                    if not self.__command_processes.admissions.claim(command):
+                        continue
             if command.action == Controller.Command.Action.RETRY_MOVE and \
                     not retry_moves.dequeued(command, self.__retry_move_census_current):
                 continue
@@ -14304,6 +14175,12 @@ class Controller:
                 )
                 _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                 continue
+            if self.__is_delete_command_action(command.action) and command.delete_identity != file.file_id:
+                with self.__command_state_lock():
+                    bound = self.__command_processes.admissions.bind_file(command, file.file_id)
+                if not bound:
+                    _notify_failure(command, "Controller is busy", 503, file)
+                    continue
             self.__command_timing_stamp(timing, "model_resolved_ns")
             if command.origin != "startup_recovery" and command.action in (
                     Controller.Command.Action.QUEUE, Controller.Command.Action.STOP,
