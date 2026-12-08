@@ -11,6 +11,7 @@ import shlex
 import time
 from queue import Empty
 from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.parse import urlencode
 
@@ -266,7 +267,7 @@ class TestControllerMultiPath(unittest.TestCase):
         delete.add_callback(callback)
         self.controller.queue_command(delete)
         self.controller.process()
-        wrapper, = self.controller._Controller__active_command_processes
+        wrapper, = self.controller._Controller__command_processes
         wrapper.process.join(timeout=5)
         self.assertEqual(0, wrapper.process.exitcode)
         self.assertFalse(os.path.exists(os.path.join(stage, delete_name)))
@@ -291,6 +292,14 @@ class TestControllerMultiPath(unittest.TestCase):
 
         held_result = HeldResult()
         wrapper.delete_local_result_queue = held_result
+        entered_receipt, release_receipt = Event(), Event()
+        native_receipt = wrapper.process.propagate_exception
+
+        def held_native_receipt():
+            entered_receipt.set()
+            assert release_receipt.wait(5)
+            native_receipt()
+
         overlapping = Controller.Command(Controller.Command.Action.QUEUE, selected.file_id)
         overlapping_callback = MagicMock()
         overlapping.add_callback(overlapping_callback)
@@ -303,27 +312,36 @@ class TestControllerMultiPath(unittest.TestCase):
         duplicate = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
         duplicate_callback = MagicMock()
         duplicate.add_callback(duplicate_callback)
-        try:
-            self.controller.process()
-            self.assertGreater(held_result.attempts, 0)
-            self.assertIn(wrapper, self.controller._Controller__active_command_processes)
-            overlapping_callback.on_failure.assert_called_once_with(
-                "Local deletion is still pending; Queue was rejected", 409,
-            )
-            self._process_until(
-                lambda: peer_callback.on_success.called and
-                0 < (self._get_model_file_by_pair(self.tv_pair_id).local_size or 0) < peer.remote_size,
-                "The peer must Queue and publish positive progress",
-            )
-            self.assertIn(wrapper, self.controller._Controller__active_command_processes)
-            callback.on_success.assert_called_once_with()
-            callback.on_failure.assert_not_called()
-            self.controller.queue_command(duplicate)
-            duplicate_callback.on_success.assert_not_called()
-        finally:
-            held_result.released = True
+        with patch.object(wrapper.process, "propagate_exception", side_effect=held_native_receipt):
+            try:
+                self.controller.process()
+                self.assertTrue(entered_receipt.wait(2))
+                self.assertIn(wrapper, self.controller._Controller__command_processes)
+                overlapping_callback.on_failure.assert_called_once_with(
+                    "Local deletion is still pending; Queue was rejected", 409,
+                )
+                self._process_until(
+                    lambda: peer_callback.on_success.called and
+                    0 < (self._get_model_file_by_pair(self.tv_pair_id).local_size or 0) < peer.remote_size,
+                    "The peer must Queue and publish positive progress while the native receipt is held",
+                )
+                self.assertIn(wrapper, self.controller._Controller__command_processes)
+                callback.on_success.assert_not_called()
+                callback.on_failure.assert_not_called()
+                release_receipt.set()
+                self._process_until(
+                    lambda: callback.on_success.called and held_result.attempts > 0,
+                    "Delete Local must signal after worker confirmation before the optional report",
+                )
+                callback.on_success.assert_called_once_with()
+                self.assertIn(wrapper, self.controller._Controller__command_processes)
+                self.controller.queue_command(duplicate)
+                duplicate_callback.on_success.assert_not_called()
+            finally:
+                release_receipt.set()
+                held_result.released = True
         self._process_until(
-            lambda: wrapper not in self.controller._Controller__active_command_processes,
+            lambda: wrapper not in self.controller._Controller__command_processes,
             "Completed Delete Local must retire after the result is released",
         )
         self.controller.process()

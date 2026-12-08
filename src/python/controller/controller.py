@@ -81,7 +81,7 @@ from .startup_resume import (
     FileResumePermission, classify_startup_checkpoint, discover_nested_checkpoints, file_resume_permission,
     file_resume_queue_options,
 )
-from .command_cleanup import CommandProcess, CommandProcessCleanup, delete_local_timing_correlation
+from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
 from .lftp_operation_owner import LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpQueueResult as _LftpQueueResult,
@@ -750,7 +750,7 @@ class _ChildPublicationBoundary:
         with refresh:
             with flow:
                 with queue.mutex:
-                    active = getattr(controller, "_Controller__active_command_processes", ())
+                    active = getattr(controller, "_Controller__command_processes", ())
                     deferred = getattr(controller, "_Controller__deferred_delete_command_refs", ())
                     if (not self._scope_epoch_current()
                             or (self._batch_authority_current is not None and not self._batch_authority_current())
@@ -1292,7 +1292,7 @@ class Controller:
     __next_lftp_status_poll_at: Optional[datetime]
     __lftp_idle_status_authoritative: bool
     __lftp_status_cache_expires_at: Optional[datetime]
-    __active_command_processes: list[Controller.CommandProcessWrapper]
+    __command_processes: CommandProcesses
     __remote_delete_success_listeners: list[Callable[[ModelFile], None]]
     __download_start_listeners: list[Callable[[ModelFile], None]]
     __download_start_state: dict[str, DownloadStartLifecycleEntry]
@@ -1580,7 +1580,7 @@ class Controller:
                 if command.action in (Controller.Command.Action.QUEUE, Controller.Command.Action.STOP,
                                       Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE):
                     queued_ids.add(command.filename)
-        queued_ids.update(wrapper.file_id for wrapper in self.__active_command_processes)
+        queued_ids.update(wrapper.file_id for wrapper in self.__command_processes)
         if any(overlaps(file_id) for file_id in queued_ids) or \
                 any(overlaps(status.file_id) for status in self.__last_lftp_statuses) or \
                 any(operation.action != "status" and (operation.file_id is None or overlaps(operation.file_id)) and
@@ -1852,7 +1852,6 @@ class Controller:
         # Diagnostic-only lineage for the current PTY status poll.  It is
         # intentionally ephemeral and never participates in transfer state.
         self.__lftp_status_poll_correlation = None
-        self.__active_command_processes = []
         self.__startup_recovery_done = False
         self.__startup_recovered_path_pair_ids = set()
         self.__startup_recovery_owners: dict[str, tuple[str, Optional[str]]] = {}
@@ -1874,6 +1873,7 @@ class Controller:
         self.logger = context.logger.getChild("Controller")
         self.__process_wake_condition = Condition()
         self.__process_wake_generation = 0
+        self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
         self.__queue_registry = QueueDispatchRegistry()
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
@@ -2129,7 +2129,6 @@ class Controller:
         self.__lftp_status_future_correlation = None
 
         # Keep track of active command processes
-        self.__active_command_processes = []
         self.__startup_recovery_done = False
         self.__startup_recovered_path_pair_ids = set()
         self.__startup_recovery_owners = {}
@@ -4795,7 +4794,7 @@ class Controller:
             if getattr(status, "path_pair_id", None) == pair_id and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                 file_ids.add(status.file_id)
         with self.__command_state_lock():
-            for wrapper in list(self.__active_command_processes):
+            for wrapper in self.__command_processes:
                 if getattr(wrapper.event_file, "path_pair_id", None) == pair_id or self.__file_id_targets_path_pair(wrapper.file_id, pair_id):
                     file_ids.add(wrapper.file_id)
             with self.__command_queue.mutex:
@@ -4979,7 +4978,7 @@ class Controller:
                         self.__pending_validation_file_ids or self.__move_attempt_reservations:
                     return True
             if self.__active_downloading_file_names or self.__active_extracting_file_names or \
-                    self.__active_command_processes or not self.__command_queue.empty():
+                    self.__command_processes or not self.__command_queue.empty():
                 return True
             for scan_process in (
                     self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process):
@@ -5023,8 +5022,8 @@ class Controller:
         if self.has_active_runtime_work():
             delay = self._ACTIVE_PROCESS_INTERVAL_SECONDS
             deadline = min(
-                (owner.result_deadline for owner in self.__active_command_processes
-                 if isinstance(owner, CommandProcess) and owner.result_deadline is not None),
+                (deadline for owner in self.__command_processes if isinstance(owner, CommandProcess)
+                 if (deadline := owner.next_result_poll_deadline) is not None),
                 default=None,
             )
             if deadline is not None:
@@ -5511,22 +5510,6 @@ class Controller:
             self.__best_effort_teardown("{} close_queues".format(label), process.close_queues)
         return process_stopped
 
-    def __cleanup_active_command_processes_for_exit(self) -> None:
-        active_command_processes = list(getattr(self, "_Controller__active_command_processes", []))
-        if not active_command_processes:
-            return
-
-        for command_process in active_command_processes:
-            self.__teardown_process(
-                "active command process {}".format(getattr(command_process.process, "name", "?")),
-                command_process.process,
-            )
-            if isinstance(command_process, CommandProcess):
-                command_process.close_result_queue()
-
-        with self.__command_state_lock():
-            self.__active_command_processes = []
-
     def exit(self):
         self.logger.debug("Exiting controller")
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
@@ -5586,7 +5569,7 @@ class Controller:
             except Exception:
                 self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
             finally:
-                self.__cleanup_active_command_processes_for_exit()
+                self.__command_processes.close(self.__teardown_process, self.__command_state_lock())
                 active_scan_process_stopped = self.__teardown_process("active scan process", self.__active_scan_process)
                 self.__teardown_process("local scan process", self.__local_scan_process)
                 self.__teardown_process("remote scan process", self.__remote_scan_process)
@@ -6797,7 +6780,7 @@ class Controller:
         with self.__command_state_lock():
             protected = {
                 command_process.file_id
-                for command_process in self.__active_command_processes
+                for command_process in self.__command_processes
                 if self.__is_delete_command_action(command_process.command.action)
             }
             with self.__command_queue.mutex:
@@ -10551,7 +10534,7 @@ class Controller:
         active.update(status.file_id for status in statuses or [] if getattr(status, "state", None) in (
             LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
         ))
-        active.update(process.file_id for process in self.__active_command_processes
+        active.update(process.file_id for process in self.__command_processes
                       if isinstance(getattr(process, "file_id", None), str))
         active.update(file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
                       if isinstance(file_id, str) and file_id != file.file_id)
@@ -10857,7 +10840,7 @@ class Controller:
         for_coalescing: bool = False,
     ) -> tuple[Command | None, int]:
         """Find the exact representative or count the queued and deferred Delete backlog."""
-        for command_process in self.__active_command_processes:
+        for command_process in self.__command_processes:
             if for_coalescing and not getattr(command_process, "accepts_callback_waiters", True):
                 continue
             if self.__active_command_matches_delete(command_process, file_id, action):
@@ -10881,7 +10864,7 @@ class Controller:
     def __has_active_command_for_file_unlocked(self, file_id: str, action: Optional["Controller.Command.Action"] = None) -> bool:
         return any(
             self.__active_command_matches_delete(command_process, file_id, action)
-            for command_process in self.__active_command_processes
+            for command_process in self.__command_processes
         )
 
     def _has_active_command_for_file(self, file_id: str, action: Optional["Controller.Command.Action"] = None) -> bool:
@@ -13180,11 +13163,15 @@ class Controller:
             self, command: Command, file: ModelFile, deferred_commands: list[Command],
             fail: Callable[[Command, str, int, ModelFile], None],
     ) -> bool:
-        active = len(self.__active_command_processes)
-        if active >= Controller._MAX_CONCURRENT_COMMAND_PROCESSES:
+        active = len(self.__command_processes)
+        at_capacity = active >= Controller._MAX_CONCURRENT_COMMAND_PROCESSES
+        if at_capacity or any(
+                owner.disposal is not None and self.__active_command_matches_delete(owner, file.file_id, command.action)
+                for owner in self.__command_processes):
             self.__defer_delete_command(command, deferred_commands)
-            self.logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename,
-                              active)
+            if at_capacity:
+                self.logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename,
+                                  active)
             return False
         if not self.__cancel_folder_resume_for(file):
             fail(command, "Folder restart intent could not be revoked", 503, file)
@@ -13195,7 +13182,7 @@ class Controller:
 
     def __start_delete_worker(self, owner: CommandProcessWrapper) -> None:
         with self.__command_state_lock():
-            self.__active_command_processes.append(owner)
+            self.__command_processes.register(owner)
         owner.process.start()
 
     def __process_delete_local(
@@ -14687,7 +14674,7 @@ class Controller:
             stopped_file_count=len(self.__persist.stopped_file_names),
             active_download_count=len(self.__active_downloading_file_names),
             active_extract_count=len(self.__active_extracting_file_names),
-            active_command_count=len(self.__active_command_processes)
+            active_command_count=len(self.__command_processes)
         )
         # This is deliberately independent of the legacy memory log interval.
         # The collector's own bounded interval keeps procfs reads cheap and any
@@ -14710,7 +14697,7 @@ class Controller:
             "path_pair_count": len(self.__path_pairs_by_id),
             "active_download_count": len(self.__active_downloading_file_names),
             "active_extract_count": len(self.__active_extracting_file_names),
-            "active_command_count": len(self.__active_command_processes),
+            "active_command_count": len(self.__command_processes),
         }
 
     def __retry_move_authority_details(
@@ -14918,8 +14905,8 @@ class Controller:
         )
 
         def read_active_commands() -> object:
-            active = getattr(self, "_Controller__active_command_processes", None)
-            return {"count": len(active)} if isinstance(active, list) else "active_commands_unavailable"
+            active = getattr(self, "_Controller__command_processes", None)
+            return {"count": len(active)} if isinstance(active, CommandProcesses) else "active_commands_unavailable"
 
         active_commands = sample(
             getattr(self, "_Controller__command_flow_lock", None), ("count",),
@@ -15103,7 +15090,7 @@ class Controller:
         self.__notify_remote_delete_success(event_file)
 
     def __cleanup_commands(self) -> None:
-        active = self.__active_command_processes
+        active = self.__command_processes
         self.__temp_diag("cleanup_commands", active_command_count=len(active))
         if active:
             CommandProcessCleanup(

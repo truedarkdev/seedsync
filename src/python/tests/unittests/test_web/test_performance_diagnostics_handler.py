@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsCollector
 from common.breadcrumb_trace import BreadcrumbDurableSpool
+from controller.command_cleanup import CommandProcesses
 from controller import Controller
 from controller.controller_persist import ControllerPersist
 from lftp import LftpJobStatus
@@ -34,7 +35,7 @@ def _controller() -> Controller:
     controller._Controller__deferred_queue_intents = {}
     controller._Controller__pending_command_dispatch_file_ids = set()
     controller._Controller__command_flow_lock = Lock()
-    controller._Controller__active_command_processes = []
+    controller._Controller__command_processes = CommandProcesses(controller.wake_process, 1)
     controller._Controller__last_lftp_statuses = []
     controller._Controller__lftp_status_cache_expires_at = None
     controller._Controller__lftp_status_poll_retry_active = False

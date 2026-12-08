@@ -3676,7 +3676,7 @@ class _AutomaticMoveBoundary:
                     return True
             return False
 
-        active = getattr(self.__controller, "_Controller__active_command_processes", ())
+        active = getattr(self.__controller, "_Controller__command_processes", ())
         if any(matches(getattr(wrapper, "command", None)) for wrapper in active):
             return True
         if any(matches(command) for command in queued_commands):

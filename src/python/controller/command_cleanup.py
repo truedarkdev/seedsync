@@ -1,14 +1,15 @@
-"""Settle one-shot command processes on the controller owner thread."""
+"""Own active one-shot Delete processes and settle their exact receipts."""
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from logging import Logger
 from multiprocessing.queues import Queue
 from queue import Empty
 from time import monotonic
-from typing import TYPE_CHECKING, Callable, ContextManager
+from typing import TYPE_CHECKING, Callable, ContextManager, Iterator, TypeVar
 
 from common import AppOneShotProcess
 from common.breadcrumb_trace import opaque_trace_correlation
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 
 _RESULT_TIMEOUT_SECONDS = 0.5
+_Receipt = TypeVar("_Receipt")
 
 
 def delete_local_timing_correlation(command: Controller.Command) -> str | None:
@@ -60,10 +62,19 @@ class CommandProcess:
     accepts_callback_waiters: bool = True
     outcome: _TerminalOutcome | None = None
     callbacks_signaled: int = 0
+    worker_receipt: Future[Exception | None] | None = None
+    result_receipt: Future[dict[str, object] | None] | None = None
+    disposal: Future[bool] | None = None
 
     def __post_init__(self) -> None:
         if self.started_at_monotonic is None:
             self.started_at_monotonic = monotonic()
+
+    @property
+    def next_result_poll_deadline(self) -> float | None:
+        if self.disposal is not None or self.result_receipt is not None:
+            return None
+        return self.result_deadline
 
     def close_result_queue(self) -> None:
         result_queue = self.delete_local_result_queue
@@ -74,6 +85,13 @@ class CommandProcess:
                 result_queue.close()
             except Exception:
                 pass
+
+    def reserve_callbacks(self, final: bool) -> tuple[Controller.Command.ICallback, ...]:
+        if final:
+            self.accepts_callback_waiters = False
+        callbacks = tuple(self.command.callbacks[self.callbacks_signaled:])
+        self.callbacks_signaled += len(callbacks)
+        return callbacks
 
     def poll_result(self) -> dict[str, object] | None:
         """Return a diagnostic result, or None while its existing grace window is open."""
@@ -105,6 +123,42 @@ class CommandProcess:
         }
 
 
+class CommandProcesses:
+    """Track physical ownership until the exact native disposal is confirmed."""
+
+    def __init__(self, wake: Callable[[], None], limit: int) -> None:
+        self._active: list[CommandProcess] = []
+        self._wake = wake
+        self._executor = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="seedsync-delete-cleanup")
+
+    def __len__(self) -> int:
+        return len(self._active)
+
+    def __iter__(self) -> Iterator[CommandProcess]:
+        return iter(tuple(self._active))
+
+    def register(self, owner: CommandProcess) -> None:
+        self._active.append(owner)
+
+    def retire(self, owner: CommandProcess) -> None:
+        self._active.remove(owner)
+
+    def submit(self, collect: Callable[[], _Receipt], *, wake: bool = True) -> Future[_Receipt]:
+        future = self._executor.submit(collect)
+        if wake:
+            future.add_done_callback(lambda _: self._wake())
+        return future
+
+    def close(self, teardown: Callable[..., bool], command_lock: ContextManager[object]) -> None:
+        self._executor.shutdown(wait=True)
+        for owner in self:
+            if owner.disposal is None or not owner.disposal.result():
+                teardown(f"active command process {getattr(owner.process, 'name', '?')}", owner.process)
+                owner.close_result_queue()
+        with command_lock:
+            self._active.clear()
+
+
 class CommandProcessCleanup:
     """Own process retirement, terminal notification, and bounded result collection."""
 
@@ -127,22 +181,40 @@ class CommandProcessCleanup:
         self._clear_stopped = clear_stopped
         self._teardown = teardown
 
-    def run(self, active: list[CommandProcess]) -> None:
+    def run(self, active: CommandProcesses) -> None:
         now = monotonic()
         with self._command_lock:
             snapshot = tuple(active)
         for owner in snapshot:
-            if owner.outcome is None and not self._observe_terminal(owner, now):
+            if owner.disposal is not None:
+                if owner.disposal.done():
+                    if owner.disposal.result():
+                        with self._command_lock:
+                            active.retire(owner)
+                    else:
+                        owner.disposal = active.submit(lambda owner=owner: self._dispose(owner), wake=False)
+                continue
+            if owner.outcome is None and owner.worker_receipt is None and not self._observe_terminal(owner, now):
                 continue
             finished = True
             try:
                 if owner.outcome is None:
-                    owner.outcome = self._prepare_outcome(owner)
+                    worker_error = None
+                    if owner.stale_elapsed is None:
+                        if owner.worker_receipt is None:
+                            if not owner.await_completion:
+                                self._post_callback(owner)
+                            owner.worker_receipt = active.submit(lambda owner=owner: self._collect_worker_error(owner))
+                        if not owner.worker_receipt.done():
+                            finished = False
+                            continue
+                        worker_error = owner.worker_receipt.result()
+                    owner.outcome = self._prepare_outcome(owner, worker_error)
                     if owner.outcome.failure is None:
                         # As before, a successful delete signals its outcome
                         # before reading the optional physical-result report.
                         self._signal(owner, final=False)
-                result = owner.poll_result()
+                result = self._collect_result(owner, active)
                 if result is None:
                     # Preserve the selected transfer fence and coalesced waiters
                     # while the controller dispatches and publishes other paths.
@@ -156,13 +228,34 @@ class CommandProcessCleanup:
                     self._record_command(command=owner.command, message="command_finished", details=owner.outcome.details)
             finally:
                 if finished:
-                    label = "completed command process" if owner.stale_elapsed is None else "stale delete command process"
-                    try:
-                        owner.close_result_queue()
-                        self._teardown(label, owner.process, terminate=False)
-                    finally:
+                    with self._command_lock:
+                        owner.accepts_callback_waiters = False
+                    owner.disposal = active.submit(lambda owner=owner: self._dispose(owner), wake=False)
+                    if owner.disposal.done() and owner.disposal.result():
                         with self._command_lock:
-                            active.remove(owner)
+                            active.retire(owner)
+
+    def _collect_result(self, owner: CommandProcess, active: CommandProcesses) -> dict[str, object] | None:
+        if owner.result_receipt is None:
+            if owner.delete_local_result_queue is None:
+                return {}
+            # An empty poll uses the ordinary ControllerJob cadence rather
+            # than waking immediately and spinning until the result deadline.
+            owner.result_receipt = active.submit(owner.poll_result, wake=False)
+        if not owner.result_receipt.done():
+            return None
+        result = owner.result_receipt.result()
+        owner.result_receipt = None
+        return result
+
+    def _dispose(self, owner: CommandProcess) -> bool:
+        label = "completed command process" if owner.stale_elapsed is None else "stale delete command process"
+        owner.close_result_queue()
+        try:
+            return self._teardown(label, owner.process, terminate=False)
+        except Exception:
+            self._logger.exception("Could not dispose of %s", label)
+            return False
 
     def _observe_terminal(self, owner: CommandProcess, now: float) -> bool:
         if not owner.process.is_alive():
@@ -199,7 +292,16 @@ class CommandProcessCleanup:
                 owner.command.action, owner.file_name, error, exc_info=True,
             )
 
-    def _prepare_outcome(self, owner: CommandProcess) -> _TerminalOutcome:
+    def _collect_worker_error(self, owner: CommandProcess) -> Exception | None:
+        try:
+            with self._stage(owner, "worker_propagation", DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
+                             "controller_cleanup_worker_exceptions"):
+                owner.process.propagate_exception()
+        except Exception as error:
+            return error
+        return None
+
+    def _prepare_outcome(self, owner: CommandProcess, worker_error: Exception | None) -> _TerminalOutcome:
         action = owner.command.action.name
         details: dict[str, object] = {"command": action, "lifecycle_phase": "cleanup"}
         if owner.stale_elapsed is not None:
@@ -208,14 +310,8 @@ class CommandProcessCleanup:
             return _TerminalOutcome(details, ("Delete command timed out",
                                    f"Delete command for file '{owner.file_name}' timed out", 504))
 
-        if not owner.await_completion:
-            self._post_callback(owner)
-        try:
-            with self._stage(owner, "worker_propagation", DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
-                             "controller_cleanup_worker_exceptions"):
-                owner.process.propagate_exception()
-        except Exception as error:
-            return _TerminalOutcome(details, self._worker_failure(owner, error))
+        if worker_error is not None:
+            return _TerminalOutcome(details, self._worker_failure(owner, worker_error))
 
         if owner.await_completion:
             self._post_callback(owner)
@@ -274,10 +370,7 @@ class CommandProcessCleanup:
 
     def _signal(self, owner: CommandProcess, failure: str | None = None, code: int = 0, *, final: bool = True) -> None:
         with self._command_lock:
-            if final:
-                owner.accepts_callback_waiters = False
-            callbacks = tuple(owner.command.callbacks[owner.callbacks_signaled:])
-            owner.callbacks_signaled += len(callbacks)
+            callbacks = owner.reserve_callbacks(final)
         if final and failure is None and not callbacks:
             return
         with self._stage(owner, "callback_signal", DURATION_CONTROLLER_CLEANUP_CALLBACKS,
