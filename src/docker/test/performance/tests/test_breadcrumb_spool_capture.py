@@ -3594,7 +3594,7 @@ def test_confirmed_delete_fence_facts_reach_json_sink_from_finalized_producer(tm
     updater = ModelUpdater(controller)
     controller._Controller__updater = updater
     accumulator = _ensure_progressive_scan_state(
-        controller, "local", eager=True, bind_current_session=False,
+        controller, "local", bind_current_session=False,
     )
 
     root = SystemFile(root_name, 2**53 + 101, True)
@@ -3722,7 +3722,7 @@ def test_move_root_lifecycle_facts_reach_json_sink_from_finalized_producer(tmp_p
     updater = ModelUpdater(controller)
     controller._Controller__updater = updater
     accumulator = _ensure_progressive_scan_state(
-        controller, "local", eager=True, bind_current_session=False,
+        controller, "local", bind_current_session=False,
     )
     try:
         assert collector.record(

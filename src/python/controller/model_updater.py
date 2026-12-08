@@ -98,6 +98,7 @@ from .bounded_render import DetachedRender, PreparedRenderReturn
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import datetime_strictly_after as _datetime_strictly_after
+from .scan.intake import completed_source_tokens, scan_session_token
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
@@ -4201,12 +4202,11 @@ def _record_scan_marker_breadcrumb(
 def _current_scan_session_token(controller: "Controller", side: str) -> Optional[str]:
     """Read the current process identity without creating scan work."""
     process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
-    session_token = getattr(process, "session_token", None)
-    return session_token if isinstance(session_token, str) and session_token else None
+    return scan_session_token(process)
 
 
 def _ensure_progressive_scan_state(
-        controller: "Controller", side: str, eager: bool = False, bind_current_session: bool = True,
+        controller: "Controller", side: str, *, bind_current_session: bool = True,
 ) -> _ProgressiveScanAccumulator:
     """Own one progressive accumulator before either scan intake or a move fence."""
     state_name = "_Controller__progressive_{}_scan_state".format(side)
@@ -4214,7 +4214,6 @@ def _ensure_progressive_scan_state(
     if not isinstance(accumulator, _ProgressiveScanAccumulator):
         accumulator = _ProgressiveScanAccumulator()
         setattr(controller, state_name, accumulator)
-        setattr(controller, "_Controller__progressive_{}_scan_state_eager".format(side), eager)
     updater = getattr(controller, "_Controller__updater", None)
     if side == "local" and isinstance(updater, ModelUpdater):
         def record_fence_diagnostic(pair_id, root_name, details):
@@ -4234,252 +4233,253 @@ def _ensure_progressive_scan_state(
             lambda: updater._completion_gate_trace_enabled() or _private_terminal_target() is not None,
             record_fence_diagnostic,
         )
-    if bind_current_session and isinstance(
-            getattr(controller, "_Controller__{}_scan_process".format(side), None),
-            ScannerProcess,
-    ):
+    if bind_current_session:
+        process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
         # A move can begin before this process emits its first result. Bind its
         # identity now so a replacement cannot later inherit a fence captured
         # for the old scanner session.
-        accumulator.set_session_token(_current_scan_session_token(controller, side))
+        if isinstance(process, ScannerProcess):
+            accumulator.set_session_token(scan_session_token(process))
     return accumulator
 
 
 def _pop_scan_updates(controller: "Controller", side: str, process: object) -> Optional[ScannerResult]:
     """Drain progressive events when available; preserve legacy mock behavior."""
-    state_name = "_Controller__progressive_{}_scan_state".format(side)
     if not isinstance(process, ScannerProcess):
-        # Legacy/mock intake has begun. An eager fence must no longer alter
-        # its established scan-result semantics.
+        # A placeholder with no bound session or fence has no progressive
+        # evidence to contribute to the legacy result.
+        state_name = "_Controller__progressive_{}_scan_state".format(side)
         accumulator = getattr(controller, state_name, None)
-        if isinstance(accumulator, _ProgressiveScanAccumulator):
-            setattr(controller, "_Controller__progressive_{}_scan_state_eager".format(side), False)
-            if not accumulator.has_move_invalidations() and accumulator.session_token is None:
-                delattr(controller, state_name)
+        if isinstance(accumulator, _ProgressiveScanAccumulator) and \
+                not accumulator.has_move_invalidations() and accumulator.session_token is None:
+            delattr(controller, state_name)
         pop_latest = getattr(process, "pop_latest_result", None)
         return pop_latest() if callable(pop_latest) else None
-    if isinstance(process, ScannerProcess):
-        events = process.pop_results()
-        breadcrumb_trace = getattr(
-            getattr(controller, "_Controller__context", None), "breadcrumb_trace", None,
-        )
-        trace_enabled = _breadcrumb_effectively_enabled(
-            breadcrumb_trace, "scan.lifecycle", "info",
-        )
-        root_shape_trace_enabled = _breadcrumb_effectively_enabled(
-            breadcrumb_trace, "scan.root_shape", "info",
-        )
-        scan_marker_trace_enabled = _breadcrumb_effectively_enabled(
-            breadcrumb_trace, _SCAN_MARKER_TRACE_CATEGORY, "info",
-        )
-        # Detect the replacement before binding it; this keeps the lifecycle
-        # transition observable while eager/begin callers still synchronize
-        # immediately with the current process.
-        accumulator = _ensure_progressive_scan_state(controller, side, bind_current_session=False)
-        setattr(controller, "_Controller__progressive_{}_scan_state_eager".format(side), False)
-        session_token = getattr(process, "session_token", None)
-        session_changed = accumulator.session_token is not None and accumulator.session_token != session_token
-        before_details: Optional[dict[str, object]] = None
-        before_authority_state: Optional[object] = None
-        if trace_enabled:
-            handoff_file_ids = getattr(
-                controller, "_Controller__successful_final_move_handoff_file_ids", set()
-            )
-            if not isinstance(handoff_file_ids, set):
-                handoff_file_ids = set()
-            before_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
-            before_authority_state = accumulator.lifecycle_trace_transition_token()
-        if session_changed:
-            setattr(controller, "_Controller__progressive_scan_session_changed", True)
-            setattr(controller, "_Controller__progressive_{}_scan_session_changed".format(side), True)
-        accumulator.set_session_token(session_token)
-        path_pairs_by_id = getattr(controller, "_Controller__path_pairs_by_id", {})
-        configured_path_pair_ids = (
-            set(path_pairs_by_id) if isinstance(path_pairs_by_id, dict) else None
-        )
-        if root_shape_trace_enabled and events:
-            event_generations = [
-                int(getattr(event, "generation", 0)) for event in events
-                if isinstance(getattr(event, "generation", None), int)
-            ]
-            incoming_files = [
-                file for event in events for file in getattr(event, "files", ())
-            ]
-            _record_root_shape_breadcrumb(
-                breadcrumb_trace,
-                incoming_files,
-                any(bool(getattr(event, "is_scan_final", False)) for event in events),
-                "progressive",
-                "model_updater",
-                scanner_side=side,
-                generation=max(event_generations, default=0),
-                session_token=session_token,
-                progressive=True,
-                phase="accumulator_ingress",
-                flow_id="scan-accumulator:{}".format(side),
-            )
-        terminal_selected = _private_terminal_target()
-        def terminal_observer_impl(event: ScannerResult, pair_id: Optional[str], decision: str,
-                              protected: Optional[set[str]]) -> None:
-            if terminal_selected is None:
-                return
-            target, selected_pair, selected_name = terminal_selected
-            event_pairs = getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())
-            if pair_id is not None and pair_id != selected_pair or pair_id is None and selected_pair not in event_pairs:
-                return
-            source = getattr(event, "diagnostic_terminal_source", None)
-            observation = _private_terminal_tree_observation(
-                event.files, selected_pair, selected_name,
-                pair_unknown=selected_pair in getattr(event, "unknown_path_pair_ids", set()),
-            )
-            root_name = selected_name.split("/")[0]
-            fingerprints = getattr(event, "unchanged_root_fingerprints_by_pair", {})
-            if observation.get("state") == "absent" and isinstance(fingerprints, dict) and \
-                    root_name in fingerprints.get(selected_pair, {}):
-                observation = {"state": "unobserved", "reason": "fingerprint_only"}
-            if source is None and observation.get("state") == "absent" and not event.is_scan_final and selected_pair not in event.completed_path_pair_ids:
-                return
-            _private_terminal_emit(controller, target, "scan_event", {
-                "side": side, "selected_tree": observation,
-                "decision": decision, "scan_session": trace_session_digest(event.session_token),
-                "generation": event.generation, "final": event.is_scan_final,
-                "progress": event.is_progress, "failed": event.failed,
-                "pair_completed": selected_pair in event.completed_path_pair_ids,
-                "root_count": observation.get("root_count", 0),
-                "root_size": observation.get("size"),
-                "root_protected": root_name in protected if protected is not None else None,
-                "source": source,
-            })
-        def terminal_observer(event: ScannerResult, pair_id: Optional[str], decision: str,
-                              protected: Optional[set[str]]) -> None:
-            try:
-                terminal_observer_impl(event, pair_id, decision, protected)
-            except Exception:
-                if terminal_selected is not None:
-                    _private_status_join_incomplete(controller, terminal_selected[0], "terminal_scan_event")
-        def resolve_final_publications(event: ScannerResult, pair_id: object, protected: set[str]) -> None:
-            if side != "local" or event.failed:
-                return
-            records = getattr(controller, "_Controller__transient_final_sources", None)
-            if not isinstance(records, dict) or not records:
-                return
-            started = getattr(event, "scan_started_at", None)
-            full = bool(event.is_full_snapshot) and pair_id in event.full_snapshot_path_pair_ids and \
-                pair_id in event.completed_path_pair_ids and pair_id not in event.unknown_path_pair_ids
-            removed = False
-            for file_id, item in tuple(records.items()):
-                source, completed, own, _, _, _, _, _, _ = item
-                if own[0] != pair_id or source.name in protected or \
-                        _datetime_strictly_after(started, completed) is not True:
-                    continue
-                if full:
-                    records.pop(file_id, None); removed = True
-            if removed:
-                _sync_transient_final_sources(controller)
+    return _drain_progressive_scan_updates(controller, side, process)
 
-        result = accumulator.apply(
-            events,
-            configured_path_pair_ids,
-            scan_marker_trace_enabled=scan_marker_trace_enabled,
-            scan_marker_session_reset=session_changed,
-            root_shape_trace_enabled=root_shape_trace_enabled,
-            terminal_observer=terminal_observer if terminal_selected is not None else None,
-            publication_observer=resolve_final_publications if side == "local" else None,
+
+def _drain_progressive_scan_updates(
+        controller: "Controller", side: str, process: ScannerProcess,
+) -> Optional[ScannerResult]:
+    events = process.pop_results()
+    breadcrumb_trace = getattr(
+        getattr(controller, "_Controller__context", None), "breadcrumb_trace", None,
+    )
+    trace_enabled = _breadcrumb_effectively_enabled(
+        breadcrumb_trace, "scan.lifecycle", "info",
+    )
+    root_shape_trace_enabled = _breadcrumb_effectively_enabled(
+        breadcrumb_trace, "scan.root_shape", "info",
+    )
+    scan_marker_trace_enabled = _breadcrumb_effectively_enabled(
+        breadcrumb_trace, _SCAN_MARKER_TRACE_CATEGORY, "info",
+    )
+    # Detect the replacement before binding it; this keeps the lifecycle
+    # transition observable while eager/begin callers still synchronize
+    # immediately with the current process.
+    accumulator = _ensure_progressive_scan_state(controller, side, bind_current_session=False)
+    session_token = scan_session_token(process)
+    session_changed = accumulator.session_token is not None and accumulator.session_token != session_token
+    before_details: Optional[dict[str, object]] = None
+    before_authority_state: Optional[object] = None
+    if trace_enabled:
+        handoff_file_ids = getattr(
+            controller, "_Controller__successful_final_move_handoff_file_ids", set()
         )
-        if terminal_selected is not None:
-            try:
-                target, selected_pair, selected_name = terminal_selected
-                relevant = [event for event in events if selected_pair in (
-                    getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
-                    (isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
-                     event.diagnostic_terminal_source.get("outcome") == "failure_lineage" and
-                     isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict) and
-                     event.diagnostic_terminal_source["regular_lineage"].get("state") == "failed" and
-                     (not (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
-                      (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) == {None}) and
-                     isinstance(event.diagnostic_terminal_source.get("producer_lineage"), dict) and
-                     event.diagnostic_terminal_source["producer_lineage"].get("request_scope") in ("full", "selected_pair") and
-                     event.diagnostic_terminal_source["producer_lineage"].get("generation") == event.generation and
-                     event.diagnostic_terminal_source["producer_lineage"].get("session") ==
-                         trace_session_digest(event.session_token))]
-                if relevant:
-                    proof_map = getattr(accumulator, "_ProgressiveScanAccumulator__regular_root_observations", {})
-                    authority = getattr(accumulator, "_ProgressiveScanAccumulator__authoritative_by_pair", {})
-                    fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-                    proof = proof_map.get((selected_pair, selected_name)) if isinstance(proof_map, dict) else None
-                    root = proof[0] if isinstance(proof, tuple) and len(proof) == 4 else None
-                    event_root_present = any(isinstance(item, SystemFile) and item.path_pair_id == selected_pair
-                                             and item.name == selected_name for event in relevant for item in event.files)
-                    current = authority.get(selected_pair, {}).get(selected_name) if isinstance(authority, dict) else None
-                    proof_time = proof[3] if isinstance(proof, tuple) and len(proof) == 4 else None
-                    witness_states = [event.diagnostic_terminal_source["regular_lineage"].get("state")
-                        for event in relevant
-                        if isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
-                        isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict)]
-                    witness_source_present = bool(witness_states)
-                    witness_source_state = witness_states[-1] if witness_states else "absent"
-                    if witness_source_state not in ("finished", "failed", "observing", "not_visited"):
-                        witness_source_state = "unknown" if witness_states else "absent"
-                    _private_pending_join_emit(controller, target, "regular_admission", {
-                        "scan_session": trace_session_digest(getattr(relevant[-1], "session_token", None)),
-                        "generation": getattr(relevant[-1], "generation", None),
-                        "event_root_present": event_root_present, "proof_present": root is not None,
-                        "witness_source_present": witness_source_present,
-                        "witness_source_omitted": not witness_source_present,
-                        "witness_source_state": witness_source_state,
-                        "witness_source_incomplete": witness_source_state in ("observing", "unknown"),
-                        "proof_session": trace_session_digest(proof[1]) if root is not None else None,
-                        "proof_generation": proof[2] if root is not None else None,
-                        "proof_matches_offered_object": any(root is item for event in relevant for item in event.files)
-                            if root is not None else None,
-                        "proof_matches_authoritative_object": root is current if root else None,
-                        "proof_start_wall_us": str(int(proof_time.timestamp() * 1_000_000))
-                            if isinstance(proof_time, datetime) else None,
-                        "fence_present": bool(fences.get((selected_pair, selected_name))) if isinstance(fences, dict) else None,
-                        "event_failed": bool(getattr(relevant[-1], "failed", False)),
-                        "order_basis": "accumulator_intake",
-                    })
-            except Exception:
-                _private_status_join_incomplete(controller, terminal_selected[0], "terminal_regular_admission")
-        if root_shape_trace_enabled and events:
-            result_files = list(getattr(result, "files", ())) if result is not None else []
-            raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
-            result_generation = raw_result_generation if type(raw_result_generation) is int else 0
-            _record_root_shape_breadcrumb(
-                breadcrumb_trace,
-                result_files,
-                bool(getattr(result, "is_scan_final", False)) if result is not None else False,
-                "progressive",
-                "model_updater",
-                scanner_side=side,
-                generation=result_generation,
-                session_token=session_token,
-                progressive=True,
-                phase="accumulator_commit",
-                flow_id="scan-accumulator:{}".format(side),
-                extra_details=accumulator.root_shape_trace(),
+        if not isinstance(handoff_file_ids, set):
+            handoff_file_ids = set()
+        before_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
+        before_authority_state = accumulator.lifecycle_trace_transition_token()
+    if session_changed:
+        setattr(controller, "_Controller__progressive_scan_session_changed", True)
+        setattr(controller, "_Controller__progressive_{}_scan_session_changed".format(side), True)
+    accumulator.set_session_token(session_token)
+    path_pairs_by_id = getattr(controller, "_Controller__path_pairs_by_id", {})
+    configured_path_pair_ids = (
+        set(path_pairs_by_id) if isinstance(path_pairs_by_id, dict) else None
+    )
+    if root_shape_trace_enabled and events:
+        event_generations = [
+            int(getattr(event, "generation", 0)) for event in events
+            if isinstance(getattr(event, "generation", None), int)
+        ]
+        incoming_files = [
+            file for event in events for file in getattr(event, "files", ())
+        ]
+        _record_root_shape_breadcrumb(
+            breadcrumb_trace,
+            incoming_files,
+            any(bool(getattr(event, "is_scan_final", False)) for event in events),
+            "progressive",
+            "model_updater",
+            scanner_side=side,
+            generation=max(event_generations, default=0),
+            session_token=session_token,
+            progressive=True,
+            phase="accumulator_ingress",
+            flow_id="scan-accumulator:{}".format(side),
+        )
+    terminal_selected = _private_terminal_target()
+    def terminal_observer_impl(event: ScannerResult, pair_id: Optional[str], decision: str,
+                          protected: Optional[set[str]]) -> None:
+        if terminal_selected is None:
+            return
+        target, selected_pair, selected_name = terminal_selected
+        event_pairs = getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())
+        if pair_id is not None and pair_id != selected_pair or pair_id is None and selected_pair not in event_pairs:
+            return
+        source = getattr(event, "diagnostic_terminal_source", None)
+        observation = _private_terminal_tree_observation(
+            event.files, selected_pair, selected_name,
+            pair_unknown=selected_pair in getattr(event, "unknown_path_pair_ids", set()),
+        )
+        root_name = selected_name.split("/")[0]
+        fingerprints = getattr(event, "unchanged_root_fingerprints_by_pair", {})
+        if observation.get("state") == "absent" and isinstance(fingerprints, dict) and \
+                root_name in fingerprints.get(selected_pair, {}):
+            observation = {"state": "unobserved", "reason": "fingerprint_only"}
+        if source is None and observation.get("state") == "absent" and not event.is_scan_final and selected_pair not in event.completed_path_pair_ids:
+            return
+        _private_terminal_emit(controller, target, "scan_event", {
+            "side": side, "selected_tree": observation,
+            "decision": decision, "scan_session": trace_session_digest(event.session_token),
+            "generation": event.generation, "final": event.is_scan_final,
+            "progress": event.is_progress, "failed": event.failed,
+            "pair_completed": selected_pair in event.completed_path_pair_ids,
+            "root_count": observation.get("root_count", 0),
+            "root_size": observation.get("size"),
+            "root_protected": root_name in protected if protected is not None else None,
+            "source": source,
+        })
+    def terminal_observer(event: ScannerResult, pair_id: Optional[str], decision: str,
+                          protected: Optional[set[str]]) -> None:
+        try:
+            terminal_observer_impl(event, pair_id, decision, protected)
+        except Exception:
+            if terminal_selected is not None:
+                _private_status_join_incomplete(controller, terminal_selected[0], "terminal_scan_event")
+    def resolve_final_publications(event: ScannerResult, pair_id: object, protected: set[str]) -> None:
+        if side != "local" or event.failed:
+            return
+        records = getattr(controller, "_Controller__transient_final_sources", None)
+        if not isinstance(records, dict) or not records:
+            return
+        started = getattr(event, "scan_started_at", None)
+        full = bool(event.is_full_snapshot) and pair_id in event.full_snapshot_path_pair_ids and \
+            pair_id in event.completed_path_pair_ids and pair_id not in event.unknown_path_pair_ids
+        removed = False
+        for file_id, item in tuple(records.items()):
+            source, completed, own, _, _, _, _, _, _ = item
+            if own[0] != pair_id or source.name in protected or \
+                    _datetime_strictly_after(started, completed) is not True:
+                continue
+            if full:
+                records.pop(file_id, None); removed = True
+        if removed:
+            _sync_transient_final_sources(controller)
+
+    result = accumulator.apply(
+        events,
+        configured_path_pair_ids,
+        scan_marker_trace_enabled=scan_marker_trace_enabled,
+        scan_marker_session_reset=session_changed,
+        root_shape_trace_enabled=root_shape_trace_enabled,
+        terminal_observer=terminal_observer if terminal_selected is not None else None,
+        publication_observer=resolve_final_publications if side == "local" else None,
+    )
+    if terminal_selected is not None:
+        try:
+            target, selected_pair, selected_name = terminal_selected
+            relevant = [event for event in events if selected_pair in (
+                getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
+                (isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
+                 event.diagnostic_terminal_source.get("outcome") == "failure_lineage" and
+                 isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict) and
+                 event.diagnostic_terminal_source["regular_lineage"].get("state") == "failed" and
+                 (not (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
+                  (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) == {None}) and
+                 isinstance(event.diagnostic_terminal_source.get("producer_lineage"), dict) and
+                 event.diagnostic_terminal_source["producer_lineage"].get("request_scope") in ("full", "selected_pair") and
+                 event.diagnostic_terminal_source["producer_lineage"].get("generation") == event.generation and
+                 event.diagnostic_terminal_source["producer_lineage"].get("session") ==
+                     trace_session_digest(event.session_token))]
+            if relevant:
+                proof_map = getattr(accumulator, "_ProgressiveScanAccumulator__regular_root_observations", {})
+                authority = getattr(accumulator, "_ProgressiveScanAccumulator__authoritative_by_pair", {})
+                fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
+                proof = proof_map.get((selected_pair, selected_name)) if isinstance(proof_map, dict) else None
+                root = proof[0] if isinstance(proof, tuple) and len(proof) == 4 else None
+                event_root_present = any(isinstance(item, SystemFile) and item.path_pair_id == selected_pair
+                                         and item.name == selected_name for event in relevant for item in event.files)
+                current = authority.get(selected_pair, {}).get(selected_name) if isinstance(authority, dict) else None
+                proof_time = proof[3] if isinstance(proof, tuple) and len(proof) == 4 else None
+                witness_states = [event.diagnostic_terminal_source["regular_lineage"].get("state")
+                    for event in relevant
+                    if isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
+                    isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict)]
+                witness_source_present = bool(witness_states)
+                witness_source_state = witness_states[-1] if witness_states else "absent"
+                if witness_source_state not in ("finished", "failed", "observing", "not_visited"):
+                    witness_source_state = "unknown" if witness_states else "absent"
+                _private_pending_join_emit(controller, target, "regular_admission", {
+                    "scan_session": trace_session_digest(getattr(relevant[-1], "session_token", None)),
+                    "generation": getattr(relevant[-1], "generation", None),
+                    "event_root_present": event_root_present, "proof_present": root is not None,
+                    "witness_source_present": witness_source_present,
+                    "witness_source_omitted": not witness_source_present,
+                    "witness_source_state": witness_source_state,
+                    "witness_source_incomplete": witness_source_state in ("observing", "unknown"),
+                    "proof_session": trace_session_digest(proof[1]) if root is not None else None,
+                    "proof_generation": proof[2] if root is not None else None,
+                    "proof_matches_offered_object": any(root is item for event in relevant for item in event.files)
+                        if root is not None else None,
+                    "proof_matches_authoritative_object": root is current if root else None,
+                    "proof_start_wall_us": str(int(proof_time.timestamp() * 1_000_000))
+                        if isinstance(proof_time, datetime) else None,
+                    "fence_present": bool(fences.get((selected_pair, selected_name))) if isinstance(fences, dict) else None,
+                    "event_failed": bool(getattr(relevant[-1], "failed", False)),
+                    "order_basis": "accumulator_intake",
+                })
+        except Exception:
+            _private_status_join_incomplete(controller, terminal_selected[0], "terminal_regular_admission")
+    if root_shape_trace_enabled and events:
+        result_files = list(getattr(result, "files", ())) if result is not None else []
+        raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
+        result_generation = raw_result_generation if type(raw_result_generation) is int else 0
+        _record_root_shape_breadcrumb(
+            breadcrumb_trace,
+            result_files,
+            bool(getattr(result, "is_scan_final", False)) if result is not None else False,
+            "progressive",
+            "model_updater",
+            scanner_side=side,
+            generation=result_generation,
+            session_token=session_token,
+            progressive=True,
+            phase="accumulator_commit",
+            flow_id="scan-accumulator:{}".format(side),
+            extra_details=accumulator.root_shape_trace(),
+        )
+    if scan_marker_trace_enabled:
+        # The accumulator may reject every queued row as stale.  Emit the
+        # gated provenance here so that rejection remains observable even
+        # when there is no result for the later model-update boundary.
+        for details in accumulator.scan_marker_trace():
+            _record_scan_marker_breadcrumb(controller, side, details)
+    if trace_enabled:
+        after_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
+        authority_state_changed = before_authority_state != accumulator.lifecycle_trace_transition_token()
+        if events and _lifecycle_scan_transition_is_meaningful(
+                events, before_details, after_details, session_changed, authority_state_changed,
+        ):
+            _record_lifecycle_scan_breadcrumb(
+                controller, side, session_token, "scan_accumulator_before_apply", before_details,
             )
-        if scan_marker_trace_enabled:
-            # The accumulator may reject every queued row as stale.  Emit the
-            # gated provenance here so that rejection remains observable even
-            # when there is no result for the later model-update boundary.
-            for details in accumulator.scan_marker_trace():
-                _record_scan_marker_breadcrumb(controller, side, details)
-        if trace_enabled:
-            after_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
-            authority_state_changed = before_authority_state != accumulator.lifecycle_trace_transition_token()
-            if events and _lifecycle_scan_transition_is_meaningful(
-                    events, before_details, after_details, session_changed, authority_state_changed,
-            ):
-                _record_lifecycle_scan_breadcrumb(
-                    controller, side, session_token, "scan_accumulator_before_apply", before_details,
-                )
-                _record_lifecycle_scan_breadcrumb(
-                    controller, side, session_token, "scan_accumulator_after_apply",
-                    after_details,
-                )
-        return result
-    return None
+            _record_lifecycle_scan_breadcrumb(
+                controller, side, session_token, "scan_accumulator_after_apply",
+                after_details,
+            )
+    return result
 
 
 def _sync_remote_scan_root_fingerprint_hints(controller: "Controller") -> None:
@@ -4727,7 +4727,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if not isinstance(controller, (ControllerType, SimpleNamespace)):
             raise TypeError("ModelUpdater requires the controller core runtime boundary")
         self._controller = cast(_ControllerCoreAccess, controller)
-        _ensure_progressive_scan_state(self._controller, "local", eager=True)
+        _ensure_progressive_scan_state(self._controller, "local")
         # Diagnostic-only dedupe. Correlations are opaque and this cache never
         # participates in completion, scan, or model authority.
         self.__completion_gate_trace_signatures: OrderedDict[str, str] = OrderedDict()
@@ -5965,7 +5965,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if not isinstance(session_token, str) or not session_token or \
                 type(generation) is not int or generation < 0:
             return observed(False)
-        accumulator = _ensure_progressive_scan_state(self._controller, "local", eager=True)
+        accumulator = _ensure_progressive_scan_state(self._controller, "local")
         return observed(accumulator.confirm_local_deletion(
             path_pair_id, root_name, descendant_segments, generation, session_token,
         ))
@@ -9751,85 +9751,41 @@ class ModelUpdater(_ControllerCoreAccess):
                 unknown_snapshotter = getattr(
                     model_builder, "unknown_local_path_pair_ids_snapshot", None,
                 )
-                accepted_local_pair_ids: set[Optional[str]] = set()
-                accepted_remote_pair_ids: set[Optional[str]] = set()
-                local_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
-                remote_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
-                unknown_after_local_completion: Optional[set[Optional[str]]] = None
-
-                local_authority_tokens = getattr(
-                    latest_local_scan, "_scan_authority_tokens_by_pair", None,
-                ) if latest_local_scan is not None else None
-                local_process_session = _current_scan_session_token(controller, "local")
-                if local_pair_replacer_capable and callable(local_pair_replacer) and \
-                        latest_local_scan is not None and \
-                        not bool(getattr(latest_local_scan, "failed", False)) and \
-                        callable(unknown_snapshotter) and \
-                        isinstance(local_accumulator, _ProgressiveScanAccumulator) and \
-                        isinstance(local_authority_tokens, dict) and \
-                        isinstance(local_process_session, str) and \
-                        latest_local_scan.session_token == local_process_session and \
-                        local_accumulator.session_token == local_process_session:
-                    accepted_local_pair_ids = set(
-                        getattr(latest_local_scan, "completed_path_pair_ids", set())
-                    ).intersection(local_accumulator.completed_pairs()) \
-                        .difference(local_accumulator.incomplete_pairs()) \
-                        .difference(set(getattr(latest_local_scan, "unknown_path_pair_ids", set())))
-                    accepted_local_pair_ids = {
-                        pair_id for pair_id in accepted_local_pair_ids
-                        if isinstance(local_authority_tokens.get(pair_id), tuple) and
-                        len(local_authority_tokens[pair_id]) == 2 and
-                        local_authority_tokens[pair_id][0] == local_process_session and
-                        type(local_authority_tokens[pair_id][1]) is int and
-                        local_authority_tokens[pair_id][1] >= 0
-                    }
-                    if accepted_local_pair_ids:
-                        local_snapshot = local_accumulator.snapshot_for_pairs(accepted_local_pair_ids)
-                        for (path_pair_id, _), source in local_snapshot.items():
-                            local_files_by_pair.setdefault(path_pair_id, []).append(source)
-                        locally_resolved_pair_ids = accepted_local_pair_ids.difference(
-                            joint_unknown_local_ids,
+                if local_pair_replacer_capable and callable(local_pair_replacer):
+                    local_authority_tokens = {}
+                    local_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
+                    remote_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
+                    unknown_after_local_completion: Optional[set[Optional[str]]] = None
+                    if callable(unknown_snapshotter):
+                        local_authority_tokens = completed_source_tokens(
+                            latest_local_scan, local_accumulator,
+                            _current_scan_session_token(controller, "local"),
                         )
-                        unknown_after_local_completion = set(unknown_snapshotter()) \
-                            .difference(locally_resolved_pair_ids)
+                        if local_authority_tokens:
+                            local_snapshot = local_accumulator.snapshot_for_pairs(set(local_authority_tokens))
+                            for (path_pair_id, _), source in local_snapshot.items():
+                                local_files_by_pair.setdefault(path_pair_id, []).append(source)
+                            locally_resolved_pair_ids = set(local_authority_tokens).difference(
+                                joint_unknown_local_ids,
+                            )
+                            unknown_after_local_completion = set(unknown_snapshotter()) \
+                                .difference(locally_resolved_pair_ids)
 
-                remote_accumulator = getattr(
-                    controller, "_Controller__progressive_remote_scan_state", None,
-                )
-                remote_authority_tokens = getattr(
-                    latest_remote_scan, "_scan_authority_tokens_by_pair", None,
-                ) if latest_remote_scan is not None else None
-                remote_process_session = _current_scan_session_token(controller, "remote")
-                if local_pair_replacer_capable and callable(local_pair_replacer) and \
-                        latest_remote_scan is not None and \
-                        not bool(getattr(latest_remote_scan, "failed", False)) and \
-                        isinstance(remote_accumulator, _ProgressiveScanAccumulator) and \
-                        isinstance(remote_authority_tokens, dict) and \
-                        isinstance(remote_process_session, str) and \
-                        latest_remote_scan.session_token == remote_process_session and \
-                        remote_accumulator.session_token == remote_process_session:
-                    accepted_remote_pair_ids = set(
-                        getattr(latest_remote_scan, "completed_path_pair_ids", set())
-                    ).intersection(remote_accumulator.completed_pairs()) \
-                        .difference(remote_accumulator.incomplete_pairs()) \
-                        .difference(set(getattr(latest_remote_scan, "unknown_path_pair_ids", set())))
-                    accepted_remote_pair_ids = {
-                        pair_id for pair_id in accepted_remote_pair_ids
-                        if isinstance(remote_authority_tokens.get(pair_id), tuple) and
-                        len(remote_authority_tokens[pair_id]) == 2 and
-                        remote_authority_tokens[pair_id][0] == remote_process_session and
-                        type(remote_authority_tokens[pair_id][1]) is int and
-                        remote_authority_tokens[pair_id][1] >= 0
-                    }
-                    if accepted_remote_pair_ids:
-                        remote_snapshot = remote_accumulator.snapshot_for_pairs(accepted_remote_pair_ids)
+                    remote_accumulator = getattr(
+                        controller, "_Controller__progressive_remote_scan_state", None,
+                    )
+                    remote_authority_tokens = completed_source_tokens(
+                        latest_remote_scan, remote_accumulator,
+                        _current_scan_session_token(controller, "remote"),
+                    )
+                    if remote_authority_tokens:
+                        remote_snapshot = remote_accumulator.snapshot_for_pairs(set(remote_authority_tokens))
                         for (path_pair_id, _), source in remote_snapshot.items():
                             remote_files_by_pair.setdefault(path_pair_id, []).append(source)
 
-                if local_pair_replacer_capable and callable(local_pair_replacer):
-                    for path_pair_id in accepted_local_pair_ids.union(accepted_remote_pair_ids):
-                        local_completed = path_pair_id in accepted_local_pair_ids
-                        remote_completed = path_pair_id in accepted_remote_pair_ids
+                    for path_pair_id in local_authority_tokens.keys() | remote_authority_tokens.keys():
+                        local_completed = path_pair_id in local_authority_tokens
+                        remote_completed = path_pair_id in remote_authority_tokens
                         local_pair_replacer(
                             path_pair_id,
                             local_files_by_pair.get(path_pair_id, []) if local_completed else None,

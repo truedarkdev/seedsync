@@ -4494,7 +4494,7 @@ class TestModelUpdater(unittest.TestCase):
             updater = ModelUpdater(controller)
             controller._Controller__updater = updater
             accumulator = _ensure_progressive_scan_state(
-                controller, "local", eager=True, bind_current_session=False,
+                controller, "local", bind_current_session=False,
             )
             pair_id, root_name, session = "private-pair", "example-private-root", "private-session"
             root = SystemFile(root_name, 12, True)
@@ -4592,7 +4592,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
         controller._Controller__updater = updater
         accumulator = _ensure_progressive_scan_state(
-            controller, "local", eager=True, bind_current_session=False,
+            controller, "local", bind_current_session=False,
         )
         root = SystemFile("root", 2, True)
         root.path_pair_id = "pair"
@@ -4668,7 +4668,7 @@ class TestModelUpdater(unittest.TestCase):
                     _ProgressiveScanAccumulator()
                     if mode == "default" else
                     _ensure_progressive_scan_state(
-                        controller, "local", eager=True, bind_current_session=False,
+                        controller, "local", bind_current_session=False,
                     )
                 )
                 root = SystemFile("root", 2, True)
