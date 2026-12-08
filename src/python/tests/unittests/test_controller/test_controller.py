@@ -22612,6 +22612,80 @@ class TestController(unittest.TestCase):
         self.assertNotIn(file.file_id, self.controller._Controller__persist.final_move_succeeded_file_names)
         self.controller._Controller__model_builder.set_move_failed_files.assert_called()
 
+    def test_new_queue_retains_only_current_progress_on_disjoint_paths(self):
+        for scenario, retained in (
+            ("distinct pairs", True), ("same pair", True), ("aliased remote", False),
+            ("overlapping stage and final", False), ("old lifecycle", False), ("unreconciled peer", False),
+        ):
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                controller = self.controller
+                controller._Controller__model_lock = RLock()
+                model = Model()
+                model.set_base_logger(controller.logger)
+                controller._Controller__model = model
+                controller._Controller__exclude_patterns = ''
+                controller._Controller__context.config.general.exclude_patterns = ''
+                controller._Controller__path_pairs_by_id = {
+                    key: PathPair(f'/remote/{key}', f'/final/{key}', key, id=key)
+                    for key in ('a', 'b')
+                }
+                controller._Controller__path_pair_staging_paths = {'a': '/stage/a', 'b': '/stage/b'}
+                controller._Controller__reconciled_local_path_pair_ids.update(('a', 'b'))
+                controller._Controller__reconciled_remote_path_pair_ids.update(('a', 'b'))
+                if scenario == 'aliased remote':
+                    controller._Controller__path_pairs_by_id['b'].remote_path = '/remote/shared/../a/'
+                if scenario == 'overlapping stage and final':
+                    controller._Controller__path_pairs_by_id['b'].local_path = '/stage/a'
+                if scenario == 'unreconciled peer':
+                    controller._Controller__reconciled_remote_path_pair_ids.remove('a')
+
+                running = ModelFile('release', True)
+                running.path_pair_id = 'a'
+                running.state = ModelFile.State.DOWNLOADING
+                running.is_stoppable = True
+                running.remote_size = 1000000
+                running.local_size = running.transferred_size = 365000
+                model.add_file(running)
+                waiting = ModelFile('other' if scenario == 'same pair' else 'release', True)
+                waiting.path_pair_id = 'a' if scenario == 'same pair' else 'b'
+                waiting.remote_size = 1000000
+                waiting.remote_has_transferable_content = True
+                model.add_file(waiting)
+
+                epochs = controller._Controller__transfer_lifecycle_epochs
+                updated, reason = model.publish_active_lftp_root_counters(
+                    {running.file_id: ActiveProgressOverlay(80, 804000, None, None)},
+                    {running.file_id: (7, 'mirror')}, lambda _: True,
+                    lambda file_id: epochs.get(file_id, 0),
+                )
+                self.assertEqual(({running.file_id}, 'accepted'), (updated, reason))
+                if scenario == 'old lifecycle':
+                    epochs[running.file_id] = 1
+
+                publications = []
+                listener = MagicMock()
+
+                def record_progress(_scope_version, _global_version, _scope_id, file_id):
+                    if file_id == running.file_id:
+                        publications.append(model.published_file(file_id).transferred_size)
+
+                listener.model_version_published.side_effect = record_progress
+                model.add_listener(listener)
+                progress_epoch = getattr(controller, '_Controller__progress_publication_epoch', 0)
+                command = Controller.Command(Controller.Command.Action.QUEUE, waiting.file_id)
+                callback = MagicMock()
+                command.add_callback(callback)
+                controller.queue_command(command)
+                controller._Controller__process_commands()
+
+                callback.on_success.assert_called_once_with()
+                controller._Controller__lftp.queue.assert_called_once()
+                self.assertEqual(progress_epoch + 1, controller._Controller__progress_publication_epoch)
+                self.assertEqual(1, epochs[waiting.file_id])
+                self.assertEqual(804000 if retained else 365000, model.published_file(running.file_id).transferred_size)
+                self.assertEqual([] if retained else [365000], publications)
+
     def test_manual_retry_move_failure_and_deferred_remain_terminal(self):
         for result, expected_code in (
             (Controller.MoveFromStagingResult.FAILED, 500),

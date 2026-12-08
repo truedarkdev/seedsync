@@ -12,6 +12,28 @@ def path_contains(parent: str, child: str) -> bool:
     return os.path.commonpath((parent, child)) == parent
 
 
+def configured_transfer_paths(
+        relative: str, remote: str | None, staging: str | None, final: str | None,
+) -> tuple[str, str, str] | None:
+    roots = (remote, staging, final)
+    if any(not isinstance(root, str) or not posixpath.isabs(root) for root in roots):
+        return None
+    remote_path, staging_path, final_path = (
+        '/' + posixpath.normpath(posixpath.join(root, relative)).lstrip('/') for root in roots
+    )
+    return remote_path, staging_path, final_path
+
+
+def configured_transfers_overlap(left: tuple[str, str, str], right: tuple[str, str, str]) -> bool:
+    """Keep remote and local namespaces distinct, including Stage-to-Final overlap."""
+    def overlaps(first: str, second: str) -> bool:
+        return posixpath.commonpath((first, second)) in (first, second)
+
+    return overlaps(left[0], right[0]) or any(
+        overlaps(first, second) for first in left[1:] for second in right[1:]
+    )
+
+
 def backing_directory(path: str, mounts: MountRoots) -> tuple[str, str, str]:
     """Resolve a directory only when its longest mount has a unique backing root."""
     canonical = os.path.realpath(path, strict=True)
