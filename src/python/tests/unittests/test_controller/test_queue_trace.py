@@ -1,0 +1,75 @@
+import logging
+from unittest.mock import Mock, call
+
+import pytest
+
+from controller.queue_trace import dispatch_fields, queue_trace_correlation, readiness_fields, record_queue_trace
+
+
+def test_queue_dispatch_shapes_keep_field_order_and_false_exclusion():
+    submitted = dispatch_fields("async_future", "pending", "pending", "submitted", exclusions=False)
+    assert tuple(submitted.items()) == (
+        ("schema", "fractional_mtime_redownload.queue_dispatch.v2"), ("dispatch_mode", "async_future"),
+        ("future_outcome", "pending"), ("status_acknowledgement", "pending"),
+        ("exclusions_present", False), ("result", "submitted"),
+    )
+    rejected = dispatch_fields("sync_backend", "error", "not_applicable", "rejected",
+                               outcome="exception", exclusions=False, reason="backend_error")
+    assert tuple(rejected) == (
+        "schema", "dispatch_mode", "outcome", "future_outcome", "status_acknowledgement", "exclusions_present",
+        "result", "reason",
+    )
+    noop = dispatch_fields("idempotent_noop", "not_applicable", "already_active", "accepted")
+    assert tuple(noop) == ("schema", "dispatch_mode", "future_outcome", "status_acknowledgement", "result")
+
+
+def test_queue_producer_preserves_stage_category_and_failure_classification():
+    trace = Mock()
+    trace.is_effectively_enabled.return_value = True
+    details = readiness_fields("final_decision", outcome="rejected")
+    correlation = queue_trace_correlation("selected")
+    record_queue_trace(trace, None, "selected", "queue_final_decision", details)
+    record_queue_trace(trace, None, "selected", "queue_dispatch", details, exclusion=True, flow_id="operation")
+    assert trace.record.call_args_list == [
+        call("controller", "queue_final_decision", details, stage="queue_readiness", event_type="failure",
+             category="queue.readiness", level="info", corr_id=correlation, flow_id=None, trace_scope="flow"),
+        call("controller", "queue_dispatch", details, stage="queue_fractional_mtime", event_type="diagnostic",
+             category="queue.exclusion", level="info", corr_id=correlation, flow_id="operation", trace_scope="flow"),
+    ]
+
+
+def test_queue_producer_does_not_evaluate_disabled_payload_or_raise_through_broken_sinks():
+    trace = Mock()
+    trace.is_effectively_enabled.return_value = False
+    details = Mock(return_value={})
+    record_queue_trace(trace, None, "selected", "queue_dispatch", details, exclusion=True)
+    details.assert_not_called()
+    trace.record.assert_not_called()
+
+    trace.is_effectively_enabled.return_value = True
+    trace.record.side_effect = OSError("broken sink")
+    logger = Mock()
+    logger.debug.side_effect = OSError("broken logger")
+    record_queue_trace(trace, logger, "selected", "queue_dispatch", details, exclusion=True)
+    details.assert_called_once_with()
+    logger.debug.assert_called_once()
+
+
+@pytest.mark.parametrize(("exclusion", "message"), [
+    (False, "Ignoring Queue readiness breadcrumb failure"),
+    (True, "Ignoring fractional-mtime Queue breadcrumb failure"),
+])
+def test_queue_producer_logs_the_original_recorder_failure(caplog, exclusion, message):
+    failure = OSError("broken recorder")
+    trace = Mock()
+    trace.is_effectively_enabled.return_value = True
+    trace.record.side_effect = failure
+    logger = logging.getLogger("seedsync.test.queue_trace")
+
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        record_queue_trace(trace, logger, "selected", "queue_dispatch", {}, exclusion=exclusion)
+
+    trace.record.assert_called_once()
+    records = [record for record in caplog.records if record.name == logger.name]
+    assert [record.getMessage() for record in records] == [message]
+    assert records[0].exc_info[1] is failure

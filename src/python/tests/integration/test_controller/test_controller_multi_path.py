@@ -1,5 +1,6 @@
 # Copyright 2026, SeedSync Contributors, All rights reserved.
 
+import json
 import logging
 import os
 import shutil
@@ -20,6 +21,7 @@ import pytest
 from webtest import TestApp as WebTestApp
 
 from common import Args, Config, Context, Status, overrides
+from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation
 from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
@@ -712,6 +714,66 @@ class TestControllerMultiPath(unittest.TestCase):
             WebAppBuilder(self.context, self.controller, AutoQueuePersist(), store).build(),
             extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]},
         )
+
+    def test_authenticated_same_name_queues_keep_finalized_traces_scoped(self):
+        name = "trace-selected.bin"
+        peers = (
+            (self.movies_pair_id, self.remote_movies, self.local_movies, 200 * 1024),
+            (self.tv_pair_id, self.remote_tv, self.local_tv, 240 * 1024),
+        )
+        for _, remote, _, size in peers:
+            self._write_file(remote, name, size)
+            self._allow_group_access(remote)
+        spool = os.path.join(self.work_dir, "queue-spool")
+        trace = BreadcrumbTraceCollector(
+            lambda: True, max_entries=128, durable_enabled=True, durable_path=spool,
+            policy={"default": "off", "rules": {"queue.readiness": "info", "queue.exclusion": "info"}},
+        )
+        self.context.breadcrumb_trace = trace
+        try:
+            self._start_controller()
+            self._process_until(lambda: all(self.controller.is_path_pair_reconciled(pair) for pair, *_ in peers),
+                                "Both scoped pairs must complete initial reconciliation")
+            app = self._authenticated_delete_app()
+
+            def find(file_id):
+                return next((file for file in self.controller.get_model_files() if file.file_id == file_id), None)
+
+            selected = []
+            with ThreadPoolExecutor(max_workers=1) as http:
+                for pair, _, local, size in peers:
+                    file_id = ModelFile.build_file_id(name, pair)
+                    self._process_until(lambda: find(file_id) is not None, "Scoped remote file is missing")
+                    query = urlencode({"file_id": file_id, "path_pair_id": pair})
+                    command = http.submit(app.post, f"/server/command/queue/{name}?{query}")
+                    self._process_until(command.done, "Authenticated Queue did not return")
+                    self.assertEqual(200, command.result().status_int)
+                    final_path = os.path.join(local, name)
+                    self._process_until(lambda: os.path.isfile(final_path), "Scoped file did not reach Final")
+                    with open(final_path, "rb") as file:
+                        self.assertEqual(bytes([255]) * size, file.read())
+                    selected.append(file_id)
+            self.assertTrue(trace.wait_for_ingress(4.0), trace.durable_snapshot())
+            self.assertTrue(trace.flush_durable(4.0), trace.durable_snapshot())
+            with open(os.path.join(spool, "breadcrumbs.jsonl"), encoding="utf-8") as file:
+                rows = [json.loads(line) for line in file if line.strip()]
+            observed = set()
+            for file_id in selected:
+                correlation = f"fractional-mtime:{opaque_trace_correlation(file_id)}"
+                flow = f"fractional-queue:{opaque_trace_correlation(f'queue:{file_id}:1')}"
+                target = [row for row in rows if row.get("corr_id") == correlation]
+                by_event = {row["message"]: row for row in target}
+                self.assertTrue({"queue_admission", "queue_dispatch", "queue_callback", "queue_http_wait"} <= by_event.keys())
+                for event in ("queue_dispatch", "queue_callback", "queue_http_wait"):
+                    self.assertEqual(flow, by_event[event]["flow_id"])
+                self.assertEqual("submitted", by_event["queue_dispatch"]["details"]["result"])
+                self.assertEqual("success", by_event["queue_http_wait"]["details"]["outcome"])
+                self.assertTrue(all(row["file_id"] is None and row["path_pair_id"] is None for row in target))
+                self.assertNotIn(name, json.dumps(target))
+                observed.add(flow)
+            self.assertEqual(2, len(observed))
+        finally:
+            trace.close()
 
     def test_authenticated_extract_and_held_validate_allow_peer_folder_queue(self):
         archive_name, leaf_name, peer_name = "bundle.zip", "contents.txt", "peer-folder"

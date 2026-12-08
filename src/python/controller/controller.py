@@ -60,6 +60,9 @@ from .queue_admission import QueueRoute, plan_queue
 from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
+from .queue_trace import (
+    dispatch_fields, queue_operation_flow_id, queue_trace_correlation, readiness_fields, record_queue_trace,
+)
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
@@ -2517,9 +2520,7 @@ class Controller:
         if not isinstance(file_id, str) or type(operation_sequence) is not int or operation_sequence < 1:
             return None
         try:
-            flow_id = "fractional-queue:{}".format(
-                opaque_trace_correlation("queue:{}:{}".format(file_id, operation_sequence))
-            )
+            flow_id = queue_operation_flow_id(file_id, operation_sequence)
         except Exception:
             return None
         context = getattr(self, "_Controller__context", None)
@@ -7028,14 +7029,11 @@ class Controller:
             readiness_started_ns = self.__command_monotonic_ns() if timing is not None else None
             self.__command_timing_recording_started(timing, "queue_readiness", readiness_started_ns)
             try:
-                self.__record_queue_readiness_trace(command.filename, "queue_admission", {
-                    "schema": "queue_readiness.v1",
-                    "phase": "admission",
-                    "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                    "accepted": True,
-                    "queue_depth": queue_size if type(queue_size) is int else 0,
-                    "queue_depth_known": type(queue_size) is int,
-                })
+                self.__record_queue_readiness_trace(command.filename, "queue_admission", readiness_fields(
+                    "admission", origin="auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
+                    accepted=True, queue_depth=queue_size if type(queue_size) is int else 0,
+                    queue_depth_known=type(queue_size) is int,
+                ))
             finally:
                 self.__command_timing_recorded(timing, "queue_readiness", readiness_started_ns)
         return queue_size
@@ -7677,66 +7675,16 @@ class Controller:
             details: dict[str, object] | Callable[[], dict[str, object]],
             flow_id: Optional[str] = None,
     ) -> None:
-        """Record identity-free Queue evidence for fractional-mtime diagnosis."""
-        if not self.__fractional_queue_trace_is_enabled():
-            return
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        try:
-            if callable(details):
-                details = details()
-            breadcrumb_trace.record(
-                "controller",
-                event,
-                details,
-                stage="queue_fractional_mtime",
-                event_type="diagnostic",
-                category="queue.exclusion",
-                level="info",
-                corr_id="fractional-mtime:{}".format(opaque_trace_correlation(file_id)),
-                flow_id=flow_id,
-                trace_scope="flow",
-            )
-        except Exception:
-            # Diagnostic evidence must never alter Queue admission or status
-            # reconciliation.
-            self.logger.debug("Ignoring fractional-mtime Queue breadcrumb failure", exc_info=True)
+        record_queue_trace(getattr(self.__context, "breadcrumb_trace", None), getattr(self, "logger", None),
+                           file_id, event, details, flow_id=flow_id, exclusion=True)
 
     def __record_queue_readiness_trace(
             self, file_id: str, event: str,
             details: dict[str, object] | Callable[[], dict[str, object]],
             flow_id: Optional[str] = None,
     ) -> None:
-        """Emit identity-free Queue admission/readiness evidence.
-
-        Queue exclusion and future/status breadcrumbs already use the
-        "fractional-mtime:<opaque>" correlation. Keep the admission and
-        dispatch-boundary records on that same correlation so a single
-        bounded query can prove whether a stopped collision was dispatched.
-        No file or path identity is included in this diagnostic stream.
-        """
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "queue.readiness", "info"):
-            return
-        try:
-            if callable(details):
-                details = details()
-            outcome = details.get("outcome") if isinstance(details, dict) else None
-            event_type = "failure" if outcome in ("rejected", "failed", "failure") else "diagnostic"
-            breadcrumb_trace.record(
-                "controller",
-                event,
-                details,
-                stage="queue_readiness",
-                event_type=event_type,
-                category="queue.readiness",
-                level="info",
-                corr_id="fractional-mtime:{}".format(opaque_trace_correlation(file_id)),
-                flow_id=flow_id,
-                trace_scope="flow",
-            )
-        except Exception:
-            # Diagnostics must never alter Queue admission or dispatch.
-            self.logger.debug("Ignoring Queue readiness breadcrumb failure", exc_info=True)
+        record_queue_trace(getattr(self.__context, "breadcrumb_trace", None), getattr(self, "logger", None),
+                           file_id, event, details, flow_id=flow_id)
 
     def _record_authority_handoff_breadcrumb(
             self,
@@ -7801,7 +7749,7 @@ class Controller:
                 event_type="failure" if selected_final_failure else "state_transition",
                 category=_AUTHORITY_HANDOFF_TRACE_CATEGORY,
                 level="info",
-                corr_id="fractional-mtime:{}".format(opaque_trace_correlation(file_id)),
+                corr_id=queue_trace_correlation(file_id),
                 trace_scope="flow",
             )
             return result in {"retained", "enqueued"}
@@ -7837,14 +7785,10 @@ class Controller:
                 setattr(command.callbacks[callback_index], "queue_trace_flow_id", callback_flow_id)
             except Exception:
                 pass
-        self.__record_queue_readiness_trace(command.filename, "queue_callback", {
-            "schema": "queue_readiness.v1",
-            "phase": "entry",
-            "outcome": outcome,
-            "callback_index": callback_index,
-            "callback_count": len(command.callbacks),
-            "error_code": error_code if type(error_code) is int else 0,
-        }, flow_id=callback_flow_id)
+        self.__record_queue_readiness_trace(command.filename, "queue_callback", readiness_fields(
+            "entry", outcome=outcome, callback_index=callback_index, callback_count=len(command.callbacks),
+            error_code=error_code if type(error_code) is int else 0,
+        ), flow_id=callback_flow_id)
 
     def record_queue_http_wait_trace(
             self, file_id: str, completed: bool, callback_success: object,
@@ -7855,11 +7799,7 @@ class Controller:
         if completed:
             outcome = "success" if callback_success is True else \
                 "failure" if callback_success is False else "unknown"
-        details: dict[str, object] = {
-            "schema": "queue_readiness.v1",
-            "phase": "wait_return",
-            "outcome": outcome,
-        }
+        details = readiness_fields("wait_return", outcome=outcome)
         if type(duration_ms) is int and 0 <= duration_ms <= 2**31 - 1:
             details["duration_ms"] = duration_ms
         self.__record_queue_readiness_trace(
@@ -7940,9 +7880,7 @@ class Controller:
         )
         if not legacy_trace_enabled and not self.__queue_correlation_trace_is_enabled():
             return None
-        return "fractional-queue:{}".format(
-            opaque_trace_correlation("queue:{}:{}".format(file_id, operation_sequence))
-        )
+        return queue_operation_flow_id(file_id, operation_sequence)
 
     def __command_state_lock(self):
         lock = getattr(self, "_Controller__command_flow_lock", None)
@@ -12622,7 +12560,7 @@ class Controller:
                 "baseline_generation=%s root_generation=%s process_generation=%s "
                 "work_floor=%s generation_vs_baseline=%s remote_ready=%s "
                 "run_matches_current=%s builder_proof_matches_source=%s",
-                "fractional-mtime:{}".format(opaque_trace_correlation(intent.file_id)),
+                queue_trace_correlation(intent.file_id),
                 failure_reason if failure_reason in allowed_failure_reasons else "unknown",
                 proof_result,
                 proof_reason,
@@ -13897,29 +13835,21 @@ class Controller:
         return None
 
     def __trace_queue_admission(
-            self, file: ModelFile, origin: str, outcome: str, reason: str, **details: object,
+            self, file: ModelFile, origin: str, outcome: str, reason: str, *,
+            dispatch_attempted: bool = False, **details: object,
     ) -> None:
-        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-            "schema": "queue_readiness.v1",
-            "phase": "final_decision",
-            "origin": origin,
-            "outcome": outcome,
-            "reason": reason,
-            "dispatch_attempted": False,
-            **details,
-        })
+        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", readiness_fields(
+            "final_decision", origin=origin, outcome=outcome, reason=reason,
+            dispatch_attempted=dispatch_attempted, **details,
+        ))
 
     def __trace_queue_without_transport(
             self, file: ModelFile, result: str, acknowledgement: str, *, reason: str | None = None,
     ) -> None:
-        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-            "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-            "dispatch_mode": "idempotent_noop" if result == "accepted" else "not_dispatched",
-            "future_outcome": "not_applicable",
-            "status_acknowledgement": acknowledgement,
-            "result": result,
-            **({"reason": reason} if reason is not None else {}),
-        })
+        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
+            "idempotent_noop" if result == "accepted" else "not_dispatched", "not_applicable",
+            acknowledgement, result, reason=reason,
+        ))
 
     def __settle_idempotent_queue(
             self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
@@ -14711,14 +14641,9 @@ class Controller:
                                     dispatch_reservation=dispatch,
                             ):
                                 self.__deferred_queue_intents_map()[file.file_id] = joined_intent
-                                self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                                    "schema": "queue_readiness.v1",
-                                    "phase": "final_decision",
-                                    "origin": "manual",
-                                    "outcome": "deferred",
-                                    "reason": "joined_scan_authority_changed_before_dispatch",
-                                    "dispatch_attempted": False,
-                                })
+                                self.__trace_queue_admission(
+                                    file, "manual", "deferred", "joined_scan_authority_changed_before_dispatch",
+                                )
                                 continue
                         elif root_proof_needed:
                             process = getattr(self, "_Controller__local_scan_process", None)
@@ -14743,14 +14668,9 @@ class Controller:
                             # order.
                             if not proof_current:
                                 self.__command_queue.put(command)
-                                self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                                    "schema": "queue_readiness.v1",
-                                    "phase": "final_decision",
-                                    "origin": "manual",
-                                    "outcome": "deferred",
-                                    "reason": "local_scan_authority_changed_before_dispatch",
-                                    "dispatch_attempted": False,
-                                })
+                                self.__trace_queue_admission(
+                                    file, "manual", "deferred", "local_scan_authority_changed_before_dispatch",
+                                )
                                 self.wake_process()
                                 continue
                         else:
@@ -14837,18 +14757,10 @@ class Controller:
                                 if dispatch.folder_resume_intent is not None and dispatch.guarded_staging is None:
                                     self.__write_folder_resume_intent(file.file_id, None)
                                 self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
-                                _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                                    "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                                    "dispatch_mode": "async_future",
-                                    "outcome": "backend_rejection",
-                                    "future_outcome": "backend_rejection",
-                                    "status_acknowledgement": "not_applicable",
-                                    "exclusions_present": exclusions_present,
-                                    "result": "rejected",
-                                    "reason": "backend_shutting_down",
-                                }, flow_id=_fractional_queue_flow_id(self,
-                                    file.file_id, operation_sequence,
-                                ))
+                                _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
+                                    "async_future", "backend_rejection", "not_applicable", "rejected",
+                                    outcome="backend_rejection", exclusions=exclusions_present, reason="backend_shutting_down",
+                                ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
                                 self.__record_transfer_stop_breadcrumb(
                                     file.file_id,
                                     source="queue",
@@ -14862,16 +14774,9 @@ class Controller:
                                 )
                                 _notify_failure(command, "Transfer backend is shutting down", 503, file)
                                 continue
-                            _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                                "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                                "dispatch_mode": "async_future",
-                                "future_outcome": "pending",
-                                "status_acknowledgement": "pending",
-                                "exclusions_present": exclusions_present,
-                                "result": "submitted",
-                            }, flow_id=_fractional_queue_flow_id(self,
-                                file.file_id, operation_sequence,
-                            ))
+                            _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
+                                "async_future", "pending", "pending", "submitted", exclusions=exclusions_present,
+                            ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
                             self.__record_transfer_stop_breadcrumb(
                                 file.file_id,
                                 source="queue",
@@ -14887,16 +14792,9 @@ class Controller:
                             if queue_lftp() is False:
                                 sync_backend_rejected = True
                                 raise LftpError("Transfer backend rejected queue request")
-                            _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                                "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                                "dispatch_mode": "sync_backend",
-                                "future_outcome": "not_applicable",
-                                "status_acknowledgement": "pending",
-                                "exclusions_present": exclusions_present,
-                                "result": "submitted",
-                            }, flow_id=_fractional_queue_flow_id(self,
-                                file.file_id, operation_sequence,
-                            ))
+                            _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
+                                "sync_backend", "not_applicable", "pending", "submitted", exclusions=exclusions_present,
+                            ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
                         if dispatch.guarded_child is not None or dispatch.guarded_staging is not None:
                             self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
                             continue
@@ -14907,14 +14805,10 @@ class Controller:
                             file, command, operation_sequence, stopped_marked, is_new_transfer_lifecycle,
                         )
                         self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
-                        self.__record_queue_readiness_trace(file.file_id, "queue_final_decision", {
-                            "schema": "queue_readiness.v1",
-                            "phase": "final_decision",
-                            "origin": "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                            "outcome": "dispatched",
-                            "reason": "preflight_clear",
-                            "dispatch_attempted": True,
-                        })
+                        self.__trace_queue_admission(
+                            file, "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
+                            "dispatched", "preflight_clear", dispatch_attempted=True,
+                        )
                         self.__record_command_breadcrumb(
                             command=command,
                             message="command_dispatched",
@@ -14934,20 +14828,13 @@ class Controller:
                             file.file_id,
                             lifecycle_before_queue,
                         )
-                        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
-                            "schema": "fractional_mtime_redownload.queue_dispatch.v2",
-                            "dispatch_mode": "async_future" if self.__uses_async_lftp_owner() else "sync_backend",
-                            "outcome": (
-                                "backend_rejection" if sync_backend_rejected else "exception"
-                            ),
-                            "future_outcome": "backend_rejection" if sync_backend_rejected else "error",
-                            "status_acknowledgement": "not_applicable",
-                            "exclusions_present": exclusions_present,
-                            "result": "rejected",
-                            "reason": "backend_rejected" if sync_backend_rejected else "backend_error",
-                        }, flow_id=_fractional_queue_flow_id(self,
-                            file.file_id, operation_sequence,
-                        ))
+                        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
+                            "async_future" if self.__uses_async_lftp_owner() else "sync_backend",
+                            "backend_rejection" if sync_backend_rejected else "error", "not_applicable", "rejected",
+                            outcome="backend_rejection" if sync_backend_rejected else "exception",
+                            exclusions=exclusions_present,
+                            reason="backend_rejected" if sync_backend_rejected else "backend_error",
+                        ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
                         _notify_failure(command, "Transfer backend error: {}".format(str(e)), 500, file)
                         continue
 
