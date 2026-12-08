@@ -46,7 +46,7 @@ from controller.scan import (
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
-    _CollisionCancellation, _LftpOperation, _LftpQueueResult,
+    _CollisionSettlement, _LftpOperation, _LftpQueueResult,
     _MoveMutationOutcome, _MoveMutationTracker,
     _lftp_executor_exception_family, _lftp_executor_trace_enabled,
 )
@@ -765,7 +765,7 @@ class TestController(unittest.TestCase):
         future.result(timeout=5)
 
     def _wait_for_collision_restoration(self):
-        cancellation = getattr(self.controller, "_Controller__collision_cancellation", None)
+        cancellation = getattr(self.controller, "_Controller__collision_settlement", None)
         if cancellation is not None:
             cancellation.settled.result(timeout=2)
 
@@ -8176,9 +8176,7 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command = self.controller._Controller__deferred_queue_intents[file.file_id].command
         command.add_callback(callback)
-        self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock(
-            return_value=False,
-        )
+        self.controller._Controller__request_collision_restore = MagicMock(return_value=Future())
 
         try:
             self.controller.queue_command(command)
@@ -8212,9 +8210,7 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         command.add_callback(callback)
-        self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock(
-            return_value=False,
-        )
+        self.controller._Controller__request_collision_restore = MagicMock(return_value=Future())
 
         try:
             self.controller.queue_command(command)
@@ -8241,9 +8237,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging = MagicMock(
             side_effect=RuntimeError("preflight failure"),
         )
-        self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock(
-            return_value=False,
-        )
+        self.controller._Controller__request_collision_restore = MagicMock(return_value=Future())
 
         try:
             self.controller.queue_command(intent_command)
@@ -16472,9 +16466,9 @@ class TestController(unittest.TestCase):
                 original, claimed, destination, collision_claim.current_key(claimed, destination),
                 claimed + ".json", None, None,
             )
-            cancellation = _CollisionCancellation(receipt, 1)
+            cancellation = _CollisionSettlement(receipt, 1)
             self.controller._Controller__collision_compare_lock = Lock()
-            self.controller._Controller__collision_cancellation = cancellation
+            self.controller._Controller__collision_settlement = cancellation
             self.controller._Controller__restore_cancelled_collision_claim(cancellation)
             self.assertFalse(cancellation.settled.done())
 
@@ -16501,9 +16495,9 @@ class TestController(unittest.TestCase):
                 original, claimed, destination, collision_claim.current_key(claimed, destination),
                 claimed + ".json", "movies", None,
             )
-            cancellation = _CollisionCancellation(receipt, 1)
+            cancellation = _CollisionSettlement(receipt, 1)
             self.controller._Controller__collision_compare_lock = Lock()
-            self.controller._Controller__collision_cancellation = cancellation
+            self.controller._Controller__collision_settlement = cancellation
             self.controller._Controller__restore_cancelled_collision_claim(cancellation)
             self.assertFalse(cancellation.settled.done())
 
@@ -16854,10 +16848,10 @@ class TestController(unittest.TestCase):
             receipt = collision_claim.CollisionClaim(
                 original, claimed, destination, collision_claim.current_key(claimed, destination), None, None, None,
             )
-            cancellation = _CollisionCancellation(receipt, 1)
+            cancellation = _CollisionSettlement(receipt, 1)
             self.controller._Controller__collision_compare_lock = Lock()
             self.controller._Controller__collision_compare_claim = receipt
-            self.controller._Controller__collision_cancellation = cancellation
+            self.controller._Controller__collision_settlement = cancellation
             self.controller._Controller__restore_cancelled_collision_claim(cancellation)
             self.assertFalse(cancellation.settled.done())
 
@@ -20441,7 +20435,7 @@ class TestController(unittest.TestCase):
             ):
                 self.controller._Controller__process_commands()
                 intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-                cancellation = self.controller._Controller__collision_cancellation
+                cancellation = self.controller._Controller__collision_settlement
                 cancellation.attempt.result(timeout=2)
                 self.assertIs(intent.stop_restore, cancellation.settled)
                 self.assertFalse(intent.stop_restore.done())
@@ -20494,7 +20488,7 @@ class TestController(unittest.TestCase):
                 if returned_original:
                     intent.stop_restore.result(timeout=2)
                 else:
-                    controller._Controller__collision_cancellation.attempt.result(timeout=2)
+                    controller._Controller__collision_settlement.attempt.result(timeout=2)
                     self.assertFalse(intent.stop_restore.done())
                     intent.stop_settlement.deadline = 0.0
                 controller._Controller__process_commands()

@@ -58,9 +58,13 @@ class CollisionClaim(NamedTuple):
 
 
 class CollisionSettlement(NamedTuple):
-    disposition: Literal["equal", "terminal", "retry"]
+    disposition: Literal["equal", "terminal", "retry", "cancelled"]
     terminal_key: ClaimKey | None = None
     terminal_outcome: str | None = None
+
+
+class CollisionRetirementPending(OSError):
+    """The admitted private leaf was unlinked before durability failed."""
 
 
 def current_key(source: str, destination: str) -> ClaimKey:
@@ -587,7 +591,7 @@ def restore_and_clear(
 
 def _retire_equal(
         claim: CollisionClaim, source_signature: Signature, destination_signature: Signature,
-        tracker: _MoveMutationTracker | None,
+        tracker: _MoveMutationTracker | None, cancelled: Event | None = None,
 ) -> bool:
     """Consume only the claimed regular leaf checked by a completed comparison."""
     if claim.sidecar is None or read_sidecar(claim.sidecar) != (
@@ -595,26 +599,86 @@ def _retire_equal(
             path_signature(claim.private), source_signature) or not signatures_match(
             path_signature(claim.destination), destination_signature):
         return False
+    if cancelled is not None:
+        try:
+            os.lstat(claim.original)
+        except FileNotFoundError:
+            if cancelled.is_set():
+                return False
+        else:
+            return False
     os.unlink(claim.private)
     if tracker is not None:
         tracker.mutated()
-    placement_publication.sync_directory_if_supported(os.path.dirname(claim.private))
-    remove_sidecar(claim.sidecar, tracker)
+    try:
+        placement_publication.sync_directory_if_supported(os.path.dirname(claim.private))
+        remove_sidecar(claim.sidecar, tracker)
+    except OSError as error:
+        if cancelled is not None:
+            raise CollisionRetirementPending(error.errno, "collision retirement requires recovery", claim.private) from error
+        raise
     return True
+
+
+def retired_collision_is_current(claim: CollisionClaim, *, sidecar_retained: bool = False) -> bool:
+    """Confirm the exact Final witness and both absent Stage names."""
+    if claim.sidecar is None:
+        return False
+    absent = (claim.original, claim.private) if sidecar_retained else (claim.original, claim.private, claim.sidecar)
+    try:
+        for path in absent:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            return False
+        return signatures_match(path_signature(claim.destination), claim.destination_signature)
+    except OSError:
+        return False
+
+
+def finish_collision_retirement(claim: CollisionClaim, tracker: _MoveMutationTracker) -> CollisionSettlement:
+    """Finish the recovery record only for a receipt that observed the exact unlink."""
+    if claim.sidecar is None or not retired_collision_is_current(claim, sidecar_retained=True):
+        raise OSError(errno.EAGAIN, "collision retirement custody changed", claim.destination)
+    try:
+        sidecar_signature = path_signature(claim.sidecar)
+    except FileNotFoundError:
+        sidecar_signature = None
+    if sidecar_signature is not None and read_sidecar(claim.sidecar) != (os.path.basename(claim.original), claim.pair_id):
+        raise OSError(errno.EAGAIN, "collision retirement ownership changed", claim.sidecar)
+    placement_publication.sync_directory_if_supported(os.path.dirname(claim.private))
+    if not retired_collision_is_current(claim, sidecar_retained=True):
+        raise OSError(errno.EAGAIN, "collision retirement custody changed", claim.destination)
+    if sidecar_signature is not None:
+        if path_signature(claim.sidecar) != sidecar_signature:
+            raise OSError(errno.EAGAIN, "collision retirement sidecar changed", claim.sidecar)
+        remove_sidecar(claim.sidecar, tracker)
+    if not retired_collision_is_current(claim):
+        raise OSError(errno.EAGAIN, "collision retirement custody changed", claim.destination)
+    return CollisionSettlement("equal")
 
 
 def settle_comparison(
         claim: CollisionClaim, comparison: Comparison | None, tracker: _MoveMutationTracker | None,
+        *, cancelled: Event | None = None,
 ) -> CollisionSettlement:
     outcome = comparison[0] if comparison is not None else "error"
     if comparison is not None and outcome == "equal" and comparison[1] is not None and comparison[2] is not None:
         try:
-            if _retire_equal(claim, comparison[1], comparison[2], tracker):
+            if _retire_equal(claim, comparison[1], comparison[2], tracker, cancelled):
                 return CollisionSettlement("equal")
+        except CollisionRetirementPending:
+            raise
         except OSError:
             pass
         outcome = "changed"
-    restore_and_clear(claim.original, claim.private, claim.sidecar, claim.pair_id, tracker)
+    restore_and_clear(
+        claim.original, claim.private, claim.sidecar, claim.pair_id, tracker,
+        expected_source=claim.source_signature if cancelled is not None else None,
+    )
+    if cancelled is not None and cancelled.is_set():
+        return CollisionSettlement("cancelled")
     key = current_key(claim.original, claim.destination)
     if outcome in ("mismatch", "error", "over_budget"):
         return CollisionSettlement("terminal", key, outcome)

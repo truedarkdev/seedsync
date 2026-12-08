@@ -1,6 +1,7 @@
 """Exercise the normal controller during blocked staged-copy preparation."""
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import inspect
 import json
@@ -787,7 +788,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 )
                 controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
                 controller.process()
-                assert intent.stop_restore is controller._Controller__collision_cancellation.settled
+                assert intent.stop_restore is controller._Controller__collision_settlement.settled
                 assert not stop_results and not cancelled_queue
                 start = time.monotonic()
                 controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, queue_results))
@@ -862,7 +863,7 @@ def test_cancellation_joins_already_admitted_terminal_restore(tmp_path):
                 lock.release()
                 receipt = controller._Controller__request_collision_restore(claim)
                 assert not receipt.done() and not source.exists()
-                assert controller._Controller__collision_cancellation.attempt is None
+                assert controller._Controller__collision_settlement.attempt is None
             finally:
                 release.set()
             assert work.result(timeout=2) == "terminal"
@@ -877,3 +878,214 @@ def test_cancellation_joins_already_admitted_terminal_restore(tmp_path):
         controller.exit()
         for scan in scans:
             scan.close_queues()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"], ids=["same-pair", "cross-pair"])
+@pytest.mark.parametrize("scenario", [
+    "equal", "mismatch", "final-changed", "final-changed-after-retire", "stage-occupied", "stop", "refresh", "shutdown",
+    "retire-sync-failure",
+])
+def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer_pair, scenario):
+    controller, scans, roots, source, destination, contents, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
+    equal = scenario != "mismatch"
+    final_contents = contents if equal else b"x" * len(contents)
+    if not equal:
+        destination.write_bytes(final_contents)
+        os.utime(destination, ns=(1_700_000_000_000_000_000,) * 2)
+    original_inode, final_inode = source.stat().st_ino, destination.stat().st_ino
+    held, release = Event(), Event()
+    target_results, peer_results, times, stop_results, refreshed = [], [], [], [], []
+    operation = "_retire_equal" if equal else "restore_source"
+    native = getattr(collision_claim, operation)
+    retired_before_hold = scenario == "final-changed-after-retire"
+    native_sync = placement_publication.sync_directory_if_supported
+    failed_sync = Event()
+
+    def held_operation(*args, **kwargs):
+        assert "settle_comparison" in [frame.function for frame in inspect.stack(context=0)]
+        if retired_before_hold:
+            assert native(*args, **kwargs)
+        times.append(time.monotonic())
+        held.set()
+        assert release.wait(5), "native settlement barrier expired"
+        times.append(time.monotonic())
+        return True if retired_before_hold else native(*args, **kwargs)
+
+    def reach_settlement():
+        due = time.monotonic() + 2
+        while not held.is_set() and not target_results and time.monotonic() < due:
+            controller.process()
+            held.wait(0.01)
+
+    def apply_refresh():
+        assert source.stat().st_ino == original_inode and source.read_bytes() == contents
+        refreshed.append(time.monotonic())
+
+    def sync_after_retirement(path):
+        if scenario == "retire-sync-failure" and path == str(source.parent) and release.is_set() and \
+                not failed_sync.is_set() and "_retire_equal" in [frame.function for frame in inspect.stack(context=0)]:
+            failed_sync.set()
+            raise OSError(errno.EIO, "fixture parent sync failed")
+        return native_sync(path)
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        with patch.object(collision_claim, operation, side_effect=held_operation), \
+                patch.object(placement_publication, "sync_directory_if_supported", side_effect=sync_after_retirement), \
+                patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=apply_refresh), \
+                ThreadPoolExecutor(max_workers=1) as processing:
+            controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, target_results))
+            controller.process()
+            assert controller._Controller__deferred_queue_intents[target_id].rescan_requested
+            scans[1].run_loop()
+            scans[2].run_loop()
+            work = processing.submit(reach_settlement)
+            try:
+                assert held.wait(2), f"target never reached terminal custody: {target_results!r}"
+                claim = controller._Controller__collision_compare_claim
+                if retired_before_hold:
+                    assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
+                    assert controller._Controller__move_from_staging("collision/completed.bin", "pair-a") \
+                        is Controller.MoveFromStagingResult.DEFERRED
+                else:
+                    assert Path(claim.private).stat().st_ino == original_inode and Path(claim.sidecar).is_file()
+                assert not source.exists() and not target_results
+                assert controller._Controller__progressive_local_scan_state.has_root_move_invalidation("pair-a", "collision")
+                start = time.monotonic()
+                controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, peer_results))
+                try:
+                    work.result(timeout=0.25)
+                except TimeoutError:
+                    pass
+                available = {}
+                for label, mutex in (
+                    ("work_state", controller._Controller__work_state_lock),
+                    ("persist", controller._Controller__persist._ControllerPersist__lock),
+                    ("collision", controller._Controller__collision_compare_lock),
+                    ("scanner", scans[1].root_scan_admission_lock),
+                ):
+                    available[label] = mutex.acquire(blocking=False)
+                    if available[label]:
+                        mutex.release()
+                if not all(available.values()):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, 15)]
+                    deadline = time.monotonic() + 0.15
+                    while time.monotonic() < deadline and not peer_results:
+                        time.sleep(0.01)
+                    scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                    print(f"settlement {operation} {peer_pair} elapsed_ms={(time.monotonic() - start) * 1000:.1f} "
+                          f"locks={available!r} callbacks={peer_results!r} bytes={scoped['records'][0]['transferred_size']}")
+                assert all(available.values()), "native terminal operation retained shared controller state"
+                work.result(timeout=1)
+                versions = []
+                for transferred in (15, 35, 60):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                    controller._Controller__next_lftp_status_poll_at = None
+                    due = time.monotonic() + 1
+                    while time.monotonic() < due:
+                        controller.process()
+                        scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                        if scoped["records"][0]["transferred_size"] == transferred:
+                            versions.append(scoped["model_version"])
+                            break
+                        time.sleep(0.01)
+                    else:
+                        pytest.fail(f"peer progress {transferred} did not publish while settlement held")
+                assert [code for code, _ in peer_results] == [200]
+                assert len(set(versions)) == 3 and versions == sorted(versions)
+                assert not release.is_set() and not target_results and not source.exists()
+                print(f"settlement {operation} {peer_pair} peer_queue_ms={(peer_results[0][1] - start) * 1000:.1f} "
+                      f"versions={versions} locks={available!r}")
+                settlement = controller._Controller__collision_settlement
+                fences = controller._Controller__progressive_local_scan_state._ProgressiveScanAccumulator__move_invalidations_by_root
+                scans[1].force_scan("pair-a", caller="queue_rescan")
+                scans[1].run_loop()
+                controller.process()
+                assert fences[("pair-a", "collision")][settlement.queue.invalidation][1] == "pending"
+                if scenario in ("final-changed", "final-changed-after-retire"):
+                    saved_final = destination.with_name("retained-original.bin")
+                    destination.rename(saved_final)
+                    replacement = destination.with_name("independent-final.bin")
+                    final_contents = b"independent Final bytes"
+                    replacement.write_bytes(final_contents)
+                    final_inode = replacement.stat().st_ino
+                    replacement.replace(destination)
+                if scenario == "stage-occupied":
+                    source.write_bytes(b"independent Stage bytes")
+                if scenario == "stop":
+                    controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
+                    controller.process()
+                    assert not stop_results and not target_results and not source.exists()
+                    assert controller._Controller__deferred_queue_intents[target_id].stop_restore is settlement.settled
+                if scenario == "refresh":
+                    controller.refresh_path_pairs()
+                    controller.process()
+                    assert not refreshed and not target_results and not source.exists()
+                if scenario == "shutdown":
+                    controller.exit()
+                    assert not source.exists() and not settlement.attempt.done()
+            finally:
+                release.set()
+                work.result(timeout=5)
+            if scenario == "shutdown":
+                assert settlement.attempt.result(timeout=2).disposition == "cancelled"
+                assert source.stat().st_ino == original_inode and source.read_bytes() == contents
+                assert destination.stat().st_ino == final_inode and destination.read_bytes() == final_contents
+                assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
+                return
+            due = time.monotonic() + 2
+            while time.monotonic() < due:
+                controller.process()
+                intent = controller._Controller__deferred_queue_intents.get(target_id)
+                if intent is not None and intent.rescan_requested:
+                    scans[1].run_loop()
+                    scans[2].run_loop()
+                if target_results and (scenario != "stop" or stop_results) and (scenario != "refresh" or refreshed):
+                    break
+                time.sleep(0.01)
+            assert [code for code, _ in target_results] == [200 if scenario == "equal" else 409]
+            if scenario == "stage-occupied":
+                assert source.read_bytes() == b"independent Stage bytes"
+                assert Path(claim.private).stat().st_ino == original_inode and Path(claim.sidecar).is_file()
+                assert not settlement.settled.done()
+                source.unlink()
+                due = time.monotonic() + 2
+                while not settlement.settled.done() and time.monotonic() < due:
+                    controller.process()
+                    time.sleep(0.01)
+                assert settlement.settled.done()
+                assert [code for code, _ in target_results] == [409]
+            if scenario == "retire-sync-failure":
+                assert failed_sync.is_set() and settlement.queue.retirement_pending
+                assert not source.exists() and not Path(claim.private).exists()
+                assert Path(claim.sidecar).is_file() and not settlement.settled.done()
+                assert destination.stat().st_ino == final_inode and destination.read_bytes() == final_contents
+                due = time.monotonic() + 2
+                while not settlement.settled.done() and time.monotonic() < due:
+                    controller.process()
+                    time.sleep(0.01)
+                assert settlement.settled.done() and [code for code, _ in target_results] == [409]
+            if scenario == "stop":
+                assert [code for code, _ in stop_results] == [200]
+            if scenario == "refresh":
+                assert len(refreshed) == 1 and not controller._Controller__path_pair_refresh_requested
+            assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
+            if scenario in ("equal", "retire-sync-failure") or retired_before_hold:
+                assert not source.exists()
+            else:
+                assert source.stat().st_ino == original_inode and source.read_bytes() == contents
+            assert destination.stat().st_ino == final_inode and destination.read_bytes() == final_contents
+            if scenario in ("final-changed", "final-changed-after-retire"):
+                assert saved_final.read_bytes() == contents
+    finally:
+        release.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+        if len(times) == 2:
+            print(f"settlement {operation} {peer_pair} held_at={times[0]:.6f} released_at={times[1]:.6f}")

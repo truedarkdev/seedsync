@@ -988,6 +988,8 @@ class DeferredQueueIntent:
     collision_leaf_batch: QueueCollisionBatch | None = None
     collision_claim_fallback: bool = False
     collision_claim_failure: CollisionLeafTrace | None = None
+    prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
+    collision_terminal_reason: str | None = None
     stop_marker_at_defer: bool = False
     stop_requested: bool = False
     terminal_failure: tuple[str, int] | None = None
@@ -1037,12 +1039,28 @@ class _QueueCollisionPreparation:
 
 
 @dataclass(slots=True)
-class _CollisionCancellation:
+class _QueueCollisionTerminal:
+    intent: DeferredQueueIntent
+    root: str
+    scanner: ScannerProcess
+    invalidation: int
+    lifecycle: int
+    batch: QueueCollisionBatch
+    index: int
+    tracker: _MoveMutationTracker
+    retirement_pending: bool = False
+
+
+@dataclass(slots=True)
+class _CollisionSettlement:
     claim: CollisionClaim
     epoch: int
     settled: Future[None] = field(default_factory=Future)
-    attempt: Future[None] | None = None
+    attempt: Future[collision_claim.CollisionSettlement | None] | None = None
     retry_at: float = 0.0
+    queue: _QueueCollisionTerminal | None = None
+    cancelled: Event = field(default_factory=Event)
+    synchronous: bool = False
 
 
 @dataclass(frozen=True)
@@ -1811,8 +1829,7 @@ class Controller:
         self.__collision_compare_claim = None
         self.__collision_compare_cancel_event = None
         self.__collision_preparation: _QueueCollisionPreparation | None = None
-        self.__collision_cancellation: _CollisionCancellation | None = None
-        self.__collision_terminal_claim: CollisionClaim | None = None
+        self.__collision_settlement: _CollisionSettlement | None = None
         self.__collision_compare_epoch = 0
         self.__move_retry_due = {}
         self.__child_final_move_retry_due = {}
@@ -4990,7 +5007,7 @@ class Controller:
             future = self.__collision_compare_future
             if (future is not None and not future.done()) or \
                     getattr(self, "_Controller__collision_preparation", None) is not None or \
-                    getattr(self, "_Controller__collision_cancellation", None) is not None:
+                    getattr(self, "_Controller__collision_settlement", None) is not None:
                 return True
             with self.__path_pair_refresh_lock:
                 if self.__path_pair_refresh_requested:
@@ -8611,7 +8628,7 @@ class Controller:
         future = getattr(self, "_Controller__collision_compare_future", None)
         if claim is not None and claim is self.__held_retry_move_claim() and \
                 claim.file_id == file_id and future is not None and future.done() and \
-                getattr(self, "_Controller__collision_cancellation", None) is None:
+                getattr(self, "_Controller__collision_settlement", None) is None:
             return claim
         return None
 
@@ -8641,7 +8658,7 @@ class Controller:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         future = getattr(self, "_Controller__collision_compare_future", None)
         if claim is None or future is None or not future.done() or \
-                getattr(self, "_Controller__collision_cancellation", None) is not None:
+                getattr(self, "_Controller__collision_settlement", None) is not None:
             return False
         claimed_source = claim.private
         sidecar_path = claim.sidecar
@@ -8733,7 +8750,7 @@ class Controller:
             staging_path, final_path, src, dst = resolved
         else:
             staging_path, final_path, src, dst = anchored_paths
-        if self.__queue_collision_preparation_overlaps(src, dst):
+        if self.__queue_collision_io_overlaps(src, dst):
             return Controller.MoveFromStagingResult.DEFERRED
 
         if terminal_operation is not None:
@@ -9462,6 +9479,7 @@ class Controller:
                 )
             self.__collision_preparation = None
             if claim is not None:
+                intent.prepared_collision_claim = claim
                 register_completion = self.__start_collision_comparison(claim, owner.cancelled, owner.trace.record_claim)
             elif owner.cancelled.is_set():
                 owner.stop_settled.set_result(None)
@@ -9504,23 +9522,21 @@ class Controller:
         self.__collision_compare_key = None
         self.__collision_compare_result = None
         self.__collision_compare_cancel_event = None
-        self.__collision_cancellation = None
-        self.__collision_terminal_claim = None
+        self.__collision_settlement = None
 
     def __request_collision_restore(self, claim: CollisionClaim) -> Future[None] | None:
         """Join one cancellation of the current claim on its existing worker lane."""
         with self.__collision_compare_lock:
             if self.__collision_compare_claim is not claim:
                 return None
-            cancellation = getattr(self, "_Controller__collision_cancellation", None)
-            if cancellation is None or not self.__collision_cancellation_is_current(cancellation):
-                self.__collision_cancellation = cancellation = _CollisionCancellation(
+            cancellation = getattr(self, "_Controller__collision_settlement", None)
+            if cancellation is None or not self.__collision_settlement_is_current(cancellation):
+                self.__collision_settlement = cancellation = _CollisionSettlement(
                     claim, getattr(self, "_Controller__collision_compare_epoch", 0),
+                    cancelled=getattr(self, "_Controller__collision_compare_cancel_event", None) or Event(),
                 )
-                compare_cancel = getattr(self, "_Controller__collision_compare_cancel_event", None)
-                if compare_cancel is not None:
-                    compare_cancel.set()
-            if getattr(self, "_Controller__collision_terminal_claim", None) is claim or \
+            cancellation.cancelled.set()
+            if cancellation.synchronous or (cancellation.queue is not None and cancellation.attempt is not None) or \
                     (cancellation.attempt is not None and not cancellation.attempt.done()) or \
                     time.monotonic() < cancellation.retry_at:
                 return cancellation.settled
@@ -9538,30 +9554,138 @@ class Controller:
         attempt.add_done_callback(lambda _: self.wake_process())
         return cancellation.settled
 
-    def __restore_cancelled_collision_claim(self, cancellation: _CollisionCancellation) -> None:
+    def __restore_cancelled_collision_claim(self, cancellation: _CollisionSettlement) -> collision_claim.CollisionSettlement | None:
         claim = cancellation.claim
         with self.__collision_compare_lock:
-            if not self.__collision_cancellation_is_current(cancellation):
+            if not self.__collision_settlement_is_current(cancellation):
                 return
+        if cancellation.queue is not None and cancellation.queue.retirement_pending:
+            return collision_claim.finish_collision_retirement(claim, cancellation.queue.tracker)
         try:
             claim.restore_cancelled()
         except OSError as error:
+            if cancellation.queue is not None:
+                raise
             self.logger.error("Retained cancelled collision claim '%s' for '%s' versus '%s': %s",
                               claim.private, claim.original, claim.destination, error)
             with self.__collision_compare_lock:
                 cancellation.retry_at = time.monotonic() + 0.25
             return
+        if cancellation.queue is not None:
+            cancellation.queue.tracker.mutated()
+            return collision_claim.CollisionSettlement("cancelled")
         with self.__collision_compare_lock:
-            if self.__collision_cancellation_is_current(cancellation):
+            if self.__collision_settlement_is_current(cancellation):
                 self.__clear_collision_comparison()
             else:
                 return
         cancellation.settled.set_result(None)
 
-    def __collision_cancellation_is_current(self, cancellation: _CollisionCancellation) -> bool:
-        return getattr(self, "_Controller__collision_cancellation", None) is cancellation and \
+    def __collision_settlement_is_current(self, cancellation: _CollisionSettlement) -> bool:
+        return getattr(self, "_Controller__collision_settlement", None) is cancellation and \
             self.__collision_compare_claim is cancellation.claim and \
             getattr(self, "_Controller__collision_compare_epoch", 0) == cancellation.epoch
+
+    def __start_queue_collision_terminal(self, claim: CollisionClaim, scope: _QueueCollisionTerminal) -> bool:
+        with self.__collision_compare_lock:
+            future = self.__collision_compare_future
+            if self.__collision_compare_claim is not claim or future is None or not future.done() or \
+                    getattr(self, "_Controller__collision_settlement", None) is not None:
+                return False
+            settlement = _CollisionSettlement(
+                claim, getattr(self, "_Controller__collision_compare_epoch", 0), queue=scope,
+                cancelled=self.__collision_compare_cancel_event,
+            )
+            self.__collision_settlement = settlement
+            try:
+                settlement.attempt = attempt = self.__collision_executor().submit(
+                    self.__perform_queue_collision_terminal, settlement, future,
+                )
+            except RuntimeError:
+                self.__collision_settlement = None
+                return False
+        attempt.add_done_callback(lambda _: self.wake_process())
+        return True
+
+    def __perform_queue_collision_terminal(
+            self, settlement: _CollisionSettlement, compared: Future,
+    ) -> collision_claim.CollisionSettlement | None:
+        with self.__collision_compare_lock:
+            if not self.__collision_settlement_is_current(settlement):
+                return None
+        if settlement.cancelled.is_set():
+            return self.__restore_cancelled_collision_claim(settlement)
+        try:
+            comparison = compared.result()
+        except Exception:
+            comparison = None
+        assert settlement.queue is not None
+        result = collision_claim.settle_comparison(
+            settlement.claim, comparison, settlement.queue.tracker, cancelled=settlement.cancelled,
+        )
+        if result.disposition == "equal" and not collision_claim.retired_collision_is_current(settlement.claim):
+            return collision_claim.CollisionSettlement("retry")
+        return result
+
+    def __harvest_collision_settlement(self) -> None:
+        settlement = getattr(self, "_Controller__collision_settlement", None)
+        if settlement is None or settlement.synchronous:
+            return
+        scope, attempt = settlement.queue, settlement.attempt
+        if scope is None or attempt is None:
+            if settlement.cancelled.is_set():
+                self.__request_collision_restore(settlement.claim)
+            return
+        if not attempt.done():
+            return
+        claim, intent = settlement.claim, scope.intent
+        try:
+            result = attempt.result()
+        except OSError as error:
+            scope.tracker.uncertain()
+            if isinstance(error, collision_claim.CollisionRetirementPending):
+                scope.retirement_pending = True
+            if not settlement.cancelled.is_set():
+                intent.collision_terminal_reason = "collision_conflict"
+                self.__retire_deferred_queue_intent(intent.file_id, "collision_conflict")
+                self.__notify_deferred_queue_failure(intent, "collision_conflict")
+            settlement.cancelled.set()
+            settlement.retry_at = time.monotonic() + 0.25
+            settlement.attempt = None
+            self.logger.error("Retained Queue collision claim '%s' after settlement failed: %s", claim.private, error)
+            return
+
+        if result is None:
+            return
+        current = self.__queue_collision_terminal_current(settlement, scope)
+        self.__updater.finish_final_move_local_root_invalidation(
+            scope.root, intent.path_pair_id, scope.invalidation,
+            scope.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
+        )
+        if current and result.disposition == "equal":
+            scope.batch.index += 1
+        elif not intent.stop_requested:
+            intent.collision_terminal_reason = "collision_conflict" if current else "collision_authority_stale"
+        intent.prepared_collision_claim = None
+        with self.__collision_compare_lock:
+            if not self.__collision_settlement_is_current(settlement):
+                return
+            self.__clear_collision_comparison()
+            self.__collision_compare_key = result.terminal_key
+            self.__collision_compare_result = result.terminal_outcome
+        settlement.settled.set_result(None)
+
+    def __queue_collision_terminal_current(self, settlement: _CollisionSettlement, scope: _QueueCollisionTerminal) -> bool:
+        intent = scope.intent
+        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(intent.file_id, 0)
+        token = self.__scan_authority_tokens.get("remote", {}).get(intent.path_pair_id)
+        return not settlement.cancelled.is_set() and not intent.stop_requested and not self.__path_pair_refresh_requested and \
+            self.__local_scan_process is scope.scanner and scope.lifecycle == lifecycle and \
+            read_scan_token(token, nonempty=False) == scope.batch.token and \
+            intent.path_pair_id in self.__reconciled_remote_path_pair_ids and \
+            self.__deferred_queue_intents_map().get(intent.file_id) is intent and \
+            intent.collision_leaf_batch is scope.batch and scope.batch.index == scope.index and \
+            self.__collision_settlement_is_current(settlement)
 
     def __settle_collision_claim_for_tree(
             self, source_root: str, destination_root: str,
@@ -9575,14 +9699,14 @@ class Controller:
             if claim is not self.__collision_compare_claim:
                 return None
             future = self.__collision_compare_future
-            if (future is not None and not future.done()) or \
-                    getattr(self, "_Controller__collision_cancellation", None) is not None or \
-                    getattr(self, "_Controller__collision_terminal_claim", None) is claim:
+            if (future is not None and not future.done()) or getattr(self, "_Controller__collision_settlement", None) is not None:
                 return "pending"
-            self.__collision_terminal_claim = claim
+            self.__collision_settlement = settlement = _CollisionSettlement(
+                claim, getattr(self, "_Controller__collision_compare_epoch", 0), synchronous=True,
+                cancelled=getattr(self, "_Controller__collision_compare_cancel_event", None) or Event(),
+            )
         result = None
         failed = False
-        cancellation = None
         try:
             try:
                 compared = future.result() if future is not None else None
@@ -9595,16 +9719,17 @@ class Controller:
             failed = True
         finally:
             with self.__collision_compare_lock:
-                if self.__collision_compare_claim is claim:
-                    self.__collision_terminal_claim = None
-                    cancellation = getattr(self, "_Controller__collision_cancellation", None)
-                    if result is not None or (failed and cancellation is None):
+                if self.__collision_settlement_is_current(settlement):
+                    settlement.synchronous = False
+                    if result is not None or (failed and not settlement.cancelled.is_set()):
                         self.__clear_collision_comparison()
                         if result is not None:
                             self.__collision_compare_key = result.terminal_key
                             self.__collision_compare_result = result.terminal_outcome
-        if cancellation is not None and result is not None:
-            cancellation.settled.set_result(None)
+                    elif not settlement.cancelled.is_set():
+                        self.__collision_settlement = None
+        if result is not None:
+            settlement.settled.set_result(None)
         return result.disposition if result is not None else "failed"
 
     def __shutdown_collision_compare_worker(self) -> None:
@@ -9645,13 +9770,18 @@ class Controller:
             return False
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
         return resolved is not None and (
-            self.__queue_collision_preparation_overlaps(resolved[2], resolved[3]) or
+            self.__queue_collision_io_overlaps(resolved[2], resolved[3]) or
             (claim is not None and self.__collision_paths_overlap(claim.original, claim.destination, resolved[2], resolved[3]))
         )
 
-    def __queue_collision_preparation_overlaps(self, source: str, final: str) -> bool:
+    def __queue_collision_io_overlaps(self, source: str, final: str) -> bool:
         current = getattr(self, "_Controller__collision_preparation", None)
-        return current is not None and self.__collision_paths_overlap(current.source, current.destination, source, final)
+        if current is not None:
+            return self.__collision_paths_overlap(current.source, current.destination, source, final)
+        settlement = getattr(self, "_Controller__collision_settlement", None)
+        return settlement is not None and settlement.queue is not None and self.__collision_paths_overlap(
+            settlement.claim.original, settlement.claim.destination, source, final,
+        )
 
     @staticmethod
     def __collision_paths_overlap(claimed_source: str, claimed_final: str, source: str, final: str) -> bool:
@@ -12557,6 +12687,8 @@ class Controller:
         try:
             if intent.file_id != file.file_id or intent.path_pair_id != file.path_pair_id:
                 return outcome("reject", "collision_claim_identity_unknown")
+            if intent.collision_terminal_reason is not None:
+                return outcome("reject", intent.collision_terminal_reason)
             if intent.collision_claim_failure is not None:
                 return outcome("reject", "collision_preflight_error")
             preparation = getattr(self, "_Controller__collision_preparation", None)
@@ -12567,7 +12699,7 @@ class Controller:
             if resolved is None or file.path_pair_id is None:
                 return outcome("reject", "collision_claim_identity_unknown")
             staging_root, final_root, source_root, destination_root = resolved
-            if self.__queue_collision_preparation_overlaps(source_root, destination_root):
+            if self.__queue_collision_io_overlaps(source_root, destination_root):
                 return outcome("reject", "collision_claim_identity_unknown")
             trace.gate = "safe_roots"
             if not self.__safe_existing_directory(source_root) or not self.__safe_existing_directory(destination_root):
@@ -12627,6 +12759,14 @@ class Controller:
                             readers.candidate(destination_root, leaf.relative) != claim.destination:
                         return outcome("reject", "collision_claim_identity_unknown")
                     trace.gate = "settlement"
+                    if intent.prepared_collision_claim is claim and type(invalidation) is int:
+                        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file.file_id, 0)
+                        scope = _QueueCollisionTerminal(
+                            intent, root_name, self.__local_scan_process, invalidation, lifecycle, batch, batch.index, tracker,
+                        )
+                        if self.__start_queue_collision_terminal(claim, scope):
+                            invalidation = None
+                        return outcome("deferred", "comparison_pending")
                     disposition = self.__settle_collision_claim_for_tree(source_root, destination_root, tracker)
                     if disposition == "equal":
                         batch.index += 1
@@ -12676,7 +12816,7 @@ class Controller:
             if preparation.intent.file_id == file.file_id:
                 return self.__queue_collision_wait(preparation.intent, command)
             return "reject", "collision_claim_identity_unknown", intent
-        cancellation = getattr(self, "_Controller__collision_cancellation", None)
+        cancellation = getattr(self, "_Controller__collision_settlement", None)
         if cancellation is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id):
             if intent is not None and self.__deferred_collision_claim_match(intent) is True:
                 return self.__queue_collision_wait(intent, command)
@@ -13150,7 +13290,7 @@ class Controller:
         try:
             if (self._has_active_collision_comparison(file.full_path, file.path_pair_id)
                     and not self.__cancel_and_settle_collision_claim_for_refresh()):
-                cancellation = getattr(self, "_Controller__collision_cancellation", None)
+                cancellation = getattr(self, "_Controller__collision_settlement", None)
                 comparison = getattr(self, "_Controller__collision_compare_future", None)
                 if cancellation is not None and (comparison is None or comparison.done()) and \
                         cancellation.attempt is not None and not cancellation.attempt.done():
@@ -13275,9 +13415,7 @@ class Controller:
             with self.__work_state_lock:
                 work_lock_acquired_ns = self.__command_monotonic_ns()
                 self.__settle_queue_collision_preparation()
-                cancellation = getattr(self, "_Controller__collision_cancellation", None)
-                if cancellation is not None:
-                    self.__request_collision_restore(cancellation.claim)
+                self.__harvest_collision_settlement()
                 self.__process_commands_impl(drain_file_ids, work_lock_attempt_ns, work_lock_acquired_ns)
         finally:
             with self.__work_state_lock:
@@ -13935,7 +14073,7 @@ class Controller:
                 _notify_failure(command, "Path pair relocation is in progress", 409, file)
                 continue
             preparation = getattr(self, "_Controller__collision_preparation", None)
-            cancellation = getattr(self, "_Controller__collision_cancellation", None)
+            cancellation = getattr(self, "_Controller__collision_settlement", None)
             if preparation is not None:
                 collision_owner = preparation.intent.file_id
             elif cancellation is not None:
