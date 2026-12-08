@@ -45,6 +45,12 @@ class _TerminalOutcome:
     failure: tuple[str, str, int] | None = None
 
 
+@dataclass(frozen=True)
+class _DeleteStartReceipt:
+    entered_at: float
+    error: Exception | None
+
+
 @dataclass(eq=False)
 class CommandProcess:
     command: Controller.Command
@@ -64,6 +70,8 @@ class CommandProcess:
     outcome: _TerminalOutcome | None = None
     callbacks_signaled: int = 0
     terminal_observed: bool = False
+    provisional_stop_epoch: int | None = None
+    startup: Future[_DeleteStartReceipt] | None = None
     worker_receipt: Future[Exception | None] | None = None
     result_receipt: Future[dict[str, object] | None] | None = None
     disposal: Future[bool] | None = None
@@ -93,6 +101,14 @@ class CommandProcess:
         callbacks = tuple(self.command.callbacks[self.callbacks_signaled:])
         self.callbacks_signaled += len(callbacks)
         return callbacks
+
+    @staticmethod
+    def notify_unstarted(callbacks: tuple[Controller.Command.ICallback, ...]) -> None:
+        for callback in callbacks:
+            try:
+                callback.on_failure("Controller is busy", 503)
+            except Exception:
+                continue
 
     def poll_result(self) -> dict[str, object] | None:
         """Return a diagnostic result, or None while its existing grace window is open."""
@@ -129,6 +145,7 @@ class CommandProcesses:
 
     def __init__(self, wake: Callable[[], None], limit: int) -> None:
         self._active: list[CommandProcess] = []
+        self._closing = False
         self._wake = wake
         self._executor = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="seedsync-delete-cleanup")
 
@@ -141,15 +158,34 @@ class CommandProcesses:
     def register(self, owner: CommandProcess) -> None:
         self._active.append(owner)
 
-    def start(self, owner: CommandProcess) -> None:
+    def start(self, owner: CommandProcess) -> bool:
+        if self._closing:
+            return False
+        self.register(owner)
+        startup: Future[_DeleteStartReceipt] = Future()
+        owner.startup = startup
+        worker = self.submit(lambda: self._start_and_read(owner.process, startup))
+        if isinstance(owner.process, DeleteProcess):
+            owner.worker_receipt = worker
+        return True
+
+    def _start_and_read(self, process: AppOneShotProcess, startup: Future[_DeleteStartReceipt]) -> Exception | None:
+        # Cancellation and the commitment to enter native start share this
+        # single transition. Nothing can recall the child after it succeeds.
+        if not startup.set_running_or_notify_cancel():
+            return None
+        entered_at = monotonic()
+        start_error = None
         try:
-            owner.process.start()
+            process.start()
         except Exception as error:
-            owner.worker_receipt = Future()
-            owner.worker_receipt.set_result(error)
-        else:
-            if isinstance(owner.process, DeleteProcess):
-                owner.worker_receipt = self.submit(owner.process.read_report)
+            start_error = error
+        startup.set_result(_DeleteStartReceipt(entered_at, start_error))
+        self._wake()
+        if isinstance(process, DeleteProcess) and process.pid is not None:
+            # A late start error can still leave an exact child with a writer.
+            return process.read_report()
+        return None
 
     def retire(self, owner: CommandProcess) -> None:
         self._active.remove(owner)
@@ -160,10 +196,34 @@ class CommandProcesses:
             future.add_done_callback(lambda _: self._wake())
         return future
 
-    def close(self, teardown: Callable[..., bool], command_lock: ContextManager[object]) -> None:
-        for owner in self:
+    def preserve_stop_marker(self, file_id: str) -> None:
+        for owner in self._active:
+            if owner.file_id == file_id:
+                owner.provisional_stop_epoch = None
+
+    def begin_close(
+            self, command_lock: ContextManager[object],
+            clear_cancelled_stop: Callable[[CommandProcess], None] | None = None,
+    ) -> None:
+        with command_lock:
+            if self._closing:
+                return
+            self._closing = True
+            owners = tuple(self)
+            cancelled = tuple(
+                (owner, owner.reserve_callbacks(final=True))
+                for owner in owners if owner.startup is not None and owner.startup.cancel()
+            )
+        for owner in owners:
             if isinstance(owner.process, DeleteProcess):
                 owner.process.interrupt_report()
+        for owner, callbacks in cancelled:
+            if clear_cancelled_stop is not None:
+                clear_cancelled_stop(owner)
+            owner.notify_unstarted(callbacks)
+
+    def close(self, teardown: Callable[..., bool], command_lock: ContextManager[object]) -> None:
+        self.begin_close(command_lock)
         self._executor.shutdown(wait=True)
         for owner in self:
             if owner.disposal is None or not owner.disposal.result():
@@ -208,9 +268,14 @@ class CommandProcessCleanup:
                     else:
                         owner.disposal = active.submit(lambda owner=owner: self._dispose(owner), wake=False)
                 continue
+            start = None
+            if owner.startup is not None:
+                if not owner.startup.done() or owner.startup.cancelled():
+                    continue
+                start = owner.startup.result()
             first_terminal_observation = not owner.terminal_observed
             if first_terminal_observation:
-                if not self._observe_terminal(owner, now):
+                if not self._observe_terminal(owner, now, start.entered_at if start else owner.started_at_monotonic):
                     continue
                 owner.terminal_observed = True
             finished = True
@@ -220,13 +285,15 @@ class CommandProcessCleanup:
                 if owner.outcome is None:
                     worker_error = None
                     if owner.stale_elapsed is None:
-                        if owner.worker_receipt is None:
+                        worker_error = start.error if start is not None else None
+                        if owner.worker_receipt is None and worker_error is None:
                             owner.worker_receipt = active.submit(lambda owner=owner: self._collect_worker_error(owner))
-                        if not owner.worker_receipt.done():
-                            finished = False
-                            continue
-                        worker_error = self._collect_worker_error(owner, owner.worker_receipt) \
-                            if isinstance(owner.process, DeleteProcess) else owner.worker_receipt.result()
+                        if owner.worker_receipt is not None:
+                            if not owner.worker_receipt.done():
+                                finished = False
+                                continue
+                            worker_error = self._collect_worker_error(owner, owner.worker_receipt, worker_error) \
+                                if isinstance(owner.process, DeleteProcess) else owner.worker_receipt.result()
                     owner.outcome = self._prepare_outcome(owner, worker_error)
                     if owner.outcome.failure is None:
                         # As before, a successful delete signals its outcome
@@ -275,7 +342,7 @@ class CommandProcessCleanup:
             self._logger.exception("Could not dispose of %s", label)
             return False
 
-    def _observe_terminal(self, owner: CommandProcess, now: float) -> bool:
+    def _observe_terminal(self, owner: CommandProcess, now: float, started: float | None) -> bool:
         if not owner.process.is_alive():
             if owner.stale_elapsed is None:
                 self._timing(owner, "child_complete", "completed")
@@ -286,7 +353,6 @@ class CommandProcessCleanup:
                 owner.force_termination_at = None
                 self._signal_stale_process(owner, owner.process.force_termination)
             return False
-        started = owner.started_at_monotonic
         if started is None or owner.command.action.name not in {"DELETE_LOCAL", "DELETE_REMOTE"}:
             return False
         elapsed = now - started
@@ -310,10 +376,15 @@ class CommandProcessCleanup:
                 owner.command.action, owner.file_name, error, exc_info=True,
             )
 
-    def _collect_worker_error(self, owner: CommandProcess, receipt: Future[Exception | None] | None = None) -> Exception | None:
+    def _collect_worker_error(
+            self, owner: CommandProcess, receipt: Future[Exception | None] | None = None,
+            startup_error: Exception | None = None,
+    ) -> Exception | None:
         try:
             with self._stage(owner, "worker_propagation", DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
                              "controller_cleanup_worker_exceptions"):
+                if startup_error is not None:
+                    raise startup_error
                 if receipt is None:
                     owner.process.propagate_exception()
                 else:

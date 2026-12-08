@@ -24,6 +24,7 @@ import pexpect
 
 from controller import collision_claim, placement_publication
 from controller.command_cleanup import CommandProcesses
+from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess
 from controller import retirement_journal
@@ -12651,6 +12652,166 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_not_called()
         self.assertEqual([], list(processes))
 
+    def test_shutdown_cancels_delete_start_and_preserves_owned_explicit_stop_markers(self):
+        controller = self.controller
+        controller._Controller__started = True
+        persist = controller._Controller__persist = ControllerPersist()
+        self._set_exit_worker_processes_not_alive()
+        untouched, existing, transfer, deferred = (
+            ModelFile(name, False) for name in ("untouched", "existing", "transfer", "deferred")
+        )
+        files = {file.file_id: file for file in (deferred, untouched, existing, transfer)}
+        for file in files.values():
+            file.local_size = 8
+        self.controller._Controller__model.get_file.side_effect = files.__getitem__
+        owners = controller._Controller__command_processes
+        original_submit = owners.submit
+        workers = [MagicMock(pid=None) for _ in files]
+        waiting = []
+        persist.stopped_file_names.add(existing.file_id)
+
+        def park_native_start(task, **kwargs):
+            if isinstance(getattr(task, "__self__", None), LocalDeleteScope):
+                return original_submit(task, **kwargs)
+            future = Future()
+            waiting.append(future)
+            return future
+
+        with patch.object(owners, "submit", side_effect=park_native_start), \
+                patch("controller.controller.DeleteLocalProcess", side_effect=workers):
+            callbacks = {}
+            for file_id in files:
+                command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file_id)
+                callbacks[file_id] = MagicMock()
+                command.add_callback(callbacks[file_id])
+                controller.queue_command(command)
+            controller._Controller__process_commands()
+
+        by_file = {owner.file_id: owner for owner in owners}
+        self.assertEqual(set(files), set(by_file))
+        self.assertEqual(4, len(waiting))
+        self.assertTrue(all(not owner.startup.done() and not owner.startup.running() for owner in owners))
+        epochs = controller._Controller__transfer_lifecycle_epochs
+        delete_epochs = dict(epochs)
+        self.assertIsNone(by_file[existing.file_id].provisional_stop_epoch)
+        for file in (untouched, transfer, deferred):
+            self.assertEqual(delete_epochs[file.file_id], by_file[file.file_id].provisional_stop_epoch)
+
+        intent = DeferredQueueIntent(Controller.Command(Controller.Command.Action.QUEUE, deferred.file_id),
+                                     deferred.file_id, deferred.path_pair_id)
+        controller._Controller__deferred_queue_intents_map()[deferred.file_id] = intent
+        controller._Controller__lftp.kill.return_value = True
+        transfer_stopped, deferred_stopped = MagicMock(), MagicMock()
+        with patch.object(controller, "_Controller__prepare_deferred_queue_retries", return_value={}):
+            request = Controller.Command(Controller.Command.Action.STOP, transfer.file_id)
+            request.add_callback(transfer_stopped)
+            controller.queue_command(request)
+            controller._Controller__process_commands()
+
+            # Hold persistence while shutdown reaches the rollback callback.
+            # The deferred Stop now accepts without changing the saved epoch.
+            rollback_entered = threading.Event()
+            clear_cancelled = controller._Controller__clear_cancelled_delete_stop
+
+            def observe_rollback(*args):
+                rollback_entered.set()
+                clear_cancelled(*args)
+
+            with patch.object(controller, "_Controller__clear_cancelled_delete_stop", side_effect=observe_rollback), \
+                    ThreadPoolExecutor(max_workers=1) as executor:
+                with persist.state_transaction():
+                    closing = executor.submit(controller.exit)
+                    self.assertTrue(rollback_entered.wait(3))
+                    self.assertFalse(closing.done())
+                    request = Controller.Command(Controller.Command.Action.STOP, deferred.file_id)
+                    request.add_callback(deferred_stopped)
+                    controller.queue_command(request)
+                    controller._Controller__process_commands()
+                closing.result(timeout=5)
+
+        for callback in (transfer_stopped, deferred_stopped):
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+        self.assertGreater(epochs[transfer.file_id], delete_epochs[transfer.file_id])
+        self.assertEqual(delete_epochs[deferred.file_id], epochs[deferred.file_id])
+        self.assertIsNone(by_file[deferred.file_id].provisional_stop_epoch)
+
+        self.assertEqual({existing.file_id, transfer.file_id, deferred.file_id}, persist.stopped_file_names)
+        self.assertTrue(all(owner.startup.cancelled() for owner in by_file.values()))
+        for file_id, callback in callbacks.items():
+            callback.on_failure.assert_called_once_with("Controller is busy", 503)
+            callback.on_success.assert_not_called()
+        for process in workers:
+            process.start.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = str(Path(temp_dir, "controller.json"))
+            persist.to_file(state_path)
+            self.assertEqual(persist.stopped_file_names, ControllerPersist.from_file(state_path).stopped_file_names)
+
+    def test_shutdown_rejects_constructing_delete_and_closes_its_unstarted_ipc(self):
+        controller = self.controller
+        persist = controller._Controller__persist = ControllerPersist()
+        owners = controller._Controller__command_processes
+        with tempfile.TemporaryDirectory() as temp_dir:
+            final, stage = (Path(temp_dir, root) for root in ("final", "stage"))
+            final.mkdir()
+            stage.mkdir()
+            (final / "selected").write_bytes(b"final")
+            (stage / "selected").write_bytes(b"staged")
+            file = ModelFile("selected", False)
+            file.local_size = 8
+            controller._Controller__legacy_local_path = str(final)
+            controller._Controller__staging_path = str(stage)
+            controller._Controller__model.get_file.return_value = file
+
+            constructed, release = threading.Event(), threading.Event()
+            children, readers = [], []
+            native_admission = controller._Controller__start_delete_worker
+
+            def hold_existing_endpoints(**kwargs):
+                process = DeleteLocalProcess(**kwargs)
+                children.append(process)
+                constructed.set()
+                assert release.wait(5)
+                return process
+
+            def observe_admission(owner):
+                readers.append(owner.delete_local_result)
+                return native_admission(owner)
+
+            def process_commands():
+                with persist.state_transaction():
+                    controller._Controller__process_commands()
+
+            command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+            callback, duplicate = MagicMock(), MagicMock()
+            command.add_callback(callback)
+            command.add_callback(duplicate)
+            controller.queue_command(command)
+            with patch("controller.controller.DeleteLocalProcess", side_effect=hold_existing_endpoints), \
+                    patch.object(controller, "_Controller__start_delete_worker", side_effect=observe_admission), \
+                    ThreadPoolExecutor(max_workers=1) as executor:
+                dispatch = executor.submit(process_commands)
+                try:
+                    self.assertTrue(constructed.wait(3))
+                    owners.begin_close(controller._Controller__command_state_lock())
+                finally:
+                    release.set()
+                dispatch.result(timeout=5)
+            child, = children
+            reader, = readers
+            self.assertIsNone(child.pid)
+            self.assertEqual(-1, child._report_reader.fileno())
+            self.assertEqual(-1, child._report_writer.fileno())
+            self.assertTrue(child._result_writer.closed and reader.closed)
+            self.assertEqual([], list(owners))
+            self.assertNotIn(file.file_id, persist.stopped_file_names)
+            for waiter in (callback, duplicate):
+                waiter.on_failure.assert_called_once_with("Controller is busy", 503)
+                waiter.on_success.assert_not_called()
+            self.assertEqual(b"final", (final / "selected").read_bytes())
+            self.assertEqual(b"staged", (stage / "selected").read_bytes())
+
     def test_completed_delete_ignores_late_result_and_fails_coalesced_waiters_once(self):
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "file")
         original_callback = MagicMock()
@@ -23272,7 +23433,16 @@ class TestController(unittest.TestCase):
         owners = self.controller._Controller__command_processes
         futures = [Future() for _ in range(limit - 1)]
         callbacks = [MagicMock() for _ in files]
-        with patch.object(owners, "submit", side_effect=futures) as submit, \
+        original_submit = owners.submit
+        prepared = []
+
+        def hold_preparation(task, **kwargs):
+            if isinstance(getattr(task, "__self__", None), LocalDeleteScope):
+                prepared.append(task)
+                return futures[len(prepared) - 1]
+            return original_submit(task, **kwargs)
+
+        with patch.object(owners, "submit", side_effect=hold_preparation), \
                 patch("controller.controller.DeleteRemoteProcess") as worker:
             for file, callback in zip(files, callbacks):
                 command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
@@ -23281,7 +23451,7 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_REMOTE, peer.file_id))
             self.controller._Controller__process_commands()
 
-            self.assertEqual(limit - 1, submit.call_count)
+            self.assertEqual(limit - 1, len(prepared))
             worker.return_value.start.assert_called_once_with()
             self.assertEqual(1, len(owners))
             self.assertEqual(1, self.controller._Controller__command_queue.qsize())

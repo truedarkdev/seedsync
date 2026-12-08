@@ -5534,6 +5534,8 @@ class Controller:
 
     def exit(self):
         self.logger.debug("Exiting controller")
+        if self.__started or getattr(self, "_Controller__startup_failed", False):
+            self.__command_processes.begin_close(self.__command_state_lock(), self.__clear_cancelled_delete_stop)
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
         if lock_monitor is not None:
             lock_monitor.stop()
@@ -11203,7 +11205,7 @@ class Controller:
         post_callback: Callable[[], None],
         command: Optional["Controller.Command"] = None,
         proof: LocalDeleteProof | None = None,
-    ) -> "Controller.CommandProcessWrapper":
+    ) -> "Controller.CommandProcessWrapper | None":
         planned_locations = 1 if proof is None else int(proof.plan.delete_primary) + len(proof.plan.additional_targets)
         result, result_writer = multiprocessing.Pipe(duplex=False) if planned_locations > 1 else (None, None)
         if proof is None:
@@ -11223,8 +11225,9 @@ class Controller:
         )
         command_wrapper.delete_local_result = result
         command_wrapper.delete_local_planned_location_count = planned_locations if result is not None else None
-        self.__start_delete_worker(command_wrapper)
-        return command_wrapper
+        if proof is not None and file.file_id not in self.__persist.stopped_file_names:
+            command_wrapper.provisional_stop_epoch = self.__transfer_lifecycle_epochs.get(file.file_id)
+        return command_wrapper if self.__start_delete_worker(command_wrapper) else None
 
     @staticmethod
     def __startup_recovery_relative_paths(file_ids: Iterable[str], pair_id: Optional[str]) -> set[str]:
@@ -13270,6 +13273,9 @@ class Controller:
             return
         if route is StopRoute.DEFERRED_QUEUE:
             assert deferred is not None
+            # This Stop owns the marker without advancing the transfer epoch.
+            with self.__command_state_lock():
+                self.__command_processes.preserve_stop_marker(file_id)
             deferred.stop_requested = True
             deferred.stop_settlement = StopSettlement(
                 list(command.callbacks) or None, marker_before=marker_before,
@@ -13418,10 +13424,24 @@ class Controller:
         self.__advance_transfer_lifecycle(file.file_id)
         return True
 
-    def __start_delete_worker(self, owner: CommandProcessWrapper) -> None:
+    def __start_delete_worker(self, owner: CommandProcessWrapper) -> bool:
         with self.__command_state_lock():
-            self.__command_processes.register(owner)
-        self.__command_processes.start(owner)
+            if self.__command_processes.start(owner):
+                return True
+            callbacks = owner.reserve_callbacks(final=True)
+        # Shutdown won before registration. This process has no child or
+        # feeder to join and its exact parent endpoints are still ours.
+        self.__teardown_process("unstarted Delete command", owner.process, terminate=False)
+        owner.close_result()
+        owner.notify_unstarted(callbacks)
+        return False
+
+    def __clear_cancelled_delete_stop(self, owner: CommandProcessWrapper) -> None:
+        with self.__persist.state_transaction():
+            with self.__command_state_lock():
+                epoch = owner.provisional_stop_epoch
+                if epoch is not None and self.__transfer_lifecycle_epochs.get(owner.file_id) == epoch:
+                    self.__persist.stopped_file_names.discard(owner.file_id)
 
     def __process_delete_local(
             self, command: Command, file: ModelFile, deferred_commands: list[Command],
@@ -13527,6 +13547,8 @@ class Controller:
             ),
             command=command, proof=LocalDeleteProof(scope, plan),
         )
+        if owner is None:
+            return
         self.__persist.stopped_file_names.add(file_id)
         self.__validate_worker.control_process.clear(file_id)
         details: dict[str, object] = {"command": "DELETE_LOCAL", "mode": plan.mode.value, "await_completion": True}
@@ -13570,10 +13592,11 @@ class Controller:
             file_name=self.__canonical_relative_transfer_path(file),
         )
         process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-        self.__start_delete_worker(Controller.CommandProcessWrapper(
+        if not self.__start_delete_worker(Controller.CommandProcessWrapper(
             command=command, file_id=file.file_id, file_name=file.name, process=process,
             post_callback=self.__remote_scan_process.force_scan, await_completion=False, event_file=file.detached_snapshot(),
-        ))
+        )):
+            return
         self.__validate_worker.control_process.clear(file.file_id)
         self.__record_command_breadcrumb(
             command=command, message="command_dispatched",

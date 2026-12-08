@@ -3,7 +3,9 @@ import multiprocessing
 import os
 import struct
 import time
-from threading import RLock
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.process import BaseProcess
+from threading import Event, RLock
 from unittest.mock import Mock, patch
 
 import pytest
@@ -44,7 +46,6 @@ def _register(processes, process, file_id, result=None):
     if result is not None:
         owner.delete_local_result = result
         owner.delete_local_planned_location_count = 2
-    processes.register(owner)
     processes.start(owner)
     return owner, callback
 
@@ -98,6 +99,7 @@ def test_killed_writer_leaves_only_incomplete_reports_and_one_failure(native_con
     process = ReportWriter(tmp_path, "partial", ready, release, result_writer)
     try:
         owner, callback = _register(processes, process, "selected", result)
+        assert owner.startup.result(5).error is None
         assert process._report_writer.fileno() == -1
         assert result_writer.closed
         assert ready.wait(5)
@@ -134,6 +136,7 @@ def test_large_report_disposes_while_all_other_reader_slots_are_reserved(native_
             owners.append(_register(processes, process, str(index)))
         deadline = time.monotonic() + 18
         for owner, _ in owners:
+            assert owner.startup.result(max(0, deadline - time.monotonic())).error is None
             assert owner.process.ready.wait(max(0, deadline - time.monotonic())), (
                 owner.file_id, owner.process.exitcode
             )
@@ -168,11 +171,13 @@ def test_parent_and_child_start_failures_settle_through_delete_owner(native_cont
     try:
         with patch("multiprocessing.process.BaseProcess.start", side_effect=OSError("could not start")):
             owner, first = _register(processes, parent, "parent", result)
+            assert isinstance(owner.startup.result(4).error, OSError)
         assert parent.pid is None
         assert parent._report_writer.fileno() == -1
         assert result_writer.closed
-        assert isinstance(owner.worker_receipt.result(0), OSError)
+        assert owner.worker_receipt.result(2) is None
         owner, second = _register(processes, child, "child")
+        assert owner.startup.result(4).error is None
         assert isinstance(owner.worker_receipt.result(4), FileNotFoundError)
         _until(cleanup, processes, lambda: not len(processes))
         first.on_failure.assert_called_once_with("Failed to delete local file 'parent'", 500)
@@ -192,6 +197,7 @@ def test_shutdown_interrupts_exact_partial_reader_before_waiting_for_live_child(
     result, result_writer = native_context.Pipe(duplex=False)
     process = ReportWriter(tmp_path, "partial", ready, release, result_writer)
     owner, callback = _register(processes, process, "selected", result)
+    assert owner.startup.result(5).error is None
     assert ready.wait(5)
     assert process.is_alive() and not owner.worker_receipt.done()
 
@@ -205,3 +211,85 @@ def test_shutdown_interrupts_exact_partial_reader_before_waiting_for_live_child(
     assert not len(processes)
     callback.on_success.assert_not_called()
     callback.on_failure.assert_not_called()
+
+
+@pytest.mark.timeout(25)
+def test_shutdown_cancels_the_queued_start_and_waits_only_for_the_committed_start(native_context, tmp_path):
+    lock = RLock()
+    processes = CommandProcesses(lambda: None, 1)
+    release_child = native_context.Event()
+    release_child.set()
+    committed = ReportWriter(tmp_path, "success", native_context.Event(), release_child)
+    queued = ReportWriter(tmp_path, "success", native_context.Event(), release_child)
+    entered, release_start, cancelled = Event(), Event(), Event()
+    native_start = BaseProcess.start
+    starts = []
+
+    def hold_start(child):
+        starts.append(child)
+        if child is committed:
+            entered.set()
+            assert release_start.wait(8)
+        native_start(child)
+
+    with patch.object(BaseProcess, "start", hold_start), ThreadPoolExecutor(max_workers=1) as waiter:
+        with lock:
+            running, first = _register(processes, committed, "committed")
+            pending, second = _register(processes, queued, "queued")
+            duplicate = Mock()
+            pending.command.add_callback(duplicate)
+            second.on_failure.side_effect = lambda *_: cancelled.set()
+        assert entered.wait(4)
+        assert running.startup.running() and not pending.startup.running()
+        closing = waiter.submit(processes.close, _teardown, lock)
+        try:
+            assert cancelled.wait(4)
+            assert pending.startup.cancelled()
+            assert queued.pid is None
+            assert not closing.done()
+            assert lock.acquire(blocking=False)
+            lock.release()
+        finally:
+            release_start.set()
+        closing.result(8)
+    assert starts == [committed]
+    assert committed.pid is not None and not committed.is_alive()
+    assert not queued.ready.is_set()
+    assert queued._report_writer.fileno() == -1
+    assert not len(processes)
+    first.on_success.assert_not_called()
+    first.on_failure.assert_not_called()
+    for callback in (second, duplicate):
+        callback.on_failure.assert_called_once_with("Controller is busy", 503)
+        callback.on_success.assert_not_called()
+
+
+@pytest.mark.timeout(25)
+def test_late_start_failure_fences_exact_child_until_native_exit(native_context, tmp_path):
+    lock = RLock()
+    processes = CommandProcesses(lambda: None, 1)
+    cleanup = _cleanup(lock, Mock())
+    process = ReportWriter(tmp_path, "success", native_context.Event(), native_context.Event())
+    native_start = BaseProcess.start
+
+    def late_start_error(child):
+        native_start(child)
+        raise OSError("parent-side failure after publishing child")
+
+    try:
+        with patch.object(BaseProcess, "start", late_start_error):
+            owner, callback = _register(processes, process, "selected")
+            assert isinstance(owner.startup.result(5).error, OSError)
+        assert process.pid is not None and process.ready.wait(5)
+        cleanup.run(processes)
+        assert owner in processes and process.is_alive()
+        assert not owner.worker_receipt.done()
+        callback.on_failure.assert_not_called()
+        callback.on_success.assert_not_called()
+        process.release.set()
+        _until(cleanup, processes, lambda: not len(processes))
+        assert owner.worker_receipt.result(0) is None
+        callback.on_failure.assert_called_once_with("Failed to delete local file 'selected'", 500)
+        callback.on_success.assert_not_called()
+    finally:
+        processes.close(_teardown, lock)

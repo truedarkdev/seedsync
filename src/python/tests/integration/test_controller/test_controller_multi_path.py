@@ -10,6 +10,7 @@ import unittest
 import shlex
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing.process import BaseProcess
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.parse import urlencode
@@ -278,8 +279,8 @@ class TestControllerMultiPath(unittest.TestCase):
         self.controller.queue_command(delete)
         with patch.object(DeleteLocalProcess, "read_report", held_native_receipt):
             self._process_until(
-                lambda: bool(self.controller._Controller__command_processes),
-                "Delete Local did not start after target proof",
+                entered_receipt.is_set,
+                "Delete Local did not begin reading its native receipt",
             )
         wrapper, = self.controller._Controller__command_processes
         wrapper.process.join(timeout=5)
@@ -359,9 +360,21 @@ class TestControllerMultiPath(unittest.TestCase):
         duplicate_callback.on_failure.assert_not_called()
 
     def test_held_delete_target_proof_allows_authenticated_peer_queue(self):
+        self._assert_peer_queue_while_delete_is_held()
+
+    def test_held_delete_native_start_allows_authenticated_peer_folder_queue(self):
+        self._assert_peer_queue_while_delete_is_held(native_start=True)
+
+    def _assert_peer_queue_while_delete_is_held(self, *, native_start=False):
         name = self.duplicate_name
         self._write_file(self.local_movies, name, 16)
-        self._write_file(self.remote_tv, name, 1024 * 1024)
+        if native_start:
+            peer_root = os.path.join(self.remote_tv, name)
+            os.unlink(peer_root)
+            os.mkdir(peer_root)
+            self._write_file(peer_root, "payload.bin", 1024 * 1024)
+        else:
+            self._write_file(self.remote_tv, name, 1024 * 1024)
         self.context.config.lftp.rate_limit = 512 * 1024
         self._start_controller()
         self._wait_for_duplicate_roots()
@@ -382,6 +395,7 @@ class TestControllerMultiPath(unittest.TestCase):
         peer_query = urlencode({"file_id": peer.file_id, "path_pair_id": self.tv_pair_id})
         entered, release, stop = Event(), Event(), Event()
         read_artifacts = Lftp.get_safe_file_artifact_delete_paths
+        start_process = BaseProcess.start
 
         def held_artifact_read(local_dir, relative_name):
             if (local_dir, relative_name) == (stage, name):
@@ -389,18 +403,26 @@ class TestControllerMultiPath(unittest.TestCase):
                 assert release.wait(12)
             return read_artifacts(local_dir, relative_name)
 
+        def held_native_start(process):
+            if isinstance(process, DeleteLocalProcess):
+                entered.set()
+                assert release.wait(12)
+            return start_process(process)
+
         def run_controller():
             while not stop.is_set():
                 self.controller.process()
                 stop.wait(0.03)
 
-        with patch.object(Lftp, "get_safe_file_artifact_delete_paths", side_effect=held_artifact_read), \
-                ThreadPoolExecutor(max_workers=3) as executor:
+        hold = (patch.object(BaseProcess, "start", held_native_start) if native_start else
+                patch.object(Lftp, "get_safe_file_artifact_delete_paths", side_effect=held_artifact_read))
+        boundary = "native start" if native_start else "target proof"
+        with hold, ThreadPoolExecutor(max_workers=3) as executor:
             cycle = executor.submit(run_controller)
             delete = executor.submit(app.delete, f"/server/command/delete_local/{name}?{selected_query}")
             duplicate = None
             try:
-                self.assertTrue(entered.wait(5), "Delete did not start native target proof")
+                self.assertTrue(entered.wait(5), f"Delete did not enter {boundary}")
                 with self.controller_persist.try_state_transaction() as persist_available:
                     work_available = self.controller._Controller__work_state_lock.acquire(blocking=False)
                     if work_available:
@@ -409,7 +431,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 try:
                     self.assertEqual(200, queue.result(timeout=3).status_int)
                 except TimeoutError:
-                    self.fail(f"Peer Queue waited for Delete proof, persist={persist_available}, work={work_available}")
+                    self.fail(f"Peer Queue waited for Delete {boundary}, persist={persist_available}, work={work_available}")
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
                     current = self._get_model_file_by_pair(self.tv_pair_id)
@@ -417,7 +439,7 @@ class TestControllerMultiPath(unittest.TestCase):
                         break
                     time.sleep(0.03)
                 else:
-                    self.fail("Peer did not publish positive progress while Delete proof was held")
+                    self.fail(f"Peer did not publish positive progress while Delete {boundary} was held")
                 self.assertFalse(delete.done())
                 self.assertTrue(os.path.isfile(selected_path))
                 self.assertTrue(os.path.isfile(sidecar))
@@ -427,12 +449,13 @@ class TestControllerMultiPath(unittest.TestCase):
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     with self.controller._Controller__command_state_lock():
-                        if any(len(command.callbacks) == 2 for command in
-                               self.controller._Controller__deferred_delete_command_refs):
+                        pending = ([owner.command for owner in self.controller._Controller__command_processes]
+                                   if native_start else self.controller._Controller__deferred_delete_command_refs)
+                        if any(command.filename == selected.file_id and len(command.callbacks) == 2 for command in pending):
                             break
                     time.sleep(0.03)
                 else:
-                    self.fail("Duplicate Delete did not attach to the exact held proof")
+                    self.fail(f"Duplicate Delete did not attach during the exact held {boundary}")
                 self.assertFalse(duplicate.done())
             finally:
                 release.set()
@@ -440,6 +463,13 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertEqual(200, delete.result(timeout=6).status_int)
                     if duplicate is not None:
                         self.assertEqual(200, duplicate.result(timeout=6).status_int)
+                    if native_start and duplicate is not None:
+                        peer_payload = os.path.join(self.local_tv, name, "payload.bin")
+                        deadline = time.monotonic() + 8
+                        while not os.path.isfile(peer_payload) and time.monotonic() < deadline:
+                            time.sleep(0.03)
+                        with open(peer_payload, "rb") as stream:
+                            self.assertEqual(bytes([255]) * (1024 * 1024), stream.read())
                 finally:
                     stop.set()
                     cycle.result(timeout=5)
