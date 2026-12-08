@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from queue import Queue
@@ -47,7 +47,7 @@ from .scan import (
     MultiPathLocalScanner,
     MultiPathRemoteScanner,
 )
-from .auxiliary_process import AuxiliaryProcess, IdleReapInProgress, ProcessWindow
+from .auxiliary_process import AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from . import placement_publication
@@ -957,6 +957,15 @@ class _GuardedStagingQueue:
     new_lifecycle: bool
 
 
+@dataclass(frozen=True)
+class _AuxiliaryStartDispatch:
+    receipt: AuxiliaryStartReceipt
+    file_id: str
+    full_path: str
+    path_pair_id: str | None
+    deadline: float
+
+
 @dataclass
 class DeferredQueueIntent:
     """Controller-owned Queue intent while scan or collision work settles."""
@@ -1172,6 +1181,7 @@ class Controller:
     _FINALIZED_RETRY_MAX_DEPTH = 64
     _FINALIZED_RETRY_INSPECTION_SECONDS = 1.0
     __AUXILIARY_WORKER_IDLE_GRACE_IN_SECS = 2.0
+    __AUXILIARY_START_TIMEOUT_IN_SECS = 5.0
     _ACTIVE_PROCESS_INTERVAL_SECONDS = 0.1
     _IDLE_HEALTH_INTERVAL_SECONDS = 10.0
     # The initial scan-authority handoff has its own normal bound.  A later
@@ -1876,6 +1886,7 @@ class Controller:
         # handoff is being decided.  This closes the gap between checking a
         # relocation reservation and registering the durable queue dispatch.
         self.__pending_command_dispatch_file_ids: set[str] = set()
+        self.__auxiliary_start_dispatches: dict[Controller.Command, _AuxiliaryStartDispatch] = {}
         self.__pending_extract_file_ids: set[str] = set()
         self.__pending_validation_file_ids: set[str] = set()
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
@@ -2143,22 +2154,6 @@ class Controller:
     @property
     def validate_process(self) -> ValidateProcess:
         return self.__validate_worker.process
-
-    @contextmanager
-    def __auxiliary_process_io(
-            self, transaction: ExitStack | None, commands: ExitStack,
-    ) -> Iterator[None]:
-        # ControllerJob still owns this drain and its exact path reservations.
-        # Release the shared locks during child start or failed-start recovery.
-        commands.close()
-        if transaction is not None:
-            transaction.close()
-        try:
-            yield
-        finally:
-            if transaction is not None:
-                transaction.enter_context(self.__persist.state_transaction())
-            commands.enter_context(self.__work_state_lock)
 
     def __reap_idle_auxiliary_workers(self) -> None:
         now = time.monotonic()
@@ -3737,15 +3732,13 @@ class Controller:
             controller_cfg = self.__context.config.controller
             extract_out_dir = local_path if getattr(controller_cfg, "use_local_path_as_extract_path", True) else \
                 Controller.__require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
-            extract_worker.control_process.set_base_paths(
-                out_dir_path=extract_out_dir,
-                local_path=local_path,
-                local_path_fallback=staging_path,
-            )
+            extract_worker.configure("paths", lambda worker: worker.set_base_paths(
+                out_dir_path=extract_out_dir, local_path=local_path, local_path_fallback=staging_path,
+            ))
 
         validate_worker = getattr(self, "_Controller__validate_worker", None)
         if validate_worker is not None:
-            validate_worker.control_process.set_base_paths(local_path, remote_path)
+            validate_worker.configure("paths", lambda worker: worker.set_base_paths(local_path, remote_path))
 
     def __preflight_runtime_storage_roots(
             self,
@@ -5105,7 +5098,7 @@ class Controller:
         paths = runtime.paths
         self.__configure_path_pair_runtime_paths(paths)
         validation_path_pairs: dict[str, object] = dict(paths.path_pairs)
-        self.__validate_worker.control_process.set_path_pairs_by_id(validation_path_pairs)
+        self.__validate_worker.configure("pairs", lambda worker: worker.set_path_pairs_by_id(validation_path_pairs))
         self.__sync_persist_to_model_builder_if_ready()
         self.__record_breadcrumb(
             stage="path_pair_runtime",
@@ -5235,7 +5228,7 @@ class Controller:
         try:
             previous_runtime = self.__refresh_path_pair_runtime_state()
             refreshed_validation_pairs: dict[str, object] = dict(self.__path_pairs_by_id)
-            self.__validate_worker.control_process.set_path_pairs_by_id(refreshed_validation_pairs)
+            self.__validate_worker.configure("pairs", lambda worker: worker.set_path_pairs_by_id(refreshed_validation_pairs))
             if was_started:
                 processes = (
                     self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process,
@@ -5346,8 +5339,7 @@ class Controller:
             started_at = None
         try:
             persist_wait_started = time.monotonic()
-            with ExitStack() as transaction:
-                transaction.enter_context(self.__persist.state_transaction())
+            with self.__persist.state_transaction():
                 persist_wait_ms = int((time.monotonic() - persist_wait_started) * 1000)
                 if persist_wait_ms >= 100:
                     self.__record_breadcrumb(
@@ -5357,7 +5349,7 @@ class Controller:
                         event_type="diagnostic",
                         corr_id="controller-persist",
                     )
-                self.__process_persist_transaction(transaction)
+                self.__process_persist_transaction()
         finally:
             trace = getattr(self.__context, "breadcrumb_trace", None)
             recorder = getattr(trace, "record_progress_lineage", None)
@@ -5380,7 +5372,7 @@ class Controller:
                 except Exception:
                     pass
 
-    def __process_persist_transaction(self, transaction: ExitStack):
+    def __process_persist_transaction(self):
         """
         Advance the controller state
         This method should return relatively quickly as the heavy lifting is done by concurrent tasks
@@ -5402,7 +5394,7 @@ class Controller:
             stage_timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)
             self.__cleanup_commands()
             stage_timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
-            self.__process_commands(transaction)
+            self.__process_commands()
             stage_timer.switch(DURATION_CONTROLLER_CONFIGURATION)
             refresh_generation = self.__consume_path_pair_refresh_request()
             if refresh_generation is not None:
@@ -5538,6 +5530,15 @@ class Controller:
             self.__model.clear_active_progress_overlays()
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
+        with self.__work_state_lock:
+            starting = self.__auxiliary_start_dispatches
+            self.__auxiliary_start_dispatches = {}
+            self.__pending_command_dispatch_file_ids.difference_update(entry.file_id for entry in starting.values())
+        for command in starting:
+            for callback in command.callbacks:
+                self.__best_effort_teardown(
+                    "auxiliary start callback", lambda: callback.on_failure(self.__auxiliary_unavailable(command), 503),
+                )
         self.__shutdown_collision_compare_worker()
         if self.__started or getattr(self, "_Controller__startup_failed", False):
             try:
@@ -13263,7 +13264,7 @@ class Controller:
         )
 
 
-    def __process_commands(self, transaction: ExitStack | None = None):
+    def __process_commands(self):
         """Fence every dequeued command until this drain has finished."""
         drain_file_ids: set[str] = set()
         self.__command_dispatch_drain_file_ids = drain_file_ids
@@ -13271,23 +13272,65 @@ class Controller:
             # The same outer lock protects the relocation busy snapshot and
             # all command-side lifecycle mutations in this drain.
             work_lock_attempt_ns = self.__command_monotonic_ns()
-            with ExitStack() as commands:
-                commands.enter_context(self.__work_state_lock)
+            with self.__work_state_lock:
                 work_lock_acquired_ns = self.__command_monotonic_ns()
                 self.__settle_queue_collision_preparation()
                 cancellation = getattr(self, "_Controller__collision_cancellation", None)
                 if cancellation is not None:
                     self.__request_collision_restore(cancellation.claim)
-                self.__process_commands_impl(
-                    partial(self.__auxiliary_process_io, transaction, commands),
-                    work_lock_attempt_ns, work_lock_acquired_ns,
-                )
+                self.__process_commands_impl(drain_file_ids, work_lock_attempt_ns, work_lock_acquired_ns)
         finally:
             with self.__work_state_lock:
-                getattr(self, "_Controller__pending_command_dispatch_file_ids", set()).difference_update(
-                    drain_file_ids
-                )
+                parked = {entry.file_id for entry in self.__auxiliary_start_dispatches.values()}
+                self.__pending_command_dispatch_file_ids.difference_update(drain_file_ids - parked)
             self.__command_dispatch_drain_file_ids = None
+
+    @staticmethod
+    def __auxiliary_unavailable(command: Command) -> str:
+        return f"{command.action.name.capitalize()} worker unavailable"
+
+    def __park_auxiliary_start(self, command: Command, file: ModelFile, receipt: AuxiliaryStartReceipt) -> None:
+        self.__auxiliary_start_dispatches[command] = _AuxiliaryStartDispatch(
+            receipt, file.file_id, file.full_path, file.path_pair_id,
+            time.monotonic() + self.__AUXILIARY_START_TIMEOUT_IN_SECS,
+        )
+
+    def __take_auxiliary_starts(
+            self, drain_file_ids: set[str], fail: Callable[[Command, str, int, ModelFile | None], None],
+    ) -> dict[Command, _AuxiliaryStartDispatch]:
+        resumed: dict[Controller.Command, _AuxiliaryStartDispatch] = {}
+        now = time.monotonic()
+        for command, entry in tuple(self.__auxiliary_start_dispatches.items()):
+            worker = self.__extract_worker if command.action == Controller.Command.Action.EXTRACT else self.__validate_worker
+            started = False if now >= entry.deadline else worker.started(entry.receipt)
+            if started is None:
+                continue
+            del self.__auxiliary_start_dispatches[command]
+            drain_file_ids.add(entry.file_id)
+            if started:
+                resumed[command] = entry
+            else:
+                fail(command, self.__auxiliary_unavailable(command), 503, None)
+        return resumed
+
+    def __auxiliary_start_conflicts(
+            self, command: Command, file: ModelFile, drain_file_ids: set[str],
+            fail: Callable[[Command, str, int, ModelFile | None], None],
+    ) -> bool:
+        if command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE):
+            return False
+        matching = [
+            (pending, entry) for pending, entry in self.__auxiliary_start_dispatches.items()
+            if entry.path_pair_id == file.path_pair_id
+            and self.__pending_completion_overlaps_scope(entry.full_path, file.full_path)
+        ]
+        if command.action != Controller.Command.Action.STOP:
+            return bool(matching)
+        for pending, entry in matching:
+            del self.__auxiliary_start_dispatches[pending]
+            drain_file_ids.add(entry.file_id)
+            fail(pending, self.__auxiliary_unavailable(pending), 503, None)
+        return False
 
     def __queue_stop_state(
             self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
@@ -13743,7 +13786,7 @@ class Controller:
         ))
 
     def __process_commands_impl(
-            self, process_window: ProcessWindow, work_lock_attempt_ns: Optional[int] = None,
+            self, drain_file_ids: set[str], work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
     ):
         def _notify_failure(_command: Controller.Command,
@@ -13809,8 +13852,20 @@ class Controller:
                 self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
         ):
             self.__command_queue.put(continuation)
-        while not self.__command_queue.empty():
-            command = self.__command_queue.get()
+        resumed_starts: dict[Controller.Command, _AuxiliaryStartDispatch] = {}
+        resumed_commands = None
+        while True:
+            if resumed_commands is None and not self.__command_queue.empty():
+                command = self.__command_queue.get()
+            else:
+                # Resolve Stops already in the ingress queue before a newly
+                # ready receipt can authorize a dispatch.
+                if resumed_commands is None:
+                    resumed_starts = self.__take_auxiliary_starts(drain_file_ids, _notify_failure)
+                    resumed_commands = iter(resumed_starts)
+                command = next(resumed_commands, None)
+                if command is None:
+                    break
             if command.action == Controller.Command.Action.RETRY_MOVE and \
                     not retry_moves.dequeued(command, self.__retry_move_census_current):
                 continue
@@ -13895,6 +13950,13 @@ class Controller:
                     (command.action != Controller.Command.Action.DELETE_LOCAL or preparation is not None) and \
                     self._has_active_collision_comparison(file.full_path, file.path_pair_id):
                 _notify_failure(command, "Collision custody is still pending", 409, file)
+                continue
+            resumed = resumed_starts.get(command)
+            if resumed is not None and file.file_id != resumed.file_id:
+                _notify_failure(command, "Controller is busy", 503, file)
+                continue
+            if self.__auxiliary_start_conflicts(command, file, drain_file_ids, _notify_failure):
+                _notify_failure(command, "Controller is busy", 503, file)
                 continue
             if command.action != Controller.Command.Action.RETRY_MOVE:
                 self.__supersede_retry_root_proofs(file.file_id)
@@ -14404,7 +14466,10 @@ class Controller:
                                 file
                             )
                             continue
-                        extract_worker = self.__extract_worker.ready(bool(self.__pending_extract_file_ids), process_window)
+                        extract_worker = self.__extract_worker.ready(bool(self.__pending_extract_file_ids))
+                        if isinstance(extract_worker, AuxiliaryStartReceipt):
+                            self.__park_auxiliary_start(command, file, extract_worker)
+                            continue
                         self._record_worker_dispatch("extract", file.file_id)
                         extract_worker.extract(extract_request, flow_id=command.flow_id)
                     except IdleReapInProgress:
@@ -14466,7 +14531,10 @@ class Controller:
                 else:
                     was_pending = file.file_id in self.__pending_validation_file_ids
                     try:
-                        validate_worker = self.__validate_worker.ready(bool(self.__pending_validation_file_ids), process_window)
+                        validate_worker = self.__validate_worker.ready(bool(self.__pending_validation_file_ids))
+                        if isinstance(validate_worker, AuxiliaryStartReceipt):
+                            self.__park_auxiliary_start(command, file, validate_worker)
+                            continue
                         self._record_worker_dispatch("validate", file.file_id)
                         validate_worker.validate(file)
                     except IdleReapInProgress:

@@ -1620,6 +1620,68 @@ class TestController(unittest.TestCase):
         with open(re_txt_path, "r") as f:
             self.assertEqual("re.rar", f.read())
 
+    def test_held_native_validate_start_allows_peer_queue_and_final_bytes(self):
+        self.controller = Controller(self.context, self.controller_persist)
+        self.controller.start()
+        self.__wait_for_initial_model()
+        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, "rc"))
+        selected = self.__wait_for_model_file(
+            "rc", lambda file: file.state == ModelFile.State.DOWNLOADED,
+            "Validation payload did not download", timeout_seconds=6, sleep_seconds=0.02,
+        )
+        process = self.controller.validate_process
+        entered_start, release_start = threading.Event(), threading.Event()
+        native_start = type(process).start
+
+        def held_start(worker):
+            if worker is process:
+                entered_start.set()
+                assert release_start.wait(5)
+            native_start(worker)
+
+        validation = Controller.Command(Controller.Command.Action.VALIDATE, selected.file_id)
+        validation_callback = MagicMock()
+        validation.add_callback(validation_callback)
+        with patch.object(type(process), "start", held_start):
+            try:
+                self.controller.queue_command(validation)
+                self.__process_until(
+                    entered_start.is_set, "Native Validate start was not held",
+                    timeout_seconds=3, sleep_seconds=0.02,
+                )
+                self.assertIsNone(process.pid)
+                self.assertIn(selected.file_id, self.controller._Controller__pending_command_dispatch_file_ids)
+                queue = Controller.Command(Controller.Command.Action.QUEUE, "rb")
+                queue_callback = MagicMock()
+                queue.add_callback(queue_callback)
+                self.controller.queue_command(queue)
+                self.__wait_for_command_callback(queue_callback, "Peer Queue waited for validation startup")
+                queue_callback.on_success.assert_called_once_with()
+                queue_callback.on_failure.assert_not_called()
+                self.__wait_for_model_file(
+                    "rb", lambda file: file.state == ModelFile.State.DOWNLOADED,
+                    "Peer payload did not reach Final during startup",
+                    timeout_seconds=4, sleep_seconds=0.02,
+                )
+                for leaf in ("rba", "rbb"):
+                    self.assertTrue(cmp(
+                        os.path.join(self.temp_dir, "remote", "rb", leaf),
+                        os.path.join(self.temp_dir, "local", "rb", leaf), shallow=False,
+                    ))
+                self.assertIsNone(process.pid)
+                validation_callback.on_success.assert_not_called()
+                validation_callback.on_failure.assert_not_called()
+            finally:
+                release_start.set()
+            self.__wait_for_command_callback(validation_callback, "Started Validate did not settle")
+            validation_callback.on_success.assert_called_once_with()
+            validation_callback.on_failure.assert_not_called()
+        self.__wait_for_model_file(
+            "rc", lambda file: file.state == ModelFile.State.VALIDATED,
+            "Validate did not publish checksums from the started process", timeout_seconds=4, sleep_seconds=0.02,
+        )
+        self.assertIsNotNone(process.pid)
+
     def test_validate_reaps_and_starts_a_fresh_native_process(self):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()

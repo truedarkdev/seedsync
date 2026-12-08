@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from dataclasses import replace
 import copy
 import errno
 import os
@@ -141,6 +142,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_extract_file_ids = set()
         self.controller._Controller__pending_validation_file_ids = set()
         self.controller._Controller__pending_command_dispatch_file_ids = set()
+        self.controller._Controller__auxiliary_start_dispatches = {}
         self.controller._Controller__work_state_lock = threading.RLock()
         self.controller._Controller__path_pair_relocation_reservations = set()
         self.controller._Controller__path_pair_relocation_identities = {}
@@ -4479,7 +4481,7 @@ class TestController(unittest.TestCase):
         serialization_started = threading.Event()
         serialization_finished = threading.Event()
 
-        def process_tick(transaction):
+        def process_tick():
             process_started.set()
             self.assertTrue(continue_process.wait(2))
 
@@ -4596,7 +4598,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller._Controller__lftp_reconfigure_requested)
         self.controller._Controller__propagate_exceptions.assert_called_once_with()
         self.controller._Controller__cleanup_commands.assert_called_once_with()
-        self.controller._Controller__process_commands.assert_called_once_with(ANY)
+        self.controller._Controller__process_commands.assert_called_once_with()
         self.controller._Controller__updater.update.assert_called_once_with()
         self.controller._Controller__log_memory_usage.assert_called_once_with()
 
@@ -5425,7 +5427,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__propagate_exceptions = MagicMock(side_effect=lambda: call_order.append("propagate"))
         self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda: call_order.append("cleanup"))
         self.controller._Controller__process_commands = MagicMock(
-            side_effect=lambda transaction: call_order.append("commands"),
+            side_effect=lambda: call_order.append("commands"),
         )
         self.controller._Controller__apply_path_pair_refresh = MagicMock(side_effect=lambda: call_order.append("refresh"))
         self.controller._Controller__updater.update = MagicMock(side_effect=lambda: call_order.append("update"))
@@ -13181,6 +13183,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
     def test_process_commands_validate_queues_validation(self):
+        self.controller.validate_process.pid = 123
         file = ModelFile("dup", False)
         file.local_size = 10
         file.remote_size = 10
@@ -13206,6 +13209,11 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.VALIDATE, "dup"))
         self.controller.queue_command(Controller.Command(Controller.Command.Action.VALIDATE, "dup"))
         self.controller._Controller__process_commands()
+        worker = self.controller._Controller__validate_worker
+        self.assertTrue(worker._start.finished.result(timeout=2))
+        worker.observe()
+        self.controller._Controller__process_commands()
+        worker.close()
 
         validate_process.start.assert_called_once_with()
         self.assertEqual(2, validate_process.validate.call_count)
@@ -13230,54 +13238,6 @@ class TestController(unittest.TestCase):
         )
         self.controller.validate_process.set_base_paths.assert_called_once_with("/new-local", "/new-remote")
 
-    def test_validate_start_releases_shared_locks_without_releasing_dispatch_reservation(self):
-        controller = self.controller
-        file = ModelFile("sample", False)
-        file.state = ModelFile.State.DOWNLOADED
-        file.local_size = file.remote_size = 512
-        controller._Controller__model.get_file.return_value = file
-        controller._Controller__persist = ControllerPersist()
-        controller._Controller__started = True
-        controller._Controller__propagate_exceptions = MagicMock()
-        controller._Controller__cleanup_commands = MagicMock()
-        controller._Controller__log_memory_usage = MagicMock()
-        entered_start = threading.Event()
-        release_start = threading.Event()
-        validate_process = controller.validate_process
-
-        def held_start():
-            entered_start.set()
-            assert release_start.wait(2)
-            validate_process.pid = 123
-
-        validate_process.start.side_effect = held_start
-        command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
-        callback = MagicMock()
-        command.add_callback(callback)
-        controller.queue_command(command)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            tick = executor.submit(controller.process)
-            try:
-                self.assertTrue(entered_start.wait(2))
-                with controller._Controller__persist.try_state_transaction() as acquired:
-                    self.assertTrue(acquired)
-                work_lock = controller._Controller__work_state_lock
-                self.assertTrue(work_lock.acquire(blocking=False))
-                try:
-                    self.assertIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
-                    callback.on_success.assert_not_called()
-                finally:
-                    work_lock.release()
-            finally:
-                release_start.set()
-            tick.result(timeout=2)
-
-        validate_process.validate.assert_called_once_with(file)
-        callback.on_success.assert_called_once_with()
-        callback.on_failure.assert_not_called()
-        self.assertIn(file.file_id, controller._Controller__pending_validation_file_ids)
-        self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
-
     def test_dead_validate_worker_rejects_retry_without_removing_existing_pending_work(self):
         controller = self.controller
         file = ModelFile("sample", False)
@@ -13300,6 +13260,211 @@ class TestController(unittest.TestCase):
         callback.on_success.assert_not_called()
         callback.on_failure.assert_called_once_with("Validate worker unavailable", 500)
         self.assertEqual({file.file_id}, controller._Controller__pending_validation_file_ids)
+
+    def test_held_validate_start_preserves_reservation_and_peer_queue_acknowledgment(self):
+        controller = self.controller
+        controller._Controller__started = True
+        controller._Controller__persist = ControllerPersist()
+        controller._Controller__cleanup_commands = MagicMock()
+        controller._Controller__log_memory_usage = MagicMock()
+        controller._Controller__lftp.backend_name = "lftp"
+        selected = ModelFile("validate.bin", False)
+        selected.path_pair_id = "selected"
+        selected.local_size = selected.remote_size = 100
+        selected.state = ModelFile.State.DOWNLOADED
+        peer = ModelFile("validate.bin", False)
+        peer.path_pair_id = "peer"
+        peer.remote_size = 100
+        later = ModelFile("later.bin", False)
+        later.path_pair_id = "peer"
+        later.remote_size = 100
+        controller._Controller__path_pairs_by_id = {
+            "selected": PathPair("/remote/selected", "/local/selected", id="selected"),
+            "peer": PathPair("/remote/peer", "/local/peer", id="peer"),
+        }
+        controller._Controller__path_pair_staging_paths = {"peer": "/local/peer/incomplete"}
+        model = Model()
+        model.set_base_logger(controller.logger)
+        model.add_file(selected)
+        model.add_file(peer)
+        model.add_file(later)
+        controller._Controller__model = model
+        validate_process = controller.validate_process
+        entered_start = threading.Event()
+        release_start = threading.Event()
+        stop_ticks = threading.Event()
+
+        def held_start():
+            entered_start.set()
+            assert release_start.wait(3)
+            validate_process.pid = 123
+
+        def drive_controller():
+            while not stop_ticks.is_set():
+                controller.process()
+                stop_ticks.wait(0.005)
+
+        def command_for(action, file):
+            command = Controller.Command(action, file.file_id)
+            callback = MagicMock()
+            acknowledged = threading.Event()
+            callback.on_success.side_effect = acknowledged.set
+            command.add_callback(callback)
+            return command, callback, acknowledged
+
+        validate_process.start.side_effect = held_start
+        validation, validation_callback, validation_ack = command_for(Controller.Command.Action.VALIDATE, selected)
+        download, download_callback, download_ack = command_for(Controller.Command.Action.QUEUE, peer)
+        second, second_callback, second_ack = command_for(Controller.Command.Action.QUEUE, later)
+        controller.queue_command(validation)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            tick = executor.submit(drive_controller)
+            try:
+                self.assertTrue(entered_start.wait(2))
+                self.assertIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                existing = controller._Controller__path_pairs_by_id["selected"]
+                updated = PathPair("/remote/selected", "/local/selected-alias", id="selected")
+                with (
+                    patch("controller.controller.os.path.isdir", return_value=True),
+                    patch("controller.controller.os.path.samefile", return_value=True),
+                ):
+                    with self.assertRaisesRegex(PathPairError, "is busy"):
+                        controller.reserve_path_pair_relocation(existing, updated)
+                controller.queue_command(download)
+                controller.queue_command(second)
+                self.assertTrue(download_ack.wait(1), "peer Queue waited for validation startup")
+                self.assertTrue(second_ack.wait(1))
+                self.assertFalse(validation_ack.is_set())
+                validate_process.validate.assert_not_called()
+                self.assertEqual(
+                    [peer.file_id, later.file_id],
+                    [arguments.args[0] for arguments in validate_process.clear.call_args_list],
+                )
+                self.assertIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                release_start.set()
+                self.assertTrue(validation_ack.wait(1))
+            finally:
+                release_start.set()
+                stop_ticks.set()
+            tick.result(timeout=2)
+        controller._Controller__lftp_owner._executor.shutdown(wait=True)
+        controller._Controller__validate_worker.close()
+        validate_process.validate.assert_called_once()
+        validation_callback.on_success.assert_called_once_with()
+        validation_callback.on_failure.assert_not_called()
+        download_callback.on_success.assert_called_once_with()
+        download_callback.on_failure.assert_not_called()
+        second_callback.on_success.assert_called_once_with()
+        second_callback.on_failure.assert_not_called()
+        self.assertIn(selected.file_id, controller._Controller__pending_validation_file_ids)
+        self.assertNotIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
+
+    def test_stop_and_deadline_retire_waiting_commands_before_a_late_start_receipt(self):
+        for cancel in ("stop", "stop-with-ready-receipt", "deadline"):
+            with self.subTest(cancel=cancel):
+                controller = self.controller
+                worker = self._make_auxiliary_worker("validate")
+                controller._Controller__validate_worker = worker
+                process = worker.process
+                file = ModelFile("source.bin", False)
+                file.state = ModelFile.State.DOWNLOADED
+                file.local_size = file.remote_size = 100
+                controller._Controller__model.get_file.return_value = file
+                entered, release = threading.Event(), threading.Event()
+
+                def held_start():
+                    entered.set()
+                    assert release.wait(2)
+                    process.pid = 123
+
+                process.start.side_effect = held_start
+                command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
+                callback = MagicMock()
+                command.add_callback(callback)
+                controller.queue_command(command)
+                try:
+                    controller._Controller__process_commands()
+                    self.assertTrue(entered.wait(1))
+                    self.assertIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                    receipt = worker._start
+                    if cancel == "deadline":
+                        dispatches = controller._Controller__auxiliary_start_dispatches
+                        dispatches[command] = replace(dispatches[command], deadline=0)
+                    if cancel.startswith("stop"):
+                        controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
+                    if cancel == "stop-with-ready-receipt":
+                        release.set()
+                        self.assertTrue(receipt.finished.result(timeout=2))
+                        worker.observe()
+                    controller._Controller__process_commands()
+                    callback.on_failure.assert_called_once_with("Validate worker unavailable", 503)
+                    self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                finally:
+                    release.set()
+                self.assertTrue(receipt.finished.result(timeout=2))
+                worker.observe()
+                controller._Controller__process_commands()
+                process.validate.assert_not_called()
+                callback.on_failure.assert_called_once_with("Validate worker unavailable", 503)
+                callback.on_success.assert_not_called()
+                worker.close()
+
+    def test_shutdown_fails_waiting_validate_and_closes_the_late_started_child(self):
+        controller = self.controller
+        controller._Controller__started = True
+        controller._Controller__persist = ControllerPersist()
+        self._set_exit_worker_processes_not_alive()
+        lifecycle = controller._Controller__validate_worker._executor
+        process = controller.validate_process
+        file = ModelFile("source.bin", False)
+        file.state = ModelFile.State.DOWNLOADED
+        file.local_size = file.remote_size = 100
+        controller._Controller__model.get_file.return_value = file
+        entered, release, refused = threading.Event(), threading.Event(), threading.Event()
+        waiting_native = threading.Event()
+        native_shutdown = lifecycle.shutdown
+
+        def held_start():
+            entered.set()
+            assert release.wait(2)
+            process.pid = 123
+
+        def held_shutdown(*, wait):
+            waiting_native.set()
+            native_shutdown(wait=wait)
+
+        process.start.side_effect = held_start
+        command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
+        callback = MagicMock()
+        callback.on_failure.side_effect = lambda error, code: refused.set()
+        command.add_callback(callback)
+        controller.queue_command(command)
+        controller._Controller__process_commands()
+
+        with patch.object(lifecycle, "shutdown", side_effect=held_shutdown), ThreadPoolExecutor(max_workers=1) as executor:
+            shutdown = executor.submit(controller.exit)
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(refused.wait(1))
+                self.assertTrue(waiting_native.wait(1))
+                self.assertFalse(shutdown.done())
+                process.close_queues.assert_not_called()
+                with controller._Controller__persist.try_state_transaction() as acquired:
+                    self.assertTrue(acquired)
+                work_lock = controller._Controller__work_state_lock
+                self.assertTrue(work_lock.acquire(blocking=False))
+                try:
+                    self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                finally:
+                    work_lock.release()
+            finally:
+                release.set()
+            shutdown.result(timeout=2)
+        callback.on_failure.assert_called_once_with("Validate worker unavailable", 503)
+        callback.on_success.assert_not_called()
+        process.validate.assert_not_called()
+        process.terminate.assert_called_once_with()
+        process.close_queues.assert_called_once_with()
 
     def test_idle_auxiliary_teardown_leaves_peer_queue_acknowledgment_responsive(self):
         controller = self.controller
@@ -13422,6 +13587,7 @@ class TestController(unittest.TestCase):
         self.controller.validate_process.close_queues.assert_called_once_with()
 
     def test_process_commands_extract_passes_flow_id_to_extract_process(self):
+        self.controller.extract_process.pid = 123
         file = ModelFile("dup", False)
         file.local_size = 10
         file.remote_size = 20
@@ -13478,6 +13644,7 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.extract.assert_not_called()
 
     def test_process_commands_extract_uses_pair_specific_staging_request(self):
+        self.controller.extract_process.pid = 123
         file = ModelFile("dup", False)
         file.path_pair_id = "movies"
         file.local_size = 10
@@ -13514,6 +13681,8 @@ class TestController(unittest.TestCase):
         )
 
     def test_process_commands_extract_failure_still_processes_later_commands(self):
+        self.controller.extract_process.pid = 123
+        self.controller.validate_process.pid = 123
         file = ModelFile("dup", False)
         file.local_size = 10
         file.remote_size = 20
@@ -13543,6 +13712,7 @@ class TestController(unittest.TestCase):
         self.controller.validate_process.validate.assert_called_once_with(file)
 
     def test_process_commands_validate_failure_still_processes_later_commands(self):
+        self.controller.validate_process.pid = 123
         file = ModelFile("dup", False)
         file.local_size = 10
         file.remote_size = 20

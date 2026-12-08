@@ -1,7 +1,6 @@
 """Own one replaceable Extract or Validate process generation."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from logging import Logger
 from typing import Callable, Generic, Protocol, TypeVar
@@ -9,11 +8,16 @@ from typing import Callable, Generic, Protocol, TypeVar
 from common import AppProcess, MultiprocessingLogger
 
 _Process = TypeVar("_Process", bound=AppProcess)
-ProcessWindow = Callable[[], AbstractContextManager[None]]
 
 
 class IdleReapInProgress(RuntimeError):
     """The idle generation still owns process or queue teardown."""
+
+
+@dataclass(frozen=True)
+class AuxiliaryStartReceipt:
+    process: AppProcess
+    finished: Future[bool]
 
 
 class _Teardown(Protocol):
@@ -46,8 +50,10 @@ class AuxiliaryProcess(Generic[_Process]):
         self._deadline: float | None = None
         self._dead = False
         self._retiring = False
+        self._start: AuxiliaryStartReceipt | None = None
+        self._start_controls: dict[str, Callable[[_Process], None]] = {}
         self._idle_reap: _IdleReap[_Process] | None = None
-        self._idle_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"seedsync-idle-{name}")
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"seedsync-{name}-lifecycle")
 
     @property
     def process(self) -> _Process:
@@ -71,26 +77,65 @@ class AuxiliaryProcess(Generic[_Process]):
             raise
         return process
 
-    def ready(self, pending: bool, process_window: ProcessWindow) -> _Process:
+    def configure(self, kind: str, update: Callable[[_Process], None]) -> None:
+        # Native spawn can serialize the process while the Controller accepts a
+        # path refresh. Apply only the latest snapshots before the first work.
+        if self._start is not None:
+            self._start_controls[kind] = update
+        else:
+            update(self.control_process)
+
+    def ready(self, pending: bool) -> _Process | AuxiliaryStartReceipt:
         if self._idle_reap is not None:
             raise IdleReapInProgress(f"{self._name} worker is retiring")
-        replace = self._dead or self._retiring
-        if not replace and self._process.pid is not None:
+        if self._start is not None:
+            return self._start
+        if self._dead or self._retiring:
+            if pending:
+                raise RuntimeError(f"{self._name} process still owns pending work")
+            self._retiring = True
+            raise IdleReapInProgress(f"{self._name} worker is retiring")
+        if self._process.pid is not None:
             return self._process
-        if replace and pending:
-            raise RuntimeError(f"{self._name} process still owns pending work")
-        with process_window():
-            if replace and not self._replace(f"{self._name} process"):
-                raise RuntimeError(f"{self._name} process has not exited")
-            try:
-                self._process.start()
-            except Exception:
-                self._retiring = True
-                raise
-        self._deadline = None
-        return self._process
+        process = self._process
+        self._start = AuxiliaryStartReceipt(process, self._submit(self._start_process, process))
+        return self._start
+
+    def started(self, receipt: AuxiliaryStartReceipt) -> bool | None:
+        if self._start is receipt:
+            return None
+        return (self._process is receipt.process and receipt.finished.done() and receipt.finished.result()
+                and not (self._dead or self._retiring or self._idle_reap))
+
+    def _submit(self, operation: Callable[[_Process], bool], process: _Process) -> Future[bool]:
+        future = self._executor.submit(operation, process)
+        future.add_done_callback(lambda _: self._wake())
+        return future
+
+    def _start_process(self, process: _Process) -> bool:
+        try:
+            process.start()
+        except Exception:
+            self._logger.exception("Could not start %s process", self._name)
+            return False
+        return True
 
     def observe(self) -> None:
+        start = self._start
+        if start is not None:
+            if not start.finished.done():
+                return
+            self._start = None
+            updates, self._start_controls = self._start_controls, {}
+            self._deadline = None
+            self._retiring = not start.finished.result()
+            try:
+                if not self._retiring:
+                    for update in updates.values():
+                        update(self._process)
+            except Exception:
+                self._logger.exception("Could not configure started %s process", self._name)
+                self._retiring = True
         reap = self._idle_reap
         if reap is not None:
             # Observe the stop before ModelUpdater takes its final read.
@@ -118,19 +163,21 @@ class AuxiliaryProcess(Generic[_Process]):
         reap = self._idle_reap
         if reap is not None:
             self._advance_idle_reap(reap, now, grace)
+        elif self._start is not None:
+            return
+        elif self._retiring and not pending:
+            self._begin_reap()
         elif pending or self._process.pid is None:
             self._deadline = None
         elif self._deadline is None:
             self._deadline = now + grace
         elif now >= self._deadline:
-            replacement = self._new_process()
-            self._idle_reap = _IdleReap(self._process, replacement, self._submit_idle_stop(self._process))
-            self._deadline = None
+            self._begin_reap()
 
-    def _submit_idle_stop(self, process: _Process) -> Future[bool]:
-        future = self._idle_executor.submit(self._stop_idle_process, process)
-        future.add_done_callback(lambda _: self._wake())
-        return future
+    def _begin_reap(self) -> None:
+        replacement = self._new_process()
+        self._idle_reap = _IdleReap(self._process, replacement, self._submit(self._stop_idle_process, self._process))
+        self._deadline = None
 
     def _stop_idle_process(self, process: _Process) -> bool:
         try:
@@ -147,11 +194,6 @@ class AuxiliaryProcess(Generic[_Process]):
             return False
         return True
 
-    def _submit_idle_disposal(self, process: _Process) -> Future[bool]:
-        future = self._idle_executor.submit(self._close_idle_queues, process)
-        future.add_done_callback(lambda _: self._wake())
-        return future
-
     def _idle_retry_due(self, now: float, grace: float) -> bool:
         if self._deadline is None:
             self._deadline = now + grace
@@ -167,29 +209,15 @@ class AuxiliaryProcess(Generic[_Process]):
                     self._idle_reap = None
                     self._dead = self._retiring = False
                 elif self._idle_retry_due(now, grace):
-                    reap.disposal = self._submit_idle_disposal(reap.old)
+                    reap.disposal = self._submit(self._close_idle_queues, reap.old)
         elif reap.stop_observed:
             self._process = reap.replacement
-            reap.disposal = self._submit_idle_disposal(reap.old)
+            reap.disposal = self._submit(self._close_idle_queues, reap.old)
         elif reap.stop.done() and not reap.stop.result() and self._idle_retry_due(now, grace):
-            reap.stop = self._submit_idle_stop(reap.old)
-
-    def _replace(self, label: str) -> bool:
-        # A failed build leaves the current generation readable. A timed-out
-        # teardown retains that generation and forbids dispatch to it.
-        replacement = self._new_process()
-        self._retiring = True
-        if not self._teardown(label, self._process):
-            self._teardown(f"{self._name} replacement process", replacement)
-            return False
-        self._process = replacement
-        self._deadline = None
-        self._dead = False
-        self._retiring = False
-        return True
+            reap.stop = self._submit(self._stop_idle_process, reap.old)
 
     def close(self) -> None:
-        self._idle_executor.shutdown(wait=True)
+        self._executor.shutdown(wait=True)
         reap = self._idle_reap
         label = f"{self._name} process"
         if reap is None:
