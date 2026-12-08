@@ -556,7 +556,8 @@ def _recover_regular_link(src: str, dst: str, path: str,
 
 def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
                            context: Optional[list], roots: Optional[tuple[str, str]],
-                           tracker: Optional[RegularRetirementTracker]) -> None:
+                           tracker: Optional[RegularRetirementTracker]) -> OSError | None:
+    """Return a rejected link syscall only after durably clearing its untouched intent."""
     path = journal_path or source_marker_path(src)
     authority = roots_proof(src, dst, roots)
     identity = path_identity(src)
@@ -571,11 +572,13 @@ def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
               "final_snapshot": snapshot, "root_authority": authority, "directories": {},
               "phase": "intent", "context": context}
     write(path, record)
+    link_attempted = False
     try:
         if roots_proof(src, dst, roots) != authority or not _regular_matches(src, identity, snapshot):
             raise OSError(errno.EAGAIN, "regular link source changed", src)
+        link_attempted = True
         os.link(src, dst, follow_symlinks=False)
-    except OSError:
+    except OSError as error:
         # A failing transport is not proof that it left no link behind.
         # Retain the intent unless the exact authority and source remain
         # intact and both destination and claim are positively absent.
@@ -589,11 +592,14 @@ def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
         if untouched:
             os.unlink(path)
             sync_directory(os.path.dirname(path))
+            if link_attempted:
+                return error
         raise
     if tracker is not None:
         tracker.mutated()
     if _recover_regular_link(src, dst, path, context, roots, record, tracker) is not True:
         raise OSError(errno.EAGAIN, "regular link retirement pending", src)
+    return None
 
 
 @dataclass(frozen=True)

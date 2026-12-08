@@ -2,6 +2,7 @@
 
 import os
 import posixpath
+import re
 import stat
 
 
@@ -10,6 +11,30 @@ MountRoots = list[tuple[str, str, str]]
 
 def path_contains(parent: str, child: str) -> bool:
     return os.path.commonpath((parent, child)) == parent
+
+
+def linux_mountinfo_roots() -> list[tuple[str, str, str]]:
+    """Read each mount's device, filesystem-relative root and mount point."""
+    escape_values = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+
+    def decode_mountinfo_path(value: str) -> str:
+        return re.sub(r"\\(040|011|012|134)", lambda match: escape_values[match.group(1)], value)
+
+    roots = []
+    with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
+        for line in mountinfo:
+            fields = line.rstrip("\n").split(" ")
+            if len(fields) < 6:
+                raise ValueError("malformed /proc/self/mountinfo entry")
+            roots.append((fields[2], decode_mountinfo_path(fields[3]), decode_mountinfo_path(fields[4])))
+    return roots
+
+def path_is_within(path: str, root: str) -> bool:
+    try:
+        return os.path.normcase(os.path.commonpath([os.path.abspath(path), os.path.abspath(root)])) == \
+            os.path.normcase(os.path.abspath(root))
+    except ValueError:
+        return False
 
 
 def backing_directory(path: str, mounts: MountRoots) -> tuple[str, str, str]:

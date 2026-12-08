@@ -21,7 +21,6 @@ import posixpath
 import ntpath
 import stat
 import time
-import shutil
 import errno
 import tempfile
 import secrets
@@ -48,10 +47,10 @@ from .scan import (
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
-from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
+from . import placement_publication
+from .placement_publication import MovePublicationDeferred as _MovePublicationDeferred
 from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
-    publication_clock, publication_elapsed, publication_timing,
 )
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
@@ -69,7 +68,7 @@ from .retry_move import (
 from .retry_root_proof import (
     RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
 )
-from .storage_geometry import backing_directory, path_contains, retry_root_logical_scopes
+from .storage_geometry import backing_directory, linux_mountinfo_roots, path_contains, path_is_within, retry_root_logical_scopes
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
@@ -549,10 +548,6 @@ def _incoming_recovery_debug_enabled(controller: object) -> bool:
         return checker() is True
     except Exception:
         return False
-
-
-class _MovePublicationDeferred(Exception):
-    """A fresh lifecycle or command gate rejected publication before commit."""
 
 
 # A single-path configuration still has no persisted path-pair id.  The web
@@ -5115,7 +5110,7 @@ class Controller:
             pairs[None] = (self.__legacy_local_path, self.__staging_path)
         if self.__copy_ownership is None:
             self.__copy_ownership = MoveCopyOwnership(
-                self.wake_process, self.__has_linux_mountpoint_at_or_below, self.logger,
+                self.wake_process, placement_publication.has_linux_mountpoint_at_or_below, self.logger,
             )
         self.__copy_ownership.configure(config_path, pairs)
 
@@ -8706,10 +8701,10 @@ class Controller:
             raise OSError(errno.ELOOP, "directory merge encountered unsafe path")
         owner_file_id = mutation_tracker.file_id if mutation_tracker is not None and \
             isinstance(mutation_tracker.file_id, str) else None
-        self.__reject_nested_mounts_or_reparse_points(src)
+        placement_publication.reject_nested_mounts_or_reparse_points(src)
         scratch_reader = getattr(automatic_move_boundary, "active_scratch_directory", None)
         scratch = scratch_reader() if callable(scratch_reader) else None
-        self.__reject_nested_mounts_or_reparse_points(dst, ignored_private_directory=scratch if isinstance(scratch, str) else None)
+        placement_publication.reject_nested_mounts_or_reparse_points(dst, ignored_private_directory=scratch if isinstance(scratch, str) else None)
         claim_before_settle = getattr(self, "_Controller__collision_compare_claim", None)
         settled_claim = self.__settle_collision_claim_for_tree(src, dst, mutation_tracker)
         if settled_claim == "equal" and required_collision_sources is not None and claim_before_settle is not None:
@@ -8724,7 +8719,7 @@ class Controller:
         elif settled_claim == "failed":
             raise OSError(errno.EAGAIN, "collision claim could not be safely restored")
         if required_collision_sources is not None and any(
-                self.__path_is_within(path, src) and not os.path.lexists(path)
+                path_is_within(path, src) and not os.path.lexists(path)
                 for path in required_collision_sources
         ):
             return False
@@ -8739,7 +8734,7 @@ class Controller:
             # directory rather than allowing a second scandir to expose an
             # exact-token artifact that was beyond the bounded recovery scan.
             return False
-        if active_claimed_path is not None and self.__path_is_within(active_claimed_path, src):
+        if active_claimed_path is not None and path_is_within(active_claimed_path, src):
             private_claim_artifacts.add(active_claimed_path)
             if active_sidecar_path is not None:
                 private_claim_artifacts.add(active_sidecar_path)
@@ -8761,7 +8756,7 @@ class Controller:
                 # after scandir; never act on the stale directory entry.
                 if required_collision_sources is not None and any(
                         os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(source_child))
-                        or self.__path_is_within(path, source_child)
+                        or path_is_within(path, source_child)
                         for path in required_collision_sources
                 ):
                     return False
@@ -8781,7 +8776,7 @@ class Controller:
                     mutation_tracker, automatic_move_boundary=automatic_move_boundary,
                 )
                 if required_collision_sources is not None and not nested_merge_succeeded and any(
-                        self.__path_is_within(path, source_child)
+                        path_is_within(path, source_child)
                         for path in required_collision_sources
                 ):
                     return False
@@ -8806,7 +8801,7 @@ class Controller:
         # prevents an external disappearance between scandir and rmdir from
         # being mistaken for successful collision recovery.
         if required_collision_sources is not None and any(
-                self.__path_is_within(path, src)
+                path_is_within(path, src)
                 for path in required_collision_sources
         ):
             return False
@@ -8818,8 +8813,8 @@ class Controller:
             if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
                 return False
             raise
-        self.__sync_directory_if_supported(os.path.dirname(src))
-        self.__sync_directory_if_supported(dst)
+        placement_publication.sync_directory_if_supported(os.path.dirname(src))
+        placement_publication.sync_directory_if_supported(dst)
         return True
 
     def __collision_move_source_has_physical_proof(
@@ -8864,7 +8859,7 @@ class Controller:
                 return None
             required_sources.add(source_leaf)
         claim = self.__completed_manual_retry_collision_claim(file_id)
-        if claim is not None and self.__path_is_within(claim[0], src):
+        if claim is not None and path_is_within(claim[0], src):
             required_sources.add(claim[0])
         return required_sources or None
 
@@ -8883,7 +8878,7 @@ class Controller:
             return None
         _, _, source_root, destination_root = resolved
         source, private_path, destination, _, sidecar = claim[:5]
-        if not self.__path_is_within(source, source_root) or os.path.lexists(source) or \
+        if not path_is_within(source, source_root) or os.path.lexists(source) or \
                 os.path.dirname(private_path) != os.path.dirname(source) or \
                 sidecar != self.__collision_claim_sidecar_path(private_path):
             return None
@@ -9045,7 +9040,7 @@ class Controller:
                 journal_path, retirement_context = self.__retirement_binding(
                     name, path_pair_id, src, dst, (staging_path, final_path),
                 )
-                operation = lambda: self.__settle_retirement_journal(
+                operation = lambda: placement_publication.settle_retirement_journal(
                     src, dst, journal_path, retirement_context, (staging_path, final_path), mutation_tracker,
                 )
                 result_holder = []
@@ -9345,59 +9340,6 @@ class Controller:
             return True
         except OSError:
             return False
-    @staticmethod
-    def __rename_no_replace(src: str, dst: str) -> None:
-        """Atomically publish src at dst without replacing an existing target."""
-        if os.name == "nt":
-            # Windows rename fails when dst exists.  Its operation is the
-            # no-clobber primitive; any unsupported filesystem fails closed.
-            os.rename(src, dst)
-            return
-        if os.path.lexists(dst):
-            raise FileExistsError(errno.EEXIST, "destination already exists", dst)
-        try:
-            import ctypes
-            libc = ctypes.CDLL(None, use_errno=True)
-            renameat2 = libc.renameat2
-        except (AttributeError, OSError):
-            raise OSError(errno.ENOTSUP, "atomic no-replace rename is unavailable")
-        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        renameat2.restype = ctypes.c_int
-        if renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 1) != 0:
-            error_no = ctypes.get_errno()
-            raise OSError(error_no, os.strerror(error_no), dst)
-
-    @staticmethod
-    def __is_no_replace_capability_error(error: OSError) -> bool:
-        """Return whether a no-clobber primitive is unavailable, not failed."""
-        unsupported_errors = {
-            errno.EXDEV,
-            errno.EINVAL,
-            errno.ENOSYS,
-            errno.ENOTSUP,
-        }
-        eopnotsupp = getattr(errno, "EOPNOTSUPP", None)
-        if eopnotsupp is not None:
-            unsupported_errors.add(eopnotsupp)
-        return error.errno in unsupported_errors
-
-    @staticmethod
-    def __can_copy_instead_of_link(error: OSError) -> bool:
-        """Whether a failed hardlink can safely fall back to exclusive copy."""
-        fallback_errors = {
-            errno.EXDEV,
-            errno.EINVAL,
-            errno.ENOSYS,
-            errno.ENOTSUP,
-            errno.EPERM,
-            errno.EACCES,
-            errno.EMLINK,
-        }
-        eopnotsupp = getattr(errno, "EOPNOTSUPP", None)
-        if eopnotsupp is not None:
-            fallback_errors.add(eopnotsupp)
-        return error.errno in fallback_errors
-
     def __retirement_config_path(self) -> Optional[str]:
         return getattr(self.__context.config, "file_path", None)
 
@@ -9466,105 +9408,7 @@ class Controller:
             return
         src, dst = resolved[2:]
         path, context = self.__retirement_binding(name, path_pair_id, src, dst, resolved[:2])
-        retirement_journal.reset_settled(path, context, self.__sync_directory_if_supported)
-
-    @classmethod
-    def __settle_retirement_journal(
-            cls, src: str, dst: str, journal_path: Optional[str] = None,
-            context: Optional[list] = None,
-            retirement_roots: Optional[tuple[str, str]] = None,
-            tracker: Optional[_MoveMutationTracker] = None) -> Optional[bool]:
-        return retirement_journal.recover(
-            src, dst, journal_path, context, retirement_roots, tracker,
-            require_owned_directory=cls.__reject_nested_mounts_or_reparse_points,
-        )
-
-    @staticmethod
-    def __remove_published_source(
-            src: str, expected_stat: os.stat_result, expected_snapshot: Optional[bytes],
-            validate_before_delete: Optional[Callable[[str], None]] = None,
-            publication_metrics: Optional[dict[str, Optional[int]]] = None,
-            cleanup_private: Optional[Callable[[Callable[[], object]], object]] = None,
-            retirement_diagnostics: Optional[dict[str, object]] = None,
-            verified_destination: Optional[str] = None,
-            retirement_journal_path: Optional[str] = None,
-            retirement_context: Optional[list] = None,
-            retirement_roots: Optional[tuple[str, str]] = None,
-            expected_root_authority: Optional[dict[str, dict[str, object]]] = None,
-            expected_final_snapshot: bytes | None = None) -> None:
-        """Remove a source only after its replacement has been published.
-
-        Claim the source into an unguessable private sibling before deletion.
-        A noncooperating process can still race the claim rename itself, but a
-        mismatched claim is retained rather than deleted; no replacement at
-        the public source pathname is removed by cleanup.  If supplied,
-        ``cleanup_private`` wraps only the validated claim deletion.
-        """
-        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "source_identity_check", metrics=publication_metrics):
-            if not Controller.__same_path_identity(src, expected_stat):
-                raise OSError(errno.EAGAIN, "staging source changed before deletion", src)
-        source_parent = os.path.dirname(src)
-        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_reserve"):
-            for _ in range(16):
-                claimed_path = os.path.join(source_parent, ".seedsync-retire-" + secrets.token_hex(24))
-                if not os.path.lexists(claimed_path):
-                    break
-            else:
-                raise OSError(errno.EEXIST, "could not reserve private source cleanup path", src)
-        retirement_record = None
-        if verified_destination is not None and (
-                stat.S_ISDIR(expected_stat.st_mode) or stat.S_ISREG(expected_stat.st_mode)):
-            retirement_journal_path, retirement_record = retirement_journal.plan_copy_claim(
-                src, verified_destination, claimed_path, expected_stat.st_mode, expected_snapshot,
-                retirement_journal_path, retirement_context, retirement_roots, expected_root_authority,
-                expected_final_snapshot=expected_final_snapshot,
-            )
-        sync_parent = (retirement_journal.sync_directory if retirement_record is not None
-                       else Controller.__sync_directory_if_supported)
-        with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_rename", metrics=publication_metrics):
-            os.rename(src, claimed_path)
-        try:
-            # The public source name is gone after the claim rename.  Persist
-            # the parent before validating or deleting so a crash cannot lose
-            # both the public name and an unpersisted retained claim.
-            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_parent_sync", metrics=publication_metrics):
-                sync_parent(source_parent)
-
-            with _MoveMutationTracker.retirement_phase(
-                    retirement_diagnostics, "claimed_identity_tree_validation", metrics=publication_metrics):
-                if not Controller.__same_path_identity(claimed_path, expected_stat) or \
-                        (expected_snapshot is not None and
-                         retirement_journal.source_tree_snapshot(claimed_path, ignore_root_ctime=True) != expected_snapshot):
-                    raise OSError(errno.EAGAIN, "staging source changed during cleanup claim", src)
-                if validate_before_delete is not None:
-                    validate_before_delete(claimed_path)
-                claimed_is_directory = os.path.isdir(claimed_path) and not os.path.islink(claimed_path)
-                if claimed_is_directory:
-                    Controller.__reject_nested_mounts_or_reparse_points(claimed_path)
-
-            if retirement_record is not None:
-                retirement_journal.admit_copy_deletion(
-                    src, verified_destination, retirement_journal_path, retirement_record, retirement_roots,
-                )
-
-            def delete_claim() -> None:
-                with publication_timing(publication_metrics, "claim_delete_ns"):
-                    if claimed_is_directory:
-                        shutil.rmtree(claimed_path)
-                    else:
-                        os.unlink(claimed_path)
-
-            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_delete", claimed_path):
-                if cleanup_private is not None:
-                    cleanup_private(delete_claim)
-                else:
-                    delete_claim()
-        finally:
-            # Also persist both retained mismatch claims and successful
-            # deletions.  Capability-limited platforms keep their documented
-            # best-effort behavior in __sync_directory_if_supported.
-            with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_final_sync", metrics=publication_metrics):
-                sync_parent(source_parent)
+        retirement_journal.reset_settled(path, context, placement_publication.sync_directory_if_supported)
 
     @staticmethod
     def __claimed_regular_file_matches_destination(
@@ -9726,14 +9570,6 @@ class Controller:
             destination_signature,
         )
 
-    @staticmethod
-    def __path_is_within(path: str, root: str) -> bool:
-        try:
-            return os.path.normcase(os.path.commonpath([os.path.abspath(path), os.path.abspath(root)])) == \
-                os.path.normcase(os.path.abspath(root))
-        except ValueError:
-            return False
-
     def __cached_collision_outcome(self, source: str, destination: str) -> Optional[str]:
         try:
             key = self.__collision_cache_key(
@@ -9834,7 +9670,7 @@ class Controller:
             if descriptor is not None:
                 os.close(descriptor)
         try:
-            cls.__sync_directory_if_supported(os.path.dirname(sidecar_path))
+            placement_publication.sync_directory_if_supported(os.path.dirname(sidecar_path))
         except BaseException:
             if mutation_tracker is not None and descriptor is not None:
                 mutation_tracker.uncertain()
@@ -9851,7 +9687,7 @@ class Controller:
         except FileNotFoundError:
             return
         try:
-            cls.__sync_directory_if_supported(os.path.dirname(sidecar_path))
+            placement_publication.sync_directory_if_supported(os.path.dirname(sidecar_path))
         except BaseException:
             # ``unlink`` has changed the durable recovery record; a later
             # sync failure cannot prove an untouched collision attempt.
@@ -9904,7 +9740,7 @@ class Controller:
         for result in retirement_journal.cleanup_empty_legacy_claims(
                 self.__retirement_config_path(), source_parent,
                 scan_limit=_EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT, tree_limit=_EMPTY_RETIRED_DIRECTORY_TREE_LIMIT,
-                contains_mount=self.__has_linux_mountpoint_at_or_below, sync_parent=self.__sync_directory_if_supported,
+                contains_mount=placement_publication.has_linux_mountpoint_at_or_below, sync_parent=placement_publication.sync_directory_if_supported,
         ):
             self.__record_retirement_cleanup_breadcrumb(
                 result.path, result.outcome, result.reason, result.directory_count, result.candidate_count,
@@ -9987,7 +9823,7 @@ class Controller:
                 continue
             try:
                 self.__restore_collision_source(claim, original, sidecar, owner, mutation_tracker)
-                self.__sync_directory_if_supported(source_directory)
+                placement_publication.sync_directory_if_supported(source_directory)
                 self.__remove_collision_claim_sidecar(sidecar, mutation_tracker)
             except OSError as error:
                 self.logger.warning("Retaining private collision claim '%s': restore failed: %s", claim, error)
@@ -10022,12 +9858,12 @@ class Controller:
                 raise FileExistsError(errno.EEXIST, "collision restore destination is occupied")
         else:
             try:
-                self.__rename_no_replace(claim, original)
+                placement_publication.rename_no_replace(claim, original)
                 renamed = True
                 if mutation_tracker is not None:
                     mutation_tracker.mutated()
             except OSError as error:
-                if not self.__is_no_replace_capability_error(error):
+                if not placement_publication.is_no_replace_capability_error(error):
                     raise
                 if not self.__collision_stat_signatures_match(self.__collision_signature(claim), before) or \
                         not self.__collision_stat_signatures_match(
@@ -10048,7 +9884,7 @@ class Controller:
                 claim_diagnostic("restore_sync")
         except Exception:
             pass
-        self.__sync_directory_if_supported(os.path.dirname(original))
+        placement_publication.sync_directory_if_supported(os.path.dirname(original))
         # Keep the private name and sidecar if synchronization or identity
         # validation fails. No public replacement is removed by this cleanup.
         if (current_claim is not None and not self.__collision_stat_signatures_match(
@@ -10061,7 +9897,7 @@ class Controller:
             os.unlink(claim)
             if mutation_tracker is not None:
                 mutation_tracker.mutated()
-            self.__sync_directory_if_supported(os.path.dirname(original))
+            placement_publication.sync_directory_if_supported(os.path.dirname(original))
 
     def __claim_collision_source(
             self, source: str, mutation_tracker: Optional[_MoveMutationTracker] = None,
@@ -10097,9 +9933,9 @@ class Controller:
             before = self.__collision_signature(source)
             sidecar_signature = self.__collision_signature(sidecar_path)
             try:
-                self.__rename_no_replace(source, claimed_path)
+                placement_publication.rename_no_replace(source, claimed_path)
             except OSError as error:
-                if not self.__is_no_replace_capability_error(error):
+                if not placement_publication.is_no_replace_capability_error(error):
                     raise
                 if type(before[0]) is not int or type(before[1]) is not int or before[1] <= 0 or \
                         os.path.lexists(claimed_path) or \
@@ -10115,7 +9951,7 @@ class Controller:
             if mutation_tracker is not None:
                 mutation_tracker.mutated()
             mark("claim_sync")
-            self.__sync_directory_if_supported(source_parent)
+            placement_publication.sync_directory_if_supported(source_parent)
             after = self.__collision_signature(claimed_path)
             if after[:4] + after[5:] != before[:4] + before[5:]:
                 raise OSError(errno.EAGAIN, "collision source changed during private claim")
@@ -10209,7 +10045,7 @@ class Controller:
                         claim_diagnostic=mark,
                     )
                     mark("restore_sync")
-                    self.__sync_directory_if_supported(os.path.dirname(source))
+                    placement_publication.sync_directory_if_supported(os.path.dirname(source))
                     mark("restore_sync", restore="completed")
                     mark("sidecar_cleanup", cleanup="pending")
                     self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
@@ -10297,7 +10133,7 @@ class Controller:
                     if claimed_identity[:2] != expected_source[:2]:
                         raise OSError(errno.EAGAIN, "collision claim source identity changed")
                 self.__restore_collision_source(claimed_source, original_source, sidecar_path, owner)
-                self.__sync_directory_if_supported(os.path.dirname(original_source))
+                placement_publication.sync_directory_if_supported(os.path.dirname(original_source))
                 self.__remove_collision_claim_sidecar(sidecar_path)
                 current_claim = getattr(self, "_Controller__collision_compare_claim", None)
                 if current_claim is not None and current_claim[1] == claimed_source:
@@ -10343,7 +10179,7 @@ class Controller:
             sidecar_signature = self.__collision_signature(sidecar)
             if self.__read_collision_claim_sidecar(sidecar) != (os.path.basename(original), owner):
                 return False
-        self.__sync_directory_if_supported(os.path.dirname(original))
+        placement_publication.sync_directory_if_supported(os.path.dirname(original))
         if os.path.lexists(claimed) or self.__collision_signature(original) != original_signature:
             return False
         if sidecar_signature is not None:
@@ -10363,8 +10199,8 @@ class Controller:
             return None
         original_source, claimed_source, destination, _ = claim[:4]
         sidecar_path = claim[4] if len(claim) > 4 else None
-        if not self.__path_is_within(original_source, source_root) or \
-                not self.__path_is_within(destination, destination_root):
+        if not path_is_within(original_source, source_root) or \
+                not path_is_within(destination, destination_root):
             return None
         with self.__collision_compare_lock:
             future = self.__collision_compare_future
@@ -10389,7 +10225,7 @@ class Controller:
                         os.unlink(claimed_source)
                         if mutation_tracker is not None:
                             mutation_tracker.mutated()
-                        self.__sync_directory_if_supported(os.path.dirname(claimed_source))
+                        placement_publication.sync_directory_if_supported(os.path.dirname(claimed_source))
                         self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
                         self.__collision_compare_claim = None
                         self.__collision_compare_key = None
@@ -10402,7 +10238,7 @@ class Controller:
                 self.__restore_collision_source(
                     claimed_source, original_source, sidecar_path, owner, mutation_tracker,
                 )
-                self.__sync_directory_if_supported(os.path.dirname(original_source))
+                placement_publication.sync_directory_if_supported(os.path.dirname(original_source))
                 self.__remove_collision_claim_sidecar(sidecar_path, mutation_tracker)
                 restored_signature = self.__collision_signature(original_source)
                 current_destination_signature = self.__collision_signature(destination)
@@ -10468,7 +10304,7 @@ class Controller:
         if claim is None:
             return False
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
-        return resolved is not None and self.__path_is_within(claim[0], resolved[2])
+        return resolved is not None and path_is_within(claim[0], resolved[2])
 
     has_active_collision_compare = _has_active_collision_comparison
 
@@ -10502,7 +10338,7 @@ class Controller:
                 if os.path.lexists(claimed_source):
                     owner = claim[5] if len(claim) > 5 else None
                     self.__restore_collision_source(claimed_source, original_source, sidecar_path, owner)
-                    self.__sync_directory_if_supported(os.path.dirname(original_source))
+                    placement_publication.sync_directory_if_supported(os.path.dirname(original_source))
                 if os.path.lexists(original_source) and not os.path.lexists(claimed_source):
                     self.__remove_collision_claim_sidecar(sidecar_path)
             except OSError as restore_error:
@@ -10526,1094 +10362,25 @@ class Controller:
             return True
 
     @staticmethod
-    def __same_path_identity(path: str, expected: os.stat_result) -> bool:
-        """Check that a published path still names the object we created."""
-        try:
-            return os.path.samestat(os.lstat(path), expected)
-        except FileNotFoundError:
-            return False
-
-    @staticmethod
-    def __reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directory: Optional[str] = None) -> None:
-        """Fail closed before recursively copying or deleting a directory."""
-        root_stat = os.lstat(path)
-        reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        root_attributes = getattr(root_stat, "st_file_attributes", 0)
-        if reparse_point and root_attributes & reparse_point:
-            raise OSError(errno.EXDEV, "reparse point staging root", path)
-        if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
-            return
-        root_path = os.path.normcase(os.path.abspath(path))
-        if sys.platform.startswith("linux"):
-            try:
-                mount_points = Controller.__linux_mountinfo_mountpoints()
-            except (OSError, ValueError) as error:
-                raise OSError(getattr(error, "errno", None) or errno.EIO,
-                              "could not inspect Linux mount boundaries", path) from error
-            for mount_point in mount_points:
-                normalized_mount = os.path.normcase(os.path.abspath(mount_point))
-                if ignored_private_directory is not None and Controller.__path_is_within(normalized_mount, ignored_private_directory):
-                    continue
-                try:
-                    nested = os.path.commonpath([root_path, normalized_mount]) == root_path
-                except ValueError:
-                    nested = False
-                if nested and normalized_mount != root_path:
-                    raise OSError(errno.EXDEV, "nested Linux mount in staging tree", mount_point)
-
-        def visit(candidate: str) -> None:
-            with os.scandir(candidate) as entries:
-                for entry in entries:
-                    if entry.path == ignored_private_directory:
-                        continue
-                    child_stat = os.lstat(entry.path)
-                    attributes = getattr(child_stat, "st_file_attributes", 0)
-                    if reparse_point and attributes & reparse_point:
-                        raise OSError(errno.EXDEV, "reparse point in staging tree", entry.path)
-                    if stat.S_ISDIR(child_stat.st_mode) and not stat.S_ISLNK(child_stat.st_mode):
-                        if child_stat.st_dev != root_stat.st_dev or os.path.ismount(entry.path):
-                            raise OSError(errno.EXDEV, "nested mount in staging tree", entry.path)
-                        visit(entry.path)
-
-        visit(path)
-
-    @staticmethod
     def __linux_mountinfo_roots() -> list[tuple[str, str, str]]:
-        """Read each mount's device, filesystem-relative root and mount point."""
-        escape_values = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
-
-        def decode_mountinfo_path(value: str) -> str:
-            return re.sub(r"\\(040|011|012|134)", lambda match: escape_values[match.group(1)], value)
-
-        roots = []
-        with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
-            for line in mountinfo:
-                fields = line.rstrip("\n").split(" ")
-                if len(fields) < 6:
-                    raise ValueError("malformed /proc/self/mountinfo entry")
-                roots.append((fields[2], decode_mountinfo_path(fields[3]), decode_mountinfo_path(fields[4])))
-        return roots
+        return linux_mountinfo_roots()
 
     @staticmethod
-    def __linux_mountinfo_mountpoints() -> List[str]:
-        """Read Linux mount points, preserving kernel mountinfo path escapes."""
-        return [point for _, _, point in Controller.__linux_mountinfo_roots()]
-
-    @staticmethod
-    def __has_linux_mountpoint_at_or_below(path: str) -> bool:
-        """Fail closed for cleanup when Linux mountinfo names this tree.
-
-        ``os.path.ismount`` cannot reliably see same-device bind mounts.
-        Unlike publication's nested-mount check, cleanup rejects a mount at
-        the claim root too because no external mounted tree is disposable.
-        """
-        if not sys.platform.startswith("linux"):
-            return False
-        root = os.path.normcase(os.path.abspath(path))
-        try:
-            for mount_point in Controller.__linux_mountinfo_mountpoints():
-                candidate = os.path.normcase(os.path.abspath(mount_point))
-                try:
-                    if os.path.commonpath([root, candidate]) == root:
-                        return True
-                except ValueError:
-                    continue
-        except (OSError, ValueError) as error:
-            raise OSError(getattr(error, "errno", None) or errno.EIO,
-                          "could not inspect Linux mount boundaries", path) from error
-        return False
-
-    @staticmethod
-    def __sync_publish_temporary(path: str) -> None:
-        """Flush copied regular files before their names become final targets."""
-        def sync_file(file_path: str) -> None:
-            # Windows requires a writable descriptor for fsync even though the
-            # copied temporary file is not modified here.  Private temporary
-            # files are synced before their source mode is copied onto them.
-            flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(file_path, flags)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-
-        path_stat = os.lstat(path)
-        if stat.S_ISREG(path_stat.st_mode):
-            sync_file(path)
-            return
-        if not stat.S_ISDIR(path_stat.st_mode):
-            return
-        for root, _directories, file_names in os.walk(path):
-            for file_name in file_names:
-                candidate = os.path.join(root, file_name)
-                if stat.S_ISREG(os.lstat(candidate).st_mode):
-                    sync_file(candidate)
-
-    @staticmethod
-    def __sync_directory_if_supported(path: str) -> None:
-        """Flush a directory entry where the platform exposes directory fsync."""
-        if os.name == "nt":
-            return
-        flags = os.O_RDONLY
-        if hasattr(os, "O_DIRECTORY"):
-            flags |= os.O_DIRECTORY
-        try:
-            fd = os.open(path, flags)
-        except OSError as error:
-            if Controller.__is_no_replace_capability_error(error):
-                return
-            raise
-        try:
-            try:
-                os.fsync(fd)
-            except OSError as error:
-                if not Controller.__is_no_replace_capability_error(error):
-                    raise
-        finally:
-            os.close(fd)
-
-    @classmethod
-    def __copy_to_publish_temporary(
-            cls, src: str, destination_parent: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            destination_path: Optional[str] = None,
-    ) -> Tuple[str, Optional[str]]:
-        """Copy src to a private destination-side path without following links."""
-        def record_copy_phase(
-                phase: str, operation: str, temporary_path: Optional[str],
-                residue_path: Optional[str] = None,
-                copy_metrics: Optional[dict[str, int]] = None,
-        ) -> None:
-            if mutation_tracker is not None:
-                mutation_tracker.record_publication(
-                    phase, operation, "temporary",
-                    source_path=src,
-                    temporary_path=temporary_path,
-                    destination_parent_path=destination_parent,
-                    destination_path=destination_path,
-                    temporary_created=True,
-                    residue_path=residue_path,
-                    copy_metrics=copy_metrics,
-                )
-
-        source_stat = os.lstat(src)
-        if stat.S_ISDIR(source_stat.st_mode):
-            cls.__reject_nested_mounts_or_reparse_points(src)
-            temporary_root = tempfile.mkdtemp(prefix=".seedsync-publish-", dir=destination_parent)
-            temporary_path = os.path.join(temporary_root, "payload")
-            record_copy_phase(
-                "temporary_reserved", "reserve", temporary_path,
-                residue_path=temporary_root,
-            )
-            try:
-                record_copy_phase(
-                    "copy_start", "copy", temporary_path,
-                    residue_path=temporary_root,
-                )
-                shutil.copytree(src, temporary_path, symlinks=True, copy_function=cls.__copy_regular_file_to_temporary)
-                record_copy_phase("copy_complete", "copy", temporary_path)
-            except BaseException:
-                shutil.rmtree(temporary_root, ignore_errors=True)
-                raise
-            return temporary_path, temporary_root
-
-        fd, temporary_path = tempfile.mkstemp(prefix=".seedsync-publish-", dir=destination_parent)
-        os.close(fd)
-        record_copy_phase("temporary_reserved", "reserve", temporary_path)
-        try:
-            record_copy_phase("copy_start", "copy", temporary_path)
-            if stat.S_ISLNK(source_stat.st_mode):
-                os.unlink(temporary_path)
-                os.symlink(os.readlink(src), temporary_path)
-            elif stat.S_ISREG(source_stat.st_mode):
-                metrics_callback = None
-                if mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled():
-                    metrics_callback = lambda metrics: record_copy_phase(
-                        "copy_complete", "copy", temporary_path, copy_metrics=metrics,
-                    )
-                cls.__copy_regular_file_to_temporary(
-                    src, temporary_path,
-                    mutation_tracker=mutation_tracker,
-                    destination_path=destination_path,
-                    metrics_callback=metrics_callback,
-                )
-                if metrics_callback is None:
-                    record_copy_phase("copy_complete", "copy", temporary_path)
-            else:
-                raise OSError(errno.ENOTSUP, "unsupported staging source type", src)
-            if not stat.S_ISREG(source_stat.st_mode):
-                record_copy_phase("copy_complete", "copy", temporary_path)
-        except BaseException:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
-            raise
-        return temporary_path, None
-
-    @classmethod
-    def __copy_regular_file_to_temporary(
-            cls, src: str, dst: str, *,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            destination_path: Optional[str] = None,
-            metrics_callback: Optional[Callable[[Optional[dict[str, int]]], None]] = None,
-            follow_source_descriptor: bool = False,
-    ) -> str:
-        """Copy and flush private content before source permissions are copied."""
-        observe_copy = (callable(metrics_callback) and mutation_tracker is not None and
-                        mutation_tracker.publication_diagnostics_enabled())
-        operations = (
-            ("copy", "copy_bytes_ns", lambda: shutil.copyfile(src, dst, follow_symlinks=follow_source_descriptor)),
-            ("sync", "temporary_fsync_ns", lambda: cls.__sync_publish_temporary(dst)),
-            ("metadata", "metadata_copy_ns", lambda: shutil.copystat(src, dst, follow_symlinks=follow_source_descriptor)),
-        )
-        metrics: dict[str, int] | None = {} if observe_copy else None
-        for operation, metric_name, action in operations:
-            started_ns = publication_clock(metrics is not None)
-            try:
-                action()
-            except BaseException as error:
-                if observe_copy and mutation_tracker is not None:
-                    try:
-                        mutation_tracker.record_publication(
-                            "copy_failure", operation, "temporary", error,
-                            source_path=src, temporary_path=dst,
-                            destination_parent_path=os.path.dirname(dst),
-                            destination_path=destination_path, temporary_created=True,
-                        )
-                    except Exception:
-                        pass
-                raise
-            if metrics is not None:
-                elapsed_ns = publication_elapsed(started_ns)
-                if elapsed_ns is None:
-                    metrics = None
-                else:
-                    metrics[metric_name] = elapsed_ns
-        if observe_copy:
-            try:
-                metrics_callback(metrics)
-            except Exception:
-                pass
-        return dst
-
-    @staticmethod
-    def __apply_owned_metadata(file_descriptor: int, source_stat: os.stat_result) -> None:
-        """Apply metadata only through an owned descriptor, never a public path."""
-        if os.name == "nt" or not hasattr(os, "fchmod"):
-            return
-        os.fchmod(file_descriptor, stat.S_IMODE(source_stat.st_mode))
-        try:
-            os.utime(file_descriptor, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
-        except (AttributeError, NotImplementedError, TypeError, ValueError):
-            # Some platforms do not expose fd-based utime.  Keep restrictive
-            # creation metadata rather than race a public pathname.
-            pass
-
-    @classmethod
-    def __publish_regular_file_exclusively(
-            cls, temporary_path: str, dst: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            automatic_move_boundary: Optional[object] = None,
-            *, expected_manifest: Optional[TreeManifest] = None,
-    ) -> None:
-        """Copy a temporary regular file with O_EXCL and verify its identity."""
-        if getattr(automatic_move_boundary, "requires_atomic_publication", False) is True:
-            raise _MovePublicationDeferred()
-        if expected_manifest is None:
-            expected_manifest = publication_tree_manifest(temporary_path)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        fd: Optional[int] = None
-
-        def reserve_destination() -> None:
-            nonlocal fd
-            fd = os.open(dst, flags, 0o600)
-
-        if automatic_move_boundary is None:
-            reserve_destination()
-        elif automatic_move_boundary.publish_no_replace(reserve_destination) is not True:
-            raise _MovePublicationDeferred()
-        if fd is None:
-            raise OSError(errno.EIO, "exclusive destination reservation did not return a descriptor", dst)
-        if mutation_tracker is not None:
-            mutation_tracker.mutated()
-        published_stat = os.fstat(fd)
-        try:
-            with open(temporary_path, "rb") as source, os.fdopen(fd, "wb", closefd=False) as target:
-                shutil.copyfileobj(source, target)
-                target.flush()
-                os.fsync(target.fileno())
-            cls.__apply_owned_metadata(fd, os.lstat(temporary_path))
-            if not cls.__same_path_identity(dst, published_stat):
-                raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            cls.__sync_directory_if_supported(os.path.dirname(dst))
-            if not cls.__same_path_identity(dst, published_stat):
-                raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            if publication_tree_manifest(dst) != expected_manifest:
-                raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            if mutation_tracker is not None:
-                try:
-                    final_fd_stat = os.fstat(fd)
-                    mutation_tracker.capture_regular_destination(
-                        dst, final_fd_stat)
-                except Exception:
-                    pass
-        except BaseException:
-            # Retain a partial destination rather than unlinking a pathname
-            # that an external process could have replaced after our check.
-            raise
-        finally:
-            os.close(fd)
-
-    @classmethod
-    def __publish_temporary_directory(
-            cls, temporary_path: str, dst: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            automatic_move_boundary: Optional[object] = None,
-            *, expected_manifest: Optional[TreeManifest] = None,
-    ) -> None:
-        """Materialize a private directory through exclusive entries.
-
-        No portable system call atomically renames a directory without replacing
-        an existing destination.  Reserving the final directory with mkdir is
-        no-clobber; if publication later fails the complete source is retained.
-        The reserved partial directory is deliberately not removed because a
-        concurrent writer could have added entries that do not belong to us.
-        """
-        if expected_manifest is None:
-            expected_manifest = publication_tree_manifest(temporary_path)
-        temporary_stat = os.lstat(temporary_path)
-        reserve_directory = lambda: os.mkdir(dst, 0o700)
-        if automatic_move_boundary is None:
-            reserve_directory()
-        elif automatic_move_boundary.publish_no_replace(reserve_directory) is not True:
-            raise _MovePublicationDeferred()
-        if mutation_tracker is not None:
-            mutation_tracker.mutated()
-        published_stat = os.lstat(dst)
-        directory_fd: Optional[int] = None
-        try:
-            if os.name != "nt" and hasattr(os, "fchmod"):
-                directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                directory_fd = os.open(dst, directory_flags)
-                if not os.path.samestat(os.fstat(directory_fd), published_stat):
-                    raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
-            with os.scandir(temporary_path) as entries:
-                for entry in entries:
-                    destination_child = os.path.join(dst, entry.name)
-                    unavailable = cls.__placement_rename(
-                        lambda: cls.__strict_placement_rename(entry.path, destination_child), automatic_move_boundary,
-                    )
-                    if unavailable is None:
-                        if mutation_tracker is not None:
-                            mutation_tracker.mutated()
-                    else:
-                        cls.__publish_temporary_no_replace(
-                            entry.path, destination_child, mutation_tracker,
-                            automatic_move_boundary,
-                        )
-                    if not cls.__same_path_identity(dst, published_stat):
-                        raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
-            if directory_fd is not None:
-                cls.__apply_owned_metadata(directory_fd, temporary_stat)
-            if not cls.__same_path_identity(dst, published_stat):
-                raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
-            cls.__sync_directory_if_supported(dst)
-            cls.__sync_directory_if_supported(os.path.dirname(dst))
-            if not cls.__same_path_identity(dst, published_stat):
-                raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
-            if publication_tree_manifest(dst) != expected_manifest:
-                raise OSError(errno.EAGAIN, "final directory tree changed during publication", dst)
-            os.rmdir(temporary_path)
-            if mutation_tracker is not None and automatic_move_boundary is not None:
-                mutation_tracker.capture_destination(dst, published_stat, expected_manifest)
-        finally:
-            if directory_fd is not None:
-                os.close(directory_fd)
-
-    @classmethod
-    def __publish_temporary_no_replace(
-            cls, temporary_path: str, dst: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            automatic_move_boundary: Optional[object] = None,
-            *, expected_manifest: Optional[TreeManifest] = None,
-    ) -> None:
-        """Publish a destination-side temporary object without clobbering dst."""
-        temporary_stat = os.lstat(temporary_path)
-        observed_manifest = publication_tree_manifest(temporary_path)
-        if expected_manifest is None:
-            expected_manifest = observed_manifest
-        elif observed_manifest != expected_manifest:
-            raise OSError(errno.EAGAIN, "temporary tree changed before fallback publication", temporary_path)
-        if stat.S_ISDIR(temporary_stat.st_mode):
-            cls.__publish_temporary_directory(
-                temporary_path, dst, mutation_tracker, automatic_move_boundary,
-                expected_manifest=expected_manifest,
-            )
-            return
-        if stat.S_ISLNK(temporary_stat.st_mode):
-            link_target = os.readlink(temporary_path)
-            publish_link = lambda: os.symlink(link_target, dst)
-            if automatic_move_boundary is None:
-                publish_link()
-            elif automatic_move_boundary.publish_no_replace(publish_link) is not True:
-                raise _MovePublicationDeferred()
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-            published_stat = os.lstat(dst)
-            try:
-                if not stat.S_ISLNK(published_stat.st_mode) or os.readlink(dst) != link_target:
-                    raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
-                cls.__sync_directory_if_supported(os.path.dirname(dst))
-                if not cls.__same_path_identity(dst, published_stat):
-                    raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
-                if publication_tree_manifest(dst) != expected_manifest:
-                    raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
-            except BaseException:
-                # Retain the destination on failure for the same reason as
-                # regular-file fallback: cleanup must not delete a racer.
-                raise
-            os.unlink(temporary_path)
-            return
-        if not stat.S_ISREG(temporary_stat.st_mode):
-            raise OSError(errno.ENOTSUP, "unsupported temporary publication type", temporary_path)
-        try:
-            publish_link = lambda: os.link(temporary_path, dst, follow_symlinks=False)
-            if automatic_move_boundary is None:
-                publish_link()
-            elif automatic_move_boundary.publish_no_replace(publish_link) is not True:
-                raise _MovePublicationDeferred()
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-            if not cls.__same_path_identity(dst, temporary_stat):
-                raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            cls.__sync_directory_if_supported(os.path.dirname(dst))
-            if not cls.__same_path_identity(dst, temporary_stat):
-                raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            if publication_tree_manifest(dst) != expected_manifest:
-                raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-            if mutation_tracker is not None:
-                mutation_tracker.capture_regular_destination(
-                    dst, temporary_stat)
-        except OSError as error:
-            if not cls.__can_copy_instead_of_link(error):
-                raise
-            cls.__publish_regular_file_exclusively(
-                temporary_path, dst, mutation_tracker, automatic_move_boundary,
-                expected_manifest=expected_manifest,
-            )
-        os.unlink(temporary_path)
-
-    @classmethod
-    def __rename_owned_directory(
-            cls, src: str, dst: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-    ) -> Optional[OSError]:
-        """Move a real directory over our empty, exclusively created directory.
-
-        POSIX rename prevents replacing a file or a nonempty directory. A
-        foreign empty directory substituted between mkdir, identity capture,
-        checks, rename or empty cleanup can still lose its metadata. This
-        accepted race is not atomic ownership or compare-and-rename. Kernel
-        type/emptiness checks still protect files and nonempty directories.
-        Keep the global no-replace primitive strict.
-        """
-        source = os.path.abspath(src)
-        destination = os.path.abspath(dst)
-        if os.path.realpath(source) != source or os.path.realpath(os.path.dirname(destination)) != os.path.dirname(destination):
-            raise OSError(errno.EAGAIN, "directory move confinement changed")
-        if os.path.commonpath([source, destination]) in (source, destination):
-            raise OSError(errno.EAGAIN, "directory move paths overlap")
-        source_stat = os.lstat(source)
-        if not stat.S_ISDIR(source_stat.st_mode) or stat.S_ISLNK(source_stat.st_mode):
-            raise OSError(errno.EAGAIN, "directory move source changed")
-        cls.__reject_nested_mounts_or_reparse_points(source)
-        source_snapshot = retirement_journal.source_tree_snapshot(source)
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        source_parent = os.path.dirname(source)
-        destination_parent = os.path.dirname(destination)
-        source_name = os.path.basename(source)
-        destination_name = os.path.basename(destination)
-        source_parent_fd = os.open(source_parent, flags)
-        destination_parent_fd: Optional[int] = None
-        reservation_fd: Optional[int] = None
-        reservation_stat: Optional[os.stat_result] = None
-        reservation_created = False
-        rename_error = None
-
-        def check_reservation() -> None:
-            if destination_parent_fd is None or reservation_fd is None or reservation_stat is None:
-                raise OSError(errno.EAGAIN, "directory reservation identity unavailable")
-            if not cls.__same_path_identity(destination_parent, os.fstat(destination_parent_fd)):
-                raise OSError(errno.EAGAIN, "directory reservation confinement changed")
-            current = os.stat(destination_name, dir_fd=destination_parent_fd, follow_symlinks=False)
-            if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, reservation_stat) or \
-                    not os.path.samestat(os.fstat(reservation_fd), reservation_stat):
-                raise OSError(errno.EAGAIN, "directory reservation changed")
-            with os.scandir(reservation_fd) as entries:
-                if next(entries, None) is not None:
-                    raise OSError(errno.ENOTEMPTY, "directory reservation is no longer empty")
-
-        try:
-            destination_parent_fd = os.open(destination_parent, flags)
-            os.mkdir(destination_name, 0o700, dir_fd=destination_parent_fd)
-            reservation_created = True
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-            reservation_stat = os.stat(destination_name, dir_fd=destination_parent_fd, follow_symlinks=False)
-            if not stat.S_ISDIR(reservation_stat.st_mode):
-                raise OSError(errno.EAGAIN, "directory reservation changed")
-            reservation_fd = os.open(destination_name, flags, dir_fd=destination_parent_fd)
-            check_reservation()
-            if not cls.__same_path_identity(source_parent, os.fstat(source_parent_fd)) or \
-                    not cls.__same_path_identity(destination_parent, os.fstat(destination_parent_fd)) or \
-                    not cls.__same_path_identity(source, source_stat) or \
-                    retirement_journal.source_tree_snapshot(source) != source_snapshot:
-                raise OSError(errno.EAGAIN, "directory move source or confinement changed")
-            check_reservation()
-            current_source = os.stat(source_name, dir_fd=source_parent_fd, follow_symlinks=False)
-            if not stat.S_ISDIR(current_source.st_mode) or not os.path.samestat(current_source, source_stat) or \
-                    not cls.__same_path_identity(source_parent, os.fstat(source_parent_fd)):
-                raise OSError(errno.EAGAIN, "directory move source or confinement changed")
-            try:
-                os.rename(source_name, destination_name,
-                          src_dir_fd=source_parent_fd, dst_dir_fd=destination_parent_fd)
-            except OSError as error:
-                if cls.__is_no_replace_capability_error(error):
-                    rename_error = error
-                raise
-            published = os.stat(destination_name, dir_fd=destination_parent_fd, follow_symlinks=False)
-            if not os.path.samestat(published, source_stat) or \
-                    not cls.__same_path_identity(source_parent, os.fstat(source_parent_fd)) or \
-                    not cls.__same_path_identity(destination_parent, os.fstat(destination_parent_fd)):
-                raise OSError(errno.EAGAIN, "directory move identity or confinement changed")
-        except BaseException as error:
-            if reservation_created:
-                try:
-                    check_reservation()
-                    os.rmdir(destination_name, dir_fd=destination_parent_fd)
-                except (OSError, ValueError):
-                    # Preserve unknown/replaced/nonempty residue. In particular,
-                    # a capability error cannot fall through to copy over it.
-                    if isinstance(error, OSError) and cls.__is_no_replace_capability_error(error):
-                        raise OSError(errno.EAGAIN, "directory reservation could not be released") from error
-            if error is rename_error:
-                return rename_error
-            raise
-        finally:
-            if reservation_fd is not None:
-                os.close(reservation_fd)
-            if destination_parent_fd is not None:
-                os.close(destination_parent_fd)
-            os.close(source_parent_fd)
-        return None
-
-    @classmethod
-    def __strict_placement_rename(cls, src: str, dst: str) -> Optional[OSError]:
-        try:
-            cls.__rename_no_replace(src, dst)
-        except OSError as error:
-            if not cls.__is_no_replace_capability_error(error):
-                raise
-            return error
-        return None
-
-    @staticmethod
-    def __placement_rename(
-            rename: Callable[[], Optional[OSError]], boundary: Optional[object],
-    ) -> Optional[OSError]:
-        """Return a rename capability rejection, or raise the actual fence/rename failure."""
-        if boundary is None:
-            return rename()
-
-        unavailable = None
-
-        def guarded_rename() -> None:
-            nonlocal unavailable
-            unavailable = rename()
-            if unavailable is not None:
-                # The boundary must also record the exact failed publication.
-                raise unavailable
-
-        try:
-            if boundary.publish_no_replace(guarded_rename) is not True:
-                raise _MovePublicationDeferred()
-        except OSError as error:
-            if error is unavailable:
-                return unavailable
-            raise
-        return None
-
-    @classmethod
-    def __rename_staging_no_replace(
-            cls, src: str, dst: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-    ) -> Optional[OSError]:
-        """Try strict native rename, then the explicitly bounded directory move."""
-        enabled = mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled()
-
-        def record(method: str, attempt: int, started: Optional[int], error: Optional[BaseException],
-                   outcome: str, copy_fallback: bool) -> None:
-            if not enabled or mutation_tracker is None:
-                return
-            mutation_tracker.record_publication(
-                "rename_attempt", "publish", "destination", error,
-                rename_diagnostics={"rename_method": method, "rename_attempt": attempt,
-                                    "rename_outcome": outcome, "rename_duration_ns": publication_elapsed(started),
-                                    "copy_fallback": copy_fallback},
-            )
-
-        started = publication_clock(enabled)
-        try:
-            unavailable = cls.__strict_placement_rename(src, dst)
-        except OSError as error:
-            record("native_no_replace", 1, started, error, "failed", False)
-            raise
-        if unavailable is None:
-            record("native_no_replace", 1, started, None, "succeeded", False)
-            return None
-        eligible = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and
-                    stat.S_ISDIR(os.lstat(src).st_mode))
-        record("native_no_replace", 1, started, unavailable, "unsupported", not eligible)
-        if not eligible:
-            return unavailable
-        started = publication_clock(enabled)
-        try:
-            unavailable = cls.__rename_owned_directory(src, dst, mutation_tracker)
-        except BaseException as error:
-            record("owned_directory_reservation", 2, started, error, "failed", False)
-            raise
-        if unavailable is None:
-            record("owned_directory_reservation", 2, started, None, "succeeded", False)
-        else:
-            record("owned_directory_reservation", 2, started, unavailable, "unsupported", True)
-        return unavailable
-
-    @classmethod
     def __publish_staging_no_replace(
-            cls, src: str, dst: str,
+            src: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
-            automatic_move_boundary: Optional[object] = None,
+            automatic_move_boundary: placement_publication.CopyPlacementBoundary | None = None,
             *, retirement_journal_enabled: bool = False,
             retirement_roots: Optional[tuple[str, str]] = None,
     ) -> None:
-        """Publish staging content once; preserve src on collision or failure.
-
-        Native no-replace rename remains first. A capability-limited POSIX
-        directory can move over an owned empty directory reservation; other
-        unsupported moves use a private copy and exclusive publication.
-        Permission, capacity, read-only,
-        and I/O errors are intentionally not treated as capability fallbacks.
-        """
-        journal_path = getattr(mutation_tracker, "retirement_journal_path", None) if retirement_journal_enabled else None
-        retirement_context = getattr(mutation_tracker, "retirement_context", None) if retirement_journal_enabled else None
-        proof_reader = getattr(automatic_move_boundary, "pending_regular_proof", None)
-        pending_regular = proof_reader() if callable(proof_reader) else None
-        try:
-            source_stat = os.lstat(src)
-            source_kind = source_stat.st_mode
-            if pending_regular is not None:
-                source_identity = (source_stat.st_dev, source_stat.st_ino, source_stat.st_mode,
-                                   source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ctime_ns)
-                if not isinstance(pending_regular, dict) or pending_regular.get("source_identity") != source_identity:
-                    raise OSError(errno.EAGAIN, "pending regular source changed", src)
-        except FileNotFoundError:
-            # Missing public staging still requires exact journal recovery.
-            source_kind = None
-        private_copy_root = getattr(automatic_move_boundary, "private_copy_root", None)
-        prepared_root = private_copy_root(src, dst, source_kind) if source_kind is not None and (
-            stat.S_ISDIR(source_kind) or stat.S_ISREG(source_kind)
-        ) and callable(private_copy_root) else None
-        prepare_copy = isinstance(prepared_root, str)
-        journal_eligible = retirement_journal_enabled and (
-            source_kind is None or stat.S_ISREG(source_kind) or stat.S_ISDIR(source_kind)
+        retirement = (placement_publication.RetirementBinding(
+            getattr(mutation_tracker, "retirement_journal_path", None),
+            getattr(mutation_tracker, "retirement_context", None), retirement_roots,
+        ) if retirement_journal_enabled else None)
+        placement_publication.publish_staging_no_replace(
+            src, dst, mutation_tracker, automatic_move_boundary, retirement=retirement,
+            final_verifier=automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
         )
-        root_authority = None
-        if journal_eligible:
-            root_authority = retirement_journal.roots_proof(src, dst, retirement_roots)
-            if pending_regular is not None and pending_regular.get("root_authority") != root_authority:
-                raise OSError(errno.EAGAIN, "pending regular roots changed", src)
-            if getattr(automatic_move_boundary, "native_only", False) is True and \
-                    retirement_journal.path_exists(journal_path or retirement_journal.source_marker_path(src)):
-                raise _MovePublicationDeferred()
-            recovered = cls.__settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
-            if recovered is not None:
-                if recovered:
-                    return
-                raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-        destination_parent = os.path.dirname(dst)
-        temporary_path: Optional[str] = None
-        temporary_created = False
-
-        def record_destination(phase: str, error: BaseException | None = None) -> None:
-            if mutation_tracker is not None:
-                mutation_tracker.record_publication(
-                    phase, phase, "destination", error,
-                    source_path=src, temporary_path=temporary_path,
-                    destination_parent_path=destination_parent, destination_path=dst,
-                    temporary_created=temporary_created,
-                )
-
-        try:
-            use_private_route = prepare_copy and (automatic_move_boundary.owns_prepared_copy(src, dst) is True or
-                                                  source_stat.st_dev != os.stat(destination_parent).st_dev)
-        except OSError as error:
-            record_destination("publish", error)
-            raise
-        if use_private_route:
-            # Avoid a public reservation on a known cross-device copy route.
-            native_error = OSError(errno.EXDEV, "staging source requires private copy")
-        else:
-            source_manifest = publication_tree_manifest(src)
-            try:
-                native_error = cls.__placement_rename(
-                    lambda: cls.__rename_staging_no_replace(src, dst, mutation_tracker), automatic_move_boundary,
-                )
-                if native_error is None:
-                    if mutation_tracker is not None:
-                        mutation_tracker.mutated()
-                    record_destination("publish")
-                    try:
-                        if os.path.lexists(src) or not os.path.lexists(dst):
-                            raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
-                        published_stat = os.lstat(dst)
-                        cls.__sync_directory_if_supported(destination_parent)
-                        cls.__sync_directory_if_supported(os.path.dirname(src))
-                        if not cls.__same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != source_manifest:
-                            raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                    except BaseException as error:
-                        record_destination("verify", error)
-                        raise
-                    record_destination("verify")
-                    if mutation_tracker is not None:
-                        mutation_tracker.capture_destination(
-                            dst, published_stat, source_manifest if automatic_move_boundary is not None else None,
-                        )
-                    return
-            except OSError as error:
-                record_destination("publish", error)
-                raise
-
-        if getattr(automatic_move_boundary, "native_only", False) is True:
-            # Scoped completion leaves copy work to the private lane.
-            raise _MovePublicationDeferred() from native_error
-        if mutation_tracker is not None and not prepare_copy:
-            mutation_tracker.uncertain()
-        record_destination("fallback", native_error)
-
-        if journal_eligible and source_kind is not None and stat.S_ISREG(source_kind) and native_error.errno != errno.EXDEV:
-            def publish_link() -> None:
-                retirement_journal.publish_regular_link(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
-            try:
-                if automatic_move_boundary is None:
-                    publish_link()
-                elif automatic_move_boundary.publish_no_replace(publish_link) is not True:
-                    raise _MovePublicationDeferred()
-                return
-            except OSError as link_error:
-                if not cls.__is_no_replace_capability_error(link_error) or retirement_journal.path_exists(
-                        journal_path or retirement_journal.source_marker_path(src)):
-                    raise
-
-        if mutation_tracker is not None:
-            mutation_tracker.record_publication(
-                "reserve_start", "reserve", "destination_parent",
-                source_path=src,
-                destination_parent_path=destination_parent,
-                destination_path=dst,
-                temporary_created=False,
-            )
-        stage_witness = retirement_journal.source_tree_witness(src)
-        source_stat, source_snapshot = stage_witness.root_stat, stage_witness.snapshot
-        temporary_root: Optional[str] = None
-        prepared_copy: Optional[PreparedMoveCopy] = None
-        prepared_directory_fallback = False
-        publication_error = False
-        publication_metrics: Optional[dict[str, Optional[int]]] = None
-        retirement_diagnostics: Optional[dict[str, object]] = None
-        if mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled():
-            publication_metrics = {}
-            retirement_diagnostics = {"retirement_failure_phase": "none"}
-        verification_deferred = False
-
-        def record_verified_final(published_stat: os.stat_result, manifest: TreeManifest) -> None:
-            if mutation_tracker is not None:
-                mutation_tracker.capture_destination(
-                    dst, published_stat, manifest if automatic_move_boundary is not None else None,
-                )
-                record_destination("verify")
-
-        def retire_copied_source(revalidate: Optional[Callable[[], None]] = None,
-                                 expected_final_snapshot: bytes | None = None) -> None:
-            failure = None
-            try:
-                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck", metrics=publication_metrics):
-                    if retirement_journal.source_tree_snapshot(src) != source_snapshot:
-                        raise OSError(errno.EAGAIN, "staging source changed during publication", src)
-                if revalidate is not None:
-                    revalidate()
-                cleanup_private = getattr(automatic_move_boundary, "cleanup_private", None) \
-                    if automatic_move_boundary is not None else None
-                if not callable(cleanup_private):
-                    cleanup_private = None
-                cls.__remove_published_source(
-                    src, source_stat, stage_witness.claim_snapshot,
-                    publication_metrics=publication_metrics,
-                    cleanup_private=cleanup_private,
-                    retirement_diagnostics=retirement_diagnostics,
-                    verified_destination=dst if journal_eligible else None,
-                    retirement_journal_path=journal_path,
-                    retirement_context=retirement_context,
-                    retirement_roots=retirement_roots,
-                    expected_root_authority=root_authority,
-                    expected_final_snapshot=expected_final_snapshot,
-                )
-                if journal_eligible and cls.__settle_retirement_journal(
-                        src, dst, journal_path, retirement_context, retirement_roots) is not True:
-                    raise OSError(errno.EAGAIN, "source retirement remains pending", src)
-                with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "caller_parent_sync", metrics=publication_metrics):
-                    cls.__sync_directory_if_supported(os.path.dirname(src))
-            except BaseException as error:
-                failure = error
-                raise
-            finally:
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "remove_source", "remove_source", "source", failure,
-                        source_path=src,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=temporary_created,
-                        publication_metrics=publication_metrics,
-                        retirement_diagnostics=retirement_diagnostics,
-                    )
-
-        try:
-            try:
-                if prepare_copy:
-                    admission = MoveCopyAdmission(src, dst, prepared_root, stage_witness, os.lstat(prepared_root))
-                    copy_file = cls.__copy_regular_file_to_temporary
-                    if stat.S_ISDIR(source_stat.st_mode):
-                        cls.__reject_nested_mounts_or_reparse_points(src)
-                    else:
-                        copy_file = partial(copy_file, follow_source_descriptor=True)
-                    try:
-                        prepared_copy = automatic_move_boundary.prepare_copy(admission, copy_file)
-                    except (FileNotFoundError, BlockingIOError) as error:
-                        raise _MovePublicationDeferred() from error
-                    except OSError as error:
-                        if error.errno == errno.EAGAIN:
-                            raise _MovePublicationDeferred() from error
-                        raise
-                    if prepared_copy is None:
-                        raise _MovePublicationDeferred()
-                    temporary_path = prepared_copy.path
-
-                    def prepared_source_current() -> bool:
-                        try:
-                            return (automatic_move_boundary.verify_prepared_copy() is True and
-                                    (cls.__same_path_identity(prepared_copy.path, prepared_copy.identity)
-                                     if prepared_directory_fallback else prepared_copy.is_current()) and
-                                    cls.__same_path_identity(admission.parent, admission.parent_stat) and
-                                    private_copy_root(src, dst, source_kind) == admission.parent and
-                                    admission.stage_is_current() and
-                                    (not journal_eligible or retirement_journal.roots_proof(src, dst, retirement_roots) == root_authority))
-                        except OSError:
-                            return False
-
-                    automatic_move_boundary.bind_prepared_source(prepared_source_current)
-                else:
-                    copy_operation = partial(cls.__copy_to_publish_temporary, src, destination_parent)
-                    if mutation_tracker is not None:
-                        copy_operation = partial(copy_operation, mutation_tracker=mutation_tracker, destination_path=dst)
-                    if automatic_move_boundary is None:
-                        temporary_path, temporary_root = copy_operation()
-                    else:
-                        temporary_path, temporary_root = automatic_move_boundary.copy_private(copy_operation)
-            except _MovePublicationDeferred:
-                raise
-            except BaseException as error:
-                if mutation_tracker is not None:
-                    mutation_tracker.record_publication(
-                        "create_temporary", "create_temporary", "destination_parent", error,
-                        source_path=src,
-                        destination_parent_path=destination_parent,
-                        destination_path=dst,
-                        temporary_created=False,
-                    )
-                raise
-            temporary_created = True
-            if mutation_tracker is not None:
-                mutation_tracker.record_publication(
-                    "create_temporary", "create_temporary", "destination_parent",
-                    source_path=src,
-                    temporary_path=temporary_path,
-                    destination_parent_path=destination_parent,
-                    destination_path=dst,
-                    temporary_created=True,
-                )
-                mutation_tracker.record_publication(
-                    "copy", "copy", "temporary",
-                    source_path=src,
-                    temporary_path=temporary_path,
-                    destination_parent_path=destination_parent,
-                    destination_path=dst,
-                    temporary_created=True,
-                )
-            temporary_manifest = (
-                prepared_copy.manifest if prepared_copy is not None else publication_tree_manifest(temporary_path)
-            )
-            try:
-                unavailable = cls.__placement_rename(
-                    lambda: cls.__strict_placement_rename(temporary_path, dst), automatic_move_boundary,
-                )
-            except OSError as error:
-                record_destination("publish", error)
-                raise
-            if unavailable is None:
-                if mutation_tracker is not None:
-                    mutation_tracker.mutated()
-                record_destination("publish")
-                try:
-                    if not os.path.lexists(dst) or os.path.lexists(temporary_path):
-                        raise OSError(errno.EIO, "temporary publication did not reach the expected final state", dst)
-                    published_stat = os.lstat(dst)
-                    tree_identity = prepared_copy.tree_identity if prepared_copy is not None else None
-                    if (journal_eligible and isinstance(automatic_move_boundary, _ManualRetryMove) and prepared_copy is not None and
-                            tree_identity is not None and mutation_tracker is not None):
-                        if not os.path.samestat(prepared_copy.identity, published_stat):
-                            raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
-
-                        def revalidate() -> None:
-                            if not automatic_move_boundary.run_if_scope_current():
-                                raise _MovePublicationDeferred()
-
-                        def settle_verified_copy(future: Future[bytes]) -> None:
-                            try:
-                                final_snapshot = future.result()
-                            except BaseException as error:
-                                mutation_tracker.record_publication(
-                                    "verify", "verify", "destination", error,
-                                    source_path=src, temporary_path=temporary_path,
-                                    destination_parent_path=destination_parent, destination_path=dst,
-                                    temporary_created=True,
-                                )
-                                raise
-                            record_verified_final(published_stat, temporary_manifest)
-                            retire_copied_source(revalidate, final_snapshot)
-
-                        def verify_from_bound_parent(descriptor: int) -> bytes:
-                            parent = f"/proc/self/fd/{descriptor}"
-                            cls.__sync_directory_if_supported(parent)
-                            return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published_stat,
-                                                         temporary_manifest, tree_identity)
-
-                        if automatic_move_boundary.defer_final_verification(
-                                dst, published_stat, mutation_tracker, verify_from_bound_parent, settle_verified_copy):
-                            verification_deferred = True
-                            raise _MovePublicationDeferred()
-                    cls.__sync_directory_if_supported(os.path.dirname(dst))
-                    if not cls.__same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != temporary_manifest:
-                        raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                    record_verified_final(published_stat, temporary_manifest)
-                except OSError as error:
-                    record_destination("verify", error)
-                    raise
-            else:
-                try:
-                    if prepared_copy is not None and stat.S_ISDIR(prepared_copy.identity.st_mode):
-                        if not prepared_copy.is_current():
-                            raise _MovePublicationDeferred()
-                        # The fallback detaches children from this owned root.
-                        # Its metadata will change, so keep checking its inode
-                        # and verify the whole tree against the admitted manifest.
-                        prepared_directory_fallback = True
-                    cls.__publish_temporary_no_replace(
-                        temporary_path, dst, mutation_tracker, automatic_move_boundary,
-                        expected_manifest=temporary_manifest,
-                    )
-                except BaseException as fallback_error:
-                    record_destination("publish", fallback_error)
-                    raise
-                record_destination("publish")
-                record_destination("verify")
-            temporary_path = None
-            retire_copied_source()
-        except BaseException:
-            publication_error = True
-            raise
-        finally:
-            cleanup_paths = []
-            if prepared_copy is not None:
-                if not verification_deferred:
-                    automatic_move_boundary.finish_prepared_copy()
-            else:
-                if temporary_path is not None:
-                    cleanup_paths.append(temporary_path)
-                if temporary_root is not None:
-                    cleanup_paths.append(temporary_root)
-            cleanup_recorded = False
-            for cleanup_path in cleanup_paths:
-                try:
-                    if os.path.isdir(cleanup_path) and not os.path.islink(cleanup_path):
-                        shutil.rmtree(cleanup_path)
-                    else:
-                        os.unlink(cleanup_path)
-                except FileNotFoundError as error:
-                    if mutation_tracker is not None:
-                        mutation_tracker.record_publication(
-                            "cleanup", "cleanup", "temporary", error,
-                            source_path=src,
-                            temporary_path=cleanup_path,
-                            destination_parent_path=destination_parent,
-                            destination_path=dst,
-                            temporary_created=temporary_created,
-                            residue_path=cleanup_path,
-                        )
-                    cleanup_recorded = True
-                    continue
-                except OSError as error:
-                    if mutation_tracker is not None:
-                        mutation_tracker.record_publication(
-                            "cleanup", "cleanup", "temporary", error,
-                            source_path=src,
-                            temporary_path=cleanup_path,
-                            destination_parent_path=destination_parent,
-                            destination_path=dst,
-                            temporary_created=temporary_created,
-                            residue_path=cleanup_path,
-                        )
-                    cleanup_recorded = True
-                    # Keep uncertain private residue.  In a failure path it
-                    # must not mask the error that controls source safety.
-                    if not publication_error:
-                        raise
-                else:
-                    if mutation_tracker is not None:
-                        mutation_tracker.record_publication(
-                            "cleanup", "cleanup", "temporary",
-                            source_path=src,
-                            temporary_path=cleanup_path,
-                            destination_parent_path=destination_parent,
-                            destination_path=dst,
-                            temporary_created=temporary_created,
-                            residue_path=cleanup_path,
-                        )
-                    cleanup_recorded = True
-            if mutation_tracker is not None and not cleanup_recorded and prepared_copy is None:
-                mutation_tracker.record_publication(
-                    "cleanup", "cleanup", "temporary",
-                    source_path=src,
-                    temporary_path=temporary_path,
-                    destination_parent_path=destination_parent,
-                    destination_path=dst,
-                    temporary_created=temporary_created,
-                    residue_path=temporary_path,
-                )
 
     @staticmethod
     def __retry_move_scope(owner: object) -> Optional[RootProofAuthority]:
@@ -12292,7 +11059,7 @@ class Controller:
             max_entries=self._FINALIZED_RETRY_MAX_ENTRIES, max_depth=self._FINALIZED_RETRY_MAX_DEPTH,
             safe_candidate=Controller.__safe_final_move_candidate,
             journal_path=retirement_journal.marker_path,
-            contains_mount=Controller.__has_linux_mountpoint_at_or_below,
+            contains_mount=placement_publication.has_linux_mountpoint_at_or_below,
             open_parent=Controller.__open_contained_finalization_parent,
         )
 
@@ -13742,8 +12509,8 @@ class Controller:
             resolved = None
         if resolved is not None:
             source, destination = resolved[2], resolved[3]
-            source_matches = self.__path_is_within(claim[0], source)
-            destination_matches = self.__path_is_within(claim[2], destination)
+            source_matches = path_is_within(claim[0], source)
+            destination_matches = path_is_within(claim[2], destination)
             return source_matches and destination_matches
         return None
 
@@ -14553,7 +13320,7 @@ class Controller:
                 batch = QueueCollisionBatch.capture(
                     readers, self.__model_builder.get_staging_collision_relative_paths(file.file_id), token,
                     _COLLISION_CLAIM_SCAN_LIMIT, _COLLISION_COMPARE_MAX_BYTES,
-                    self.__reject_nested_mounts_or_reparse_points, trace,
+                    placement_publication.reject_nested_mounts_or_reparse_points, trace,
                 )
                 intent.collision_leaf_batch = batch
                 intent.phase = "collision"

@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from common.path_pair import PathPair
+from controller import placement_publication
 from controller import Controller, retirement_journal
 from controller import controller as controller_module
 from controller.move_copy_ownership import MoveCopyAttempt
@@ -352,7 +353,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
 
         rename_hook = nullcontext()
         if force_fallback:
-            rename = Controller._Controller__rename_no_replace
+            rename = placement_publication.rename_no_replace
             fallback_attempts = []
 
             def disable_temporary_root_rename(src, dst):
@@ -366,12 +367,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                     raise OSError(errno.ENOSYS, "native no-replace root rename unavailable in fixture", dst)
                 return rename(src, dst)
 
-            rename_hook = patch.object(Controller, "_Controller__rename_no_replace",
+            rename_hook = patch.object(placement_publication, "rename_no_replace",
                                        side_effect=disable_temporary_root_rename)
 
         stage_manifest_hook = nullcontext()
         if check_stage_retry:
-            stage_manifest = controller_module.publication_tree_manifest
+            stage_manifest = placement_publication.publication_tree_manifest
             scans = []
             duplicate_entered, release_duplicate = Event(), Event()
             duplicate_manifest_thread = None
@@ -388,7 +389,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             duplicate_manifest_thread = None
                 return stage_manifest(path)
 
-            stage_manifest_hook = patch.object(controller_module, "publication_tree_manifest", observed_stage_manifest)
+            stage_manifest_hook = patch.object(placement_publication, "publication_tree_manifest", observed_stage_manifest)
 
         with inspect_hook, rename_hook, stage_manifest_hook, \
                 patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload else 5), \

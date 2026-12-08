@@ -6,9 +6,11 @@ import stat
 from pathlib import Path
 import tempfile
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from controller import placement_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist
 from tests.unittests.test_controller import test_controller as controller_tests
@@ -32,7 +34,7 @@ class TestRetirementRecovery(unittest.TestCase):
     def interrupt(self, source, destination, mode="residue", name="item"):
         source.mkdir()
         (source / "payload").write_bytes(b"verified payload")
-        original = Controller._Controller__rename_no_replace
+        original = placement_publication.rename_no_replace
         first = True
         def rename(src, dst):
             nonlocal first
@@ -46,9 +48,9 @@ class TestRetirementRecovery(unittest.TestCase):
             if mode == "crash":
                 raise KeyboardInterrupt()
             raise OSError(errno.ENOTEMPTY, "retirement pending")
-        with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename), \
-                patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy")), \
-                patch("controller.controller.shutil.rmtree", side_effect=partial):
+        with patch.object(placement_publication, "rename_no_replace", side_effect=rename), \
+                patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy")), \
+                patch("controller.placement_publication.shutil.rmtree", side_effect=partial):
             if mode == "crash":
                 with self.assertRaises(KeyboardInterrupt):
                     self.controller._Controller__move_from_staging(name)
@@ -72,8 +74,8 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.controller._Controller__staging_path = str(source.parent)
                 self.controller._Controller__legacy_local_path = str(destination.parent)
                 self.controller._Controller__context.config.file_path = str(Path(root, "settings.json"))
-                with patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy, \
-                        patch("controller.controller.shutil.rmtree") as recursive:
+                with patch.object(placement_publication, "copy_to_publish_temporary") as copy, \
+                        patch("controller.placement_publication.shutil.rmtree") as recursive:
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                      self.controller._Controller__move_from_staging("item"))
                     self.assertTrue((claim / ".busy").exists())
@@ -110,7 +112,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     claim.mkdir()
                 else:
                     journal.write_text("{}", encoding="utf-8")
-                with patch("controller.controller.shutil.rmtree") as recursive:
+                with patch("controller.placement_publication.shutil.rmtree") as recursive:
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                      self.controller._Controller__move_from_staging("item"))
                     recursive.assert_not_called()
@@ -213,7 +215,7 @@ class TestRetirementRecovery(unittest.TestCase):
                         builder.request_rebuild()
                         with patch("controller.controller.os.scandir", side_effect=fail_discovery), \
                                 patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
-                                patch.object(Controller, "_Controller__settle_retirement_journal") as settle:
+                                patch.object(placement_publication, "settle_retirement_journal") as settle:
                             self.assertIsNone(self.controller._retirement_recovery_file_ids(self.controller._Controller__model))
                             ModelUpdater(self.controller).update()
                             settle.assert_not_called()
@@ -291,7 +293,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 journal, record, claim = self.interrupt(source, destination)
                 (claim / ".busy").unlink()
                 if unsafe == "mount":
-                    guard = patch.object(Controller, "_Controller__reject_nested_mounts_or_reparse_points",
+                    guard = patch.object(placement_publication, "reject_nested_mounts_or_reparse_points",
                                          side_effect=OSError(errno.EXDEV, "mount"))
                 else:
                     try:
@@ -305,14 +307,14 @@ class TestRetirementRecovery(unittest.TestCase):
                                      self.controller._Controller__move_from_staging("item"))
                 self.assertTrue(claim.exists())
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
     def test_planned_claim_crash_cannot_admit_recursive_deletion_on_restart(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source, destination = self.configure(root)
             source.mkdir()
             (source / "payload").write_bytes(b"verified payload")
             original_rename = os.rename
-            original_publish = Controller._Controller__rename_no_replace
+            original_publish = placement_publication.rename_no_replace
             def rename(src, dst, *args, **kwargs):
                 result = original_rename(src, dst, *args, **kwargs)
                 if os.path.basename(dst).startswith(".seedsync-retire-"):
@@ -326,14 +328,14 @@ class TestRetirementRecovery(unittest.TestCase):
                     raise OSError(errno.EXDEV, "different devices")
                 return original_publish(src, dst)
             with patch("controller.controller.os.rename", side_effect=rename), \
-                    patch.object(Controller, "_Controller__rename_no_replace", side_effect=publish):
+                    patch.object(placement_publication, "rename_no_replace", side_effect=publish):
                 with self.assertRaises(KeyboardInterrupt):
                     self.controller._Controller__move_from_staging("item")
             journal = next(Path(root).glob(".seedsync-retirement-*.json"))
             record = json.loads(journal.read_text())
             self.assertEqual("planned", record["phase"])
             claim = Path(record["claim"])
-            with patch("controller.controller.shutil.rmtree") as recursive:
+            with patch("controller.placement_publication.shutil.rmtree") as recursive:
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("item"))
                 recursive.assert_not_called()
@@ -399,13 +401,13 @@ class TestRetirementRecovery(unittest.TestCase):
                     records.append(record)
                 copy_ready = Event()
                 try:
-                    with patch.object(Controller, "_Controller__rename_no_replace",
+                    with patch.object(placement_publication, "rename_no_replace",
                                       side_effect=OSError(errno.EXDEV, "forced child copy")), \
                             patch.object(Controller, "_has_retirement_journal",
                                          side_effect=AssertionError("progressive child journal lookup")), \
                             patch.object(retirement_journal, "read",
                                          side_effect=AssertionError("progressive child journal read")), \
-                            patch.object(Controller, "_Controller__settle_retirement_journal",
+                            patch.object(placement_publication, "settle_retirement_journal",
                                          side_effect=AssertionError("progressive child journal settlement")), \
                             patch.object(retirement_journal, "write",
                                          side_effect=AssertionError("progressive child journal creation")), \
@@ -446,7 +448,7 @@ class TestRetirementRecovery(unittest.TestCase):
             source.symlink_to(referent, target_is_directory=True)
             destination = Path(root, "published")
             target = os.readlink(source)
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.EINVAL, "unsupported")), \
                     patch.object(retirement_journal, "source_marker_path",
                                  side_effect=AssertionError("symlink journal lookup")), \
@@ -464,7 +466,7 @@ class TestRetirementRecovery(unittest.TestCase):
             self.assertEqual([], list(Path(root).rglob(".seedsync-retire-*")))
 
     @unittest.skipUnless(os.name == "posix", "native journal directory syscall faults")
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
     def test_journal_syscall_failure_before_claim_mutation_preserves_source_and_verified_final(self, _directory_alternate):
         failures = [("open", value) for value in (errno.EIO, errno.EACCES, errno.ENOTSUP)]
         failures += [("directory_fsync", value) for value in (errno.EIO, errno.EINVAL, errno.ENOTSUP)]
@@ -497,10 +499,10 @@ class TestRetirementRecovery(unittest.TestCase):
                             raise OSError(error_number, "journal file fsync failed")
                         return original_fsync(descriptor)
                     original_rename = os.rename
-                    with patch.object(Controller, "_Controller__rename_no_replace",
+                    with patch.object(placement_publication, "rename_no_replace",
                                       side_effect=OSError(errno.EINVAL, "unsupported")), \
                             patch.object(retirement_journal, "publish_regular_link",
-                                         side_effect=OSError(errno.ENOTSUP, "exercise v2 copy")), \
+                                         return_value=OSError(errno.ENOTSUP, "exercise v2 copy")), \
                             patch("controller.controller.os.open", side_effect=native_open), \
                             patch("controller.controller.os.fsync", side_effect=native_fsync), \
                             patch("controller.controller.os.rename", wraps=original_rename) as rename:
@@ -541,12 +543,12 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.assertFalse(claim.exists())
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("item"))
-            with patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            with patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
                                  self.controller._Controller__move_from_staging("item"))
                 copy.assert_not_called()
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
     def test_existing_directory_merge_copies_multiple_children_without_child_journals(self, _directory_alternate):
         from controller.controller import _MoveMutationTracker
         for entrypoint in ("controller_root", "merge_no_tracker", "merge_root_tracker"):
@@ -564,15 +566,15 @@ class TestRetirementRecovery(unittest.TestCase):
                 if tracker is not None:
                     tracker.retirement_journal_path = str(record)
                     tracker.retirement_context = ["root ownership"]
-                original_settle = Controller._Controller__settle_retirement_journal
+                original_settle = placement_publication.settle_retirement_journal
                 def root_only_settle(src, dst, *args, **kwargs):
                     self.assertEqual(str(source), src, "merge child attempted journal settlement")
                     return original_settle(src, dst, *args, **kwargs)
-                original_copy = Controller._Controller__copy_to_publish_temporary
-                with patch.object(Controller, "_Controller__rename_no_replace",
+                original_copy = placement_publication.copy_to_publish_temporary
+                with patch.object(placement_publication, "rename_no_replace",
                                   side_effect=OSError(errno.EXDEV, "forced copy")), \
-                        patch.object(Controller, "_Controller__copy_to_publish_temporary", wraps=original_copy) as copy, \
-                        patch.object(Controller, "_Controller__settle_retirement_journal", side_effect=root_only_settle) as settle, \
+                        patch.object(placement_publication, "copy_to_publish_temporary", wraps=original_copy) as copy, \
+                        patch.object(placement_publication, "settle_retirement_journal", side_effect=root_only_settle) as settle, \
                         patch.object(retirement_journal, "write",
                                      side_effect=AssertionError("merge child journal creation")):
                     if entrypoint == "controller_root":
@@ -592,7 +594,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.assertEqual(b"unrelated record must remain unchanged", record.read_bytes())
                 self.assertEqual([record], list(Path(root).glob(".seedsync-retirement-*.json")))
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
     def test_merge_child_retirement_failure_preserves_pending_root_without_automatic_child_recovery(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source, destination = self.configure(root)
@@ -606,9 +608,9 @@ class TestRetirementRecovery(unittest.TestCase):
                 if os.path.basename(path).startswith(".seedsync-retire-"):
                     raise OSError(errno.ENOTEMPTY, "child retirement remains pending")
                 return original_rmtree(path, *args, **kwargs)
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.EXDEV, "forced copy")), \
-                    patch("controller.controller.shutil.rmtree", side_effect=retain_claim), \
+                    patch("controller.placement_publication.shutil.rmtree", side_effect=retain_claim), \
                     patch.object(retirement_journal, "write",
                                  side_effect=AssertionError("merge child journal creation")):
                 self.assertEqual(Controller.MoveFromStagingResult.FAILED,
@@ -621,7 +623,7 @@ class TestRetirementRecovery(unittest.TestCase):
             self.assertNotIn("item", self.controller._Controller__persist.final_move_succeeded_file_names)
             # The retained private claim remains protected under established a1
             # merge behavior. C3 deliberately adds no child recovery protocol.
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.EXDEV, "forced copy")):
                 self.assertEqual(Controller.MoveFromStagingResult.CONFLICT,
                                  self.controller._Controller__move_from_staging("item"))
@@ -664,9 +666,9 @@ class TestRetirementRecovery(unittest.TestCase):
                 if tracker is not None:
                     tracker.retirement_journal_path = str(record)
                     tracker.retirement_context = ["root metadata"]
-                with patch.object(Controller, "_Controller__rename_no_replace",
+                with patch.object(placement_publication, "rename_no_replace",
                                   side_effect=OSError(errno.EXDEV, "forced copy")), \
-                        patch.object(Controller, "_Controller__settle_retirement_journal",
+                        patch.object(placement_publication, "settle_retirement_journal",
                                      side_effect=AssertionError("implicit journal lookup")), \
                         patch.object(retirement_journal, "write",
                                      side_effect=AssertionError("implicit journal creation")):
@@ -695,7 +697,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     raise OSError(errno.EACCES, "container ancestor identity is unavailable")
                 return original_identity(path)
             with patch.object(retirement_journal, "path_identity", side_effect=bounded_identity), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                    patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
                                  self.controller._Controller__move_from_staging("item"))
                 copy.assert_not_called()
@@ -764,7 +766,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 source, destination = self.configure(root)
                 source.write_bytes(b"source")
                 supplied = None if roots is None else (str(Path(root, roots[0])), str(destination.parent))
-                with patch.object(Controller, "_Controller__rename_no_replace") as rename:
+                with patch.object(placement_publication, "rename_no_replace") as rename:
                     with self.assertRaises(OSError):
                         Controller._Controller__publish_staging_no_replace(
                             str(source), str(destination), retirement_journal_enabled=True,
@@ -788,13 +790,13 @@ class TestRetirementRecovery(unittest.TestCase):
             self.assertEqual(record, json.loads(journal.read_text()))
             self.assertEqual(b"verified payload", (claim / ".busy").read_bytes())
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
     def test_root_replacement_after_source_recheck_is_not_adopted_at_claim_admission(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source, destination = self.configure(root)
             source.mkdir()
             (source / "payload").write_bytes(b"verified payload")
-            original_remove = Controller._Controller__remove_published_source
+            original_remove = placement_publication.remove_published_source
             def replace_root_before_claim(src, *args, **kwargs):
                 staging = source.parent
                 preserved = staging.with_name("preserved")
@@ -804,9 +806,9 @@ class TestRetirementRecovery(unittest.TestCase):
                 # pre-copy root identity must still prevent claim admission.
                 (preserved / "item").rename(source)
                 return original_remove(src, *args, **kwargs)
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.EXDEV, "forced copy")), \
-                    patch.object(Controller, "_Controller__remove_published_source", side_effect=replace_root_before_claim):
+                    patch.object(placement_publication, "remove_published_source", side_effect=replace_root_before_claim):
                 self.assertEqual(Controller.MoveFromStagingResult.FAILED,
                                  self.controller._Controller__move_from_staging("item"))
             self.assertEqual(b"verified payload", (source / "payload").read_bytes())
@@ -823,11 +825,11 @@ class TestRetirementRecovery(unittest.TestCase):
             claimed_nested = Path(claim).joinpath(*(["nested"] * depth))
             (claimed_nested / "payload").rename(claimed_nested / ".busy")
             raise OSError(errno.ENOTEMPTY, "nested retirement pending")
-        with patch.object(Controller, "_Controller__rename_no_replace",
+        with patch.object(placement_publication, "rename_no_replace",
                           side_effect=OSError(errno.EXDEV, "forced strict copy")), \
-                patch.object(Controller, "_Controller__rename_owned_directory",
+                patch.object(placement_publication, "rename_owned_directory",
                              return_value=OSError(errno.EXDEV, "forced owned-directory copy")), \
-                patch("controller.controller.shutil.rmtree", side_effect=partial):
+                patch("controller.placement_publication.shutil.rmtree", side_effect=partial):
             self.assertEqual(Controller.MoveFromStagingResult.FAILED,
                              self.controller._Controller__move_from_staging("item"))
         journal = next(Path(self.controller._Controller__context.config.file_path).parent.glob(
@@ -850,9 +852,9 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.controller._Controller__staging_path = str(source.parent)
                 self.controller._Controller__legacy_local_path = str(destination.parent)
                 self.controller._Controller__context.config.file_path = str(Path(root, "settings.json"))
-                with patch.object(Controller, "_Controller__copy_to_publish_temporary",
+                with patch.object(placement_publication, "copy_to_publish_temporary",
                                   side_effect=AssertionError("recovery recopied Final")), \
-                        patch("controller.controller.shutil.rmtree",
+                        patch("controller.placement_publication.shutil.rmtree",
                               side_effect=AssertionError("recovery recursively deleted residue")):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                      self.controller._Controller__move_from_staging("item"))
@@ -882,9 +884,9 @@ class TestRetirementRecovery(unittest.TestCase):
                     leaf.mkdir()
                     expected_identity = record["directories"][os.path.join("nested", "nested")]
                     self.assertNotEqual(expected_identity, retirement_journal.path_identity(str(leaf)))
-                with patch.object(Controller, "_Controller__copy_to_publish_temporary",
+                with patch.object(placement_publication, "copy_to_publish_temporary",
                                   side_effect=AssertionError("recovery recopied Final")), \
-                        patch("controller.controller.shutil.rmtree",
+                        patch("controller.placement_publication.shutil.rmtree",
                               side_effect=AssertionError("recovery recursively deleted residue")):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                      self.controller._Controller__move_from_staging("item"))
@@ -904,9 +906,9 @@ class TestRegularLinkMove(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             source, destination = self.configure(root)
             source.write_bytes(b"payload")
-            with patch.object(Controller, "_Controller__rename_staging_no_replace",
+            with patch.object(placement_publication, "rename_staging_no_replace",
                               return_value=OSError(errno.ENOTSUP, "unsupported")), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                    patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 result = self.controller._Controller__move_from_staging("item")
                 self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
                 copy.assert_not_called()
@@ -922,10 +924,10 @@ class TestRegularLinkMove(unittest.TestCase):
             def link_then_fail(src, dst, **kwargs):
                 real_link(src, dst, **kwargs)
                 raise OSError(errno.ENOTSUP, "failure after link")
-            with patch.object(Controller, "_Controller__rename_staging_no_replace",
+            with patch.object(placement_publication, "rename_staging_no_replace",
                               return_value=OSError(errno.ENOTSUP, "unsupported")), \
                     patch("controller.controller.os.link", side_effect=link_then_fail), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                    patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 self.assertEqual(Controller.MoveFromStagingResult.FAILED,
                                  self.controller._Controller__move_from_staging("item"))
                 copy.assert_not_called()
@@ -933,7 +935,7 @@ class TestRegularLinkMove(unittest.TestCase):
             self.assertEqual(b"payload", destination.read_bytes())
             journal = next(Path(root).glob(".seedsync-retirement-*.json"))
             self.assertEqual("intent", json.loads(journal.read_text())["phase"])
-            with patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            with patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
                                  self.controller._Controller__move_from_staging("item"))
                 copy.assert_not_called()
@@ -957,14 +959,14 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.roots = (str(self.staging), str(self.final))
         self.context = ["test"]
         self.publish = Controller._Controller__publish_staging_no_replace
-        self.recover = Controller._Controller__settle_retirement_journal
+        self.recover = placement_publication.settle_retirement_journal
         from controller.controller import _MoveMutationTracker
         self.tracker = _MoveMutationTracker("test", None)
         self.tracker.retirement_journal_path = str(self.journal)
         self.tracker.retirement_context = self.context
 
     def run_publish(self):
-        with patch.object(Controller, "_Controller__rename_staging_no_replace",
+        with patch.object(placement_publication, "rename_staging_no_replace",
                           return_value=OSError(errno.ENOTSUP, "unsupported")):
             return self.publish(str(self.source), str(self.destination), self.tracker,
                                 retirement_journal_enabled=True, retirement_roots=self.roots)
@@ -975,7 +977,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
 
     def test_regular_link_publishes_without_copy(self):
         inode = self.source.stat().st_ino
-        with patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+        with patch.object(placement_publication, "copy_to_publish_temporary") as copy:
             self.run_publish()
             copy.assert_not_called()
         self.assertFalse(self.source.exists())
@@ -1077,13 +1079,66 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.assertEqual(b"payload", self.destination.read_bytes())
         self.assertEqual(2, json.loads(self.journal.read_text())["version"])
 
+    def test_journal_link_fallback_requires_the_link_attempt_to_fail(self):
+        for phase in ("guard", "source_proof", "cleanup_sync"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
+                staging, final = Path(root, "staging"), Path(root, "final")
+                staging.mkdir()
+                final.mkdir()
+                source, destination = staging / "item", final / "item"
+                source.write_bytes(b"complete fixture")
+                journal = Path(root, "retirement.json")
+                self.tracker.retirement_journal_path = str(journal)
+                failure = OSError(errno.ENOTSUP, f"synthetic {phase} observation failed")
+                fence_calls = proof_calls = 0
+                regular_matches = retirement_journal._regular_matches
+                sync_directory = retirement_journal.sync_directory
+
+                def fence(operation):
+                    nonlocal fence_calls
+                    fence_calls += 1
+                    if phase == "guard" and fence_calls == 2:
+                        raise failure
+                    operation()
+                    return True
+
+                def source_current(*args):
+                    nonlocal proof_calls
+                    proof_calls += 1
+                    if phase == "source_proof" and proof_calls == 1:
+                        raise failure
+                    return regular_matches(*args)
+
+                def sync(path):
+                    if phase == "cleanup_sync" and not journal.exists():
+                        raise failure
+                    sync_directory(path)
+
+                with patch.object(placement_publication, "rename_no_replace",
+                                  side_effect=OSError(errno.ENOTSUP, "rename capability unavailable")), \
+                        patch.object(retirement_journal, "_regular_matches", side_effect=source_current), \
+                        patch.object(retirement_journal, "sync_directory", side_effect=sync), \
+                        patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "link unavailable")) as link, \
+                        patch.object(placement_publication, "copy_to_publish_temporary",
+                                     side_effect=OSError(errno.EIO, "unexpected fallback")) as copy:
+                    boundary = SimpleNamespace(publish_no_replace=fence, copy_private=lambda operation: operation())
+                    with self.assertRaises(OSError) as caught:
+                        self.publish(str(source), str(destination), self.tracker, boundary,
+                                     retirement_journal_enabled=True, retirement_roots=(str(staging), str(final)))
+                    self.assertIs(failure, caught.exception)
+                    copy.assert_not_called()
+                    self.assertEqual(1 if phase == "cleanup_sync" else 0, link.call_count)
+                self.assertEqual(b"complete fixture", source.read_bytes())
+                self.assertFalse(destination.exists())
+                self.assertFalse(journal.exists())
+
     def test_link_mutates_then_reports_unsupported_retains_intent_without_copy(self):
         original = os.link
         def link_then_fail(src, dst, **kwargs):
             original(src, dst, **kwargs)
             raise OSError(errno.ENOTSUP, "failure after link")
         with patch("controller.controller.os.link", side_effect=link_then_fail), \
-                patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                patch.object(placement_publication, "copy_to_publish_temporary") as copy:
             with self.assertRaises(OSError) as failure:
                 self.run_publish()
             self.assertEqual(errno.ENOTSUP, failure.exception.errno)
@@ -1096,7 +1151,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.assertEqual(b"payload", self.destination.read_bytes())
 
     def test_native_exdev_skips_link_and_copies(self):
-        with patch.object(Controller, "_Controller__rename_staging_no_replace",
+        with patch.object(placement_publication, "rename_staging_no_replace",
                           return_value=OSError(errno.EXDEV, "cross-device")), \
                 patch.object(retirement_journal, "publish_regular_link") as link:
             self.publish(str(self.source), str(self.destination), self.tracker,
@@ -1113,9 +1168,9 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.assertEqual(b"foreign", self.destination.read_bytes())
 
     def test_post_rename_capability_error_never_copies(self):
-        with patch.object(Controller, "_Controller__sync_directory_if_supported",
+        with patch.object(placement_publication, "sync_directory_if_supported",
                           side_effect=OSError(errno.ENOTSUP, "sync")), \
-                patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+                patch.object(placement_publication, "copy_to_publish_temporary") as copy:
             with self.assertRaises(OSError):
                 self.publish(str(self.source), str(self.destination), self.tracker,
                              retirement_journal_enabled=True, retirement_roots=self.roots)

@@ -48,6 +48,7 @@ try:
     )
     from model import Model, ModelFile
     from system import SystemFile
+    from controller import placement_publication
     from controller import Controller, ModelBuilder
     from controller.controller import DeferredQueueIntent, PendingQueueDispatch, _MoveMutationTracker
     from controller.scan import ScannerProcess, ScannerResult
@@ -330,6 +331,16 @@ def _row(*, category: str = "queue.lifecycle", event_type: str = "state_transiti
 
 def _reader(path: Path, artifact: Path, **kwargs: object):
     return capture.BreadcrumbSpoolCapture(path, observer.JsonArtifactSink(artifact), **kwargs)
+
+
+def _assert_finalized_count(reader: capture.BreadcrumbSpoolCapture, expected: int) -> None:
+    # A poll can hit its budget before it consumes every finalized row.
+    count = 0
+    for _ in range(expected + 1):
+        count += reader.poll()
+        if count >= expected:
+            break
+    assert count == expected
 
 
 def _artifacts(path: Path) -> list[dict[str, object]]:
@@ -1441,7 +1452,7 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                             change(builder, "get_staging_collision_relative_paths", return_value={
                                 "shape": None, "empty": (), "count": ("leaf",) * 129, "relative": ("",),
                             }[case])
-                        elif case == "mount": change(producer, "_Controller__reject_nested_mounts_or_reparse_points", side_effect=OSError("private-mount"))
+                        elif case == "mount": change(placement_publication, "reject_nested_mounts_or_reparse_points", side_effect=OSError("private-mount"))
                         elif case == "candidate":
                             original = producer._Controller__safe_final_move_candidate
                             change(producer, "_Controller__safe_final_move_candidate",
@@ -1490,7 +1501,7 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
         finalized = [json.loads(line) for line in (spool / "breadcrumbs.jsonl").read_text().splitlines()]
         finalized = [row for row in finalized if row.get("message") == "queue_preflight_outcome"]
         assert len(finalized) == len(expected)
-        assert reader.poll() == len(expected)
+        _assert_finalized_count(reader, len(expected))
         captured_rows = [row["capture"] for row in _artifacts(artifact) if row["capture"].get("state") == "record"]
         captured = [row["projection"] for row in captured_rows]
         assert [row["numbers"]["version"] for row in captured] == [row["version"] for row in finalized]
@@ -1584,22 +1595,23 @@ def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Pat
                             stack.enter_context(patch("controller.controller.os.path.lexists",
                                 side_effect=lambda p: True if Path(p).name.startswith(".seedsync-retire-") else original_exists(p)))
                         if case == "sidecar_create": change(producer, "_Controller__write_collision_claim_sidecar", side_effect=primary)
-                        original_rename = producer._Controller__rename_no_replace
+                        original_rename = placement_publication.rename_no_replace
                         def rename(*args):
                             nonlocal rename_calls
                             rename_calls += 1
                             if case in ("claim_rename", "cleanup_after_rename") and rename_calls == 1: raise primary
                             if case == "restore_rename" and rename_calls == 2: raise secondary
                             return original_rename(*args)
-                        change(producer, "_Controller__rename_no_replace", side_effect=rename)
-                        original_sync = producer._Controller__sync_directory_if_supported
+                        change(placement_publication, "rename_no_replace", side_effect=rename)
+                        original_sync = placement_publication.sync_directory_if_supported
                         def sync(path):
                             nonlocal sync_calls
                             sync_calls += 1
-                            if case == "claim_sync" and sync_calls == 1: raise primary
-                            if case == "restore_sync" and sync_calls == 2: raise secondary
+                            # The shared helper also sees the first sidecar sync.
+                            if case == "claim_sync" and sync_calls == 2: raise primary
+                            if case == "restore_sync" and sync_calls == 3: raise secondary
                             return original_sync(path)
-                        change(producer, "_Controller__sync_directory_if_supported", side_effect=sync)
+                        change(placement_publication, "sync_directory_if_supported", side_effect=sync)
                         if case in ("cleanup_after_rename", "cleanup_after_restore"):
                             change(producer, "_Controller__remove_collision_claim_sidecar", side_effect=secondary)
                         if case == "executor_create": stack.enter_context(patch("controller.controller.ThreadPoolExecutor", side_effect=primary))
@@ -1653,7 +1665,7 @@ def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Pat
         finalized = [json.loads(line) for line in (spool / "breadcrumbs.jsonl").read_text().splitlines()]
         finalized = [row for row in finalized if row.get("message") == "queue_preflight_outcome"]
         assert len(finalized) == len(expected) and all(row["event_type"] == "failure" for row in finalized)
-        assert reader.poll() == len(expected)
+        _assert_finalized_count(reader, len(expected))
         captured = [row["capture"] for row in _artifacts(artifact) if row["capture"].get("state") == "record"]
         assert [row["projection"]["numbers"]["version"] for row in captured] == [row["version"] for row in finalized]
         assert [row["created_ms"] for row in captured] == [row["created_ms"] for row in finalized]
@@ -5165,7 +5177,7 @@ def test_actual_finalized_directory_rename_attempts_survive_spool_and_observer(t
 
         with ExitStack() as stack:
             if scenario != "native":
-                stack.enter_context(patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")))
+                stack.enter_context(patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")))
             if scenario == "copy":
                 stack.enter_context(patch("controller.controller.os.rename", side_effect=alternate_cross_device))
             Controller._Controller__publish_staging_no_replace(

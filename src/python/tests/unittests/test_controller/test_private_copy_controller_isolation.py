@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from common.path_pair import PathPair
+from controller import placement_publication
 from controller import Controller, ControllerPersist
 from controller.controller import DeferredQueueIntent, _MoveMutationTracker
 from controller.model_builder import ModelBuilder
@@ -120,7 +121,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
         controller._Controller__active_scanner = active
         controller._Controller__active_scan_process, controller._Controller__local_scan_process, \
             controller._Controller__remote_scan_process = scans
-        originals = (PrivateMoveCopy._write_ticket, Controller._Controller__copy_regular_file_to_temporary)
+        originals = (PrivateMoveCopy._write_ticket, placement_publication.copy_regular_file_to_temporary)
 
         def held_ticket(owner, ticket):
             if (blocked_phase.endswith("ticket") or same_pair) and ticket["parent"] == str(first_final.parent):
@@ -151,7 +152,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                 scan.run_init()
                 scan.run_loop()
             with patch.object(os, "fsync", held_fsync), patch.object(PrivateMoveCopy, "_write_ticket", held_ticket), \
-                    patch.object(Controller, "_Controller__copy_regular_file_to_temporary", side_effect=held_payload):
+                    patch.object(placement_publication, "copy_regular_file_to_temporary", side_effect=held_payload):
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     placement = executor.submit(controller.process)
                     try:

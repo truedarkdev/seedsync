@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
+from controller import placement_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
@@ -18090,13 +18091,13 @@ class TestModelUpdater(unittest.TestCase):
                     authority = retirement_journal.roots_proof(
                         str(source_path), str(payload), roots,
                     )
-                    durable._Controller__remove_published_source(
+                    placement_publication.remove_published_source(
                         str(source_path), source_path.stat(),
                         retirement_journal.source_tree_snapshot(str(source_path), ignore_root_ctime=True),
                         verified_destination=str(payload), retirement_journal_path=journal_file,
                         retirement_context=context, retirement_roots=roots, expected_root_authority=authority,
                     )
-                    self.assertTrue(durable._Controller__settle_retirement_journal(
+                    self.assertTrue(placement_publication.settle_retirement_journal(
                         str(source_path), str(payload), journal_file, context, roots,
                     ))
                 else:
@@ -18127,7 +18128,7 @@ class TestModelUpdater(unittest.TestCase):
                 retirement_journal.write(journal_file, journal)
                 prior_journal = journal_path.read_bytes()
                 with self.assertRaises(OSError):
-                    durable._Controller__settle_retirement_journal(
+                    placement_publication.settle_retirement_journal(
                         str(source_path), str(payload), journal_file, context, roots,
                     )
                 controller._retirement_recovery_file_ids = (

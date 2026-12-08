@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pexpect
 
+from controller import placement_publication
 from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -13505,8 +13506,8 @@ class TestController(unittest.TestCase):
                 return True
 
             boundary.publish_no_replace.side_effect = publish
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EXDEV, "different device")), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EXDEV, "different device")), \
+                    patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 result = self.controller._Controller__move_from_staging("sample.bin", automatic_move_boundary=boundary)
 
             self.assertIs(result, Controller.MoveFromStagingResult.DEFERRED)
@@ -13573,7 +13574,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
             tracker = _MoveMutationTracker()
 
-            with patch.object(Controller, "_Controller__sync_directory_if_supported",
+            with patch.object(placement_publication, "sync_directory_if_supported",
                               side_effect=OSError(errno.EIO, "sync failed")):
                 with self.assertRaises(OSError):
                     Controller._Controller__publish_staging_no_replace(source, destination, tracker)
@@ -13588,16 +13589,16 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
             tracker = _MoveMutationTracker()
 
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.EINVAL, "unsupported")), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary",
+                    patch.object(placement_publication, "copy_to_publish_temporary",
                                  side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError):
                     Controller._Controller__publish_staging_no_replace(source, destination, tracker)
 
             self.assertEqual(_MoveMutationOutcome.UNCERTAIN, tracker.outcome)
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_automatic_directory_merge_boundary_yields_and_revalidates_per_child(self, _directory_alternate):
         source_root = Path(__file__).resolve().parents[3]
         controller_module = sys.modules[Controller.__module__]
@@ -13662,7 +13663,7 @@ class TestController(unittest.TestCase):
             resume_copy = (threading.Event(), threading.Event())
             publish_started = threading.Event()
             resume_publish = threading.Event()
-            original_copy = Controller._Controller__copy_to_publish_temporary
+            original_copy = placement_publication.copy_to_publish_temporary
             copy_count = [0]
             rename_calls = []
             result = []
@@ -13696,10 +13697,10 @@ class TestController(unittest.TestCase):
             worker = threading.Thread(target=run_move)
             try:
                 with patch.object(
-                        Controller, "_Controller__rename_no_replace",
+                        placement_publication, "rename_no_replace",
                         side_effect=reject_rename_without_replace,
                 ), patch.object(
-                        Controller, "_Controller__copy_to_publish_temporary",
+                        placement_publication, "copy_to_publish_temporary",
                         side_effect=delayed_copy,
                 ):
                     worker.start()
@@ -13746,7 +13747,7 @@ class TestController(unittest.TestCase):
                                  for root, dirs, files in os.walk(destination_tree)
                                  for entry in dirs + files))
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_automatic_move_boundary_defers_regular_and_directory_fallback_before_publish(self, _directory_alternate):
         class Boundary:
             def __init__(self):
@@ -13781,7 +13782,7 @@ class TestController(unittest.TestCase):
                 boundary = Boundary()
 
                 with patch.object(
-                        Controller, "_Controller__rename_no_replace",
+                        placement_publication, "rename_no_replace",
                         side_effect=OSError(errno.EXDEV, "copy fallback required"),
                 ) as rename:
                     result = self.controller._Controller__move_from_staging(
@@ -13888,10 +13889,10 @@ class TestController(unittest.TestCase):
                 worker = threading.Thread(target=run_publish)
                 try:
                     with patch.object(
-                            Controller, "_Controller__rename_no_replace",
+                            placement_publication, "rename_no_replace",
                             side_effect=OSError(errno.EINVAL, "copy fallback required"),
                     ), patch.object(os, "unlink", side_effect=delayed_claim_unlink), patch.object(
-                            Controller, "_Controller__sync_directory_if_supported",
+                            placement_publication, "sync_directory_if_supported",
                             side_effect=record_source_parent_sync,
                     ):
                         worker.start()
@@ -14027,7 +14028,7 @@ class TestController(unittest.TestCase):
                 boundary = _AutomaticMoveBoundary(
                     self.controller._Controller__updater, self.controller, timed_lock, file, None,
                 )
-                original_copy = Controller._Controller__copy_to_publish_temporary
+                original_copy = placement_publication.copy_to_publish_temporary
 
                 def inject_race(*args, **kwargs):
                     copied = original_copy(*args, **kwargs)
@@ -14055,10 +14056,10 @@ class TestController(unittest.TestCase):
                     return copied
 
                 with patch.object(
-                        Controller, "_Controller__rename_no_replace",
+                        placement_publication, "rename_no_replace",
                         side_effect=OSError(errno.EXDEV, "copy fallback required"),
                 ) as rename, patch.object(
-                        Controller, "_Controller__copy_to_publish_temporary",
+                        placement_publication, "copy_to_publish_temporary",
                         side_effect=inject_race,
                 ) as copy_temporary, timed_lock:
                     result = self.controller._Controller__move_from_staging(
@@ -14294,10 +14295,10 @@ class TestController(unittest.TestCase):
                 original_unlink(path)
 
             with patch.object(
-                    Controller, "_Controller__rename_no_replace",
+                    placement_publication, "rename_no_replace",
                     side_effect=disappear_destination_parent), \
                     patch.object(
-                        Controller, "_Controller__copy_to_publish_temporary",
+                        placement_publication, "copy_to_publish_temporary",
                         return_value=(temporary_path, None),
                     ), \
                     patch("controller.controller.os.unlink", side_effect=preserve_temporary_residue):
@@ -14369,7 +14370,7 @@ class TestController(unittest.TestCase):
             sidecar = os.path.join(temp_dir, ".seedsync-retire-" + "b" * 48 + ".json")
             Controller._Controller__write_collision_claim_sidecar(sidecar, "movie.mkv", None)
 
-            with patch.object(Controller, "_Controller__sync_directory_if_supported",
+            with patch.object(placement_publication, "sync_directory_if_supported",
                               side_effect=OSError(errno.EIO, "sync failed")):
                 with self.assertRaises(OSError):
                     Controller._Controller__remove_collision_claim_sidecar(sidecar, tracker)
@@ -14385,9 +14386,9 @@ class TestController(unittest.TestCase):
             Path(os.path.join(source, "child.bin")).write_bytes(b"payload")
             tracker = _MoveMutationTracker()
 
-            with patch.object(Controller, "_Controller__same_path_identity", return_value=False):
+            with patch.object(placement_publication, "same_path_identity", return_value=False):
                 with self.assertRaises(OSError):
-                    Controller._Controller__publish_temporary_directory(source, destination, tracker)
+                    placement_publication.publish_temporary_directory(source, destination, tracker)
 
             self.assertEqual(_MoveMutationOutcome.MUTATED, tracker.outcome)
             self.assertTrue(os.path.isdir(destination))
@@ -14699,7 +14700,7 @@ class TestController(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
         ready = threading.Event()
-        original_copy = Controller._Controller__copy_regular_file_to_temporary
+        original_copy = placement_publication.copy_regular_file_to_temporary
 
         def held_copy(source, destination, **kwargs):
             started.set()
@@ -14728,7 +14729,7 @@ class TestController(unittest.TestCase):
                     return controller._finalize_staging_child("release", "payload.bin")
 
             try:
-                with patch.object(Controller, "_Controller__copy_regular_file_to_temporary", side_effect=held_copy):
+                with patch.object(placement_publication, "copy_regular_file_to_temporary", side_effect=held_copy):
                     with ThreadPoolExecutor(max_workers=1) as executor:
                         operation = executor.submit(placement_tick)
                         try:
@@ -14910,7 +14911,7 @@ class TestController(unittest.TestCase):
                          "requires isolated Linux filesystems and descriptor-anchored copies")
     def test_child_cross_filesystem_copy_does_not_block_finalizing_another_pair(self):
         first_started, release_first, second_started = threading.Event(), threading.Event(), threading.Event()
-        original_copy = Controller._Controller__copy_regular_file_to_temporary
+        original_copy = placement_publication.copy_regular_file_to_temporary
         payloads = {"first": b"first staged bytes", "second": b"second staged bytes"}
 
         def copy_with_first_held(source, destination, **kwargs):
@@ -14951,7 +14952,7 @@ class TestController(unittest.TestCase):
                     return controller._finalize_staging_child("release", "payload.bin", pair_id)
 
             try:
-                with patch.object(Controller, "_Controller__copy_regular_file_to_temporary",
+                with patch.object(placement_publication, "copy_regular_file_to_temporary",
                                   side_effect=copy_with_first_held):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("first"))
                     self.assertTrue(first_started.wait(2))
@@ -16039,7 +16040,7 @@ class TestController(unittest.TestCase):
         ]
         entries.append(SimpleNamespace(name=".seedsync-retire-user.mkv", path="user-file"))
         stream = StreamingEntries(entries)
-        self.controller._Controller__rename_no_replace = MagicMock()
+        placement_publication.rename_no_replace = MagicMock()
 
         with patch("controller.controller.os.scandir", return_value=stream):
             retained, overflow = self.controller._Controller__recover_collision_claims("source", None)
@@ -16047,7 +16048,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), retained)
         self.assertTrue(overflow)
         self.assertEqual(129, stream.next_calls)
-        self.controller._Controller__rename_no_replace.assert_not_called()
+        placement_publication.rename_no_replace.assert_not_called()
 
     def test_recovery_overflow_retains_private_artifacts_beyond_scan_limit(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -16258,7 +16259,7 @@ class TestController(unittest.TestCase):
             for mount_point in (claim, nested):
                 with self.subTest(mount_point=mount_point), \
                         patch("controller.controller.sys.platform", "linux"), \
-                        patch.object(Controller, "_Controller__linux_mountinfo_mountpoints", return_value=[mount_point]), \
+                        patch.object(placement_publication, "linux_mountinfo_mountpoints", return_value=[mount_point]), \
                         patch("controller.controller.os.path.ismount", return_value=False):
                     self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED,
                                      self.controller._Controller__move_from_staging("Example Directory"))
@@ -16432,7 +16433,7 @@ class TestController(unittest.TestCase):
                         return False
                     return original_done()
 
-                original_rename = Controller._Controller__rename_no_replace
+                original_rename = placement_publication.rename_no_replace
 
                 def record_restore(rename_source, rename_destination):
                     return original_rename(rename_source, rename_destination)
@@ -16445,7 +16446,7 @@ class TestController(unittest.TestCase):
                     return result
 
                 with patch.object(future, "done", side_effect=finish_after_done_observation), \
-                        patch.object(Controller, "_Controller__rename_no_replace", side_effect=record_restore), \
+                        patch.object(placement_publication, "rename_no_replace", side_effect=record_restore), \
                         patch.object(Controller, "_Controller__remove_collision_claim_sidecar", side_effect=record_sidecar_removal):
                     self.controller.exit()
                     self.assertTrue(restore_finished.wait(1))
@@ -19253,14 +19254,14 @@ class TestController(unittest.TestCase):
         self.assertFalse(Path(staging, "release").exists())
 
     def _unsupported_private_collision_claims(self):
-        rename = Controller._Controller__rename_no_replace
+        rename = placement_publication.rename_no_replace
 
         def unsupported_private(source, destination):
             if os.path.basename(destination).startswith(".seedsync-retire-"):
                 raise OSError(errno.EINVAL, "fixture unsupported no-replace operation")
             return rename(source, destination)
 
-        return patch.object(Controller, "_Controller__rename_no_replace", side_effect=unsupported_private)
+        return patch.object(placement_publication, "rename_no_replace", side_effect=unsupported_private)
 
     def test_collision_compatibility_nested_batch_rescans_dispatches_and_finalizes(self):
         # Keep the real Scanner/Builder partial-map, missing sibling, local-only
@@ -19293,7 +19294,7 @@ class TestController(unittest.TestCase):
                         os.replace(replacement, source)
                     return rename(src, dst)
 
-                sync = self.controller._Controller__sync_directory_if_supported
+                sync = placement_publication.sync_directory_if_supported
                 calls = 0
 
                 def fail_claim_sync(directory):
@@ -19305,7 +19306,7 @@ class TestController(unittest.TestCase):
 
                 with self._unsupported_private_collision_claims(), \
                         patch("controller.controller.os.rename", side_effect=replace_then_rename), \
-                        patch.object(self.controller, "_Controller__sync_directory_if_supported",
+                        patch.object(placement_publication, "sync_directory_if_supported",
                                      side_effect=fail_claim_sync):
                     with self.assertRaises(OSError) as error:
                         self.controller._Controller__claim_collision_source(str(source))
@@ -19322,7 +19323,7 @@ class TestController(unittest.TestCase):
         _, _, _, _, _, staging = self._prepare_incomplete_collision_batch()
         source = Path(staging, "release", "nested", "complete.bin")
         before = os.lstat(source)
-        with patch.object(Controller, "_Controller__rename_no_replace",
+        with patch.object(placement_publication, "rename_no_replace",
                           side_effect=OSError(errno.EACCES, "fixture denied operation")), \
                 patch("controller.controller.os.rename") as ordinary:
             with self.assertRaises(OSError) as error:
@@ -19339,7 +19340,7 @@ class TestController(unittest.TestCase):
         before = os.lstat(source)
         with self._unsupported_private_collision_claims():
             claimed = self.controller._Controller__claim_collision_source(str(source))
-        native = Controller._Controller__rename_no_replace
+        native = placement_publication.rename_no_replace
         unavailable = False
 
         def native_restore(src, dst):
@@ -19347,10 +19348,10 @@ class TestController(unittest.TestCase):
             try:
                 return native(src, dst)
             except OSError as error:
-                unavailable = Controller._Controller__is_no_replace_capability_error(error)
+                unavailable = placement_publication.is_no_replace_capability_error(error)
                 raise
 
-        with patch.object(Controller, "_Controller__rename_no_replace", side_effect=native_restore), \
+        with patch.object(placement_publication, "rename_no_replace", side_effect=native_restore), \
                 patch("controller.controller.os.link", side_effect=OSError(errno.EACCES, "fixture hardlink denied")) as link:
             try:
                 self.controller._Controller__restore_collision_source(claimed, str(source), claimed + ".json", None)
@@ -19380,7 +19381,7 @@ class TestController(unittest.TestCase):
                             raise OSError(errno.EIO, "fixture interrupted restore cleanup")
                         return unlink(path, *args, **kwargs)
 
-                    with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "fixture unsupported rename")), \
+                    with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "fixture unsupported rename")), \
                             patch("controller.controller.os.unlink", side_effect=interrupt_claim_unlink):
                         with self.assertRaises(OSError):
                             self.controller._Controller__restore_collision_source(claimed, str(source), sidecar, None)
@@ -19410,7 +19411,7 @@ class TestController(unittest.TestCase):
                         link(src, dst, **kwargs)
                         Path(src).write_bytes(b"changed-claim")
 
-                    with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "fixture unsupported rename")), \
+                    with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "fixture unsupported rename")), \
                             patch("controller.controller.os.link", side_effect=change_after_link):
                         with self.assertRaises(OSError) as error:
                             self.controller._Controller__restore_collision_source(claimed, str(source), sidecar, None)
@@ -20254,7 +20255,7 @@ class TestController(unittest.TestCase):
         tracker.record_publication("destination", "replace", "destination")
         self.assertEqual(1, len(enabled.snapshot()["entries"]))
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_fallback_publication_lifecycle_is_ordered_and_path_free_for_file_and_directory(self, _directory_alternate):
         variants = (
             ("sample-file.bin", False),
@@ -20284,7 +20285,7 @@ class TestController(unittest.TestCase):
 
                     tracker = _MoveMutationTracker(name, trace)
                     with patch.object(
-                            Controller, "_Controller__rename_no_replace",
+                            placement_publication, "rename_no_replace",
                             side_effect=OSError(errno.EINVAL, "unsupported")):
                         Controller._Controller__publish_staging_no_replace(source, destination, tracker)
 
@@ -26115,8 +26116,8 @@ class TestController(unittest.TestCase):
                 trace.sync_enabled_state()
                 tracker = _MoveMutationTracker("tree", trace)
                 source_identity = os.lstat(source)
-                with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
-                        patch("controller.controller.shutil.copytree", side_effect=AssertionError("unexpected payload copy")), \
+                with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+                        patch("controller.placement_publication.shutil.copytree", side_effect=AssertionError("unexpected payload copy")), \
                         patch.object(trace, "record", side_effect=RuntimeError("sink")) if mode == "throwing" else patch.object(trace, "record", wraps=trace.record), \
                         patch("controller.controller.time.perf_counter_ns", side_effect=RuntimeError("clock")) if mode == "clock" else patch("controller.controller.time.perf_counter_ns", wraps=time.perf_counter_ns):
                     Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
@@ -26159,9 +26160,9 @@ class TestController(unittest.TestCase):
                     elif target == "symlink":
                         os.symlink(source, destination)
                     before = os.lstat(destination) if target != "absent" else None
-                    with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")) if unsupported else patch.object(Controller, "_Controller__rename_no_replace", wraps=Controller._Controller__rename_no_replace), \
-                            patch.object(Controller, "_Controller__copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")), \
-                            patch.object(Controller, "_Controller__rename_owned_directory", wraps=Controller._Controller__rename_owned_directory) as alternate:
+                    with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")) if unsupported else patch.object(placement_publication, "rename_no_replace", wraps=placement_publication.rename_no_replace), \
+                            patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")), \
+                            patch.object(placement_publication, "rename_owned_directory", wraps=placement_publication.rename_owned_directory) as alternate:
                         if target == "absent":
                             Controller._Controller__publish_staging_no_replace(str(source), str(destination))
                             self.assertFalse(source.exists())
@@ -26211,9 +26212,9 @@ class TestController(unittest.TestCase):
                     return result
 
                 tracker = _MoveMutationTracker()
-                with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+                with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
                         patch.object(retirement_journal, "source_tree_snapshot", side_effect=snapshot_then_race), \
-                        patch.object(Controller, "_Controller__copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")):
+                        patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")):
                     with self.assertRaises((OSError, CancelledError)):
                         Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
                 self.assertEqual("mutated", tracker.outcome.value)
@@ -26244,9 +26245,9 @@ class TestController(unittest.TestCase):
                 return original_stat(path, *args, **kwargs)
 
             tracker = _MoveMutationTracker()
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+            with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
                     patch("controller.controller.os.stat", side_effect=fail_first_reservation_stat), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary", side_effect=AssertionError("unknown reservation copied")):
+                    patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unknown reservation copied")):
                 with self.assertRaises(OSError) as caught:
                     Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
             self.assertEqual(errno.EAGAIN, caught.exception.errno)
@@ -26273,11 +26274,11 @@ class TestController(unittest.TestCase):
                     raise failure
                 return original_snapshot(path, ignore_root_ctime=ignore_root_ctime)
 
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.EINVAL, "unsupported")), \
                     patch.object(retirement_journal, "source_tree_snapshot", side_effect=read_snapshot), \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary",
-                                 wraps=Controller._Controller__copy_to_publish_temporary) as copy:
+                    patch.object(placement_publication, "copy_to_publish_temporary",
+                                 wraps=placement_publication.copy_to_publish_temporary) as copy:
                 with self.assertRaises(OSError) as caught:
                     Controller._Controller__publish_staging_no_replace(str(source), str(destination))
             self.assertIs(failure, caught.exception)
@@ -26308,9 +26309,9 @@ class TestController(unittest.TestCase):
                         foreign_identity = os.lstat(destination)
                     return original_rename(src, dst, *args, **kwargs)
 
-                with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+                with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
                         patch("controller.controller.os.rename", side_effect=replace_after_last_check), \
-                        patch.object(Controller, "_Controller__copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")):
+                        patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")):
                     if race == "empty_directory":
                         # Accepted residual: a foreign EMPTY directory swapped
                         # after our last check loses only its directory metadata.
@@ -26345,9 +26346,9 @@ class TestController(unittest.TestCase):
                         raise OSError(error_number, "injected alternate error")
                     return original_rename(src, dst, *args, **kwargs)
 
-                with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+                with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
                         patch("controller.controller.os.rename", side_effect=fail_directory_rename), \
-                        patch("controller.controller.shutil.copyfile", wraps=original_copy) as copy:
+                        patch("controller.placement_publication.shutil.copyfile", wraps=original_copy) as copy:
                     if error_number in (errno.EXDEV, errno.EINVAL):
                         Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
                         self.assertFalse(source.exists())
@@ -26376,15 +26377,15 @@ class TestController(unittest.TestCase):
             (source / "payload").write_bytes(b"source")
             destination = Path(root, "destination")
             boundary = SimpleNamespace(publish_no_replace=MagicMock(return_value=False))
-            with patch.object(Controller, "_Controller__rename_owned_directory", side_effect=AssertionError("gate bypassed")):
+            with patch.object(placement_publication, "rename_owned_directory", side_effect=AssertionError("gate bypassed")):
                 with self.assertRaises(Exception):
                     Controller._Controller__publish_staging_no_replace(str(source), str(destination), automatic_move_boundary=boundary)
             self.assertTrue(source.exists())
             self.assertFalse(destination.exists())
             alias = Path(root, "alias")
             os.symlink(source, alias)
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
-                    patch.object(Controller, "_Controller__rename_owned_directory", side_effect=AssertionError("symlink selected")):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+                    patch.object(placement_publication, "rename_owned_directory", side_effect=AssertionError("symlink selected")):
                 Controller._Controller__publish_staging_no_replace(str(alias), str(destination))
             self.assertTrue(destination.is_symlink())
             self.assertTrue(source.exists())
@@ -26397,7 +26398,7 @@ class TestController(unittest.TestCase):
             destination = os.path.join(destination_parent, "movie.mkv")
             os.makedirs(os.path.dirname(source)); os.mkdir(destination_parent)
             Path(source).write_bytes(b"payload")
-            original = Controller._Controller__rename_no_replace
+            original = placement_publication.rename_no_replace
             calls = []
 
             def rename_side_effect(src, dst):
@@ -26406,7 +26407,7 @@ class TestController(unittest.TestCase):
                     raise OSError(errno.EXDEV, "cross-device")
                 return original(src, dst)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_side_effect):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
                 Controller._Controller__publish_staging_no_replace(source, destination)
             self.assertFalse(os.path.exists(source))
             self.assertEqual(b"payload", Path(destination).read_bytes())
@@ -26429,7 +26430,7 @@ class TestController(unittest.TestCase):
                     raise OSError(errno.EXDEV, "cross-device")
                 raise FileExistsError(errno.EEXIST, "exists", destination)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_side_effect):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
                 with self.assertRaises(FileExistsError):
                     Controller._Controller__publish_staging_no_replace(source, destination)
             self.assertEqual(b"source", Path(source).read_bytes())
@@ -26449,7 +26450,7 @@ class TestController(unittest.TestCase):
                 calls.append((src, dst))
                 raise OSError(errno.EINVAL, "rename flags unsupported", dst)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=unsupported_no_replace):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=unsupported_no_replace):
                 Controller._Controller__publish_staging_no_replace(source, destination)
 
             self.assertEqual(2, len(calls))
@@ -26473,7 +26474,7 @@ class TestController(unittest.TestCase):
                     raise OSError(errno.EXDEV, "cross-device", dst)
                 raise OSError(errno.EINVAL, "rename flags unsupported", dst)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_side_effect), \
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect), \
                     patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")):
                 Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -26495,9 +26496,9 @@ class TestController(unittest.TestCase):
                 calls += 1
                 raise OSError(errno.EXDEV if calls == 1 else errno.EINVAL, "unsupported", dst)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_side_effect), \
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect), \
                     patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")), \
-                    patch("controller.controller.shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "full")):
+                    patch("controller.placement_publication.shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -26517,8 +26518,8 @@ class TestController(unittest.TestCase):
             os.chmod(source, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ):
                 Controller._Controller__publish_staging_no_replace(source, destination)
@@ -26542,7 +26543,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"private-payload")
             tracker = _MoveMutationTracker(name, trace)
             with patch.object(
-                    Controller, "_Controller__rename_no_replace",
+                    placement_publication, "rename_no_replace",
                     side_effect=OSError(errno.EINVAL, "unsupported")):
                 Controller._Controller__publish_staging_no_replace(source, destination, tracker)
 
@@ -26586,7 +26587,7 @@ class TestController(unittest.TestCase):
                 with open(custody_artifact_path, "wb") as handle:
                     handle.write(Path(os.path.join(spool, "breadcrumbs.jsonl")).read_bytes())
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_remove_source_phase_failure_records_partial_timings_and_retains_claim(self, _directory_alternate):
         name = "retained-claim.bin"
         with tempfile.TemporaryDirectory() as root:
@@ -26612,9 +26613,9 @@ class TestController(unittest.TestCase):
                 return original_rmtree(path, *args, **kwargs)
 
             with patch.object(
-                    Controller, "_Controller__rename_no_replace",
+                    placement_publication, "rename_no_replace",
                     side_effect=OSError(errno.EINVAL, "unsupported")), \
-                    patch("controller.controller.shutil.rmtree", side_effect=fail_claim_delete):
+                    patch("controller.placement_publication.shutil.rmtree", side_effect=fail_claim_delete):
                 with self.assertRaises(OSError):
                     Controller._Controller__publish_staging_no_replace(source, destination, tracker)
 
@@ -26658,19 +26659,19 @@ class TestController(unittest.TestCase):
             source.write_bytes(b"payload")
             expected = os.lstat(source)
             facts = {}
-            with patch.object(Controller, "_Controller__same_path_identity", return_value=False), \
+            with patch.object(placement_publication, "same_path_identity", return_value=False), \
                     patch("controller.controller.time.perf_counter_ns", side_effect=RuntimeError("clock")):
                 with self.assertRaises(OSError) as caught:
-                    Controller._Controller__remove_published_source(
+                    placement_publication.remove_published_source(
                         str(source), expected, None, publication_metrics={}, retirement_diagnostics=facts,
                     )
             self.assertEqual(errno.EAGAIN, caught.exception.errno)
             self.assertEqual("source_identity_check", facts["retirement_failure_phase"])
             self.assertEqual(b"payload", source.read_bytes())
             final_error = OSError(errno.EIO, "final sync failed")
-            with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=[None, final_error]):
+            with patch.object(placement_publication, "sync_directory_if_supported", side_effect=[None, final_error]):
                 with self.assertRaises(OSError) as caught:
-                    Controller._Controller__remove_published_source(str(source), expected, None, retirement_diagnostics=facts)
+                    placement_publication.remove_published_source(str(source), expected, None, retirement_diagnostics=facts)
             self.assertIs(final_error, caught.exception)
             self.assertEqual("claim_final_sync", facts["retirement_failure_phase"])
             self.assertFalse(source.exists())
@@ -26689,8 +26690,8 @@ class TestController(unittest.TestCase):
                     if outcome == "collision":
                         destination.write_bytes(b"existing")
                     with patch.object(trace, "record", side_effect=RuntimeError("sink")) if mode == "throwing" else patch.object(trace, "record", wraps=trace.record), \
-                            patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EACCES, "private")) if outcome == "permission" else patch.object(Controller, "_Controller__rename_no_replace", wraps=Controller._Controller__rename_no_replace), \
-                            patch.object(Controller, "_Controller__copy_to_publish_temporary", side_effect=AssertionError("unexpected fallback")):
+                            patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EACCES, "private")) if outcome == "permission" else patch.object(placement_publication, "rename_no_replace", wraps=placement_publication.rename_no_replace), \
+                            patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected fallback")):
                         if outcome == "success":
                             Controller._Controller__publish_staging_no_replace(str(source), str(destination), _MoveMutationTracker("private", trace))
                             self.assertFalse(source.exists())
@@ -26712,9 +26713,9 @@ class TestController(unittest.TestCase):
             source.mkdir()
             (source / "payload").write_bytes(b"fixture")
             failure = OSError(errno.ENOTSUP, "cannot inspect the Stage tree")
-            with patch("controller.controller.publication_tree_manifest", side_effect=failure), \
-                    patch.object(Controller, "_Controller__rename_no_replace") as rename, \
-                    patch.object(Controller, "_Controller__copy_to_publish_temporary") as copy:
+            with patch("controller.placement_publication.publication_tree_manifest", side_effect=failure), \
+                    patch.object(placement_publication, "rename_no_replace") as rename, \
+                    patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 with self.assertRaises(OSError) as caught:
                     Controller._Controller__publish_staging_no_replace(str(source), str(destination))
             self.assertIs(failure, caught.exception)
@@ -26741,7 +26742,7 @@ class TestController(unittest.TestCase):
 
                 copy_private = MagicMock(side_effect=lambda operation: operation())
                 boundary = SimpleNamespace(publish_no_replace=publish, copy_private=copy_private)
-                with patch.object(Controller, "_Controller__rename_no_replace",
+                with patch.object(placement_publication, "rename_no_replace",
                                   side_effect=OSError(errno.EXDEV, "different device")) as rename:
                     with self.assertRaises(OSError) as caught:
                         Controller._Controller__publish_staging_no_replace(
@@ -26773,9 +26774,9 @@ class TestController(unittest.TestCase):
                 return True
 
             boundary = SimpleNamespace(publish_no_replace=publish, copy_private=lambda operation: operation())
-            with patch.object(Controller, "_Controller__rename_no_replace",
+            with patch.object(placement_publication, "rename_no_replace",
                               side_effect=OSError(errno.ENOSYS, "unsupported")) as rename, \
-                    patch.object(Controller, "_Controller__rename_owned_directory",
+                    patch.object(placement_publication, "rename_owned_directory",
                                  return_value=OSError(errno.EXDEV, "different device")):
                 with self.assertRaises(OSError) as caught:
                     Controller._Controller__publish_staging_no_replace(
@@ -26820,7 +26821,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(facts["retirement_residue_unknown"])
             self.assertIsNone(facts["retirement_fuse_hidden_present"])
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_retirement_failure_diagnostics_preserve_outcomes_when_disabled_or_failing(self, _directory_alternate):
         for mode in ("off", "on", "throwing", "clock", "probe"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
@@ -26841,8 +26842,8 @@ class TestController(unittest.TestCase):
                         raise failure
                     return original_rmtree(path, *args, **kwargs)
 
-                with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
-                        patch("controller.controller.shutil.rmtree", side_effect=fail_claim), \
+                with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
+                        patch("controller.placement_publication.shutil.rmtree", side_effect=fail_claim), \
                         patch.object(trace, "record", side_effect=RuntimeError("sink")) if mode == "throwing" else patch.object(trace, "record", wraps=trace.record), \
                         patch("controller.controller.time.perf_counter_ns", side_effect=RuntimeError("clock")) if mode == "clock" else patch("controller.controller.time.perf_counter_ns", wraps=time.perf_counter_ns), \
                         patch.object(_MoveMutationTracker, "retirement_residue", side_effect=RuntimeError("probe")) if mode in ("off", "probe") else patch.object(_MoveMutationTracker, "retirement_residue", wraps=_MoveMutationTracker.retirement_residue) as probe:
@@ -26870,9 +26871,9 @@ class TestController(unittest.TestCase):
 
     def test_regular_file_copy_failures_are_classified_and_diagnostics_fail_open(self):
         for operation, error_number, target in (
-                ("copy", errno.ENOSPC, "controller.controller.shutil.copyfile"),
-                ("sync", errno.EIO, "controller.controller.Controller._Controller__sync_publish_temporary"),
-                ("metadata", errno.EACCES, "controller.controller.shutil.copystat")):
+                ("copy", errno.ENOSPC, "controller.placement_publication.shutil.copyfile"),
+                ("sync", errno.EIO, "controller.placement_publication.sync_publish_temporary"),
+                ("metadata", errno.EACCES, "controller.placement_publication.shutil.copystat")):
             with self.subTest(operation=operation):
                 with tempfile.TemporaryDirectory() as root:
                     spool = os.path.join(root, "breadcrumbs")
@@ -26887,7 +26888,7 @@ class TestController(unittest.TestCase):
                     tracker = _MoveMutationTracker("sample.bin", trace)
                     target_patch = patch(target, side_effect=OSError(error_number, "private detail"))
                     with patch.object(
-                            Controller, "_Controller__rename_no_replace",
+                            placement_publication, "rename_no_replace",
                             side_effect=OSError(errno.EINVAL, "unsupported")), target_patch:
                         with self.assertRaises(OSError):
                             Controller._Controller__publish_staging_no_replace(source, destination, tracker)
@@ -26935,7 +26936,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
             with patch("controller.controller.time.perf_counter_ns",
                        side_effect=AssertionError("disabled copy measured")) as clock, \
-                    patch.object(Controller, "_Controller__rename_no_replace",
+                    patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
                 Controller._Controller__publish_staging_no_replace(
                     source, destination, _MoveMutationTracker("sample.bin", disabled),
@@ -26954,7 +26955,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
             with patch("controller.controller.time.perf_counter_ns",
                        side_effect=AssertionError("failed gate reached clock")) as clock, \
-                    patch.object(Controller, "_Controller__rename_no_replace",
+                    patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
                 Controller._Controller__publish_staging_no_replace(
                     source, destination, _MoveMutationTracker("sample.bin", gate),
@@ -26971,7 +26972,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
             with patch("controller.controller.time.perf_counter_ns",
                        side_effect=RuntimeError("clock")), \
-                    patch.object(Controller, "_Controller__rename_no_replace",
+                    patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
                 Controller._Controller__publish_staging_no_replace(
                     source, destination, _MoveMutationTracker("sample.bin", clock_failure),
@@ -27001,7 +27002,7 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
             with patch("controller.controller.time.perf_counter_ns",
                        side_effect=[0, 9_223_372_036_854_775_808]), \
-                    patch.object(Controller, "_Controller__rename_no_replace",
+                    patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
                 Controller._Controller__publish_staging_no_replace(
                     source, destination, _MoveMutationTracker("sample.bin", bounded_clock),
@@ -27023,7 +27024,7 @@ class TestController(unittest.TestCase):
             os.makedirs(os.path.dirname(source)); os.mkdir(parent)
             Path(source).write_bytes(b"payload")
             with patch.object(sink_failure, "record", side_effect=RuntimeError("sink")), \
-                    patch.object(Controller, "_Controller__rename_no_replace",
+                    patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
                 Controller._Controller__publish_staging_no_replace(
                     source, destination, _MoveMutationTracker("sample.bin", sink_failure),
@@ -27039,7 +27040,7 @@ class TestController(unittest.TestCase):
             callback = MagicMock(side_effect=RuntimeError("diagnostic callback"))
             self.assertEqual(
                 destination,
-                Controller._Controller__copy_regular_file_to_temporary(
+                placement_publication.copy_regular_file_to_temporary(
                     source, destination,
                     mutation_tracker=_MoveMutationTracker("sample.bin", callback_trace),
                     metrics_callback=callback,
@@ -27065,7 +27066,7 @@ class TestController(unittest.TestCase):
                         self.addCleanup(trace.close)
                         destination = Path(root, "observed.bin" if enabled else "ordinary.bin")
                         metrics = MagicMock()
-                        self.assertEqual(str(destination), Controller._Controller__copy_regular_file_to_temporary(
+                        self.assertEqual(str(destination), placement_publication.copy_regular_file_to_temporary(
                             anchored_source, str(destination), mutation_tracker=_MoveMutationTracker("fixture", trace),
                             metrics_callback=metrics, follow_source_descriptor=True,
                         ))
@@ -27079,7 +27080,7 @@ class TestController(unittest.TestCase):
                         else:
                             metrics.assert_not_called()
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_portable_publish_preserves_nested_symlink_without_leaving_private_temporary(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -27089,8 +27090,8 @@ class TestController(unittest.TestCase):
             os.symlink("movie.mkv", os.path.join(source, "movie.link"))
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ):
                 Controller._Controller__publish_staging_no_replace(source, destination)
@@ -27100,7 +27101,7 @@ class TestController(unittest.TestCase):
             self.assertEqual("movie.mkv", os.readlink(os.path.join(destination, "movie.link")))
             self.assertEqual([], [p for p in os.listdir(destination_parent) if p.startswith(".seedsync-publish-")])
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_unsupported_directory_publish_uses_exclusive_directory_reservation(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -27108,7 +27109,7 @@ class TestController(unittest.TestCase):
             destination = os.path.join(destination_parent, "release")
             os.makedirs(os.path.join(source, "nested")); os.mkdir(destination_parent)
             Path(os.path.join(source, "nested", "movie.mkv")).write_bytes(b"payload")
-            original = Controller._Controller__rename_no_replace
+            original = placement_publication.rename_no_replace
             calls = 0
 
             def rename_side_effect(src, dst):
@@ -27120,7 +27121,7 @@ class TestController(unittest.TestCase):
                     raise OSError(errno.EINVAL, "rename flags unsupported", dst)
                 return original(src, dst)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_side_effect):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
                 Controller._Controller__publish_staging_no_replace(source, destination)
 
             self.assertFalse(os.path.exists(source))
@@ -27136,8 +27137,8 @@ class TestController(unittest.TestCase):
             Path(source).write_bytes(b"payload")
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EACCES, "permission denied", destination),
             ):
                 with self.assertRaises(OSError) as error:
@@ -27165,7 +27166,7 @@ class TestController(unittest.TestCase):
                 Path(destination).write_bytes(b"racer")
                 raise FileExistsError(errno.EEXIST, "exists", destination)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_side_effect):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
                 with self.assertRaises(FileExistsError):
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27173,7 +27174,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"racer", Path(destination).read_bytes())
             self.assertEqual([], [p for p in os.listdir(destination_parent) if p.startswith(".seedsync-publish-")])
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_temporary_directory_copy_failure_cleans_private_root_and_preserves_source(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -27183,10 +27184,10 @@ class TestController(unittest.TestCase):
             Path(os.path.join(source, "movie.mkv")).write_bytes(b"payload")
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EXDEV, "cross-device", destination),
-            ), patch("controller.controller.shutil.copytree", side_effect=OSError(errno.ENOSPC, "full")):
+            ), patch("controller.placement_publication.shutil.copytree", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27210,10 +27211,10 @@ class TestController(unittest.TestCase):
                 return result
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
-            ), patch("controller.controller.shutil.copyfile", side_effect=copy_then_change):
+            ), patch("controller.placement_publication.shutil.copyfile", side_effect=copy_then_change):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27245,8 +27246,8 @@ class TestController(unittest.TestCase):
                 return result
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ), patch.object(retirement_journal, "source_tree_snapshot", side_effect=snapshot_then_replace):
                 with self.assertRaises(OSError) as error:
@@ -27266,7 +27267,7 @@ class TestController(unittest.TestCase):
             os.makedirs(os.path.dirname(source)); os.mkdir(destination_parent)
             Path(source).write_bytes(b"source")
             Path(replacement).write_bytes(b"replacement")
-            original_same_path_identity = Controller._Controller__same_path_identity
+            original_same_path_identity = placement_publication.same_path_identity
             source_identity_checks = 0
 
             def swap_after_cleanup_check(path, expected):
@@ -27279,10 +27280,10 @@ class TestController(unittest.TestCase):
                 return result
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
-            ), patch.object(Controller, "_Controller__same_path_identity", side_effect=swap_after_cleanup_check):
+            ), patch.object(placement_publication, "same_path_identity", side_effect=swap_after_cleanup_check):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27314,10 +27315,10 @@ class TestController(unittest.TestCase):
                 return b"replacement"
 
             cleanup_private = MagicMock(side_effect=lambda operation: operation())
-            with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=sync_parent), \
+            with patch.object(placement_publication, "sync_directory_if_supported", side_effect=sync_parent), \
                     patch.object(retirement_journal, "source_tree_snapshot", side_effect=mismatched_snapshot):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__remove_published_source(
+                    placement_publication.remove_published_source(
                         source, source_stat, source_snapshot, cleanup_private=cleanup_private,
                     )
 
@@ -27328,7 +27329,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(1, len(claims))
             self.assertEqual(b"source", Path(os.path.join(source_parent, claims[0])).read_bytes())
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_same_target_symlink_replacement_fails_identity_proof_and_preserves_source(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -27345,12 +27346,12 @@ class TestController(unittest.TestCase):
                     os.symlink("movie.mkv", destination_link)
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ), patch.object(
-                Controller,
-                "_Controller__sync_directory_if_supported",
+                placement_publication,
+                "sync_directory_if_supported",
                 side_effect=replace_destination_after_symlink_publish,
             ):
                 with self.assertRaises(OSError) as error:
@@ -27369,11 +27370,11 @@ class TestController(unittest.TestCase):
                     patch("controller.controller.os.fsync"), \
                     patch("controller.controller.os.close"), \
                     patch("controller.controller.os.name", "nt"):
-                Controller._Controller__sync_publish_temporary(temporary_path)
+                placement_publication.sync_publish_temporary(temporary_path)
 
             self.assertTrue(open_file.call_args[0][1] & os.O_RDWR)
 
-    @patch.object(Controller, "_Controller__rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
+    @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "copy path required"))
     def test_nested_directory_portable_publish_does_not_recursively_recopy_temporary_children(self, _directory_alternate):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "staging", "release")
@@ -27384,10 +27385,10 @@ class TestController(unittest.TestCase):
             original_copytree = shutil.copytree
 
             with patch.object(
-                Controller,
-                "_Controller__rename_no_replace",
+                placement_publication,
+                "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
-            ), patch("controller.controller.shutil.copytree", wraps=original_copytree) as copytree:
+            ), patch("controller.placement_publication.shutil.copytree", wraps=original_copytree) as copytree:
                 Controller._Controller__publish_staging_no_replace(source, destination)
 
             # copytree recursively calls itself once for the source's nested
@@ -27398,6 +27399,41 @@ class TestController(unittest.TestCase):
             self.assertFalse(os.path.exists(source))
             self.assertEqual(b"payload", Path(os.path.join(destination, "nested", "movie.mkv")).read_bytes())
             self.assertEqual([], [p for p in os.listdir(destination_parent) if p.startswith(".seedsync-publish-")])
+
+    def test_scratch_hardlink_fallback_requires_the_link_attempt_to_fail(self):
+        for phase in ("guard", "sync"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
+                scratch, destination = Path(root, "scratch.bin"), Path(root, "final.bin")
+                scratch.write_bytes(b"complete fixture")
+                failure = OSError(errno.ENOTSUP, f"synthetic {phase} observation failed")
+                attempts = 0
+
+                def publish(operation):
+                    nonlocal attempts
+                    attempts += 1
+                    if phase == "guard" and attempts == 1:
+                        raise failure
+                    operation()
+                    return True
+
+                boundary = SimpleNamespace(publish_no_replace=publish)
+                sync = patch.object(placement_publication, "sync_directory_if_supported", side_effect=failure) \
+                    if phase == "sync" else nullcontext()
+                with sync, patch.object(placement_publication, "publish_regular_file_exclusively",
+                                        wraps=placement_publication.publish_regular_file_exclusively) as exclusive:
+                    with self.assertRaises(OSError) as caught:
+                        placement_publication.publish_temporary_no_replace(
+                            str(scratch), str(destination), automatic_move_boundary=boundary,
+                        )
+                    self.assertIs(failure, caught.exception)
+                    exclusive.assert_not_called()
+                self.assertEqual(1, attempts)
+                self.assertEqual(b"complete fixture", scratch.read_bytes())
+                if phase == "guard":
+                    self.assertFalse(destination.exists())
+                else:
+                    self.assertTrue(os.path.samestat(scratch.stat(), destination.stat()))
+                    self.assertEqual(b"complete fixture", destination.read_bytes())
 
     def test_post_sync_replacement_fails_hardlink_and_exclusive_publication(self):
         for hardlinks_available in (True, False):
@@ -27411,17 +27447,17 @@ class TestController(unittest.TestCase):
                 def replace_after_sync(_path):
                     os.replace(racer, destination)
 
-                patches = [patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=replace_after_sync)]
+                patches = [patch.object(placement_publication, "sync_directory_if_supported", side_effect=replace_after_sync)]
                 if not hardlinks_available:
                     patches.append(patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")))
                 with patches[0]:
                     if len(patches) == 2:
                         with patches[1]:
                             with self.assertRaises(OSError) as error:
-                                Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                                placement_publication.publish_temporary_no_replace(temporary_path, destination)
                     else:
                         with self.assertRaises(OSError) as error:
-                            Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                            placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
                 self.assertEqual(errno.EAGAIN, error.exception.errno)
                 self.assertEqual(b"racer", Path(destination).read_bytes())
@@ -27438,17 +27474,17 @@ class TestController(unittest.TestCase):
                     changed_time = os.stat(destination).st_mtime_ns + 1_000_000_000
                     os.utime(destination, ns=(changed_time, changed_time))
 
-                patches = [patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=mutate_after_sync)]
+                patches = [patch.object(placement_publication, "sync_directory_if_supported", side_effect=mutate_after_sync)]
                 if not hardlinks_available:
                     patches.append(patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")))
                 with patches[0]:
                     if len(patches) == 2:
                         with patches[1]:
                             with self.assertRaises(OSError) as error:
-                                Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                                placement_publication.publish_temporary_no_replace(temporary_path, destination)
                     else:
                         with self.assertRaises(OSError) as error:
-                            Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                            placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
                 self.assertEqual(errno.EAGAIN, error.exception.errno)
                 self.assertEqual(b"racer!!", Path(destination).read_bytes())
@@ -27467,7 +27503,7 @@ class TestController(unittest.TestCase):
                     changed_time = os.stat(destination).st_mtime_ns + 1_000_000_000
                     os.utime(destination, ns=(changed_time, changed_time))
 
-            with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=mutate_native_after_sync):
+            with patch.object(placement_publication, "sync_directory_if_supported", side_effect=mutate_native_after_sync):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27487,9 +27523,9 @@ class TestController(unittest.TestCase):
                     os.rename(destination, moved)
                     os.mkdir(destination)
 
-            with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=replace_directory_after_sync):
+            with patch.object(placement_publication, "sync_directory_if_supported", side_effect=replace_directory_after_sync):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                    placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertTrue(os.path.isdir(moved))
@@ -27505,7 +27541,7 @@ class TestController(unittest.TestCase):
                     os.rename(destination, moved)
                     Path(destination).write_bytes(b"racer")
 
-            with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=replace_native_after_sync):
+            with patch.object(placement_publication, "sync_directory_if_supported", side_effect=replace_native_after_sync):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27518,9 +27554,9 @@ class TestController(unittest.TestCase):
             temporary_path = os.path.join(root, "temporary")
             destination = os.path.join(root, "destination")
             Path(temporary_path).write_bytes(b"payload")
-            with patch("controller.controller.shutil.copystat") as copy_stat, \
+            with patch("controller.placement_publication.shutil.copystat") as copy_stat, \
                     patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")):
-                Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
             copy_stat.assert_not_called()
 
@@ -27533,7 +27569,7 @@ class TestController(unittest.TestCase):
             os.makedirs(nested); os.mkdir(destination_parent)
             Path(os.path.join(nested, "movie.mkv")).write_bytes(b"payload")
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported", destination)), \
+            with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported", destination)), \
                     patch("controller.controller.os.path.ismount", side_effect=lambda path: path == nested):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
@@ -27553,7 +27589,7 @@ class TestController(unittest.TestCase):
                     patch("builtins.open", mock_open(read_data=mountinfo)), \
                     patch("controller.controller.os.path.ismount", return_value=False):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__reject_nested_mounts_or_reparse_points(source)
+                    placement_publication.reject_nested_mounts_or_reparse_points(source)
 
             self.assertEqual(errno.EXDEV, error.exception.errno)
 
@@ -27567,14 +27603,14 @@ class TestController(unittest.TestCase):
             with patch("controller.controller.sys.platform", "linux"), \
                     patch("builtins.open", mock_open(read_data=mountinfo)), \
                     patch("controller.controller.os.path.ismount", return_value=False):
-                Controller._Controller__reject_nested_mounts_or_reparse_points(source)
+                placement_publication.reject_nested_mounts_or_reparse_points(source)
 
     def test_reparse_point_source_root_is_rejected(self):
         root_stat = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=1)
         with patch("controller.controller.stat.FILE_ATTRIBUTE_REPARSE_POINT", 1, create=True), \
                 patch("controller.controller.os.lstat", return_value=root_stat):
             with self.assertRaises(OSError) as error:
-                Controller._Controller__reject_nested_mounts_or_reparse_points("C:\\staging")
+                placement_publication.reject_nested_mounts_or_reparse_points("C:\\staging")
 
         self.assertEqual(errno.EXDEV, error.exception.errno)
 
@@ -27588,7 +27624,7 @@ class TestController(unittest.TestCase):
             timestamp = 1_700_000_000_123_456_789
             os.utime(temporary_path, ns=(timestamp, timestamp))
             with patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")):
-                Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
             destination_stat = os.stat(destination)
             self.assertEqual(0o640, stat.S_IMODE(destination_stat.st_mode))
@@ -27604,7 +27640,7 @@ class TestController(unittest.TestCase):
 
             with patch("controller.controller.os.name", "nt"), \
                     patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")):
-                Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
             self.assertEqual(b"payload", Path(destination).read_bytes())
             self.assertFalse(os.path.exists(temporary_path))
@@ -27624,9 +27660,9 @@ class TestController(unittest.TestCase):
                     changed_time = os.stat(destination_child).st_mtime_ns + 1_000_000_000
                     os.utime(destination_child, ns=(changed_time, changed_time))
 
-            with patch.object(Controller, "_Controller__sync_directory_if_supported", side_effect=replace_child_after_sync):
+            with patch.object(placement_publication, "sync_directory_if_supported", side_effect=replace_child_after_sync):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_temporary_no_replace(temporary_path, destination)
+                    placement_publication.publish_temporary_no_replace(temporary_path, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertTrue(os.path.isdir(destination))
@@ -27649,8 +27685,8 @@ class TestController(unittest.TestCase):
                 os.chmod(source, 0o600)
                 return result
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported", destination)), \
-                    patch("controller.controller.shutil.copyfile", side_effect=copy_then_restore_mtime):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported", destination)), \
+                    patch("controller.placement_publication.shutil.copyfile", side_effect=copy_then_restore_mtime):
                 with self.assertRaises(OSError) as error:
                     Controller._Controller__publish_staging_no_replace(source, destination)
 
@@ -27679,7 +27715,7 @@ class TestController(unittest.TestCase):
                     raise OSError(errno.EACCES, "cleanup denied", path)
                 return original_unlink(path, *args, **kwargs)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=rename_then_conflict), \
+            with patch.object(placement_publication, "rename_no_replace", side_effect=rename_then_conflict), \
                     patch("controller.controller.os.unlink", side_effect=fail_private_cleanup):
                 with self.assertRaises(FileExistsError):
                     Controller._Controller__publish_staging_no_replace(source, destination)
@@ -27716,13 +27752,13 @@ class TestController(unittest.TestCase):
             Path(src).write_bytes(b"source")
             self.controller._Controller__staging_path = staging
             self.controller._Controller__legacy_local_path = final
-            original = Controller._Controller__rename_no_replace
+            original = placement_publication.rename_no_replace
 
             def create_destination_then_publish(source, destination):
                 Path(destination).write_bytes(b"racer")
                 return original(source, destination)
 
-            with patch.object(Controller, "_Controller__rename_no_replace", side_effect=create_destination_then_publish):
+            with patch.object(placement_publication, "rename_no_replace", side_effect=create_destination_then_publish):
                 result = self.controller._Controller__move_from_staging("movie.mkv")
             self.assertEqual(Controller.MoveFromStagingResult.CONFLICT, result)
             self.assertEqual(b"source", Path(src).read_bytes())

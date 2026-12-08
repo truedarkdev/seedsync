@@ -10,6 +10,7 @@ from lftp import LftpJobStatus
 from datetime import datetime
 from unittest.mock import patch
 from common.path_pair import PathPair
+from controller import placement_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
@@ -232,7 +233,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             return None
         return proof
     original_probe=active_module._probe_pending_regular
-    original_rename=Controller._Controller__rename_no_replace
+    original_rename=placement_publication.rename_no_replace
     source_identity=os.lstat(stage/name)
     rename_injections=[]
     def rename(source, destination):
@@ -319,7 +320,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 patch.object(_AutomaticMoveBoundary,'publish_no_replace',publish), \
                 patch.object(_AutomaticMoveBoundary,'bind_move_invalidation',bind), \
                 patch.object(_AutomaticMoveBoundary,'record_final_publication',record_publication), \
-                patch.object(Controller, '_Controller__rename_no_replace', side_effect=rename), \
+                patch.object(placement_publication, 'rename_no_replace', side_effect=rename), \
                 patch.object(os, 'unlink', side_effect=unlink), \
                 patch.object(_MoveMutationTracker, 'capture_regular_destination', capture_destination):
             process.start(); assert entered.get(timeout=10)=='early'
@@ -677,7 +678,7 @@ def test_regular_link_journal_recovery_retains_verified_destination_metadata(tmp
             raise OSError(errno.EIO, "injected claim failure")
         return real_unlink(path, *args, **kwargs)
     tracker = _MoveMutationTracker()
-    with patch.object(Controller, "_Controller__rename_no_replace", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")), \
+    with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")), \
             patch.object(os, "unlink", side_effect=fail_first_claim):
         with pytest.raises(OSError):
             Controller._Controller__publish_staging_no_replace(
@@ -685,7 +686,7 @@ def test_regular_link_journal_recovery_retains_verified_destination_metadata(tmp
                 retirement_roots=(str(staging), str(final)))
     assert rejected and destination.read_bytes() == b"payload"
     recovered = _MoveMutationTracker()
-    assert Controller._Controller__settle_retirement_journal(
+    assert placement_publication.settle_retirement_journal(
         str(source), str(destination), None, None, (str(staging), str(final)), recovered) is True
     observed=os.lstat(destination)
     assert recovered.published_regular_stat is not None

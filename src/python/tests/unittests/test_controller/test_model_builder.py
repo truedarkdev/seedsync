@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from system import SystemFile, SystemScanner
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ActiveProgressOverlay, ModelError, ModelFile, Model
+from controller import placement_publication
 from controller import Controller, ModelBuilder
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from controller.bounded_render import _copy_local_sources
@@ -10575,7 +10576,7 @@ class TestModelBuilder(unittest.TestCase):
             (local / ".seedsync-publish-not-private").write_bytes(b"u" * 7)
             staged = Path(directory, "staged.bin")
             staged.write_bytes(b"s" * 33)
-            scratch_path, cleanup_dir = Controller._Controller__copy_to_publish_temporary(
+            scratch_path, cleanup_dir = placement_publication.copy_to_publish_temporary(
                 str(staged), str(local),
             )
             scratch = Path(scratch_path)
