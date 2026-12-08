@@ -95,6 +95,10 @@ from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGR
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
 from .bounded_render import DetachedRender, PreparedRenderReturn
+from .child_finalization import (
+    ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
+    child_finalization_authority, normalize_child_candidates,
+)
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import datetime_strictly_after as _datetime_strictly_after
@@ -2466,12 +2470,6 @@ _CHILD_FINALIZATION_RESULT_REASONS = {
     "exception": "dispatch_exception",
     "unknown": "unexpected_result",
 }
-_CHILD_FINALIZATION_AUTHORITY_REASONS = {
-    (True, True): "reconciled_both_sides",
-    (False, True): "local_unreconciled",
-    (True, False): "remote_unreconciled",
-    (False, False): "local_and_remote_unreconciled",
-}
 
 
 def _bounded_child_finalization_count(value: object) -> int:
@@ -2496,13 +2494,9 @@ def _child_finalization_trace_result(result: object) -> str:
     return "unknown"
 
 
-def _child_finalization_trace_identity(
-        root_name: str, relative_path: str, path_pair_id: Optional[str],
-) -> Optional[str]:
+def _child_finalization_trace_identity(file_id: str) -> Optional[str]:
     try:
-        return opaque_trace_correlation(
-            ModelFile.build_file_id(root_name + "/" + relative_path, path_pair_id),
-        )
+        return opaque_trace_correlation(file_id)
     except Exception:
         return None
 
@@ -4843,26 +4837,16 @@ class ModelUpdater(_ControllerCoreAccess):
             if batch.closed and tokens is not None and tokens[0] != batch.scan_tokens[0]:
                 del batches[pair_id]
 
-    def __prepare_child_reconcile_batches(self, candidates: tuple, active_file_ids: set[str]) -> None:
+    def __prepare_child_reconcile_batches(
+            self, candidates: tuple[ChildFinalizationCandidate, ...], active_file_ids: set[str],
+    ) -> None:
         controller = self._controller
         self.__settle_child_reconcile_batches()
         proof = getattr(controller, "_child_placement_source_proof", None)
         if not callable(proof) or not isinstance(controller._Controller__local_scan_process, ScannerProcess):
             return
         batches = self.__child_reconcile_batches
-        next_children: dict[str, list[tuple[str, str]]] = {}
-        for root_file_id, relative_path in candidates:
-            try:
-                pair_id, root_name = json.loads(root_file_id)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(pair_id, str) or not isinstance(root_name, str) or \
-                    not isinstance(relative_path, str) or pair_id in batches or \
-                    ModelFile.build_file_id(root_name + "/" + relative_path, pair_id) in active_file_ids:
-                continue
-            children = next_children.setdefault(pair_id, [])
-            if len(children) < 2:
-                children.append((root_name, relative_path))
+        next_children = child_batch_candidates(candidates, active_file_ids, batches.keys())
         for pair_id, children in next_children.items():
             if len(children) != 2 or (tokens := self.__child_reconcile_scan_tokens(pair_id)) is None:
                 continue
@@ -15667,19 +15651,15 @@ class ModelUpdater(_ControllerCoreAccess):
                     getattr(controller, "_Controller__progress_publication_epoch", None),
                 ),
             }
+            active_leaf_transfers = active_child_transfers(raw_lftp_statuses)
             active_leaf_file_ids = {
-                status.file_id for status in raw_lftp_statuses
-                if getattr(status, "type", None) in (
-                    LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET,
-                ) and getattr(status, "state", None) in (
-                    LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
-                ) and isinstance(getattr(status, "file_id", None), str)
+                status.file_id for status in active_leaf_transfers
+                if isinstance(getattr(status, "file_id", None), str)
             }
             candidate_reason_query = getattr(
                 model_builder, "get_finalizable_staging_leaf_candidate_reason", None,
             )
             candidate_subject_sources: dict[tuple[str, str], set[str]] = {}
-            active_candidate_subjects: set[tuple[str, str]] = set()
 
             def add_candidate_subject(file_name: object, path_pair_id: object, source: str) -> None:
                 if not isinstance(file_name, str) or "/" not in file_name or "\\" in file_name or \
@@ -15692,17 +15672,9 @@ class ModelUpdater(_ControllerCoreAccess):
                 relative_path = "/".join(parts[1:])
                 subject = (root_file_id, relative_path)
                 candidate_subject_sources.setdefault(subject, set()).add(source)
-                if source == "active_GET_PGET":
-                    active_candidate_subjects.add(subject)
 
             if child_candidate_trace_enabled and callable(candidate_reason_query):
-                for status in raw_lftp_statuses:
-                    if getattr(status, "type", None) not in (
-                            LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET,
-                    ) or getattr(status, "state", None) not in (
-                            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
-                    ):
-                        continue
+                for status in active_leaf_transfers:
                     add_candidate_subject(
                         getattr(status, "name", None),
                         getattr(status, "path_pair_id", None),
@@ -15734,26 +15706,15 @@ class ModelUpdater(_ControllerCoreAccess):
                             "size", "mtime", "match",
                     }:
                         continue
-                    try:
-                        parsed_root = json.loads(root_file_id)
-                    except (TypeError, ValueError):
-                        parsed_root = None
-                    pair_id, root_name = (
-                        (parsed_root[0], parsed_root[1])
-                        if isinstance(parsed_root, list) and len(parsed_root) == 2
-                        and isinstance(parsed_root[0], str) and isinstance(parsed_root[1], str)
-                        else (None, root_file_id)
-                    )
                     source = "both" if len(sources) > 1 else next(iter(sources))
-                    active_leaf = (root_file_id, relative_path) in active_candidate_subjects
+                    active_leaf = "active_GET_PGET" in sources
+                    candidate = ChildFinalizationCandidate.from_root_id(root_file_id, relative_path)
                     bounded_status_source = (
                         lftp_status_source
                         if lftp_status_source in _COMPLETION_GATE_LFTP_SOURCES
                         else "unknown"
                     )
-                    child_identity = _child_finalization_trace_identity(
-                        root_name, relative_path, pair_id,
-                    )
+                    child_identity = _child_finalization_trace_identity(candidate.file_id)
                     if child_candidate_events is not None:
                         try:
                             source_monotonic_ns = time.monotonic_ns()
@@ -15822,20 +15783,8 @@ class ModelUpdater(_ControllerCoreAccess):
                 candidate_discovery_reason = "provider_exception"
             if not isinstance(candidates, tuple):
                 candidate_discovery_reason = "invalid_collection"
-            candidate_file_ids: set[str] = set()
-            if isinstance(candidates, tuple):
-                for root_file_id, relative_path in candidates:
-                    if not isinstance(root_file_id, str) or not isinstance(relative_path, str):
-                        continue
-                    try:
-                        parsed = json.loads(root_file_id)
-                    except (TypeError, ValueError):
-                        parsed = None
-                    root_name = parsed[1] if isinstance(parsed, list) and len(parsed) == 2 and \
-                        isinstance(parsed[0], str) and isinstance(parsed[1], str) else root_file_id
-                    path_pair_id = parsed[0] if isinstance(parsed, list) and len(parsed) == 2 and \
-                        isinstance(parsed[0], str) and isinstance(parsed[1], str) else None
-                    candidate_file_ids.add(ModelFile.build_file_id(root_name + "/" + relative_path, path_pair_id))
+            parsed_candidates = normalize_child_candidates(candidates)
+            candidate_file_ids = {candidate.file_id for candidate in parsed_candidates}
             candidate_trace_level = (
                 "warning" if candidate_discovery_reason == "provider_exception" else "info"
             )
@@ -15891,42 +15840,25 @@ class ModelUpdater(_ControllerCoreAccess):
             prune_child_retry = getattr(controller, "_prune_child_finalization_retry_state", None)
             if callable(prune_child_retry):
                 prune_child_retry(candidate_file_ids)
-            self.__prepare_child_reconcile_batches(candidates if isinstance(candidates, tuple) else (),
-                                                   active_leaf_file_ids)
-            for root_file_id, relative_path in candidates if isinstance(candidates, tuple) else ():
-                if not isinstance(root_file_id, str) or not isinstance(relative_path, str):
-                    continue
-                try:
-                    parsed = json.loads(root_file_id)
-                except (TypeError, ValueError):
-                    parsed = None
-                if isinstance(parsed, list) and len(parsed) == 2 and \
-                        isinstance(parsed[0], str) and isinstance(parsed[1], str):
-                    path_pair_id, root_name = parsed
-                else:
-                    path_pair_id, root_name = None, root_file_id
+            self.__prepare_child_reconcile_batches(parsed_candidates, active_leaf_file_ids)
+            for candidate in parsed_candidates:
+                root_name, relative_path, path_pair_id = (
+                    candidate.root_name, candidate.relative_path, candidate.path_pair_id,
+                )
                 local_authoritative = path_pair_id in controller._Controller__reconciled_local_path_pair_ids
                 remote_authoritative = path_pair_id in controller._Controller__reconciled_remote_path_pair_ids
-                child_file_id = ModelFile.build_file_id(
-                    root_name + "/" + relative_path, path_pair_id,
-                )
-                active_leaf = child_file_id in active_leaf_file_ids
-                authority_accepted = local_authoritative and remote_authoritative
+                retired_resume = False
                 if remote_authoritative and not local_authoritative:
                     resume_route = getattr(controller, "_has_retired_child_resume_route", None)
                     if callable(resume_route):
                         try:
-                            authority_accepted = resume_route(
-                                root_name, root_name + "/" + relative_path, path_pair_id,
-                            ) is True
+                            retired_resume = resume_route(root_name, candidate.child_name, path_pair_id) is True
                         except Exception:
-                            authority_accepted = False
-                authority_reason = _CHILD_FINALIZATION_AUTHORITY_REASONS[
-                    (local_authoritative, remote_authoritative)
-                ]
-                if authority_accepted and active_leaf:
-                    authority_accepted = False
-                    authority_reason = "active_leaf_transfer"
+                            pass
+                authority = child_finalization_authority(
+                    local=local_authoritative, remote=remote_authoritative, retired_resume=retired_resume,
+                    active_leaf=candidate.file_id in active_leaf_file_ids,
+                )
                 child_trace_identity = None
                 parent_correlation = None
                 if child_trace_info_enabled or child_trace_warning_enabled:
@@ -15939,9 +15871,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     except Exception:
                         parent_correlation = None
                 if child_trace_info_enabled:
-                    child_trace_identity = _child_finalization_trace_identity(
-                        root_name, relative_path, path_pair_id,
-                    )
+                    child_trace_identity = _child_finalization_trace_identity(candidate.file_id)
                     source_monotonic_ns = _child_finalization_monotonic_ns()
                     _record_child_finalization_breadcrumb(
                         controller,
@@ -15949,8 +15879,8 @@ class ModelUpdater(_ControllerCoreAccess):
                         lambda: {
                             "schema": _CHILD_FINALIZATION_TRACE_SCHEMA,
                             "phase": "authority",
-                            "decision": "accepted" if authority_accepted else "rejected",
-                            "reason": authority_reason,
+                            "decision": "accepted" if authority.accepted else "rejected",
+                            "reason": authority.reason,
                             "target_correlation": _child_finalization_trace_flow_id(
                                 child_trace_identity,
                             ),
@@ -15966,7 +15896,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         level="info",
                         child_identity=child_trace_identity,
                     )
-                if not authority_accepted:
+                if not authority.accepted:
                     continue
                 options = {}
                 batch = self.__child_reconcile_batches.get(path_pair_id)
@@ -16008,38 +15938,9 @@ class ModelUpdater(_ControllerCoreAccess):
                         if finalize_timing_enabled else None
                     )
                     controller.logger.debug("Ignoring independent child finalization failure", exc_info=True)
-                    if child_trace_warning_enabled:
-                        if child_trace_identity is None:
-                            child_trace_identity = _child_finalization_trace_identity(
-                                root_name, relative_path, path_pair_id,
-                            )
-                        _record_child_finalization_breadcrumb(
-                            controller,
-                            "child_finalization_result",
-                            lambda: {
-                                "schema": _CHILD_FINALIZATION_TRACE_SCHEMA,
-                                "phase": "dispatch",
-                                "outcome": "exception",
-                                "reason": _CHILD_FINALIZATION_RESULT_REASONS["exception"],
-                                "attempt_failure": True,
-                                "target_correlation": _child_finalization_trace_flow_id(
-                                    child_trace_identity,
-                                ),
-                                "correlation_reason": (
-                                    "opaque_child_identity"
-                                    if child_trace_identity is not None
-                                    else "target_identity_unavailable"
-                                ),
-                                "parent_correlation": parent_correlation,
-                                "finalize_started_monotonic_ns": finalize_started_monotonic_ns,
-                                "finalize_returned_monotonic_ns": finalize_returned_monotonic_ns,
-                                **child_trace_epochs,
-                            },
-                            level="warning",
-                            child_identity=child_trace_identity,
-                        )
-                    continue
-                result_name = _child_finalization_trace_result(result)
+                    result_name = "exception"
+                else:
+                    result_name = _child_finalization_trace_result(result)
                 result_level = (
                     "warning"
                     if result_name in {"failed", "conflict", "exception", "unknown"}
@@ -16070,9 +15971,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             except Exception:
                                 pass
                     if child_trace_identity is None:
-                        child_trace_identity = _child_finalization_trace_identity(
-                            root_name, relative_path, path_pair_id,
-                        )
+                        child_trace_identity = _child_finalization_trace_identity(candidate.file_id)
                     _record_child_finalization_breadcrumb(
                         controller,
                         "child_finalization_result",

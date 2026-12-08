@@ -1,7 +1,9 @@
 """Exercise the normal controller during blocked staged-copy preparation."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -189,6 +191,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                         os.utime(second_stage, ns=(1_700_000_000_000_000_000,) * 2)
                         scans[1].run_loop()
                         samples = []
+                        scoped_updates = []
                         versions = [-1, -1]
                         for transferred in (15, 30, 50, 75):
                             produced_at = time.monotonic()
@@ -211,6 +214,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                                 assert update["model_version"] > versions[index]
                                 versions[index] = update["model_version"]
                             samples.append(time.monotonic() - produced_at)
+                            scoped_updates.append(updates)
                         deadline = time.monotonic() + 2
                         while not second_final.exists() and time.monotonic() < deadline:
                             scans[1].run_loop()
@@ -220,8 +224,22 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                         assert second_final.read_bytes() == second_bytes
                         assert not second_stage.exists()
                         assert not release.is_set() and not first_final.exists()
+                        root_ids = {
+                            ModelFile.build_file_id("staged-folder", pairs[0]),
+                            ModelFile.build_file_id(second_folder, second_pair),
+                        }
+                        assert root_ids.isdisjoint(controller._Controller__persist.downloaded_file_names)
+                        assert root_ids.isdisjoint(controller._Controller__persist.final_move_succeeded_file_names)
                         print(f"Queue callbacks ms {[round((done - queue_started) * 1000, 1) for done in acknowledgements.values()]}; "
                               f"paired progress publication ms {[round(seconds * 1000, 1) for seconds in samples]}")
+                        print(json.dumps({
+                            "held_phase": blocked_phase,
+                            "scoped_updates": scoped_updates,
+                            "held_leaf_stage_bytes": first_stage.stat().st_size,
+                            "held_leaf_final_present": first_final.exists(),
+                            "peer_leaf_stage_present": second_stage.exists(),
+                            "peer_leaf_final_sha256": hashlib.sha256(second_final.read_bytes()).hexdigest(),
+                        }))
                         if blocked_phase == "stop_during_ticket":
                             parent_id = ModelFile.build_file_id("staged-folder", pairs[0])
                             stopped = Event()

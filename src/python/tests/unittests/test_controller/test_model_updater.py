@@ -15502,6 +15502,28 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
         return controller
 
+    def test_malformed_child_candidate_does_not_hide_valid_peer_or_create_root_marker(self):
+        controller, builder = self._make_progressive_update_controller(None)
+        first = ModelFile.build_file_id("root", "pair-a")
+        peer = ModelFile.build_file_id("root", "pair-b")
+        builder.get_finalizable_staging_leaf_candidates.return_value = (
+            (first,), None, (peer, "child.bin"),
+        )
+        controller._Controller__reconciled_local_path_pair_ids = {"pair-a", "pair-b"}
+        controller._Controller__reconciled_remote_path_pair_ids = {"pair-a", "pair-b"}
+        controller._Controller__lftp.status.return_value = []
+        controller._finalize_staging_child = MagicMock(return_value=Controller.MoveFromStagingResult.COMPLETED)
+        controller._prune_child_finalization_retry_state = MagicMock()
+
+        ModelUpdater(controller).update()
+
+        controller._prune_child_finalization_retry_state.assert_called_once_with({
+            ModelFile.build_file_id("root/child.bin", "pair-b"),
+        })
+        controller._finalize_staging_child.assert_called_once_with("root", "child.bin", "pair-b")
+        self.assertEqual(set(), controller._Controller__persist.downloaded_file_names)
+        self.assertEqual(set(), controller._Controller__persist.final_move_succeeded_file_names)
+
     def test_fresh_exact_active_leaf_status_suppresses_child_finalization(self):
         for job_type, state in (
                 (LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING),
@@ -15973,6 +15995,18 @@ class TestModelUpdater(unittest.TestCase):
             )
             self.assertEqual(root_event["corr_id"], authority["details"]["parent_correlation"])
             self.assertEqual(root_event["corr_id"], result["details"]["parent_correlation"])
+            self.assertLess(authority["version"], result["version"])
+            self.assertEqual((
+                "schema", "phase", "decision", "reason", "target_correlation",
+                "correlation_reason", "parent_correlation", "source_monotonic_ns",
+                "scan_generation", "local_scan_generation", "remote_scan_generation", "reconciliation_epoch",
+            ), tuple(authority["details"]))
+            self.assertEqual((
+                "schema", "phase", "outcome", "reason", "attempt_failure", "target_correlation",
+                "correlation_reason", "parent_correlation", "finalize_started_monotonic_ns",
+                "finalize_returned_monotonic_ns", "scan_generation", "local_scan_generation",
+                "remote_scan_generation", "reconciliation_epoch",
+            ), tuple(result["details"]))
             self.assertEqual(101, authority["details"]["source_monotonic_ns"])
             self.assertEqual(102, result["details"]["finalize_started_monotonic_ns"])
             self.assertEqual(103, result["details"]["finalize_returned_monotonic_ns"])
