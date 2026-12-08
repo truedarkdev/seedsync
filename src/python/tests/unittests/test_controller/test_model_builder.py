@@ -10391,6 +10391,7 @@ class TestModelBuilder(unittest.TestCase):
             ("whole_root_split", 70, 100, "^final$", False, False, False, 70),
             ("reported_full_subset", 40, 40, "^final$", False, False, False, 100),
             ("changed_final_identity", 10, 40, "^final$", True, False, False, 10),
+            ("changed_final_size", 10, 40, "^final$", False, False, False, 10),
             ("scanned_collision", 10, 40, "^final$", False, True, False, 10),
             ("active_overlap", 10, 40, "^final$", False, False, True, 10),
             ("unproven_exclusion", 10, 40, "^.*$", False, False, False, 10),
@@ -10407,7 +10408,7 @@ class TestModelBuilder(unittest.TestCase):
                 remote.add_child(SystemFile("delta", 40, False, mtime_ns=epoch))
                 split = case in {"merged_split", "whole_root_split"}
                 scanned = SystemFile("release", 210 if split else 200, True, mtime_ns=epoch)
-                final = SystemFile("final", 60, False,
+                final = SystemFile("final", 59 if case == "changed_final_size" else 60, False,
                                    mtime_ns=epoch - 1_000_000_000 if changed else epoch)
                 final.has_staging_collision = collision
                 scanned.add_child(final)
@@ -10509,6 +10510,24 @@ class TestModelBuilder(unittest.TestCase):
                     self.assertEqual((None, None), tuple(counterless.total_transfer_state[:2]))
                     row = builder.build_model().get_file(file_id)
                     self.assertEqual((75, 215), (row.transferred_size, row.display_transferred_size))
+
+                    for raw, selected, expected_bytes in ((18, 140, 18), (0, 40, 60)):
+                        report, = LftpJobStatusParser().parse(
+                            "[0] queue (sftp://user:@localhost)\n"
+                            "sftp://user:@localhost/remote\n"
+                            "Queue is running.\n"
+                            "[7] mirror -c --exclude ^final$ /remote/release /local/ "
+                            f"-- {raw}/{selected} ({raw * 100 // selected}%)\n"
+                        )
+                        report.path_pair_id = pair_id
+                        builder.set_lftp_statuses([report])
+                        overlay = builder.build_read_only_lftp_root_counter_overlays({file_id})
+                        self.assertIsNotNone(overlay)
+                        row = builder.build_model().get_file(file_id)
+                        self.assertEqual(expected_bytes, overlay[file_id].transferred_size)
+                        self.assertEqual(expected_bytes, row.transferred_size)
+                        self.assertEqual(100, row.remote_size)
+                        self.assertEqual((raw, selected), tuple(report.total_transfer_state[:2]))
 
     def test_local_only_union_progress_caps_display_even_if_raw_counter_rounds_high(self):
         remote = SystemFile("release", 100, True)

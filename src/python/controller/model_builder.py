@@ -60,6 +60,10 @@ from .retained_transfer_progress import (
     retained_progress_without_counters, snapshot_matches_job,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
+from .split_root_progress import (
+    add_split_root_scan_credit, percent_of_root, project_split_root_counters,
+    retain_split_root_live_floor, split_root_stage_checkpoint_limit,
+)
 from .validate import ValidateStatus
 
 
@@ -2978,220 +2982,44 @@ class ModelBuilder:
                                             lftp_job_type: Optional[LftpJobStatus.Type] = None,
                                             fresh_checkpoint_bytes: int = 0,
                                             verified_mirror_final_bytes: Optional[int] = None) -> _TransferState:
-        def has_staging_descendant(candidate: Optional[SystemFile]) -> bool:
-            if candidate is None:
-                return False
-            if getattr(candidate, "is_staging", False):
-                return True
-            return any(has_staging_descendant(child) for child in candidate.iter_children())
-
-        raw_size_local = transfer_state.size_local
-        snapshot_job_type = lftp_job_type.value if isinstance(
-            lftp_job_type, LftpJobStatus.Type,
-        ) else lftp_job_type
-        snapshot_identity_matches = previous_snapshot is not None and snapshot_matches_job(
-            previous_snapshot, lftp_job_id, snapshot_job_type,
+        raw_bytes = transfer_state.size_local
+        root_size = remote_file.size if remote_file is not None else None
+        job_type = lftp_job_type.value if isinstance(lftp_job_type, LftpJobStatus.Type) else lftp_job_type
+        matching_snapshot = previous_snapshot if previous_snapshot is not None and snapshot_matches_job(
+            previous_snapshot, lftp_job_id, job_type,
+        ) else None
+        mirror = lftp_job_type == LftpJobStatus.Type.MIRROR
+        counters = project_split_root_counters(
+            transfer_state, root_size, matching_snapshot, mirror=mirror, pget=job_type == LftpJobStatus.Type.PGET.value,
         )
+        if not counters.allows_scan_credit:
+            return counters.transfer
 
-        # LFTP's PGET status stream can briefly expose an ``at`` record with
-        # speed/ETA but no counters between two counter-bearing ``got``
-        # records.  The record is still the same running job, so retain the
-        # latest accepted root checkpoint and only refresh its transient rate
-        # fields.  Without this bridge the direct overlay path rejects the
-        # counterless sample and leaves the browser on the old cached base.
-        if snapshot_identity_matches and previous_snapshot is not None and \
-                snapshot_job_type == LftpJobStatus.Type.PGET.value and \
-                transfer_state.size_local is None and transfer_state.percent_local is None and \
-                previous_snapshot.size_local is not None:
-            transfer_state = _TransferState(
-                previous_snapshot.size_local,
-                remote_file.size if remote_file is not None else previous_snapshot.subset_size_remote,
-                previous_snapshot.percent_local,
-                transfer_state.speed,
-                transfer_state.eta,
-            )
+        verified_mirror_subset = verified_mirror_final_bytes is not None
+        has_split_credit = verified_mirror_subset or (
+            local_file is not None and ModelBuilder.__has_staging_descendant(local_file)
+        )
+        transfer = retain_split_root_live_floor(
+            counters.transfer, matching_snapshot, use_subset_floor=mirror and has_split_credit,
+            keep_percent_floor=not verified_mirror_subset,
+        )
+        if not has_split_credit or (verified_mirror_subset and transfer.size_local is None):
+            return transfer
 
-        if remote_file is not None and transfer_state.size_remote is not None and \
-                transfer_state.size_local is not None:
-            # LFTP reports the currently selected resume subset, not always
-            # the whole root. Classify a genuine zero reset before converting
-            # the subset to root bytes: a new/reset job may report a partial
-            # subset total while having transferred no current-lifecycle
-            # bytes. For a continuing job, preserve the existing live floor
-            # across changing subset totals without inventing another owner.
-            remaining_size = max(0, min(transfer_state.size_remote, remote_file.size))
-            subset_transferred = max(0, min(transfer_state.size_local, remaining_size))
-            is_reset = subset_transferred == 0
-            if is_reset:
-                transfer_state = _TransferState(
-                    0,
-                    remote_file.size,
-                    0,
-                    transfer_state.speed,
-                    transfer_state.eta,
-                )
-            elif lftp_job_type == LftpJobStatus.Type.MIRROR and \
-                    (remaining_size != remote_file.size or transfer_state.size_remote > remote_file.size):
-                # A running MIRROR directory discovers its children while it
-                # runs.  Its denominator can therefore describe only the
-                # currently known subset; treating omitted remote bytes as
-                # already transferred produces a false whole-root progress
-                # value.  The raw transferred bytes and verified final leaves
-                # below are the only authorities available for this state.
-                size_local = subset_transferred
-                if snapshot_identity_matches and previous_snapshot.subset_size_local is not None:
-                    size_local = max(size_local, previous_snapshot.subset_size_local)
-                size_local = max(0, min(size_local, remote_file.size))
-                transfer_state = _TransferState(
-                    size_local,
-                    remote_file.size,
-                    int(round((size_local * 100) / remote_file.size))
-                    if remote_file.size > 0 else None,
-                    transfer_state.speed,
-                    transfer_state.eta,
-                )
-            elif remaining_size != remote_file.size:
-                size_local = remote_file.size - (remaining_size - subset_transferred)
-                if snapshot_identity_matches and previous_snapshot.size_local is not None:
-                    size_local = max(size_local, previous_snapshot.size_local)
-                size_local = max(0, min(size_local, remote_file.size))
-                return _TransferState(
-                    size_local,
-                    remote_file.size,
-                    int(round((size_local * 100) / remote_file.size))
-                    if remote_file.size > 0 else None,
-                    transfer_state.speed,
-                    transfer_state.eta,
-                )
-            elif transfer_state.size_remote > remote_file.size:
-                size_local = subset_transferred
-                if snapshot_identity_matches and previous_snapshot.size_local is not None:
-                    size_local = max(size_local, previous_snapshot.size_local)
-                size_local = max(0, min(size_local, remote_file.size))
-                transfer_state = _TransferState(
-                    size_local,
-                    remote_file.size,
-                    int(round((size_local * 100) / remote_file.size))
-                    if remote_file.size > 0 else None,
-                    transfer_state.speed,
-                    transfer_state.eta,
-                )
-            elif snapshot_identity_matches and previous_snapshot.size_local is not None:
-                # A continuing LFTP job can switch from reporting its
-                # remaining subset to the exact whole-root total.  This is
-                # neither a reset (handled above) nor permission to lower the
-                # rendered whole-root floor just because the denominator
-                # changed back to the root size.
-                previous_floor = previous_snapshot.size_local
-                if lftp_job_type == LftpJobStatus.Type.MIRROR:
-                    # The stored whole-root value already includes verified
-                    # final leaves.  Preserve only its raw subset component;
-                    # final leaves are added once below.
-                    previous_floor = previous_snapshot.subset_size_local
-                floor_applied = previous_floor is not None and previous_floor > subset_transferred
-                size_local = max(subset_transferred, previous_floor or 0)
-                size_local = max(0, min(size_local, remote_file.size))
-                transfer_state = _TransferState(
-                    size_local,
-                    remote_file.size,
-                    int(round((size_local * 100) / remote_file.size))
-                    if floor_applied and remote_file.size > 0
-                    else transfer_state.percent_local,
-                    transfer_state.speed,
-                    transfer_state.eta,
-                )
-
-        # A status poll can expose a lower checkpoint for the same running
-        # LFTP identity while the sidecar catches up.  This is especially
-        # common when the status omits its remote denominator, which means
-        # the split-root branches above cannot establish a floor.  Keep the
-        # Builder-owned recent snapshot authoritative for that same identity
-        # so direct overlays and a concurrent full replacement share one
-        # monotonic root counter.  An explicit zero is the existing reset
-        # boundary; Stop, queued status, and a different (id, type) identity
-        # remain outside this floor.
-        if snapshot_identity_matches and previous_snapshot is not None and \
-                (transfer_state.size_local is not None or
-                 transfer_state.percent_local is not None) and \
-                transfer_state.size_local != 0:
-            floor_size = previous_snapshot.size_local
-            if lftp_job_type == LftpJobStatus.Type.MIRROR and \
-                    (verified_mirror_final_bytes is not None or has_staging_descendant(local_file)):
-                # Mirror snapshots include verified final leaves in
-                # ``size_local``; the staged portion is added again below.
-                # Preserve only that raw subset floor at this boundary.
-                floor_size = previous_snapshot.subset_size_local
-            size_local = transfer_state.size_local
-            if floor_size is not None and (
-                    size_local is None or size_local < floor_size
-            ):
-                size_local = floor_size
-            current_percent = normalize_download_progress(
-                transfer_state.percent_local,
-            )
-            floor_percent = previous_snapshot.percent_local
-            percent_local = transfer_state.percent_local
-            if verified_mirror_final_bytes is None and floor_percent is not None and (
-                    current_percent is None or current_percent < floor_percent
-            ):
-                percent_local = floor_percent
-            transfer_state = _TransferState(
-                size_local,
-                transfer_state.size_remote,
-                percent_local,
-                transfer_state.speed,
-                transfer_state.eta,
-            )
-
-        if verified_mirror_final_bytes is None and not has_staging_descendant(local_file):
-            return transfer_state
-        if verified_mirror_final_bytes is not None and transfer_state.size_local is None:
-            return transfer_state
         final_bytes = verified_mirror_final_bytes if verified_mirror_final_bytes is not None else \
             ModelBuilder.__trusted_final_leaf_bytes(remote_file, local_file)
-        # A scan may bootstrap a newly observed running owner, but must not
-        # resurrect coverage after that owner's explicit reset or replacement.
-        # Raw zero plus credited bytes identifies the still-resuming bootstrap
-        # across repeated builds; the current scan remains its authority.
-        resume_checkpoint = raw_size_local == 0 and (previous_snapshot is None or (
-            snapshot_identity_matches and previous_snapshot.subset_size_local == 0 and
-            previous_snapshot.size_local is not None and
-            previous_snapshot.size_local > final_bytes
-        ))
-        current_checkpoint_bytes = ModelBuilder.__staged_remote_leaf_bytes(remote_file, local_file) \
-            if type(transfer_state.size_local) is int else 0
+        stage_limit = split_root_stage_checkpoint_limit(
+            raw_bytes, matching_snapshot, previous_observed=previous_snapshot is not None, final_bytes=final_bytes,
+        )
         checkpoint_bytes = 0
-        if resume_checkpoint:
-            checkpoint_bytes = current_checkpoint_bytes if previous_snapshot is None else min(
-                current_checkpoint_bytes, max(0, previous_snapshot.size_local - final_bytes),
-            )
-        if raw_size_local == 0 and snapshot_identity_matches:
+        if stage_limit != 0 and type(transfer.size_local) is int:
+            staged_bytes = ModelBuilder.__staged_remote_leaf_bytes(remote_file, local_file)
+            checkpoint_bytes = staged_bytes if stage_limit is None else min(staged_bytes, stage_limit)
+        if raw_bytes == 0 and matching_snapshot is not None:
             checkpoint_bytes = max(checkpoint_bytes, fresh_checkpoint_bytes)
-        if raw_size_local not in (None, 0) and snapshot_identity_matches and \
-                previous_snapshot.size_local is not None and \
-                previous_snapshot.subset_size_local is not None and \
-                previous_snapshot.size_local > previous_snapshot.subset_size_local + final_bytes:
-            # Carry only the previously credited staged coverage that the
-            # current scan still proves. Never add it to overlapping counters.
-            checkpoint_bytes = min(current_checkpoint_bytes,
-                max(0, previous_snapshot.size_local - final_bytes))
-        # Parsed coverage and current LFTP counters overlap: choose once.
-        staged_bytes = max(transfer_state.size_local or 0, checkpoint_bytes)
-        if verified_mirror_final_bytes is None and final_bytes == 0 and \
-                staged_bytes == (transfer_state.size_local or 0):
-            return transfer_state
-        size_local = final_bytes + staged_bytes
-        if remote_file is not None:
-            size_local = min(size_local, remote_file.size)
-        percent_local = transfer_state.percent_local
-        if remote_file is not None and remote_file.size > 0:
-            percent_local = int(round((size_local * 100) / remote_file.size))
-        return _TransferState(
-            size_local,
-            remote_file.size if remote_file is not None else transfer_state.size_remote,
-            percent_local,
-            transfer_state.speed,
-            transfer_state.eta,
+        return add_split_root_scan_credit(
+            transfer, root_size, final_bytes=final_bytes, checkpoint_bytes=checkpoint_bytes,
+            verified_mirror_subset=verified_mirror_subset,
         )
 
     def adopt_local_root_scan_sources(self, sources: object) -> None:
@@ -4883,18 +4711,21 @@ class ModelBuilder:
         staged_state = _TransferState(
             staged_bytes,
             remote.size,
-            int(round((staged_bytes * 100) / remote.size)) if remote.size > 0 else None,
+            percent_of_root(staged_bytes, remote.size),
             None,
             None,
         )
         if ModelBuilder.__has_staging_descendant(local):
-            return ModelBuilder.__combine_split_root_transfer_state(
-                staged_state, remote, local,
+            staged_state = project_split_root_counters(
+                staged_state, remote.size, None, mirror=False, pget=False,
+            ).transfer
+            return add_split_root_scan_credit(
+                staged_state, remote.size, final_bytes=final_bytes, checkpoint_bytes=0, verified_mirror_subset=False,
             )
         return _TransferState(
             final_bytes,
             remote.size,
-            int(round((final_bytes * 100) / remote.size)) if remote.size > 0 else None,
+            percent_of_root(final_bytes, remote.size),
             None,
             None,
         )
@@ -7154,7 +6985,7 @@ class ModelBuilder:
         )
         return self.__combine_split_root_transfer_state(
             source, remote, local, previous, status.id, status.type,
-            self.__fresh_checkpoint_bytes(file_id, remote, local),
+            self.__fresh_checkpoint_bytes(file_id, remote, local) if source.size_local == 0 else 0,
             self.__running_mirror_final_bytes(file_id, remote, status),
         )
 
@@ -9757,7 +9588,8 @@ class ModelBuilder:
                         self.__retained_stopped_transfer_snapshots.get(_child_file_id),
                         _child_live_status.id if _child_live_status is not None else None,
                         _child_live_status.type if _child_live_status is not None else None,
-                        self.__fresh_checkpoint_bytes(_child_file_id, _remote_child, _local_child),
+                        self.__fresh_checkpoint_bytes(_child_file_id, _remote_child, _local_child)
+                        if _child_current_transfer_state.size_local == 0 else 0,
                     )
                 # fill the rest
                 self.__fill_model_file(
