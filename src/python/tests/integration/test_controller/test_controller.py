@@ -7,6 +7,7 @@ import os
 import tempfile
 import shutil
 import shlex
+import signal
 import time
 from filecmp import dircmp, cmp
 import logging
@@ -1617,6 +1618,82 @@ class TestController(unittest.TestCase):
             self.fail("Timed out waiting for re.rar.txt to be written")
         with open(re_txt_path, "r") as f:
             self.assertEqual("re.rar", f.read())
+
+    def test_validate_reaps_and_starts_a_fresh_native_process(self):
+        self.controller = Controller(self.context, self.controller_persist)
+        self.controller.start()
+        self.__wait_for_initial_model()
+        initial = self.controller.validate_process
+        self.assertIsNone(initial.pid)
+
+        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, "rc"))
+        downloaded = self.__wait_for_model_file(
+            "rc", lambda file: file.state == ModelFile.State.DOWNLOADED,
+            "Payload did not reach the download destination", timeout_seconds=6, sleep_seconds=0.02,
+        )
+
+        for generation in range(2):
+            process = self.controller.validate_process
+            self.assertIsNone(process.pid)
+            command = Controller.Command(Controller.Command.Action.VALIDATE, "rc")
+            callback = MagicMock()
+            command.add_callback(callback)
+            self.controller.queue_command(command)
+            self.__wait_for_command_callback(callback, "Validate command was not dispatched")
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+            self.assertIsNotNone(process.pid)
+            self.__wait_for_model_file(
+                "rc", lambda file: file.state == ModelFile.State.VALIDATED and
+                downloaded.file_id not in self.controller._Controller__pending_validation_file_ids,
+                "Real local and remote hashes did not settle to Validated",
+                timeout_seconds=4, sleep_seconds=0.02,
+            )
+            if generation == 0:
+                self.__process_until(
+                    lambda: self.controller.validate_process is not process,
+                    "Idle Validate process was not replaced", timeout_seconds=4, sleep_seconds=0.02,
+                )
+                self.assertFalse(process.is_alive())
+        self.assertIsNone(self.controller.extract_process.pid)
+
+    @unittest.skipUnless(hasattr(os, "waitid") and hasattr(signal, "SIGSTOP"), "POSIX child status required")
+    def test_dead_validation_with_unresolved_work_keeps_its_id_and_allows_a_peer_queue(self):
+        self.controller = Controller(self.context, self.controller_persist)
+        self.controller.start()
+        self.__wait_for_initial_model()
+        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, "rc"))
+        active = self.__wait_for_model_file(
+            "rc", lambda file: file.state == ModelFile.State.DOWNLOADED,
+            "Validation payload did not download", timeout_seconds=6, sleep_seconds=0.02,
+        )
+        process = self.controller.validate_process
+        process.start()
+        try:
+            os.kill(process.pid, signal.SIGSTOP)
+            os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WNOWAIT)
+            command = Controller.Command(Controller.Command.Action.VALIDATE, active.file_id)
+            callback = MagicMock()
+            command.add_callback(callback)
+            self.controller.queue_command(command)
+            self.__wait_for_command_callback(callback, "Validate command was not dispatched")
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(2)
+        self.assertFalse(process.is_alive())
+        self.assertIn(active.file_id, self.controller._Controller__pending_validation_file_ids)
+
+        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, "rb"))
+        self.__wait_for_model_file(
+            "rb", lambda file: file.state == ModelFile.State.DOWNLOADED,
+            "Independent Queue did not complete after Validate died", timeout_seconds=6, sleep_seconds=0.02,
+        )
+        self.assertIs(self.controller.validate_process, process)
+        self.assertEqual({active.file_id}, self.controller._Controller__pending_validation_file_ids)
+        self.assertEqual(ModelFile.State.DOWNLOADED, self.__get_model_file("rc").state)
 
     def test_command_extract_after_downloading_remote_directory(self):
         self.controller = Controller(self.context, self.controller_persist)

@@ -4553,8 +4553,11 @@ class _ControllerCoreAccess:
     _Controller__active_scan_process: ScannerProcess
     _Controller__local_scan_process: ScannerProcess
     _Controller__remote_scan_process: ScannerProcess
-    _Controller__extract_process: ExtractProcess
-    _Controller__validate_process: ValidateProcess
+    @property
+    def extract_process(self) -> ExtractProcess: ...
+
+    @property
+    def validate_process(self) -> ValidateProcess: ...
     _Controller__lftp: Lftp | RcloneTransferBackend
     _Controller__active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
     _Controller__active_extracting_file_names: list[tuple[str, Optional[str], Optional[str]]]
@@ -8781,12 +8784,12 @@ class ModelUpdater(_ControllerCoreAccess):
                 set_publication_callback(record_publication)
 
         # Grab the latest extract results.
-        latest_extract_statuses = controller._Controller__extract_process.pop_latest_statuses()
-        latest_validation_statuses = controller._Controller__validate_process.pop_latest_statuses()
+        latest_extract_statuses = controller.extract_process.pop_latest_statuses()
+        latest_validation_statuses = controller.validate_process.pop_latest_statuses()
 
         # Grab the latest extracted file names.
-        latest_extracted_results = controller._Controller__extract_process.pop_completed()
-        latest_failed_results = controller._Controller__extract_process.pop_failed()
+        latest_extracted_results = controller.extract_process.pop_completed()
+        latest_failed_results = controller.extract_process.pop_failed()
         previous_malformed_status_only_file_ids = set(controller._Controller__malformed_status_only_file_ids)
         if latest_active_scan is not None:
             controller._Controller__malformed_status_only_file_ids.update(latest_active_scan.malformed_status_only_file_ids)

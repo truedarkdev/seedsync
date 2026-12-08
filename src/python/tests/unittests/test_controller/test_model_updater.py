@@ -6424,8 +6424,8 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__remote_scan_process=MagicMock(),
             _Controller__local_scan_process=MagicMock(),
             _Controller__active_scan_process=MagicMock(),
-            _Controller__extract_process=MagicMock(),
-            _Controller__validate_process=MagicMock(),
+            extract_process=MagicMock(),
+            validate_process=MagicMock(),
             _Controller__lftp=MagicMock(),
             _Controller__context=SimpleNamespace(
                 config=SimpleNamespace(general=SimpleNamespace(exclude_patterns="")),
@@ -6490,10 +6490,10 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__remote_scan_process.pop_latest_result.return_value = remote_scan
         controller._Controller__local_scan_process.pop_latest_result.return_value = local_scan
         controller._Controller__active_scan_process.pop_latest_result.return_value = None
-        controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        controller._Controller__extract_process.pop_completed.return_value = []
-        controller._Controller__extract_process.pop_failed.return_value = []
-        controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_completed.return_value = []
+        controller.extract_process.pop_failed.return_value = []
+        controller.validate_process.pop_latest_statuses.return_value = None
         controller._Controller__lftp.status.return_value = []
         controller._Controller__lftp.last_status_poll_healthy = True
         controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
@@ -20277,8 +20277,8 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__remote_scan_process=MagicMock(),
             _Controller__local_scan_process=MagicMock(),
             _Controller__active_scan_process=MagicMock(),
-            _Controller__extract_process=MagicMock(),
-            _Controller__validate_process=MagicMock(),
+            extract_process=MagicMock(),
+            validate_process=MagicMock(),
             _Controller__lftp=MagicMock(),
             _Controller__context=SimpleNamespace(
                 config=SimpleNamespace(
@@ -20316,10 +20316,10 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__remote_scan_process.pop_latest_result.return_value = latest_remote_scan
         controller._Controller__local_scan_process.pop_latest_result.return_value = None
         controller._Controller__active_scan_process.pop_latest_result.return_value = None
-        controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        controller._Controller__extract_process.pop_completed.return_value = []
-        controller._Controller__extract_process.pop_failed.return_value = []
-        controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_completed.return_value = []
+        controller.extract_process.pop_failed.return_value = []
+        controller.validate_process.pop_latest_statuses.return_value = None
         controller._Controller__lftp.status.return_value = []
         controller._Controller__lftp.last_status_poll_healthy = True
         controller._Controller__model_builder.has_changes.return_value = False
@@ -20389,8 +20389,8 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__remote_scan_process=MagicMock(),
             _Controller__local_scan_process=MagicMock(),
             _Controller__active_scan_process=MagicMock(),
-            _Controller__extract_process=MagicMock(),
-            _Controller__validate_process=MagicMock(),
+            extract_process=MagicMock(),
+            validate_process=MagicMock(),
             _Controller__lftp=MagicMock(),
             _Controller__context=SimpleNamespace(
                 config=SimpleNamespace(general=SimpleNamespace(exclude_patterns="")),
@@ -20425,12 +20425,12 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__remote_scan_process.pop_latest_result.return_value = remote_scan
         controller._Controller__local_scan_process.pop_latest_result.return_value = None
         controller._Controller__active_scan_process.pop_latest_result.return_value = None
-        controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        controller._Controller__extract_process.pop_completed.return_value = [
+        controller.extract_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_completed.return_value = [
             ExtractCompletedResult(datetime.now(), "root", False, file_id="root"),
         ]
-        controller._Controller__extract_process.pop_failed.return_value = []
-        controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_failed.return_value = []
+        controller.validate_process.pop_latest_statuses.return_value = None
         controller._Controller__lftp.status.return_value = []
         controller._Controller__lftp.last_status_poll_healthy = True
 

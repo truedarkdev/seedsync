@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from queue import Queue
@@ -47,6 +47,7 @@ from .scan import (
     MultiPathLocalScanner,
     MultiPathRemoteScanner,
 )
+from .auxiliary_process import AuxiliaryProcess, ProcessWindow
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt, MoveCopyOwnership
 from . import placement_publication
@@ -1233,8 +1234,8 @@ class Controller:
     __local_scan_process: ScannerProcess
     __remote_scan_process: ScannerProcess
     __remote_scan_lease: Optional[RemoteScanLease]
-    __extract_process: ExtractProcess
-    __validate_process: ValidateProcess
+    __extract_worker: AuxiliaryProcess[ExtractProcess]
+    __validate_worker: AuxiliaryProcess[ValidateProcess]
     __lftp: Lftp | RcloneTransferBackend
     __mp_logger: MultiprocessingLogger
     __active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
@@ -1254,9 +1255,6 @@ class Controller:
     __lftp_idle_status_authoritative: bool
     __lftp_status_cache_expires_at: Optional[datetime]
     __active_command_processes: list[Controller.CommandProcessWrapper]
-    __reported_dead_workers: set[int]
-    __extract_idle_deadline_monotonic: Optional[float]
-    __validate_idle_deadline_monotonic: Optional[float]
     __remote_delete_success_listeners: list[Callable[[ModelFile], None]]
     __download_start_listeners: list[Callable[[ModelFile], None]]
     __download_start_state: dict[str, DownloadStartLifecycleEntry]
@@ -1281,8 +1279,6 @@ class Controller:
     _Controller__active_scan_process: ScannerProcess
     _Controller__local_scan_process: ScannerProcess
     _Controller__remote_scan_process: ScannerProcess
-    _Controller__extract_process: ExtractProcess
-    _Controller__validate_process: ValidateProcess
     _Controller__lftp: Lftp | RcloneTransferBackend
     _Controller__active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
     _Controller__active_extracting_file_names: list[tuple[str, Optional[str], Optional[str]]]
@@ -1768,8 +1764,8 @@ class Controller:
             "__local_scan_process",
             "__remote_scan_process",
             "__remote_scan_lease",
-            "__extract_process",
-            "__validate_process",
+            "__extract_worker",
+            "__validate_worker",
             "__mp_logger",
         )
         for attribute_name in failed_startup_attributes:
@@ -1821,7 +1817,6 @@ class Controller:
         self.__startup_recovery_done = False
         self.__startup_recovered_path_pair_ids = set()
         self.__startup_recovery_owners: dict[str, tuple[str, Optional[str]]] = {}
-        self.__reported_dead_workers = set()
         self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
         self.__started = False
         self.__startup_failed = False
@@ -2034,17 +2029,17 @@ class Controller:
             )
             self.__refresh_path_pair_runtime_state([])
 
-        # Auxiliary workers remain unstarted until their first real command.
-        self.__extract_process = self.__build_extract_process()
-        self.__validate_process = self.__build_validate_process()
-
         # Setup multiprocess logging
         self.__mp_logger = MultiprocessingLogger(self.logger)
         self.__active_scan_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         self.__local_scan_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         self.__remote_scan_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-        self.__extract_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-        self.__validate_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
+        self.__extract_worker = AuxiliaryProcess(
+            "extract", self.__build_extract_process, self.__mp_logger, self.__teardown_process, self.logger,
+        )
+        self.__validate_worker = AuxiliaryProcess(
+            "validate", self.__build_validate_process, self.__mp_logger, self.__teardown_process, self.logger,
+        )
 
         # Keep track of active files
         self.__active_downloading_file_names = []
@@ -2100,9 +2095,6 @@ class Controller:
         self.__startup_recovery_done = False
         self.__startup_recovered_path_pair_ids = set()
         self.__startup_recovery_owners = {}
-        self.__reported_dead_workers = set()
-        self.__extract_idle_deadline_monotonic = None
-        self.__validate_idle_deadline_monotonic = None
         self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
         self.__detached_render = None
         self.__updater = ModelUpdater(self)
@@ -2135,54 +2127,41 @@ class Controller:
             path_pairs_by_id=dict(self.__path_pairs_by_id),
         )
 
-    def __configure_auxiliary_worker_logging(self, worker: AppProcess) -> None:
-        worker.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
+    @property
+    def extract_process(self) -> ExtractProcess:
+        return self.__extract_worker.process
 
-    def __ensure_extract_worker_started(self) -> None:
-        if self.__extract_process.pid is not None:
-            return
-        self.__configure_auxiliary_worker_logging(self.__extract_process)
-        self.__extract_process.start()
-        self.__extract_idle_deadline_monotonic = None
+    @property
+    def validate_process(self) -> ValidateProcess:
+        return self.__validate_worker.process
 
-    def __ensure_validate_worker_started(self) -> None:
-        if self.__validate_process.pid is not None:
-            return
-        self.__configure_auxiliary_worker_logging(self.__validate_process)
-        self.__validate_process.start()
-        self.__validate_idle_deadline_monotonic = None
+    @contextmanager
+    def __auxiliary_process_io(
+            self, transaction: ExitStack | None, commands: ExitStack | None = None,
+    ) -> Iterator[None]:
+        # ControllerJob still owns this drain and its exact path reservations.
+        # Release only the shared locks during child start/teardown.
+        if commands is not None:
+            commands.close()
+        if transaction is not None:
+            transaction.close()
+        try:
+            yield
+        finally:
+            if transaction is not None:
+                transaction.enter_context(self.__persist.state_transaction())
+            if commands is not None:
+                commands.enter_context(self.__work_state_lock)
 
-    def __replace_extract_process(self) -> None:
-        self.__extract_process = self.__build_extract_process()
-        self.__configure_auxiliary_worker_logging(self.__extract_process)
-
-    def __replace_validate_process(self) -> None:
-        self.__validate_process = self.__build_validate_process()
-        self.__configure_auxiliary_worker_logging(self.__validate_process)
-
-    def __reap_idle_auxiliary_workers(self) -> None:
+    def __reap_idle_auxiliary_workers(self, transaction: ExitStack | None = None) -> None:
         now = time.monotonic()
         with self.__work_state_lock:
             extract_pending = bool(self.__pending_extract_file_ids)
             validate_pending = bool(self.__pending_validation_file_ids)
-
-        if extract_pending or self.__extract_process.pid is None:
-            self.__extract_idle_deadline_monotonic = None
-        elif self.__extract_idle_deadline_monotonic is None:
-            self.__extract_idle_deadline_monotonic = now + self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS
-        elif now >= self.__extract_idle_deadline_monotonic:
-            if self.__teardown_process("idle extract process", self.__extract_process):
-                self.__replace_extract_process()
-            self.__extract_idle_deadline_monotonic = None
-
-        if validate_pending or self.__validate_process.pid is None:
-            self.__validate_idle_deadline_monotonic = None
-        elif self.__validate_idle_deadline_monotonic is None:
-            self.__validate_idle_deadline_monotonic = now + self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS
-        elif now >= self.__validate_idle_deadline_monotonic:
-            if self.__teardown_process("idle validate process", self.__validate_process):
-                self.__replace_validate_process()
-            self.__validate_idle_deadline_monotonic = None
+        process_window = partial(self.__auxiliary_process_io, transaction)
+        grace = self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS
+        self.__extract_worker.reap(extract_pending, now, grace, process_window)
+        self.__validate_worker.reap(validate_pending, now, grace, process_window)
 
     def __configure_lftp(self, runtime_reconfigure: bool = False):
         # Configure the active transfer backend while preserving the legacy lftp
@@ -3189,7 +3168,7 @@ class Controller:
 
     def __finish_immediate_stop(self, command: Command, file: ModelFile,
                                 mode: Optional[str] = None) -> None:
-        self.__validate_process.clear(file.file_id)
+        self.validate_process.clear(file.file_id)
         self.__notify_stop_callbacks(command.callbacks, True)
         details = {"command": "STOP", "lifecycle_phase": "dispatch", "completion": "accepted"}
         if mode is not None:
@@ -3217,7 +3196,7 @@ class Controller:
         if command is not None and file is not None:
             self.__finish_immediate_stop(command, file)
         else:
-            self.__validate_process.clear(intent.file_id)
+            self.validate_process.clear(intent.file_id)
             self.__notify_stop_callbacks(callbacks, True)
 
     def __expire_stop_observation(self, operation: _LftpOperation) -> None:
@@ -3324,7 +3303,7 @@ class Controller:
         )
         if not staged_folder:
             Controller.__retain_lftp_child_resume(self, file_id, dispatch)
-        self.__validate_process.clear(file_id)
+        self.validate_process.clear(file_id)
         self.__record_command_breadcrumb(
             command=guarded.command, message="command_finished", file=guarded.file,
             details={"command": "QUEUE", "lifecycle_phase": "dispatch", "completion": "accepted"},
@@ -3747,20 +3726,20 @@ class Controller:
         self.__lftp.set_base_remote_dir_path(remote_path)
         self.__lftp.set_base_local_dir_path(staging_path)
 
-        extract_process = getattr(self, "_Controller__extract_process", None)
-        if extract_process is not None:
+        extract_worker = getattr(self, "_Controller__extract_worker", None)
+        if extract_worker is not None:
             controller_cfg = self.__context.config.controller
             extract_out_dir = local_path if getattr(controller_cfg, "use_local_path_as_extract_path", True) else \
                 Controller.__require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
-            extract_process.set_base_paths(
+            extract_worker.process.set_base_paths(
                 out_dir_path=extract_out_dir,
                 local_path=local_path,
                 local_path_fallback=staging_path,
             )
 
-        validate_process = getattr(self, "_Controller__validate_process", None)
-        if validate_process is not None:
-            validate_process.set_base_paths(local_path, remote_path)
+        validate_worker = getattr(self, "_Controller__validate_worker", None)
+        if validate_worker is not None:
+            validate_worker.process.set_base_paths(local_path, remote_path)
 
     def __preflight_runtime_storage_roots(
             self,
@@ -5066,8 +5045,8 @@ class Controller:
         if retry_delays:
             delays.append(min(retry_delays))
         for deadline in (
-            getattr(self, "_Controller__extract_idle_deadline_monotonic", None),
-            getattr(self, "_Controller__validate_idle_deadline_monotonic", None),
+            getattr(self.__extract_worker, "idle_deadline", None),
+            getattr(self.__validate_worker, "idle_deadline", None),
             self.__updater.next_child_reconcile_deadline() if isinstance(
                 getattr(self, "_Controller__updater", None), ModelUpdater,
             ) else None,
@@ -5118,7 +5097,7 @@ class Controller:
         paths = runtime.paths
         self.__configure_path_pair_runtime_paths(paths)
         validation_path_pairs: dict[str, object] = dict(paths.path_pairs)
-        self.__validate_process.set_path_pairs_by_id(validation_path_pairs)
+        self.validate_process.set_path_pairs_by_id(validation_path_pairs)
         self.__sync_persist_to_model_builder_if_ready()
         self.__record_breadcrumb(
             stage="path_pair_runtime",
@@ -5248,7 +5227,7 @@ class Controller:
         try:
             previous_runtime = self.__refresh_path_pair_runtime_state()
             refreshed_validation_pairs: dict[str, object] = dict(self.__path_pairs_by_id)
-            self.__validate_process.set_path_pairs_by_id(refreshed_validation_pairs)
+            self.validate_process.set_path_pairs_by_id(refreshed_validation_pairs)
             if was_started:
                 processes = (
                     self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process,
@@ -5359,7 +5338,8 @@ class Controller:
             started_at = None
         try:
             persist_wait_started = time.monotonic()
-            with self.__persist.state_transaction():
+            with ExitStack() as transaction:
+                transaction.enter_context(self.__persist.state_transaction())
                 persist_wait_ms = int((time.monotonic() - persist_wait_started) * 1000)
                 if persist_wait_ms >= 100:
                     self.__record_breadcrumb(
@@ -5369,7 +5349,7 @@ class Controller:
                         event_type="diagnostic",
                         corr_id="controller-persist",
                     )
-                self.__process_persist_transaction()
+                self.__process_persist_transaction(transaction)
         finally:
             trace = getattr(self.__context, "breadcrumb_trace", None)
             recorder = getattr(trace, "record_progress_lineage", None)
@@ -5392,7 +5372,7 @@ class Controller:
                 except Exception:
                     pass
 
-    def __process_persist_transaction(self):
+    def __process_persist_transaction(self, transaction: ExitStack):
         """
         Advance the controller state
         This method should return relatively quickly as the heavy lifting is done by concurrent tasks
@@ -5414,7 +5394,7 @@ class Controller:
             stage_timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)
             self.__cleanup_commands()
             stage_timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
-            self.__process_commands()
+            self.__process_commands(transaction)
             stage_timer.switch(DURATION_CONTROLLER_CONFIGURATION)
             refresh_generation = self.__consume_path_pair_refresh_request()
             if refresh_generation is not None:
@@ -5461,7 +5441,7 @@ class Controller:
                 diagnostic_roots, status_snapshot_fresh=status_snapshot_fresh,
             )
             stage_timer.switch(DURATION_CONTROLLER_AUXILIARY_REAP)
-            self.__reap_idle_auxiliary_workers()
+            self.__reap_idle_auxiliary_workers(transaction)
             stage_timer.switch(DURATION_CONTROLLER_DIAGNOSTICS)
             self.__log_memory_usage()
         finally:
@@ -5527,26 +5507,6 @@ class Controller:
         with self.__command_state_lock():
             self.__active_command_processes = []
 
-    def __report_dead_worker_once(self, worker: AppProcess | None, worker_name: str) -> None:
-        if worker is None or worker.pid is None:
-            return
-        worker_id = id(worker)
-        if worker_id in self.__reported_dead_workers:
-            return
-        try:
-            alive = worker.is_alive()
-        except (AssertionError, ValueError):
-            alive = False
-        if alive:
-            return
-
-        self.__reported_dead_workers.add(worker_id)
-        self.logger.error(
-            "%s worker has died; %s is disabled until restart.",
-            worker_name,
-            worker_name,
-        )
-
     def exit(self):
         self.logger.debug("Exiting controller")
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
@@ -5601,8 +5561,8 @@ class Controller:
                 active_scan_process_stopped = self.__teardown_process("active scan process", self.__active_scan_process)
                 self.__teardown_process("local scan process", self.__local_scan_process)
                 self.__teardown_process("remote scan process", self.__remote_scan_process)
-                self.__teardown_process("extract process", self.__extract_process)
-                self.__teardown_process("validate process", self.__validate_process)
+                self.__extract_worker.close()
+                self.__validate_worker.close()
                 if active_scan_process_stopped:
                     self.__best_effort_teardown("active scanner close", self.__active_scanner.close)
                 self.__best_effort_teardown("mp logger stop", self.__mp_logger.stop)
@@ -13128,7 +13088,7 @@ class Controller:
             fail(command, "Transfer backend error: {}".format(str(error)), 500, file)
             return
         if outcome is StopDispatch.PENDING:
-            self.__validate_process.clear(file_id)
+            self.validate_process.clear(file_id)
         else:
             self.__finish_immediate_stop(command, file)
 
@@ -13212,7 +13172,7 @@ class Controller:
                 fail(command, "Folder restart intent could not be revoked", 503, file)
                 return
             self.__persist.stopped_file_names.add(file_id)
-            self.__validate_process.clear(file_id)
+            self.validate_process.clear(file_id)
             self.__complete_delete_local_lifecycle(file_id, file.path_pair_id, file.name)
             for callback in command.callbacks:
                 callback.on_success()
@@ -13238,7 +13198,7 @@ class Controller:
             primary_target=plan.primary_target,
         )
         self.__persist.stopped_file_names.add(file_id)
-        self.__validate_process.clear(file_id)
+        self.validate_process.clear(file_id)
         details: dict[str, object] = {"command": "DELETE_LOCAL", "mode": plan.mode.value, "await_completion": True}
         if owner.delete_local_planned_location_count is not None:
             details.update(
@@ -13284,7 +13244,7 @@ class Controller:
             command=command, file_id=file.file_id, file_name=file.name, process=process,
             post_callback=self.__remote_scan_process.force_scan, await_completion=False, event_file=file.detached_snapshot(),
         ))
-        self.__validate_process.clear(file.file_id)
+        self.validate_process.clear(file.file_id)
         self.__record_command_breadcrumb(
             command=command, message="command_dispatched",
             details={"command": "DELETE_REMOTE", "mode": "delete_remote_process", "await_completion": False},
@@ -13292,7 +13252,7 @@ class Controller:
         )
 
 
-    def __process_commands(self):
+    def __process_commands(self, transaction: ExitStack | None = None):
         """Fence every dequeued command until this drain has finished."""
         drain_file_ids: set[str] = set()
         self.__command_dispatch_drain_file_ids = drain_file_ids
@@ -13300,10 +13260,14 @@ class Controller:
             # The same outer lock protects the relocation busy snapshot and
             # all command-side lifecycle mutations in this drain.
             work_lock_attempt_ns = self.__command_monotonic_ns()
-            with self.__work_state_lock:
+            with ExitStack() as commands:
+                commands.enter_context(self.__work_state_lock)
                 work_lock_acquired_ns = self.__command_monotonic_ns()
                 self.__settle_queue_collision_preparation()
-                self.__process_commands_impl(work_lock_attempt_ns, work_lock_acquired_ns)
+                self.__process_commands_impl(
+                    partial(self.__auxiliary_process_io, transaction, commands),
+                    work_lock_attempt_ns, work_lock_acquired_ns,
+                )
         finally:
             with self.__work_state_lock:
                 getattr(self, "_Controller__pending_command_dispatch_file_ids", set()).difference_update(
@@ -13765,7 +13729,7 @@ class Controller:
         ))
 
     def __process_commands_impl(
-            self, work_lock_attempt_ns: Optional[int] = None,
+            self, process_window: ProcessWindow, work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
     ):
         def _notify_failure(_command: Controller.Command,
@@ -14407,6 +14371,7 @@ class Controller:
                         self.__trace_target_archive_event("extract_command_queued", {
                             "file": self.__summarize_target_archive_file(file),
                         })
+                    was_pending = file.file_id in self.__pending_extract_file_ids
                     try:
                         extract_request = self.__build_extract_request(file)
                         if extract_request is None:
@@ -14417,11 +14382,12 @@ class Controller:
                                 file
                             )
                             continue
-                        self.__ensure_extract_worker_started()
+                        extract_worker = self.__extract_worker.ready(bool(self.__pending_extract_file_ids), process_window)
                         self._record_worker_dispatch("extract", file.file_id)
-                        self.__extract_process.extract(extract_request, flow_id=command.flow_id)
+                        extract_worker.extract(extract_request, flow_id=command.flow_id)
                     except Exception:
-                        self._record_worker_terminal_ids({file.file_id}, set())
+                        if not was_pending:
+                            self._record_worker_terminal_ids({file.file_id}, set())
                         self.logger.warning(
                             "Extract worker dispatch failed for %s",
                             file.file_id,
@@ -14473,12 +14439,14 @@ class Controller:
                     _notify_failure(command, "File '{}' does not exist remotely".format(command.filename), 404, file)
                     continue
                 else:
+                    was_pending = file.file_id in self.__pending_validation_file_ids
                     try:
-                        self.__ensure_validate_worker_started()
+                        validate_worker = self.__validate_worker.ready(bool(self.__pending_validation_file_ids), process_window)
                         self._record_worker_dispatch("validate", file.file_id)
-                        self.__validate_process.validate(file)
+                        validate_worker.validate(file)
                     except Exception:
-                        self._record_worker_terminal_ids(set(), {file.file_id})
+                        if not was_pending:
+                            self._record_worker_terminal_ids(set(), {file.file_id})
                         self.logger.warning(
                             "Validate worker dispatch failed for %s",
                             file.file_id,
@@ -14519,7 +14487,7 @@ class Controller:
 
             # If we get here, it was a success
             if command.action == Controller.Command.Action.QUEUE:
-                self.__validate_process.clear(file.file_id)
+                self.validate_process.clear(file.file_id)
             if not self.__is_delete_command_action(command.action):
                 for callback_index, callback in enumerate(command.callbacks):
                     self.__record_queue_callback_trace(command, callback_index, "success")
@@ -14926,24 +14894,8 @@ class Controller:
             self.__record_first_remote_scan_failure(str(error))
             raise
         self.__mp_logger.propagate_exception()
-        if self.__extract_process.pid is not None:
-            try:
-                self.__extract_process.propagate_exception()
-            except Exception as exc:
-                self.logger.warning(
-                    "Ignoring extract worker failure during controller loop: {}".format(str(exc)),
-                    exc_info=True
-                )
-            self.__report_dead_worker_once(self.__extract_process, "extract")
-        if self.__validate_process.pid is not None:
-            try:
-                self.__validate_process.propagate_exception()
-            except Exception as exc:
-                self.logger.warning(
-                    "Ignoring validate worker failure during controller loop: {}".format(str(exc)),
-                    exc_info=True
-                )
-            self.__report_dead_worker_once(self.__validate_process, "validate")
+        self.__extract_worker.observe()
+        self.__validate_worker.observe()
 
     def __record_first_remote_scan_failure(self, error_message: str):
         self.logger.warning("Fatal remote scan failure recorded: {}".format(error_message))

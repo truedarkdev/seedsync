@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pexpect
 
 from controller import collision_claim, placement_publication
+from controller.auxiliary_process import AuxiliaryProcess
 from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -164,13 +165,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scanner = MagicMock()
         self.controller._Controller__local_scanner = MagicMock()
         self.controller._Controller__remote_scanner = MagicMock()
-        self.controller._Controller__extract_process = MagicMock()
-        self.controller._Controller__validate_process = MagicMock()
-        self.controller._Controller__extract_process.pid = None
-        self.controller._Controller__validate_process.pid = None
-        self.controller._Controller__extract_idle_deadline_monotonic = None
-        self.controller._Controller__validate_idle_deadline_monotonic = None
         self.controller._Controller__mp_logger = MagicMock()
+        self.controller._Controller__extract_worker = self._make_auxiliary_worker("extract")
+        self.controller._Controller__validate_worker = self._make_auxiliary_worker("validate")
         self.controller._Controller__updater = MagicMock()
         self.controller._Controller__target_archive_trace_logger = MagicMock()
         self.controller._Controller__target_archive_trace_file_id = None
@@ -179,7 +176,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__temp_diag_last_signature = None
         self.controller._Controller__staging_path = "/local/incomplete"
         self.controller._Controller__explicit_staging_path_configured = False
-        self.controller._Controller__reported_dead_workers = set()
         self.controller._Controller__path_pairs_by_id = {}
         self.controller._Controller__path_pair_staging_paths = {}
         self.controller._Controller__last_lftp_statuses = []
@@ -200,9 +196,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__local_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__remote_scan_process.pop_latest_result.return_value = None
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        self.controller._Controller__extract_process.pop_completed.return_value = []
-        self.controller._Controller__extract_process.pop_failed.return_value = []
+        self.controller.extract_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_completed.return_value = []
+        self.controller.extract_process.pop_failed.return_value = []
 
     def _authorize_pending_move(self, path_pair_id=None):
         """Seed the current scan/status authority required by quiet moves."""
@@ -2233,7 +2229,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__updater = ModelUpdater(self.controller)
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        self.controller.validate_process.pop_latest_statuses.return_value = None
         auto_queue = AutoQueue(self.controller._Controller__context, AutoQueuePersist(), self.controller)
         return self.controller._Controller__updater, auto_queue
 
@@ -2455,13 +2451,24 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({"active", "queued", "deferred"}, protected)
 
+    def _make_auxiliary_worker(self, name):
+        def build():
+            process = MagicMock()
+            process.pid = None
+            return process
+
+        return AuxiliaryProcess(
+            name, build, self.controller._Controller__mp_logger,
+            self.controller._Controller__teardown_process, self.controller.logger,
+        )
+
     def _set_exit_worker_processes_not_alive(self):
         for process in (
             self.controller._Controller__active_scan_process,
             self.controller._Controller__local_scan_process,
             self.controller._Controller__remote_scan_process,
-            self.controller._Controller__extract_process,
-            self.controller._Controller__validate_process,
+            self.controller.extract_process,
+            self.controller.validate_process,
         ):
             process.is_alive.return_value = False
 
@@ -2472,8 +2479,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__active_scan_process,
             self.controller._Controller__local_scan_process,
             self.controller._Controller__remote_scan_process,
-            self.controller._Controller__extract_process,
-            self.controller._Controller__validate_process,
+            self.controller.extract_process,
+            self.controller.validate_process,
         ):
             if process.pid is None:
                 process.terminate.assert_not_called()
@@ -3108,12 +3115,12 @@ class TestController(unittest.TestCase):
         self.assertEqual("/data/legacy-root/incomplete", self.controller._Controller__staging_path)
         self.controller._Controller__lftp.set_base_remote_dir_path.assert_called_with("/remote/legacy-source")
         self.controller._Controller__lftp.set_base_local_dir_path.assert_called_with("/data/legacy-root/incomplete")
-        self.controller._Controller__extract_process.set_base_paths.assert_called_with(
+        self.controller.extract_process.set_base_paths.assert_called_with(
             out_dir_path="/data/legacy-root",
             local_path="/data/legacy-root",
             local_path_fallback="/data/legacy-root/incomplete",
         )
-        self.controller._Controller__validate_process.set_base_paths.assert_called_with(
+        self.controller.validate_process.set_base_paths.assert_called_with(
             "/data/legacy-root", "/remote/legacy-source"
         )
 
@@ -3839,8 +3846,8 @@ class TestController(unittest.TestCase):
 
     def test_exit_continues_shutdown_when_process_join_fails(self):
         self.controller._Controller__started = True
-        self.controller._Controller__extract_process.pid = 123
-        self.controller._Controller__extract_process.join.side_effect = RuntimeError("join failed")
+        self.controller.extract_process.pid = 123
+        self.controller.extract_process.join.side_effect = RuntimeError("join failed")
         self._set_exit_worker_processes_not_alive()
 
         self.controller.exit()
@@ -3853,9 +3860,9 @@ class TestController(unittest.TestCase):
 
     def test_exit_continues_when_worker_join_times_out(self):
         self.controller._Controller__started = True
-        self.controller._Controller__extract_process.pid = 123
+        self.controller.extract_process.pid = 123
         self._set_exit_worker_processes_not_alive()
-        stuck_process = self.controller._Controller__extract_process
+        stuck_process = self.controller.extract_process
         stuck_process.is_alive.return_value = True
         stuck_process.name = "extract process"
 
@@ -3965,8 +3972,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.start.assert_called_once_with()
         self.controller._Controller__local_scan_process.start.assert_called_once_with()
         self.controller._Controller__remote_scan_process.start.assert_called_once_with()
-        self.controller._Controller__extract_process.start.assert_not_called()
-        self.controller._Controller__validate_process.start.assert_not_called()
+        self.controller.extract_process.start.assert_not_called()
+        self.controller.validate_process.start.assert_not_called()
         self.controller._Controller__mp_logger.start.assert_called_once_with()
         preflight.assert_called_once_with([], {})
         self.assertTrue(self.controller._Controller__started)
@@ -4299,8 +4306,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.start.assert_called_once_with()
         self.controller._Controller__local_scan_process.start.assert_called_once_with()
         self.controller._Controller__remote_scan_process.start.assert_called_once_with()
-        self.controller._Controller__extract_process.start.assert_not_called()
-        self.controller._Controller__validate_process.start.assert_not_called()
+        self.controller.extract_process.start.assert_not_called()
+        self.controller.validate_process.start.assert_not_called()
         self.controller._Controller__mp_logger.start.assert_called_once_with()
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
@@ -4463,7 +4470,7 @@ class TestController(unittest.TestCase):
         serialization_started = threading.Event()
         serialization_finished = threading.Event()
 
-        def process_tick():
+        def process_tick(transaction):
             process_started.set()
             self.assertTrue(continue_process.wait(2))
 
@@ -4580,7 +4587,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller._Controller__lftp_reconfigure_requested)
         self.controller._Controller__propagate_exceptions.assert_called_once_with()
         self.controller._Controller__cleanup_commands.assert_called_once_with()
-        self.controller._Controller__process_commands.assert_called_once_with()
+        self.controller._Controller__process_commands.assert_called_once_with(ANY)
         self.controller._Controller__updater.update.assert_called_once_with()
         self.controller._Controller__log_memory_usage.assert_called_once_with()
 
@@ -4701,9 +4708,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__remote_scan_process.pop_latest_result.return_value = remote_scan
         self.controller._Controller__local_scan_process.pop_latest_result.return_value = local_scan
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = extract_statuses
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
-        self.controller._Controller__extract_process.pop_completed.return_value = extracted_results
+        self.controller.extract_process.pop_latest_statuses.return_value = extract_statuses
+        self.controller.validate_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_completed.return_value = extracted_results
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__path_pairs_by_id = {
             "pair-1": SimpleNamespace(local_path="/local/pair-1", remote_path="/remote/pair-1")
@@ -4743,9 +4750,9 @@ class TestController(unittest.TestCase):
         extract_statuses = SimpleNamespace(statuses=[
             ExtractStatus("archive.zip", False, ExtractStatus.State.EXTRACTING)
         ])
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = extract_statuses
-        self.controller._Controller__extract_process.pop_failed.return_value = failed_results
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_latest_statuses.return_value = extract_statuses
+        self.controller.extract_process.pop_failed.return_value = failed_results
+        self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__path_pairs_by_id = {
             "pair-1": SimpleNamespace(local_path="/local/pair-1", remote_path="/remote/pair-1")
@@ -4789,10 +4796,10 @@ class TestController(unittest.TestCase):
         failed_results = [
             SimpleNamespace(name="archive.zip", file_id="file-123", is_dir=False, path_pair_id="missing")
         ]
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        self.controller._Controller__extract_process.pop_completed.return_value = extracted_results
-        self.controller._Controller__extract_process.pop_failed.return_value = failed_results
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_completed.return_value = extracted_results
+        self.controller.extract_process.pop_failed.return_value = failed_results
+        self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__path_pairs_by_id = {}
         self.controller._Controller__context.breadcrumb_trace.record.reset_mock()
@@ -4840,9 +4847,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pairs_by_id = {
             "pair-b": SimpleNamespace(name="Pair B")
         }
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = extract_statuses
-        self.controller._Controller__extract_process.pop_failed.return_value = failed_results
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_latest_statuses.return_value = extract_statuses
+        self.controller.extract_process.pop_failed.return_value = failed_results
+        self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
 
         self.controller._Controller__update_model()
@@ -4858,8 +4865,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__remote_scan_process.propagate_exception.side_effect = Exception("boom")
         self.controller._Controller__local_scan_process.propagate_exception.return_value = None
         self.controller._Controller__active_scan_process.propagate_exception.return_value = None
-        self.controller._Controller__validate_process.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.propagate_exception.return_value = None
+        self.controller.validate_process.propagate_exception.return_value = None
+        self.controller.extract_process.propagate_exception.return_value = None
         self.controller._Controller__mp_logger.propagate_exception.return_value = None
         self.controller._Controller__context.breadcrumb_trace.record.reset_mock()
 
@@ -5105,7 +5112,7 @@ class TestController(unittest.TestCase):
         old_local_process = self.controller._Controller__local_scan_process
         old_remote_process = self.controller._Controller__remote_scan_process
         old_active_scanner = self.controller._Controller__active_scanner
-        validate_process = self.controller._Controller__validate_process
+        validate_process = self.controller.validate_process
         model_builder = self.controller._Controller__model_builder
 
         self.controller._Controller__context.path_pair_manager = MagicMock()
@@ -5408,7 +5415,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pair_refresh_requested = True
         self.controller._Controller__propagate_exceptions = MagicMock(side_effect=lambda: call_order.append("propagate"))
         self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda: call_order.append("cleanup"))
-        self.controller._Controller__process_commands = MagicMock(side_effect=lambda: call_order.append("commands"))
+        self.controller._Controller__process_commands = MagicMock(
+            side_effect=lambda transaction: call_order.append("commands"),
+        )
         self.controller._Controller__apply_path_pair_refresh = MagicMock(side_effect=lambda: call_order.append("refresh"))
         self.controller._Controller__updater.update = MagicMock(side_effect=lambda: call_order.append("update"))
         self.controller._Controller__log_memory_usage = MagicMock(side_effect=lambda: call_order.append("memory"))
@@ -5713,10 +5722,10 @@ class TestController(unittest.TestCase):
         controller._Controller__active_scan_process.pop_latest_result.return_value = None
         controller._Controller__local_scan_process.pop_latest_result.return_value = None
         controller._Controller__remote_scan_process.pop_latest_result.return_value = None
-        controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        controller._Controller__validate_process.pop_latest_statuses.return_value = None
-        controller._Controller__extract_process.pop_completed.return_value = []
-        controller._Controller__extract_process.pop_failed.return_value = []
+        controller.extract_process.pop_latest_statuses.return_value = None
+        controller.validate_process.pop_latest_statuses.return_value = None
+        controller.extract_process.pop_completed.return_value = []
+        controller.extract_process.pop_failed.return_value = []
         controller._Controller__model_builder = MagicMock()
         controller._Controller__model_builder.has_changes.return_value = True
         controller._Controller__model_builder.build_model.return_value = new_model
@@ -5944,8 +5953,8 @@ class TestController(unittest.TestCase):
         callback.on_success.assert_not_called()
 
     def test_propagate_exceptions_ignores_pending_transfer_backend_errors(self):
-        self.controller._Controller__extract_process.pid = 123
-        self.controller._Controller__validate_process.pid = 456
+        self.controller.extract_process.pid = 123
+        self.controller.validate_process.pid = 456
         self.controller._Controller__lftp.raise_pending_error.side_effect = LftpError("pending failure")
 
         self.controller._Controller__propagate_exceptions()
@@ -5955,18 +5964,18 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__remote_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__mp_logger.propagate_exception.assert_called_once_with()
-        self.controller._Controller__extract_process.propagate_exception.assert_called_once_with()
-        self.controller._Controller__validate_process.propagate_exception.assert_called_once_with()
+        self.controller.extract_process.propagate_exception.assert_called_once_with()
+        self.controller.validate_process.propagate_exception.assert_called_once_with()
 
     def test_propagate_exceptions_ignores_extract_and_validate_worker_failures(self):
-        self.controller._Controller__extract_process.pid = 123
-        self.controller._Controller__validate_process.pid = 456
+        self.controller.extract_process.pid = 123
+        self.controller.validate_process.pid = 456
         self.controller._Controller__remote_scan_process.propagate_exception.return_value = None
         self.controller._Controller__local_scan_process.propagate_exception.return_value = None
         self.controller._Controller__active_scan_process.propagate_exception.return_value = None
         self.controller._Controller__mp_logger.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.propagate_exception.side_effect = Exception("extract failed")
-        self.controller._Controller__validate_process.propagate_exception.side_effect = Exception("validate failed")
+        self.controller.extract_process.propagate_exception.side_effect = Exception("extract failed")
+        self.controller.validate_process.propagate_exception.side_effect = Exception("validate failed")
 
         self.controller._Controller__propagate_exceptions()
 
@@ -5978,61 +5987,57 @@ class TestController(unittest.TestCase):
             "Ignoring validate worker failure during controller loop: validate failed",
             exc_info=True
         )
-        self.controller._Controller__extract_process.propagate_exception.assert_called_once_with()
-        self.controller._Controller__validate_process.propagate_exception.assert_called_once_with()
+        self.controller.extract_process.propagate_exception.assert_called_once_with()
+        self.controller.validate_process.propagate_exception.assert_called_once_with()
 
     def test_propagate_exceptions_reports_dead_extract_and_validate_workers_once(self):
-        self.controller._Controller__extract_process.pid = 123
-        self.controller._Controller__validate_process.pid = 456
+        self.controller.extract_process.pid = 123
+        self.controller.validate_process.pid = 456
         self.controller._Controller__remote_scan_process.propagate_exception.return_value = None
         self.controller._Controller__local_scan_process.propagate_exception.return_value = None
         self.controller._Controller__active_scan_process.propagate_exception.return_value = None
         self.controller._Controller__mp_logger.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.propagate_exception.side_effect = [
+        self.controller.extract_process.propagate_exception.side_effect = [
             Exception("extract failed"),
             None,
         ]
-        self.controller._Controller__validate_process.propagate_exception.side_effect = [
+        self.controller.validate_process.propagate_exception.side_effect = [
             Exception("validate failed"),
             None,
         ]
-        self.controller._Controller__extract_process.is_alive.return_value = False
-        self.controller._Controller__validate_process.is_alive.return_value = False
+        self.controller.extract_process.is_alive.return_value = False
+        self.controller.validate_process.is_alive.return_value = False
 
         self.controller._Controller__propagate_exceptions()
         self.controller._Controller__propagate_exceptions()
 
         self.controller.logger.error.assert_any_call(
-            "%s worker has died; %s is disabled until restart.",
-            "extract",
-            "extract"
+            "%s worker has died", "extract"
         )
         self.controller.logger.error.assert_any_call(
-            "%s worker has died; %s is disabled until restart.",
-            "validate",
-            "validate"
+            "%s worker has died", "validate"
         )
         self.assertEqual(2, self.controller.logger.error.call_count)
-        self.assertEqual(2, self.controller._Controller__extract_process.propagate_exception.call_count)
-        self.assertEqual(2, self.controller._Controller__validate_process.propagate_exception.call_count)
+        self.assertEqual(2, self.controller.extract_process.propagate_exception.call_count)
+        self.assertEqual(2, self.controller.validate_process.propagate_exception.call_count)
 
     def test_propagate_exceptions_does_not_report_alive_extract_and_validate_workers_dead(self):
         self.controller._Controller__remote_scan_process.propagate_exception.return_value = None
         self.controller._Controller__local_scan_process.propagate_exception.return_value = None
         self.controller._Controller__active_scan_process.propagate_exception.return_value = None
         self.controller._Controller__mp_logger.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.propagate_exception.return_value = None
-        self.controller._Controller__validate_process.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.pid = 1
-        self.controller._Controller__validate_process.pid = 1
-        self.controller._Controller__extract_process.is_alive.return_value = True
-        self.controller._Controller__validate_process.is_alive.return_value = True
+        self.controller.extract_process.propagate_exception.return_value = None
+        self.controller.validate_process.propagate_exception.return_value = None
+        self.controller.extract_process.pid = 1
+        self.controller.validate_process.pid = 1
+        self.controller.extract_process.is_alive.return_value = True
+        self.controller.validate_process.is_alive.return_value = True
 
         self.controller._Controller__propagate_exceptions()
 
         self.controller.logger.error.assert_not_called()
-        self.controller._Controller__extract_process.is_alive.assert_called_once_with()
-        self.controller._Controller__validate_process.is_alive.assert_called_once_with()
+        self.controller.extract_process.is_alive.assert_called_once_with()
+        self.controller.validate_process.is_alive.assert_called_once_with()
 
     def test_propagate_exceptions_skips_dormant_auxiliary_workers(self):
         self.controller._Controller__remote_scan_process.propagate_exception.return_value = None
@@ -6042,10 +6047,10 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__propagate_exceptions()
 
-        self.controller._Controller__extract_process.propagate_exception.assert_not_called()
-        self.controller._Controller__validate_process.propagate_exception.assert_not_called()
-        self.controller._Controller__extract_process.is_alive.assert_not_called()
-        self.controller._Controller__validate_process.is_alive.assert_not_called()
+        self.controller.extract_process.propagate_exception.assert_not_called()
+        self.controller.validate_process.propagate_exception.assert_not_called()
+        self.controller.extract_process.is_alive.assert_not_called()
+        self.controller.validate_process.is_alive.assert_not_called()
         self.controller.logger.error.assert_not_called()
 
     def test_propagate_exceptions_reports_workers_dead_once_when_is_alive_raises(self):
@@ -6053,29 +6058,25 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.propagate_exception.return_value = None
         self.controller._Controller__active_scan_process.propagate_exception.return_value = None
         self.controller._Controller__mp_logger.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.propagate_exception.return_value = None
-        self.controller._Controller__validate_process.propagate_exception.return_value = None
-        self.controller._Controller__extract_process.pid = 1
-        self.controller._Controller__validate_process.pid = 1
-        self.controller._Controller__extract_process.is_alive.side_effect = AssertionError("not started")
-        self.controller._Controller__validate_process.is_alive.side_effect = ValueError("already closed")
+        self.controller.extract_process.propagate_exception.return_value = None
+        self.controller.validate_process.propagate_exception.return_value = None
+        self.controller.extract_process.pid = 1
+        self.controller.validate_process.pid = 1
+        self.controller.extract_process.is_alive.side_effect = AssertionError("not started")
+        self.controller.validate_process.is_alive.side_effect = ValueError("already closed")
 
         self.controller._Controller__propagate_exceptions()
         self.controller._Controller__propagate_exceptions()
 
         self.controller.logger.error.assert_any_call(
-            "%s worker has died; %s is disabled until restart.",
-            "extract",
-            "extract"
+            "%s worker has died", "extract"
         )
         self.controller.logger.error.assert_any_call(
-            "%s worker has died; %s is disabled until restart.",
-            "validate",
-            "validate"
+            "%s worker has died", "validate"
         )
         self.assertEqual(2, self.controller.logger.error.call_count)
-        self.controller._Controller__extract_process.is_alive.assert_called_once_with()
-        self.controller._Controller__validate_process.is_alive.assert_called_once_with()
+        self.controller.extract_process.is_alive.assert_called_once_with()
+        self.controller.validate_process.is_alive.assert_called_once_with()
 
     def test_propagate_exceptions_records_first_remote_scan_failure(self):
         self.controller._Controller__context.status.controller = SimpleNamespace(
@@ -6098,8 +6099,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__local_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__mp_logger.propagate_exception.assert_not_called()
-        self.controller._Controller__extract_process.propagate_exception.assert_not_called()
-        self.controller._Controller__validate_process.propagate_exception.assert_not_called()
+        self.controller.extract_process.propagate_exception.assert_not_called()
+        self.controller.validate_process.propagate_exception.assert_not_called()
 
     def test_propagate_exceptions_records_first_remote_scan_runtime_failure(self):
         self.controller._Controller__context.status.controller = SimpleNamespace(
@@ -6122,8 +6123,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__local_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__mp_logger.propagate_exception.assert_not_called()
-        self.controller._Controller__extract_process.propagate_exception.assert_not_called()
-        self.controller._Controller__validate_process.propagate_exception.assert_not_called()
+        self.controller.extract_process.propagate_exception.assert_not_called()
+        self.controller.validate_process.propagate_exception.assert_not_called()
 
     def test_propagate_exceptions_records_fatal_remote_failure_after_prior_recoverable_status(self):
         existing_time = object()
@@ -6147,8 +6148,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__local_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__mp_logger.propagate_exception.assert_not_called()
-        self.controller._Controller__extract_process.propagate_exception.assert_not_called()
-        self.controller._Controller__validate_process.propagate_exception.assert_not_called()
+        self.controller.extract_process.propagate_exception.assert_not_called()
+        self.controller.validate_process.propagate_exception.assert_not_called()
 
     def test_update_model_sets_multi_path_active_scan_entries(self):
         self.controller._Controller__active_scanner = MultiPathActiveScanner({})
@@ -12643,7 +12644,7 @@ class TestController(unittest.TestCase):
         delete_local_process.assert_not_called()
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
-        self.controller._Controller__validate_process.clear.assert_called_once_with(file.file_id)
+        self.controller.validate_process.clear.assert_called_once_with(file.file_id)
         self.assertEqual({}, self.controller._Controller__persist.move_failure_counts)
         self.assertEqual({file.file_id}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({file.file_id: 123.0}, self.controller._Controller__persist.downloaded_timestamps)
@@ -13169,14 +13170,14 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__process_commands()
 
-        self.controller._Controller__validate_process.validate.assert_called_once_with(file)
+        self.controller.validate_process.validate.assert_called_once_with(file)
 
     def test_first_auxiliary_dispatch_starts_worker_once(self):
         file = ModelFile("dup", False)
         file.local_size = 10
         file.remote_size = 10
         file.state = ModelFile.State.DOWNLOADED
-        validate_process = self.controller._Controller__validate_process
+        validate_process = self.controller.validate_process
         validate_process.start.side_effect = lambda: setattr(validate_process, "pid", 123)
         self.controller._Controller__model.get_file.return_value = file
 
@@ -13188,59 +13189,155 @@ class TestController(unittest.TestCase):
         self.assertEqual(2, validate_process.validate.call_count)
         self.assertEqual({file.file_id}, self.controller._Controller__pending_validation_file_ids)
 
-    def test_auxiliary_worker_reap_waits_for_all_inflight_dispatches(self):
-        extract_process = self.controller._Controller__extract_process
-        extract_process.pid = 123
-        self.controller._Controller__pending_extract_file_ids = {"first", "second"}
-        self.controller._Controller__extract_idle_deadline_monotonic = 0
-
-        self.controller._Controller__reap_idle_auxiliary_workers()
-
-        extract_process.terminate.assert_not_called()
-        self.assertIsNone(self.controller._Controller__extract_idle_deadline_monotonic)
-
-    def test_terminal_observation_reaps_and_replaces_idle_auxiliary_worker(self):
-        extract_process = self.controller._Controller__extract_process
-        extract_process.pid = 123
-        self.controller._Controller__pending_extract_file_ids = {"done"}
-        self.controller._record_worker_terminal_ids({"done"}, set())
-        self.controller._Controller__extract_idle_deadline_monotonic = 0
-
-        with patch.object(self.controller, "_Controller__teardown_process", return_value=True) as teardown, \
-                patch.object(self.controller, "_Controller__replace_extract_process") as replace:
-            self.controller._Controller__reap_idle_auxiliary_workers()
-
-        teardown.assert_called_once_with("idle extract process", extract_process)
-        replace.assert_called_once_with()
-
-    def test_next_extract_dispatch_starts_replacement_worker(self):
-        replacement = MagicMock()
-        replacement.pid = None
-        replacement.start.side_effect = lambda: setattr(replacement, "pid", 456)
-        self.controller._Controller__extract_process = replacement
-
-        self.controller._Controller__ensure_extract_worker_started()
-
-        replacement.start.assert_called_once_with()
-
     def test_dormant_auxiliary_workers_accept_clear_and_path_refresh_without_start(self):
         self.controller._Controller__context.config.controller = SimpleNamespace(
             use_local_path_as_extract_path=True,
             extract_path=None,
         )
 
-        self.controller._Controller__validate_process.clear("stale")
+        self.controller.validate_process.clear("stale")
         self.controller._Controller__apply_runtime_fallback_paths("/new-local", "/new-remote", "/new-local/incomplete")
 
-        self.controller._Controller__extract_process.start.assert_not_called()
-        self.controller._Controller__validate_process.start.assert_not_called()
-        self.controller._Controller__validate_process.clear.assert_called_once_with("stale")
-        self.controller._Controller__extract_process.set_base_paths.assert_called_once_with(
+        self.controller.extract_process.start.assert_not_called()
+        self.controller.validate_process.start.assert_not_called()
+        self.controller.validate_process.clear.assert_called_once_with("stale")
+        self.controller.extract_process.set_base_paths.assert_called_once_with(
             out_dir_path="/new-local",
             local_path="/new-local",
             local_path_fallback="/new-local/incomplete",
         )
-        self.controller._Controller__validate_process.set_base_paths.assert_called_once_with("/new-local", "/new-remote")
+        self.controller.validate_process.set_base_paths.assert_called_once_with("/new-local", "/new-remote")
+
+    def test_validate_start_releases_shared_locks_without_releasing_dispatch_reservation(self):
+        controller = self.controller
+        file = ModelFile("sample", False)
+        file.state = ModelFile.State.DOWNLOADED
+        file.local_size = file.remote_size = 512
+        controller._Controller__model.get_file.return_value = file
+        controller._Controller__persist = ControllerPersist()
+        controller._Controller__started = True
+        controller._Controller__propagate_exceptions = MagicMock()
+        controller._Controller__cleanup_commands = MagicMock()
+        controller._Controller__log_memory_usage = MagicMock()
+        entered_start = threading.Event()
+        release_start = threading.Event()
+        validate_process = controller.validate_process
+
+        def held_start():
+            entered_start.set()
+            assert release_start.wait(2)
+            validate_process.pid = 123
+
+        validate_process.start.side_effect = held_start
+        command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        controller.queue_command(command)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            tick = executor.submit(controller.process)
+            try:
+                self.assertTrue(entered_start.wait(2))
+                with controller._Controller__persist.try_state_transaction() as acquired:
+                    self.assertTrue(acquired)
+                work_lock = controller._Controller__work_state_lock
+                self.assertTrue(work_lock.acquire(blocking=False))
+                try:
+                    self.assertIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                    callback.on_success.assert_not_called()
+                finally:
+                    work_lock.release()
+            finally:
+                release_start.set()
+            tick.result(timeout=2)
+
+        validate_process.validate.assert_called_once_with(file)
+        callback.on_success.assert_called_once_with()
+        callback.on_failure.assert_not_called()
+        self.assertIn(file.file_id, controller._Controller__pending_validation_file_ids)
+        self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+
+    def test_dead_validate_worker_rejects_retry_without_removing_existing_pending_work(self):
+        controller = self.controller
+        file = ModelFile("sample", False)
+        file.state = ModelFile.State.DOWNLOADED
+        file.local_size = file.remote_size = 512
+        controller._Controller__model.get_file.return_value = file
+        validate_process = controller.validate_process
+        validate_process.pid = 123
+        validate_process.is_alive.return_value = False
+        controller._record_worker_dispatch("validate", file.file_id)
+        controller._Controller__validate_worker.observe()
+        command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        controller.queue_command(command)
+
+        controller._Controller__process_commands()
+
+        validate_process.validate.assert_not_called()
+        callback.on_success.assert_not_called()
+        callback.on_failure.assert_called_once_with("Validate worker unavailable", 500)
+        self.assertEqual({file.file_id}, controller._Controller__pending_validation_file_ids)
+
+    def test_idle_auxiliary_teardown_does_not_hold_persistence_or_work_locks(self):
+        controller = self.controller
+        controller._Controller__persist = ControllerPersist()
+        controller._Controller__started = True
+        controller._Controller__propagate_exceptions = MagicMock()
+        controller._Controller__cleanup_commands = MagicMock()
+        controller._Controller__log_memory_usage = MagicMock()
+        peer = ModelFile("peer.bin", False)
+        peer.remote_size = 100
+        model = Model()
+        model.set_base_logger(controller.logger)
+        model.add_file(peer)
+        controller._Controller__model = model
+        controller._Controller__lftp.backend_name = "lftp"
+        peer_command = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id)
+        peer_callback = MagicMock()
+        peer_command.add_callback(peer_callback)
+        worker = controller._Controller__validate_worker
+        process = worker.process
+        process.pid = 123
+        process.is_alive.return_value = False
+        worker.reap(False, 0, 0, nullcontext)
+        entered_teardown = threading.Event()
+        release_teardown = threading.Event()
+
+        def held_teardown():
+            entered_teardown.set()
+            assert release_teardown.wait(2)
+
+        process.terminate.side_effect = held_teardown
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            tick = executor.submit(controller.process)
+            try:
+                self.assertTrue(entered_teardown.wait(2))
+                with controller._Controller__persist.try_state_transaction() as acquired:
+                    self.assertTrue(acquired)
+                work_lock = controller._Controller__work_state_lock
+                self.assertTrue(work_lock.acquire(blocking=False))
+                try:
+                    self.assertIs(worker.process, process)
+                    process.close_queues.assert_not_called()
+                finally:
+                    work_lock.release()
+                controller.queue_command(peer_command)
+                self.assertEqual(1, controller._Controller__command_queue.qsize())
+                peer_callback.on_success.assert_not_called()
+                self.assertNotIn(peer.file_id, controller._Controller__pending_queues)
+            finally:
+                release_teardown.set()
+            tick.result(timeout=2)
+
+        process.close_queues.assert_called_once_with()
+        self.assertIsNot(worker.process, process)
+        self.assertIsNone(worker.process.pid)
+        controller.process()
+        controller._Controller__lftp_owner._executor.shutdown(wait=True)
+        peer_callback.on_success.assert_called_once_with()
+        peer_callback.on_failure.assert_not_called()
+        self.assertIn(peer.file_id, controller._Controller__pending_queues)
 
     def test_exit_before_first_auxiliary_dispatch_closes_dormant_workers(self):
         self.controller._Controller__started = True
@@ -13248,12 +13345,12 @@ class TestController(unittest.TestCase):
 
         self.controller.exit()
 
-        self.controller._Controller__extract_process.start.assert_not_called()
-        self.controller._Controller__validate_process.start.assert_not_called()
-        self.controller._Controller__extract_process.terminate.assert_not_called()
-        self.controller._Controller__validate_process.terminate.assert_not_called()
-        self.controller._Controller__extract_process.close_queues.assert_called_once_with()
-        self.controller._Controller__validate_process.close_queues.assert_called_once_with()
+        self.controller.extract_process.start.assert_not_called()
+        self.controller.validate_process.start.assert_not_called()
+        self.controller.extract_process.terminate.assert_not_called()
+        self.controller.validate_process.terminate.assert_not_called()
+        self.controller.extract_process.close_queues.assert_called_once_with()
+        self.controller.validate_process.close_queues.assert_called_once_with()
 
     def test_process_commands_extract_passes_flow_id_to_extract_process(self):
         file = ModelFile("dup", False)
@@ -13272,7 +13369,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__process_commands()
 
-        extract_request = self.controller._Controller__extract_process.extract.call_args.args[0]
+        extract_request = self.controller.extract_process.extract.call_args.args[0]
         self.assertIsInstance(extract_request, ExtractRequest)
         self.assertIs(extract_request.model_file, file)
         self.assertIsNone(extract_request.pair_id)
@@ -13280,7 +13377,7 @@ class TestController(unittest.TestCase):
         self.assertEqual("/local/incomplete", extract_request.out_dir_path)
         self.assertEqual("/local", extract_request.local_path_fallback)
         self.assertEqual("/extract", extract_request.out_dir_path_fallback)
-        self.controller._Controller__extract_process.extract.assert_called_once_with(
+        self.controller.extract_process.extract.assert_called_once_with(
             extract_request,
             flow_id="flow-123",
         )
@@ -13309,7 +13406,7 @@ class TestController(unittest.TestCase):
             "Path pair 'missing' is unavailable for extraction",
             404,
         )
-        self.controller._Controller__extract_process.extract.assert_not_called()
+        self.controller.extract_process.extract.assert_not_called()
 
     def test_process_commands_extract_uses_pair_specific_staging_request(self):
         file = ModelFile("dup", False)
@@ -13335,14 +13432,14 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__process_commands()
 
-        extract_request = self.controller._Controller__extract_process.extract.call_args.args[0]
+        extract_request = self.controller.extract_process.extract.call_args.args[0]
         self.assertIsInstance(extract_request, ExtractRequest)
         self.assertEqual("movies", extract_request.pair_id)
         self.assertEqual("/local/movies/incomplete", extract_request.local_path)
         self.assertEqual("/local/movies/incomplete", extract_request.out_dir_path)
         self.assertEqual("/local/movies", extract_request.local_path_fallback)
         self.assertEqual("/extract", extract_request.out_dir_path_fallback)
-        self.controller._Controller__extract_process.extract.assert_called_once_with(
+        self.controller.extract_process.extract.assert_called_once_with(
             extract_request,
             flow_id=command.flow_id,
         )
@@ -13353,8 +13450,8 @@ class TestController(unittest.TestCase):
         file.remote_size = 20
         file.state = ModelFile.State.DOWNLOADED
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__extract_process.extract.side_effect = RuntimeError("extract worker dead")
-        self.controller._Controller__validate_process.validate.return_value = None
+        self.controller.extract_process.extract.side_effect = RuntimeError("extract worker dead")
+        self.controller.validate_process.validate.return_value = None
 
         extract_command = Controller.Command(Controller.Command.Action.EXTRACT, "dup")
         extract_callback = MagicMock()
@@ -13374,7 +13471,7 @@ class TestController(unittest.TestCase):
             file.file_id,
             exc_info=True
         )
-        self.controller._Controller__validate_process.validate.assert_called_once_with(file)
+        self.controller.validate_process.validate.assert_called_once_with(file)
 
     def test_process_commands_validate_failure_still_processes_later_commands(self):
         file = ModelFile("dup", False)
@@ -13382,7 +13479,7 @@ class TestController(unittest.TestCase):
         file.remote_size = 20
         file.state = ModelFile.State.DOWNLOADED
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__validate_process.validate.side_effect = [
+        self.controller.validate_process.validate.side_effect = [
             RuntimeError("validate worker dead"),
             None
         ]
@@ -13405,7 +13502,7 @@ class TestController(unittest.TestCase):
             file.file_id,
             exc_info=True
         )
-        self.assertEqual(2, self.controller._Controller__validate_process.validate.call_count)
+        self.assertEqual(2, self.controller.validate_process.validate.call_count)
 
     def test_process_commands_validate_rejects_missing_remote_file(self):
         file = ModelFile("dup", False)
@@ -13422,7 +13519,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         callback.on_failure.assert_called_once_with("File 'dup' does not exist remotely", 404)
-        self.controller._Controller__validate_process.validate.assert_not_called()
+        self.controller.validate_process.validate.assert_not_called()
 
     def test_process_commands_validate_rejects_stopped_partial_file(self):
         file = ModelFile("dup", False)
@@ -13442,7 +13539,7 @@ class TestController(unittest.TestCase):
             "File 'dup' in state State.DEFAULT cannot be validated",
             409
         )
-        self.controller._Controller__validate_process.validate.assert_not_called()
+        self.controller.validate_process.validate.assert_not_called()
 
     def test_log_memory_usage_reports_current_controller_collection_sizes(self):
         self.controller._Controller__model.file_count = 3
@@ -23633,10 +23730,10 @@ class TestController(unittest.TestCase):
             self.controller._Controller__active_scan_process,
         ):
             process.pop_latest_result.return_value = None
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        self.controller._Controller__extract_process.pop_completed.return_value = []
-        self.controller._Controller__extract_process.pop_failed.return_value = []
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_completed.return_value = []
+        self.controller.extract_process.pop_failed.return_value = []
+        self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
         self.controller._Controller__next_lftp_status_poll_at = None
@@ -23667,10 +23764,10 @@ class TestController(unittest.TestCase):
             self.controller._Controller__active_scan_process,
         ):
             process.pop_latest_result.return_value = None
-        self.controller._Controller__extract_process.pop_latest_statuses.return_value = None
-        self.controller._Controller__extract_process.pop_completed.return_value = []
-        self.controller._Controller__extract_process.pop_failed.return_value = []
-        self.controller._Controller__validate_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_latest_statuses.return_value = None
+        self.controller.extract_process.pop_completed.return_value = []
+        self.controller.extract_process.pop_failed.return_value = []
+        self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
