@@ -100,6 +100,10 @@ from .child_finalization import (
     child_finalization_authority, normalize_child_candidates,
 )
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
+from .pending_completion_floor import (
+    PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence,
+    merge_pending_completion_counters, project_pending_completion_floor,
+)
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import datetime_strictly_after as _datetime_strictly_after
 from .scan.intake import (
@@ -5959,164 +5963,19 @@ class ModelUpdater(_ControllerCoreAccess):
         ))
 
     @staticmethod
-    def _preserve_pending_completion_progress_floor(
-        old_file: ModelFile,
-        new_file: ModelFile,
-        pending_completion_file_ids: set[str],
-        presentation_floor_file_ids: Optional[set[str]] = None,
-        committed_publication_file_ids: Optional[set[str]] = None,
-    ) -> None:
-        """Keep a pending completion row from publishing a lower checkpoint.
-
-        The LFTP job can disappear before the local scan observes the final
-        staging file.  During that handoff the rebuilt model may briefly carry
-        zero/unknown progress, which would make listener/SSE consumers regress
-        the row even though the transfer has not been reset.  Keep the prior
-        model checkpoint for the canonical pending identity while leaving the
-        newly-built state and all other flags untouched.
-        """
-        ModelUpdater._apply_pending_completion_progress_floor(
-            new_file,
-            pending_completion_file_ids,
-            old_file.download_progress,
-            old_file.transferred_size,
-            presentation_floor_file_ids,
-            committed_publication_file_ids,
-        )
-
-    @staticmethod
     def _apply_pending_completion_progress_floor(
-        new_file: ModelFile,
-        pending_completion_file_ids: set[str],
-        previous_download_progress: Optional[int],
-        previous_transferred_size: Optional[int],
-        presentation_floor_file_ids: Optional[set[str]] = None,
-        committed_publication_file_ids: Optional[set[str]] = None,
-    ) -> None:
-        """Apply a stored pending-completion checkpoint to a rebuilt file."""
-        if new_file.file_id not in pending_completion_file_ids:
-            return
-
-        # Stop/zero are lifecycle boundaries, not lower checkpoints from the
-        # retired transfer.  The caller removes the stored floor as well;
-        # this guard keeps compatibility callers from resurrecting it while
-        # the pending identity is being discarded.
-        if ModelUpdater._pending_completion_floor_reset(new_file):
-            return
-
-        # A pending completion can be invalidated when a healthy local scan
-        # proves that the file reset/disappeared.  Keep that genuine reset
-        # visible instead of copying the prior transfer checkpoint into the
-        # model that will be retained after the pending identity is cleared.
-        if new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None:
-            return
-
-        if previous_download_progress is not None and (
-            new_file.download_progress is None
-            or new_file.download_progress < previous_download_progress
-        ):
-            new_file.download_progress = previous_download_progress
-
-        if new_file.remote_size is not None and new_file.transferred_size is not None and \
-                new_file.transferred_size > new_file.remote_size:
-            new_file.transferred_size = new_file.remote_size
-
-        if previous_transferred_size is not None:
-            transferred_floor = previous_transferred_size
-            if new_file.remote_size is not None:
-                transferred_floor = min(transferred_floor, new_file.remote_size)
-                if (
-                    new_file.transferred_size is not None
-                    and new_file.transferred_size > new_file.remote_size
-                ):
-                    new_file.transferred_size = new_file.remote_size
-            if (
-                new_file.transferred_size is None
-                or new_file.transferred_size < transferred_floor
-            ):
-                new_file.transferred_size = transferred_floor
-
-        # Completion floors retain the last coherent byte checkpoint while a
-        # fresh local scan catches up. LFTP's rounded percent can disagree
-        # with that checkpoint, so derive display progress from the retained
-        # bytes whenever the remote total is authoritative.
-        if new_file.remote_size is not None:
-            if new_file.remote_size > 0 and new_file.transferred_size is not None:
-                derived_progress = int(round(
-                    (new_file.transferred_size * 100) / new_file.remote_size
-                ))
-                # Only an actual controller-owned publication record is an
-                # already committed user-visible snapshot. A later
-                # diagnostic denominator may legitimately describe an
-                # incomplete candidate, but it must not publish a lower
-                # percentage before that transaction reaches a terminal/reset
-                # boundary. Compatibility presentation floors still retain
-                # lifecycle state below, but do not get this percentage rule.
-                new_file.download_progress = (
-                    max(
-                        derived_progress,
-                        previous_download_progress if previous_download_progress is not None else 0,
-                    )
-                    if committed_publication_file_ids is not None and
-                    new_file.file_id in committed_publication_file_ids
-                    else derived_progress
-                )
-            elif new_file.remote_size == 0:
-                # A zero-byte remote root has no meaningful pending-transfer
-                # percentage; avoid carrying a stale live percentage forward.
-                new_file.download_progress = None
-
-        # Display-union values are publication-only, but must follow a raw
-        # pending-completion floor applied above. Preserve the local-only byte
-        # delta without ever feeding it back into lifecycle arbitration.
-        if new_file.display_size_total is not None and new_file.remote_size is not None:
-            local_only_delta = max(new_file.display_size_total - new_file.remote_size, 0)
-            new_file.display_transferred_size = min(
-                (new_file.transferred_size or 0) + local_only_delta,
-                new_file.display_size_total,
-            )
-
-        # A candidate may lose the status-backed DOWNLOADING state while the
-        # physical completion proof is still pending.  Keep an accepted live
-        # overlay's presentation lifecycle visible through that source
-        # replacement; Local Only still wins in the web-visible-state helper.
-        if presentation_floor_file_ids is not None and \
-                new_file.file_id in presentation_floor_file_ids and \
-                new_file.state == ModelFile.State.DEFAULT and \
-                (new_file.transferred_size or 0) > 0 and \
-                not new_file.complete_local_coverage:
-            new_file.state = ModelFile.State.DOWNLOADING
-
-    @staticmethod
-    def _merge_pending_completion_progress_floor(
-        previous: Optional[tuple[Optional[int], Optional[int]]],
-        current: tuple[Optional[int], Optional[int]],
-    ) -> tuple[Optional[int], Optional[int]]:
-        """Keep the greatest accepted raw counters for one pending identity."""
-        if previous is None:
-            return current
-        previous_progress, previous_transferred = previous
-        current_progress, current_transferred = current
-        return (
-            max(value for value in (previous_progress, current_progress) if value is not None)
-            if previous_progress is not None or current_progress is not None else None,
-            max(value for value in (previous_transferred, current_transferred) if value is not None)
-            if previous_transferred is not None or current_transferred is not None else None,
-        )
-
-    @staticmethod
-    def _pending_completion_floor_reset(new_file: ModelFile) -> bool:
-        """Recognize explicit stop/zero evidence that revokes a retired floor."""
-        if new_file.explicitly_stopped:
-            return True
-        if new_file.remote_size is None or new_file.remote_size <= 0:
-            return False
-        # A replacement's zero live counters are not physical reset proof:
-        # global candidate composition may have already retired the accepted
-        # overlay.  Local absence is authoritative reset evidence; a distinct
-        # new LFTP identity is retired earlier by
-        # ``_clear_replaced_pending_completion_floors``.
-        return new_file.local_size == 0
+            file: ModelFile, evidence: PendingFloorEvidence,
+    ) -> PendingFloorDecision:
+        decision = project_pending_completion_floor(PendingFloorCandidate(
+            file.state, (file.download_progress, file.transferred_size), file.local_size, file.remote_size,
+            file.display_size_total, file.display_transferred_size, file.explicitly_stopped,
+            file.complete_local_coverage,
+        ), evidence)
+        if decision.projection is not None:
+            file.download_progress, file.transferred_size = decision.projection.counters
+            file.display_transferred_size = decision.projection.display_transferred_size
+            file.state = decision.projection.state
+        return decision
 
     @staticmethod
     def _pending_completion_provenance_identity(
@@ -6224,35 +6083,17 @@ class ModelUpdater(_ControllerCoreAccess):
         return isinstance(identities, dict) and file_id in identities and identities[file_id] is None
 
     @staticmethod
-    def _pending_completion_publication_file_ids(
-        controller: _ControllerCoreAccess, pending_file_ids: set[str],
-    ) -> set[str]:
-        """Return pending identities with an accepted retained projection.
-
-        This is deliberately independent of the live Model overlay.  The
-        overlay can be retired by a global candidate before that candidate's
-        incomplete scan state is published; the controller-owned record is
-        the single handoff authority until completion or a lifecycle reset.
-        """
-        publications = getattr(
-            controller, "_Controller__pending_completion_publications", {},
-        )
-        if not isinstance(publications, dict):
-            return set()
-        return {
-            file_id for file_id, publication in publications.items()
-            if file_id in pending_file_ids and
-            isinstance(publication, _PendingCompletionPublication) and
-            isinstance(publication.job_identity, tuple) and
-            len(publication.job_identity) == 2 and
-            type(publication.job_identity[0]) is int and
-            publication.job_identity[0] >= 0 and
-            isinstance(publication.job_identity[1], str) and
-            bool(publication.job_identity[1]) and
-            not ModelUpdater._pending_completion_progress_floor_invalidated(
-                controller, file_id,
-            )
-        }
+    def _has_pending_completion_publication(controller: _ControllerCoreAccess, file_id: str) -> bool:
+        """Check the controller-owned handoff independently of the live overlay."""
+        publications = getattr(controller, "_Controller__pending_completion_publications", None)
+        publication = publications.get(file_id) if isinstance(publications, dict) else None
+        if not isinstance(publication, _PendingCompletionPublication):
+            return False
+        identity = publication.job_identity
+        return isinstance(identity, tuple) and len(identity) == 2 and \
+            type(identity[0]) is int and identity[0] >= 0 and \
+            isinstance(identity[1], str) and bool(identity[1]) and \
+            not ModelUpdater._pending_completion_progress_floor_invalidated(controller, file_id)
 
     def _capture_pending_completion_progress_floor(
         self,
@@ -7122,7 +6963,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 )
                 if current_floor is None:
                     continue
-                pending_floors[file_id] = self._merge_pending_completion_progress_floor(
+                pending_floors[file_id] = merge_pending_completion_counters(
                     pending_floors.get(file_id), current_floor,
                 )
                 if floor_identity is not None:
@@ -9076,23 +8917,42 @@ class ModelUpdater(_ControllerCoreAccess):
                 # Optional selection must not change model route or eligibility.
                 return ()
 
-        def pending_completion_presentation_file_ids() -> set[str]:
-            # Compatibility floors recorded before this ownership record remain
-            # presentation-capable. New pending completions use the record so
-            # global candidate adoption cannot erase their lifecycle projection.
-            pending_ids = pending_completion_file_ids()
-            return set(getattr(
-                controller,
-                "_Controller__pending_completion_progress_floor_overlay_ids",
-                set(),
-            )).intersection(pending_ids).union(
-                self._pending_completion_publication_file_ids(controller, pending_ids)
-            )
-
-        def pending_completion_publication_file_ids() -> set[str]:
-            return self._pending_completion_publication_file_ids(
-                controller, pending_completion_file_ids(),
-            )
+        def apply_candidate_completion_floor(
+                file: ModelFile, prior: Optional[ModelFile] = None, *, adding: bool = False,
+        ) -> tuple[str, bool]:
+            file_id = file.file_id
+            floor = controller._Controller__pending_completion_progress_floors.get(file_id)
+            if floor is None:
+                if prior is None:
+                    return ("none" if adding else "not_called"), False
+                if self._pending_completion_progress_floor_invalidated(controller, file_id):
+                    return "invalidated", False
+            pending = file_id in pending_completion_file_ids()
+            committed = pending and self._has_pending_completion_publication(controller, file_id)
+            presentation = pending and (committed or file_id in getattr(
+                controller, "_Controller__pending_completion_progress_floor_overlay_ids", set(),
+            ))
+            stored = floor is not None
+            if floor is None:
+                assert prior is not None
+                floor = (prior.download_progress, prior.transferred_size)
+            decision = self._apply_pending_completion_progress_floor(file, PendingFloorEvidence(
+                floor, pending, stored=stored, presentation=presentation, committed=committed,
+            ))
+            if decision.action == "revoke":
+                self._record_completion_floor_decision(
+                    file_id, "reset", decision.reason, True, poll_correlation=lftp_status_poll_correlation,
+                )
+                self._clear_pending_completion_progress_floor(controller, file_id)
+                return ("reset_stop" if decision.reason == "explicit_stop" else "reset_zero"), True
+            if stored and decision.reason == "missing_local":
+                self._record_completion_floor_decision(
+                    file_id, "refused", "missing_local", True, poll_correlation=lftp_status_poll_correlation,
+                )
+                return "missing_local", False
+            # A global add recorded the attempt even when the candidate was
+            # outside the pending set. A prior-row fallback was always opaque.
+            return ("applied" if stored and (pending or adding) else "unknown"), False
 
         _record_lftp_status_breadcrumb(
             controller,
@@ -11010,41 +10870,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             progressive_delta_applied = True
                         else:
                             old_file = model.get_file(file_id)
-                            floor_disposition = "not_called"
-                            floor = controller._Controller__pending_completion_progress_floors.get(
-                                file_id,
-                            )
-                            if floor is not None:
-                                if self._pending_completion_floor_reset(new_file):
-                                    floor_disposition = (
-                                        "reset_stop" if new_file.explicitly_stopped else "reset_zero"
-                                    )
-                                    self._record_completion_floor_decision(
-                                        file_id, "reset",
-                                        "explicit_stop" if new_file.explicitly_stopped else "zero_local",
-                                        True, poll_correlation=lftp_status_poll_correlation,
-                                    )
-                                    self._clear_pending_completion_progress_floor(controller, file_id)
-                                else:
-                                    if new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None:
-                                        floor_disposition = "missing_local"
-                                        self._record_completion_floor_decision(
-                                            file_id, "refused", "missing_local", True,
-                                            poll_correlation=lftp_status_poll_correlation,
-                                        )
-                                    pending_ids = pending_completion_file_ids()
-                                    if floor_disposition == "not_called":
-                                        floor_disposition = (
-                                            "applied" if file_id in pending_ids else "unknown"
-                                        )
-                                    self._apply_pending_completion_progress_floor(
-                                        new_file,
-                                        pending_ids,
-                                        floor[0],
-                                        floor[1],
-                                        pending_completion_presentation_file_ids(),
-                                        pending_completion_publication_file_ids(),
-                                    )
+                            floor_disposition, _ = apply_candidate_completion_floor(new_file)
                             if old_file != new_file:
                                 structural_identity = structural_identity_for(new_file)
                                 model.update_file(
@@ -12941,7 +12767,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         (file.download_progress, file.transferred_size)
                     )
                     controller._Controller__pending_completion_progress_floors[file.file_id] = \
-                        self._merge_pending_completion_progress_floor(previous, current)
+                        merge_pending_completion_counters(previous, current)
                     if overlay is not None:
                         getattr(
                             controller, "_Controller__pending_completion_progress_floor_overlay_ids", set(),
@@ -13723,87 +13549,11 @@ class ModelUpdater(_ControllerCoreAccess):
                             self._clear_pending_completion_progress_floor(controller, new_file.file_id)
                         else:
                             remember_pending_completion_floor(old_file)
-                            floor = controller._Controller__pending_completion_progress_floors.get(
-                                new_file.file_id,
-                            )
-                            if floor is not None:
-                                floor_reset = self._pending_completion_floor_reset(new_file)
-                                if floor_reset:
-                                    floor_disposition = (
-                                        "reset_stop" if new_file.explicitly_stopped else "reset_zero"
-                                    )
-                                    self._record_completion_floor_decision(
-                                        new_file.file_id, "reset",
-                                        "explicit_stop" if new_file.explicitly_stopped else "zero_local",
-                                        True, poll_correlation=lftp_status_poll_correlation,
-                                    )
-                                    self._clear_pending_completion_progress_floor(controller, new_file.file_id)
-                                else:
-                                    if new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None:
-                                        floor_disposition = "missing_local"
-                                        self._record_completion_floor_decision(
-                                            new_file.file_id, "refused", "missing_local", True,
-                                            poll_correlation=lftp_status_poll_correlation,
-                                        )
-                                    pending_ids = pending_completion_file_ids()
-                                    if floor_disposition == "none":
-                                        floor_disposition = (
-                                            "applied" if new_file.file_id in pending_ids else "unknown"
-                                        )
-                                    self._apply_pending_completion_progress_floor(
-                                        new_file,
-                                        pending_ids,
-                                        floor[0],
-                                        floor[1],
-                                        pending_completion_presentation_file_ids(),
-                                        pending_completion_publication_file_ids(),
-                                    )
-                            elif self._pending_completion_progress_floor_invalidated(
-                                    controller, new_file.file_id,
-                            ):
-                                floor_disposition = "invalidated"
-                            else:
-                                floor_disposition = "unknown"
-                                self._preserve_pending_completion_progress_floor(
-                                    old_file,
-                                    new_file,
-                                    pending_completion_file_ids(),
-                                    pending_completion_presentation_file_ids(),
-                                    pending_completion_publication_file_ids(),
-                                )
+                            floor_disposition, floor_reset = apply_candidate_completion_floor(new_file, old_file)
                     elif diff.change == ModelDiff.Change.REMOVED and old_file is not None:
                         remember_pending_completion_floor(old_file)
                     elif diff.change == ModelDiff.Change.ADDED and new_file is not None:
-                        floor = controller._Controller__pending_completion_progress_floors.get(new_file.file_id)
-                        if floor is not None and self._pending_completion_floor_reset(new_file):
-                            floor_reset = True
-                            floor_disposition = (
-                                "reset_stop" if new_file.explicitly_stopped else "reset_zero"
-                            )
-                            self._record_completion_floor_decision(
-                                new_file.file_id, "reset",
-                                "explicit_stop" if new_file.explicitly_stopped else "zero_local",
-                                True, poll_correlation=lftp_status_poll_correlation,
-                            )
-                            self._clear_pending_completion_progress_floor(controller, new_file.file_id)
-                        elif floor is not None:
-                            floor_disposition = (
-                                "missing_local" if new_file.state == ModelFile.State.DEFAULT
-                                and new_file.local_size is None else "applied"
-                            )
-                            if floor_disposition == "missing_local":
-                                self._record_completion_floor_decision(
-                                    new_file.file_id, "refused", "missing_local", True,
-                                    poll_correlation=lftp_status_poll_correlation,
-                                )
-                            self._apply_pending_completion_progress_floor(
-                                new_file,
-                                pending_completion_file_ids(),
-                                floor[0],
-                                floor[1],
-                                pending_completion_presentation_file_ids(),
-                                pending_completion_publication_file_ids(),
-                            )
+                        floor_disposition, floor_reset = apply_candidate_completion_floor(new_file, adding=True)
 
                     if selected_pending_join is not None and isinstance(new_file, ModelFile) and \
                             new_file.file_id == selected_pending_id:

@@ -29,6 +29,7 @@ from controller.auxiliary_process import AuxiliaryProcess
 from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
+from controller.pending_completion_floor import PendingFloorEvidence
 from controller.model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _ModelUpdateTimedModelLock,
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
@@ -6864,10 +6865,11 @@ class TestController(unittest.TestCase):
         other_pair_file = ModelFile("movie.mkv", False)
         other_pair_file.path_pair_id = "tv"
         other_pair_file.download_progress = 0
-        ModelUpdater._preserve_pending_completion_progress_floor(
-            active_file,
-            other_pair_file,
-            {completion_file_id},
+        ModelUpdater._apply_pending_completion_progress_floor(
+            other_pair_file, PendingFloorEvidence(
+                (active_file.download_progress, active_file.transferred_size),
+                pending=other_pair_file.file_id == completion_file_id, stored=False,
+            ),
         )
         self.assertEqual(0, other_pair_file.download_progress)
 
@@ -7010,10 +7012,10 @@ class TestController(unittest.TestCase):
         new_file.download_progress = 0
         new_file.state = ModelFile.State.DOWNLOADING
 
-        ModelUpdater._preserve_pending_completion_progress_floor(
-            old_file,
-            new_file,
-            {old_file.file_id},
+        ModelUpdater._apply_pending_completion_progress_floor(
+            new_file, PendingFloorEvidence(
+                (old_file.download_progress, old_file.transferred_size), pending=True, stored=False,
+            ),
         )
 
         self.assertEqual(500, new_file.transferred_size)
