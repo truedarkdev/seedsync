@@ -98,7 +98,9 @@ from .bounded_render import DetachedRender, PreparedRenderReturn
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import datetime_strictly_after as _datetime_strictly_after
-from .scan.intake import completed_source_tokens, scan_session_token
+from .scan.intake import (
+    completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
+)
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
@@ -4659,11 +4661,6 @@ def _plan_candidate_auto_purge(controller, model_diff, remote_authoritative_pair
     return ready, pending
 
 
-def _is_current_detached_pair_token(scanner, pair_id, token):
-    scope = scanner.root_scan_authority_snapshot(pair_id)
-    return scope is not None and scope[0] == token[0] and scope[2] <= token[1] <= scope[1]
-
-
 def _detached_owner_effects_clear(controller, builder, persist):
     """Bound the private structure-addition envelope and retain owner effects."""
     owner_sets = (
@@ -4765,13 +4762,7 @@ class ModelUpdater(_ControllerCoreAccess):
 
     @staticmethod
     def _current_pair_scan_token(process: ScannerProcess, pair_id: str, token: object) -> bool:
-        if not isinstance(token, tuple) or len(token) != 2 or type(token[1]) is not int:
-            return False
-        snapshot = process.root_scan_authority_snapshot(pair_id)
-        if snapshot is None:
-            return False
-        session, generation, floor = snapshot
-        return token[0] == session and floor <= token[1] <= generation
+        return current_pair_scan_cohort(process, pair_id, token) is not None
 
     def __request_startup_local_refresh(self, pair_id: Optional[str], builder: ModelBuilder) -> bool:
         """Revalidate saved folders when an adopted remote refresh leaves local authority unknown."""
@@ -9541,29 +9532,29 @@ class ModelUpdater(_ControllerCoreAccess):
         local_pair_sources_committed_for_event: dict[Optional[str], tuple[str, int]] = {}
         remote_pair_sources_committed_for_event: dict[Optional[str], tuple[str, int]] = {}
 
-        def fallback_source_kwargs(pair_id, *, local_supplied, remote_supplied):
+        def fallback_source_kwargs(
+                pair_id: Optional[str], *, local_supplied: bool, remote_supplied: bool,
+        ) -> dict[str, FallbackSourceAuthority]:
             if render_lane is None or type(model_builder) is not ModelBuilder or not isinstance(pair_id, str):
                 return {}
             tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
             proofs = []
-            for side, supplied in (("local", local_supplied), ("remote", remote_supplied)):
+            for side, supplied, result in (
+                    ("local", local_supplied, latest_local_scan),
+                    ("remote", remote_supplied, latest_remote_scan),
+            ):
                 accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
                 scanner = getattr(controller, f"_Controller__{side}_scan_process", None)
                 if not isinstance(accumulator, _ProgressiveScanAccumulator) or not isinstance(scanner, ScannerProcess):
                     return {}
-                token = accumulator.completed_pair_token(pair_id)
-                cohort = scanner.root_scan_authority_snapshot(pair_id)
-                if (token is None or cohort is None
-                        or cohort[0] != token[0] or not cohort[2] <= token[1] <= cohort[1]):
+                proof = fallback_side_scan_token(
+                    scanner, accumulator, pair_id, side=side, supplied=supplied,
+                    result=result, recorded_tokens=tokens,
+                )
+                if proof is None:
                     return {}
-                if supplied:
-                    final = latest_local_scan if side == "local" else latest_remote_scan
-                    if (final is None or final.failed or not final.is_scan_final
-                            or getattr(final, "_scan_authority_tokens_by_pair", {}).get(pair_id) != token):
-                        return {}
-                elif tokens.get(side, {}).get(pair_id) != token:
-                    return {}
-                proofs.append(FallbackScanAuthority(token[0], token[1], cohort[2]))
+                token, admission_floor = proof
+                proofs.append(FallbackScanAuthority(token[0], token[1], admission_floor))
             return {"source_authority": FallbackSourceAuthority(
                 pair_id, proofs[0], proofs[1], controller._Controller__path_pair_refresh_generation,
                 id(model), model.structure_generation,
@@ -12849,7 +12840,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             break
                         return_admission.callback(process.root_scan_admission_lock.release)
                         if (controller._Controller__scan_authority_tokens[side].get(returned_plan.source_pair)
-                                != expected_token or not _is_current_detached_pair_token(
+                                != expected_token or not self._current_pair_scan_token(
                                     process, returned_plan.source_pair, expected_token,
                                 )):
                             scanner_ready = False

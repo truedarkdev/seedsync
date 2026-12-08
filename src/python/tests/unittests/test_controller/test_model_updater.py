@@ -9959,6 +9959,23 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(request(pair_id, builder))
         local.force_scan.assert_called_once_with(pair_id)
 
+    def test_targeted_legacy_failure_clears_only_the_affected_reconciled_pair(self):
+        remote_failure = ScannerResult(
+            datetime.now(), [], scanned_path_pair_ids={"pair-a"}, unknown_path_pair_ids={"pair-a"},
+            failed=True, is_scan_final=True, is_targeted_scan=True,
+        )
+        controller, _ = self._make_progressive_update_controller(remote_failure)
+        controller._Controller__reconciled_local_path_pair_ids = {"pair-a", "pair-b"}
+        controller._Controller__reconciled_remote_path_pair_ids = {"pair-a", "pair-b"}
+        controller._record_path_pair_reconciliation = (
+            Controller._record_path_pair_reconciliation.__get__(controller, Controller)
+        )
+
+        ModelUpdater(controller).update()
+
+        self.assertEqual({"pair-b"}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({"pair-a", "pair-b"}, controller._Controller__reconciled_local_path_pair_ids)
+
     def test_startup_recovery_recovers_each_targeted_pair_once(self):
         roots = {}
         for pair_id in ("pair-a", "pair-b"):

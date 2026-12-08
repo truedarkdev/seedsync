@@ -6,9 +6,101 @@ from types import SimpleNamespace
 import pytest
 
 from controller.model_updater import _pop_scan_updates
-from controller.scan.intake import completed_source_tokens, scan_session_token
+from controller.scan.intake import (
+    completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
+)
 from controller.scan.progressive import _ProgressiveScanAccumulator
 from controller.scan.scanner_process import ScannerProcess, ScannerResult
+
+
+@pytest.fixture
+def pair_scanner():
+    process = ScannerProcess(
+        SimpleNamespace(scanned_path_pair_ids=lambda: {"selected", "peer"}),
+        interval_in_ms=0, verbose=False,
+    )
+    try:
+        yield process
+    finally:
+        process.close_queues()
+
+
+def _admit_scan(process, scope):
+    with process.root_scan_admission_lock:
+        return process._ScannerProcess__admit_scan_generation_locked(scope)
+
+
+def test_current_pair_cohort_uses_inclusive_floor_and_current_generation(pair_scanner):
+    older = _admit_scan(pair_scanner, None)
+    floor = _admit_scan(pair_scanner, {"selected"})
+    current = _admit_scan(pair_scanner, {"peer"})
+    session = pair_scanner.session_token
+    assert current_pair_scan_cohort(pair_scanner, "selected", (session, floor)) == (session, current, floor)
+    assert current_pair_scan_cohort(pair_scanner, "selected", (session, current)) == (session, current, floor)
+    for rejected in ((session, older), (session, current + 1), ("replaced", floor), (session, True), (session,)):
+        assert current_pair_scan_cohort(pair_scanner, "selected", rejected) is None
+
+    replacement = ScannerProcess(SimpleNamespace(), interval_in_ms=0, verbose=False)
+    try:
+        replacement_generation = _admit_scan(replacement, None)
+        assert current_pair_scan_cohort(replacement, "selected", (session, replacement_generation)) is None
+        assert current_pair_scan_cohort(
+            replacement, "selected", (replacement.session_token, replacement_generation),
+        ) == (replacement.session_token, replacement_generation, replacement_generation)
+    finally:
+        replacement.close_queues()
+
+
+def test_fallback_side_requires_its_exact_final_or_retained_token(pair_scanner):
+    generation = _admit_scan(pair_scanner, {"selected"})
+    session = pair_scanner.session_token
+    token = (session, generation)
+    process = pair_scanner
+    process._ScannerProcess__publish_result(ScannerResult(
+        datetime.now(), [], scanned_path_pair_ids={"selected"}, generation=generation,
+        session_token=session, is_progress=True, completed_path_pair_ids={"selected"},
+        is_full_snapshot=True, full_snapshot_path_pair_ids={"selected"},
+    ))
+    controller = SimpleNamespace(_Controller__path_pairs_by_id={"selected": None, "peer": None})
+    result = _pop_scan_updates(controller, "local", process)
+    evidence = controller._Controller__progressive_local_scan_state
+    recorded = {"local": {"selected": token}, "remote": {}}
+    expected = (token, generation)
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="remote", supplied=True, result=result, recorded_tokens=recorded,
+    ) == expected
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=False, result=None, recorded_tokens=recorded,
+    ) == expected
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="remote", supplied=False, result=result, recorded_tokens=recorded,
+    ) is None
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=True, result=None, recorded_tokens=recorded,
+    ) is None
+
+    original_tokens = result._scan_authority_tokens_by_pair
+    result._scan_authority_tokens_by_pair = {"peer": token}
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=True, result=result, recorded_tokens=recorded,
+    ) is None
+    result._scan_authority_tokens_by_pair = original_tokens
+    result.is_scan_final = False
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=True, result=result, recorded_tokens=recorded,
+    ) is None
+    result.is_scan_final = True
+    result.failed = True
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=True, result=result, recorded_tokens=recorded,
+    ) is None
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=False, result=result, recorded_tokens=recorded,
+    ) == expected
+    _admit_scan(process, {"selected"})
+    assert fallback_side_scan_token(
+        process, evidence, "selected", side="local", supplied=False, result=None, recorded_tokens=recorded,
+    ) is None
 
 
 @pytest.mark.parametrize("side", ["local", "remote"])
