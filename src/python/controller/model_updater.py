@@ -9,7 +9,7 @@ delegates the model refresh boundary.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 import copy
 import errno
@@ -118,9 +118,11 @@ from .scan.intake import (
     completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
+from .scan.authority_trace import record_settled_scan_authority
 from .scan.publication import (
-    ScanSidePublication, retained_scan_complete, scan_generation, scan_pair_count,
-    scan_result_final, scan_side_publication,
+    ScanSidePublication, SettledScanFacts, SettledScanPublication, retained_scan_complete,
+    scan_authority_semantic_snapshot, scan_generation, scan_pair_count, scan_result_final,
+    scan_side_publication, stamp_scan_authority_snapshot,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
 from .validate import ValidateProcess
@@ -454,12 +456,6 @@ _COMPLETION_GATE_LFTP_SOURCES = frozenset({
 })
 
 
-_SCAN_AUTHORITY_DIAGNOSTIC_ONLY_KEYS = frozenset({
-    "publication_id",
-    "model_version",
-    "local_scan_generation",
-    "remote_scan_generation",
-})
 _ACTIVE_DELTA_REJECTION_CORRELATION_TARGET_LIMIT = 16
 _ACTIVE_DELTA_REJECTION_CORRELATION_COUNT_LIMIT = 128
 _SCAN_ADOPTION_TRACE_CATEGORY = "scan.adoption"
@@ -1290,16 +1286,6 @@ def _active_delta_rejection_trace_enabled(controller: object) -> bool:
         )
     except Exception:
         return False
-
-
-def _scan_authority_semantic_snapshot(snapshot: object) -> dict[str, object]:
-    """Exclude per-publication diagnostic identity from semantic comparisons."""
-    if not isinstance(snapshot, dict):
-        return {}
-    return {
-        key: value for key, value in snapshot.items()
-        if key not in _SCAN_AUTHORITY_DIAGNOSTIC_ONLY_KEYS
-    }
 
 
 def _completion_optional_sort_key(value: Optional[str]) -> tuple[int, str]:
@@ -14858,68 +14844,6 @@ class ModelUpdater(_ControllerCoreAccess):
             effective_local_reconciled_after_ids = (
                 local_reconciled_after_ids - unknown_overlay_after_ids
             )
-            staged_bucket_count = min(
-                2,
-                int(bool(joint_local_files)) + int(bool(joint_remote_files)),
-            )
-            if authoritative_pair_delta_staged_count:
-                staged_bucket_count = max(staged_bucket_count, 2)
-            adopted_bucket_count = staged_bucket_count if progressive_source_buckets_adopted \
-                or authoritative_pair_delta_applied else 0
-            if not progressive_mode and full_build_triggered:
-                adopted_bucket_count = int(local_scan_publication.final) + int(remote_scan_publication.final)
-
-            pair_delta_authorized = bool(
-                authoritative_pair_delta_applied or authoritative_pair_candidate is not None
-            )
-            pair_delta_fallback = bool(
-                authoritative_pair_fallback_required or authoritative_pair_fallback_reason
-            )
-            # Report the settled authority boundary, not an optimization
-            # attempt that was superseded later in this update.  A pair
-            # fallback may commit source buckets successfully, and an active
-            # delta rejection may deliberately fall through to a full build.
-            if added_local_source_pair is not None:
-                outcome = "adopt"
-                reason = "detached_local_addition_adopted"
-                staged_bucket_count = adopted_bucket_count = 1
-            elif local_source_render_waiting:
-                outcome = "no_op"
-                reason = "detached_local_addition_pending"
-            elif authoritative_pair_delta_applied:
-                outcome = "adopt"
-                reason = "pair_delta_adopted"
-            elif progressive_source_buckets_adopted:
-                outcome = "adopt"
-                reason = "source_buckets_adopted_after_pair_fallback" \
-                    if pair_delta_fallback else "source_buckets_adopted"
-            elif full_build_triggered or progressive_delta_applied:
-                outcome = "publish"
-                if active_transfer_delta_rejected:
-                    reason = "published_after_active_delta_rejection"
-                elif pair_delta_fallback:
-                    reason = "published_after_pair_fallback"
-                else:
-                    reason = "published"
-            elif active_delta_authorization_rejected:
-                outcome = "reject"
-                reason = "active_delta_rejected"
-            elif pair_delta_fallback:
-                outcome = "reject"
-                reason = "pair_delta_fallback"
-            elif not joint_reconciliation_final:
-                outcome = "no_op"
-                reason = "joint_not_final"
-            elif not progressive_final_publication_required:
-                outcome = "no_op"
-                reason = "comparison_proven_noop"
-            elif len(unknown_overlay_after_ids) > len(progressive_unknown_before_event):
-                outcome = "no_op"
-                reason = "unknown_overlay_retained"
-            else:
-                outcome = "no_op"
-                reason = "no_change"
-
             def final_comparison_proven_ids(side: str) -> set[object]:
                 accumulator = getattr(
                     controller, "_Controller__progressive_{}_scan_state".format(side), None,
@@ -14935,92 +14859,56 @@ class ModelUpdater(_ControllerCoreAccess):
             comparison_proven_count = len(
                 final_comparison_proven_ids("local") | final_comparison_proven_ids("remote")
             )
-            staged_pair_count = authoritative_pair_delta_staged_count
-            adopted_pair_count = staged_pair_count if progressive_source_buckets_adopted \
-                or authoritative_pair_delta_applied else 0
-
-            # Keep the settled facts independent of identity stamped by the
-            # publisher. A breadcrumb reports the same decision and the
-            # actual publication identity, even through compatibility adapters.
-            publication_facts = {
-                "final": bool(joint_reconciliation_final),
-                "full": bool(local_scan_publication.full and remote_scan_publication.full),
-                "scanned_pair_count": local_scan_publication.scanned_count + remote_scan_publication.scanned_count,
-                "completed_pair_count": local_scan_publication.completed_count + remote_scan_publication.completed_count,
-                "unknown_pair_count": local_scan_publication.unknown_count + remote_scan_publication.unknown_count,
-                "joint_final": bool(joint_reconciliation_final),
-                "joint_authoritative_after": joint_authoritative_after,
-                "joint_authoritative": joint_authoritative_after,
-                "publication_required": bool(progressive_final_publication_required),
-                "outcome": outcome,
-                "reason": reason,
-                "comparison_proven_count": comparison_proven_count,
-                "delta_count": len(progressive_joint_delta_keys),
-                "staged_bucket_count": staged_bucket_count,
-                "adopted_bucket_count": adopted_bucket_count,
-                "local_noop_count": len(local_noop_inventory_completion_ids),
-                "unknown_overlay_after_count": len(unknown_overlay_after_ids),
-                "raw_local_reconciliation_after_count": len(local_reconciled_after_ids),
-                "effective_local_reconciliation_after_count": len(effective_local_reconciled_after_ids),
-                "pair_delta_allowed": pair_delta_authorized,
-                "pair_delta_fallback": pair_delta_fallback,
-            }
-            standing_snapshot = {
-                "local_scan_generation": local_scan_publication.generation,
-                "remote_scan_generation": remote_scan_publication.generation,
-                **publication_facts,
-            }
+            pair_delta_fallback = bool(authoritative_pair_fallback_required or authoritative_pair_fallback_reason)
+            settled = SettledScanPublication.decide(
+                SettledScanFacts(
+                    progressive=progressive_mode,
+                    joint_final=bool(joint_reconciliation_final),
+                    joint_authoritative_before=joint_authoritative_before,
+                    joint_authoritative_after=joint_authoritative_after,
+                    publication_required=bool(progressive_final_publication_required),
+                    detached_local_adopted=added_local_source_pair is not None,
+                    detached_local_waiting=local_source_render_waiting,
+                    pair_delta_applied=authoritative_pair_delta_applied,
+                    pair_delta_allowed=bool(
+                        authoritative_pair_delta_applied or authoritative_pair_candidate is not None
+                    ),
+                    pair_delta_fallback=pair_delta_fallback,
+                    source_buckets_adopted=progressive_source_buckets_adopted,
+                    full_build=full_build_triggered,
+                    progressive_delta_applied=progressive_delta_applied,
+                    active_transfer_delta_rejected=active_transfer_delta_rejected,
+                    active_delta_authorization_rejected=active_delta_authorization_rejected,
+                    nonempty_bucket_count=int(bool(joint_local_files)) + int(bool(joint_remote_files)),
+                    staged_pair_count=authoritative_pair_delta_staged_count,
+                    comparison_proven_count=comparison_proven_count,
+                    delta_count=len(progressive_joint_delta_keys),
+                    local_noop_count=len(local_noop_inventory_completion_ids),
+                    unknown_overlay_before_count=len(progressive_unknown_before_event),
+                    unknown_overlay_current_count=len(unknown_overlay_current_ids),
+                    unknown_overlay_after_count=len(unknown_overlay_after_ids),
+                    raw_local_reconciliation_before_count=len(local_reconciled_before_ids),
+                    raw_local_reconciliation_after_count=len(local_reconciled_after_ids),
+                    effective_local_reconciliation_after_count=len(effective_local_reconciled_after_ids),
+                ),
+                local_scan_publication, remote_scan_publication,
+            )
+            standing_snapshot = settled.snapshot()
             snapshot_publisher = getattr(controller, "_publish_scan_authority_snapshot", None)
             if callable(snapshot_publisher):
                 standing_snapshot = snapshot_publisher(standing_snapshot)
             else:
-                # Keep the narrow test/compatibility controller boundary
-                # atomic as well when it does not expose the concrete helper.
                 model_lock = getattr(controller, "_Controller__model_lock", None)
-                if model_lock is None:
-                    model_lock_context = None
-                else:
-                    model_lock_context = model_lock
-                if model_lock_context is None:
-                    previous_id = getattr(
-                        controller, "_Controller__scan_authority_publication_id", 0,
+                with model_lock if model_lock is not None else nullcontext():
+                    # Lockless compatibility publishers retain only their scalar counter.
+                    prior_snapshot = getattr(controller, "_Controller__scan_authority_snapshot", {}) \
+                        if model_lock is not None else {}
+                    standing_snapshot = stamp_scan_authority_snapshot(
+                        standing_snapshot, getattr(controller, "_Controller__scan_authority_publication_id", 0),
+                        prior_snapshot, getattr(model, "version", 0),
                     )
-                    if type(previous_id) is not int or previous_id < 0:
-                        previous_id = 0
-                    publication_id = previous_id + 1
-                    model_version = getattr(model, "version", 0)
-                    if type(model_version) is not int or model_version < 0:
-                        model_version = 0
-                    standing_snapshot.update({
-                        "publication_id": publication_id,
-                        "model_version": model_version,
-                    })
-                    controller._Controller__scan_authority_publication_id = publication_id
+                    controller._Controller__scan_authority_publication_id = standing_snapshot["publication_id"]
                     controller._Controller__scan_authority_snapshot = dict(standing_snapshot)
-                else:
-                    with model_lock_context:
-                        previous_id = getattr(
-                            controller, "_Controller__scan_authority_publication_id", 0,
-                        )
-                        if type(previous_id) is not int or previous_id < 0:
-                            previous_id = 0
-                        previous_snapshot = getattr(
-                            controller, "_Controller__scan_authority_snapshot", {},
-                        )
-                        if isinstance(previous_snapshot, dict):
-                            snapshot_id = previous_snapshot.get("publication_id")
-                            if type(snapshot_id) is int and snapshot_id > previous_id:
-                                previous_id = snapshot_id
-                        publication_id = previous_id + 1
-                        model_version = getattr(model, "version", 0)
-                        if type(model_version) is not int or model_version < 0:
-                            model_version = 0
-                        standing_snapshot.update({
-                            "publication_id": publication_id,
-                            "model_version": model_version,
-                        })
-                        controller._Controller__scan_authority_publication_id = publication_id
-                        controller._Controller__scan_authority_snapshot = dict(standing_snapshot)
             self._record_scan_pair_joins(
                 latest_local_scan, latest_remote_scan, standing_snapshot,
                 effective_local_reconciled_ids=effective_local_reconciled_after_ids,
@@ -15099,118 +14987,25 @@ class ModelUpdater(_ControllerCoreAccess):
                         model_version=standing_snapshot["model_version"],
                         source_adoption="accepted_current" if local_scan_new_authority \
                         and local_scan_publication.final and not local_scan_failed else "prior_authority",
-                        publication_outcome=outcome,
+                        publication_outcome=settled.outcome,
                         fast_path_rejection_reason=fast_path_rejection_reason,
                         local_scan_tick=current_local_scan_tick,
                     )
                 except Exception:
                     controller.logger.debug("Ignoring scan adoption breadcrumb failure", exc_info=True)
             scan_authority_snapshot_changed = (
-                _scan_authority_semantic_snapshot(standing_snapshot)
-                != _scan_authority_semantic_snapshot(previous_scan_authority_snapshot)
+                scan_authority_semantic_snapshot(standing_snapshot)
+                != scan_authority_semantic_snapshot(previous_scan_authority_snapshot)
             )
             if scan_authority_trace_enabled:
-                # The collector retains a bounded prefix. Preserve the event
-                # order while taking shared values from the publication facts.
-                event_details = {
-                    "final": publication_facts["final"],
-                    "full": publication_facts["full"],
-                    "local_final": local_scan_publication.final,
-                    "remote_final": remote_scan_publication.final,
-                    "local_full": local_scan_publication.full,
-                    "remote_full": remote_scan_publication.full,
-                    "scanned_pair_count": publication_facts["scanned_pair_count"],
-                    "completed_pair_count": publication_facts["completed_pair_count"],
-                    "unknown_pair_count": publication_facts["unknown_pair_count"],
-                    "local_scanned_pair_count": local_scan_publication.scanned_count,
-                    "remote_scanned_pair_count": remote_scan_publication.scanned_count,
-                    "local_completed_pair_count": local_scan_publication.completed_count,
-                    "remote_completed_pair_count": remote_scan_publication.completed_count,
-                    "local_unknown_pair_count": local_scan_publication.unknown_count,
-                    "remote_unknown_pair_count": remote_scan_publication.unknown_count,
-                    "joint_final": publication_facts["joint_final"],
-                    "joint_authoritative_before": joint_authoritative_before,
-                    "joint_authoritative_after": publication_facts["joint_authoritative_after"],
-                    "joint_authoritative": publication_facts["joint_authoritative"],
-                    "publication_required": publication_facts["publication_required"],
-                    "outcome": publication_facts["outcome"],
-                    "reason": publication_facts["reason"],
-                    "comparison_proven_count": publication_facts["comparison_proven_count"],
-                    "delta_count": publication_facts["delta_count"],
-                    "staged_bucket_count": publication_facts["staged_bucket_count"],
-                    "adopted_bucket_count": publication_facts["adopted_bucket_count"],
-                    "staged_pair_count": staged_pair_count,
-                    "adopted_pair_count": adopted_pair_count,
-                    "pair_delta_allowed": publication_facts["pair_delta_allowed"],
-                    "pair_delta_fallback": publication_facts["pair_delta_fallback"],
-                    "local_noop_count": publication_facts["local_noop_count"],
-                    "unknown_overlay_before_count": len(progressive_unknown_before_event),
-                    "unknown_overlay_current_count": len(unknown_overlay_current_ids),
-                    "unknown_overlay_after_count": publication_facts["unknown_overlay_after_count"],
-                    "raw_local_reconciliation_before_count": len(local_reconciled_before_ids),
-                    "raw_local_reconciliation_after_count": publication_facts["raw_local_reconciliation_after_count"],
-                    "effective_local_reconciliation_after_count": publication_facts[
-                        "effective_local_reconciliation_after_count"
-                    ],
-                    "publication_id": standing_snapshot["publication_id"],
-                    "model_version": standing_snapshot["model_version"],
-                    "local_scan_generation": standing_snapshot["local_scan_generation"],
-                    "remote_scan_generation": standing_snapshot["remote_scan_generation"],
-                }
-                try:
-                    authority_parts = []
-                    for side, result, process in (
-                        ("local", latest_local_scan, getattr(controller, "_Controller__local_scan_process", None)),
-                        ("remote", latest_remote_scan, getattr(controller, "_Controller__remote_scan_process", None)),
-                    ):
-                        if result is None:
-                            continue
-                        session_token = getattr(result, "session_token", None)
-                        if not isinstance(session_token, str):
-                            session_token = getattr(process, "session_token", None)
-                        authority_parts.append(
-                            "{}:{}:{}:{}".format(
-                                side,
-                                trace_session_digest(session_token),
-                                scan_generation(result),
-                                getattr(result, "timestamp", ""),
-                            )
-                        )
-                    correlation = opaque_trace_correlation(
-                        "scan_authority|{}".format("|".join(authority_parts) or "aggregate")
-                    )
-                    controller._Controller__record_breadcrumb(
-                        stage="scan_authority",
-                        message="scan_authority",
-                        details=event_details,
-                        event_type="diagnostic",
-                        category="scan.authority",
-                        level="info",
-                        corr_id=correlation,
-                        flow_id=correlation,
-                        trace_scope="aggregate",
-                    )
-                    if startup_recovery_gates:
-                        controller._Controller__record_breadcrumb(
-                            stage="scan_authority",
-                            message="startup_recovery_authority",
-                            details={
-                                "gates": dict(startup_recovery_gates),
-                                "publication_id": standing_snapshot["publication_id"],
-                                "model_version": standing_snapshot["model_version"],
-                                "local_scan_generation": standing_snapshot["local_scan_generation"],
-                                "remote_scan_generation": standing_snapshot["remote_scan_generation"],
-                            },
-                            category="scan.authority", level="info",
-                            corr_id=correlation, flow_id=correlation, trace_scope="aggregate",
-                        )
-                except Exception:
-                    logger = getattr(controller, "logger", None)
-                    if logger is not None:
-                        try:
-                            logger.debug("Ignoring scan authority breadcrumb failure", exc_info=True)
-                        except Exception:
-                            pass
+                record_settled_scan_authority(
+                    settled, standing_snapshot, local_result=latest_local_scan, remote_result=latest_remote_scan,
+                    local_process=getattr(controller, "_Controller__local_scan_process", None),
+                    remote_process=getattr(controller, "_Controller__remote_scan_process", None),
+                    recovery_gates=startup_recovery_gates,
+                    record=lambda **fields: controller._Controller__record_breadcrumb(**fields),
+                    logger=getattr(controller, "logger", None),
+                )
         inventory_revision_changed = (
             local_inventory_revision_before is not None
             and callable(inventory_revision_getter)

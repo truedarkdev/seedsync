@@ -3623,6 +3623,41 @@ class TestModelUpdater(unittest.TestCase):
             ]),
         )
 
+    def test_scan_authority_publication_survives_disabled_and_throwing_diagnostics(self):
+        snapshots = []
+        for mode in ("disabled", "enabled", "throwing"):
+            with self.subTest(mode=mode):
+                remote = ScannerResult(
+                    datetime.now(), [SystemFile("root", 1)], scanned_path_pair_ids={"pair"},
+                )
+                controller, _ = self._make_progressive_update_controller(remote, authoritative=True)
+                controller._Controller__context.breadcrumb_trace = SimpleNamespace(
+                    is_effectively_enabled=lambda category, _level="info": mode != "disabled" and category == "scan.authority",
+                )
+                controller.notify_model_summary_changed = MagicMock()
+                calls = []
+
+                def record(**fields):
+                    if fields.get("message") == "scan_authority":
+                        calls.append(fields["details"])
+                        if mode == "throwing":
+                            raise OSError("scan diagnostic sink failed")
+
+                controller._Controller__record_breadcrumb = record
+                updater = ModelUpdater(controller)
+                updater.update()
+                publication = dict(controller._Controller__scan_authority_snapshot)
+                snapshots.append(publication)
+                controller.notify_model_summary_changed.assert_called_once_with()
+                self.assertEqual(len(calls), 0 if mode == "disabled" else 1)
+
+                controller._Controller__remote_scan_process.pop_latest_result.return_value = None
+                updater.update()
+                self.assertEqual(publication, controller._Controller__scan_authority_snapshot)
+                self.assertEqual(len(calls), 0 if mode == "disabled" else 1)
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[0], snapshots[2])
+
     def test_scan_authority_identity_only_repeat_does_not_notify_summary_but_transition_does(self):
         first_remote = ScannerResult(
             datetime.now(), [SystemFile("root", 1)],

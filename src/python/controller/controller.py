@@ -34,6 +34,7 @@ import pexpect
 from .scan.scanner_process import force_scan_with_caller
 from .scan.authority import ScanAuthorityIntake, external_scan_failure_reason, read_scan_token
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
+from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, retirement_journal
 from .collision_claim import CollisionClaim
 from .scan import (
@@ -6245,25 +6246,12 @@ class Controller:
         snapshot or this complete publication, never a mixed projection.
         """
         with self.__model_lock:
-            previous_id = getattr(self, "_Controller__scan_authority_publication_id", 0)
-            if type(previous_id) is not int or previous_id < 0:
-                previous_id = 0
-            previous_snapshot = getattr(self, "_Controller__scan_authority_snapshot", {})
-            if isinstance(previous_snapshot, dict):
-                snapshot_id = previous_snapshot.get("publication_id")
-                if type(snapshot_id) is int and snapshot_id > previous_id:
-                    previous_id = snapshot_id
-            publication_id = previous_id + 1
-            model_version = getattr(self.__model, "version", None)
-            if type(model_version) is not int or model_version < 0:
-                model_version = previous_snapshot.get("model_version", 0) \
-                    if isinstance(previous_snapshot, dict) else 0
-            if type(model_version) is not int or model_version < 0:
-                model_version = 0
-            published = dict(snapshot)
-            published["publication_id"] = publication_id
-            published["model_version"] = model_version
-            self.__scan_authority_publication_id = publication_id
+            published = stamp_scan_authority_snapshot(
+                snapshot, getattr(self, "_Controller__scan_authority_publication_id", 0),
+                getattr(self, "_Controller__scan_authority_snapshot", {}),
+                getattr(self.__model, "version", None), retain_model_version=True,
+            )
+            self.__scan_authority_publication_id = cast(int, published["publication_id"])
             self.__scan_authority_snapshot = published
             return dict(published)
 

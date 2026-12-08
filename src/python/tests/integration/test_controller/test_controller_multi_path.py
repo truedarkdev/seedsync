@@ -716,6 +716,82 @@ class TestControllerMultiPath(unittest.TestCase):
             extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]},
         )
 
+    def test_authenticated_summary_uses_native_settled_scan_authority(self):
+        pair, name, size = self.tv_pair_id, "settled-scan-fixture.bin", 4096
+        file_id = ModelFile.build_file_id(name, pair)
+        spool = os.path.join(self.work_dir, "settled-scan-spool")
+        trace = BreadcrumbTraceCollector(
+            lambda: True, max_entries=128, durable_enabled=True, durable_path=spool,
+            policy={"default": "off", "rules": {"scan.authority": "info"}},
+        )
+        self.context.breadcrumb_trace = trace
+        try:
+            self._start_controller()
+            self._process_until(lambda: all(self.controller.is_path_pair_reconciled(scope) for scope in (
+                self.movies_pair_id, pair,
+            )), "Both path pairs must have initial scan authority")
+            app = self._authenticated_delete_app()
+            environ = {"PATH_INFO": "/server/model/v1/summary/stream", **app.extra_environ}
+            setup_testing_defaults(environ)
+            response = []
+
+            def start_response(status, headers, _exc_info=None):
+                response.extend([status, dict(headers)])
+
+            body = app.app(environ, start_response)
+            events = iter(body)
+
+            def next_summary():
+                lines = next(events).decode().splitlines()
+                self.assertIn("event: model-summary", lines)
+                return json.loads(next(line[6:] for line in lines if line.startswith("data: ")))
+
+            def scope(summary):
+                return next(row for row in summary["path_pairs"] if row["path_pair_id"] == pair)
+
+            try:
+                initial = next_summary()
+                self.assertEqual("200 OK", response[0])
+                self.assertEqual(initial, app.get("/server/model/v1/summary").json)
+                with patch.object(self.controller, "_Controller__record_breadcrumb",
+                                  wraps=self.controller._Controller__record_breadcrumb) as recorder:
+                    self._write_file(self.remote_tv, name, size)
+                    self.controller._Controller__remote_scan_process.force_scan(pair)
+
+                    def settled():
+                        summary = self.controller.get_model_summary()
+                        return scope(summary)["remote_size"] == scope(initial)["remote_size"] + size and \
+                            summary["scan_authority"]["publication_id"] > initial["scan_authority"]["publication_id"]
+
+                    self._process_until(settled, "Targeted remote scan did not publish new scope and authority")
+                    updated = next_summary()
+                    self.assertEqual(updated, app.get("/server/model/v1/summary").json)
+                    self.assertGreater(updated["model_version"], initial["model_version"])
+                    self.assertEqual(scope(initial)["root_count"] + 1, scope(updated)["root_count"])
+                    self.assertEqual(scope(initial)["remote_size"] + size, scope(updated)["remote_size"])
+                    root = next(file for file in self.controller.get_model_files() if file.file_id == file_id)
+                    self.assertEqual(size, root.remote_size)
+                    authority = updated["scan_authority"]
+                    emitted = next(call.kwargs for call in recorder.call_args_list
+                                   if call.kwargs.get("message") == "scan_authority"
+                                   and call.kwargs["details"]["publication_id"] == authority["publication_id"])
+                self.assertEqual(authority, {key: emitted["details"][key] for key in authority})
+                self.assertTrue(trace.wait_for_ingress(4.0), trace.durable_snapshot())
+                self.assertTrue(trace.flush_durable(4.0), trace.durable_snapshot())
+                with open(os.path.join(spool, "breadcrumbs.jsonl"), encoding="utf-8") as file:
+                    records = [json.loads(line) for line in file if line.strip()]
+                finalized = next(row for row in records if row.get("message") == "scan_authority"
+                                 and row.get("corr_id") == emitted["corr_id"])
+                retained = finalized["details"]
+                expected_prefix = list(emitted["details"].items())[:len(retained)]
+                self.assertEqual(expected_prefix, list(retained.items()))
+                self.assertEqual(authority["outcome"], retained["outcome"])
+                self.assertNotIn(name, json.dumps(finalized))
+            finally:
+                body.close()
+        finally:
+            trace.close()
+
     def test_authenticated_same_name_queues_keep_finalized_traces_scoped(self):
         name = "trace-selected.bin"
         peers = (

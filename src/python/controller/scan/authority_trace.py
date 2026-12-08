@@ -4,17 +4,84 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING, Callable
+from logging import Logger
+from typing import TYPE_CHECKING, Callable, Mapping
 
-from common.breadcrumb_trace import trace_session_digest
+from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 
 from .authority import (
     ScanAuthorityIntake, ScanIntentDecision, bounded_generation, external_scan_failure_reason,
     generation_order, scan_baseline, token_parts,
 )
+from .publication import SettledScanPublication, scan_authority_identity, scan_generation
 
 if TYPE_CHECKING:
     from ..controller import DeferredQueueIntent
+    from .scanner_process import ScannerResult
+
+
+# The collector retains a bounded prefix. Do not reorder these fields.
+_SETTLED_AUTHORITY_EVENT_FIELDS = (
+    "final", "full", "local_final", "remote_final", "local_full", "remote_full",
+    "scanned_pair_count", "completed_pair_count", "unknown_pair_count",
+    "local_scanned_pair_count", "remote_scanned_pair_count", "local_completed_pair_count",
+    "remote_completed_pair_count", "local_unknown_pair_count", "remote_unknown_pair_count",
+    "joint_final", "joint_authoritative_before", "joint_authoritative_after",
+    "joint_authoritative", "publication_required", "outcome", "reason",
+    "comparison_proven_count", "delta_count", "staged_bucket_count", "adopted_bucket_count",
+    "staged_pair_count", "adopted_pair_count", "pair_delta_allowed", "pair_delta_fallback",
+    "local_noop_count", "unknown_overlay_before_count", "unknown_overlay_current_count",
+    "unknown_overlay_after_count", "raw_local_reconciliation_before_count",
+    "raw_local_reconciliation_after_count", "effective_local_reconciliation_after_count",
+)
+
+
+def record_settled_scan_authority(
+        publication: SettledScanPublication, standing: dict[str, object],
+        *, local_result: ScannerResult | None, remote_result: ScannerResult | None,
+        local_process: object, remote_process: object, recovery_gates: Mapping[str, int] | None,
+        record: Callable[..., object], logger: Logger | None,
+) -> None:
+    """Write the canonical facts and identity of an already settled publication."""
+    facts, local, remote = publication.facts, publication.local, publication.remote
+    fields = {
+        **publication.snapshot(),
+        "local_final": local.final, "remote_final": remote.final,
+        "local_full": local.full, "remote_full": remote.full,
+        "local_scanned_pair_count": local.scanned_count, "remote_scanned_pair_count": remote.scanned_count,
+        "local_completed_pair_count": local.completed_count, "remote_completed_pair_count": remote.completed_count,
+        "local_unknown_pair_count": local.unknown_count, "remote_unknown_pair_count": remote.unknown_count,
+        "joint_authoritative_before": facts.joint_authoritative_before,
+        "staged_pair_count": facts.staged_pair_count,
+        "adopted_pair_count": facts.staged_pair_count if facts.source_buckets_adopted or facts.pair_delta_applied else 0,
+        "unknown_overlay_before_count": facts.unknown_overlay_before_count,
+        "unknown_overlay_current_count": facts.unknown_overlay_current_count,
+        "raw_local_reconciliation_before_count": facts.raw_local_reconciliation_before_count,
+    }
+    identity = scan_authority_identity(standing)
+    details = {**{field: fields[field] for field in _SETTLED_AUTHORITY_EVENT_FIELDS}, **identity}
+    try:
+        parts = []
+        for side, result, process in (("local", local_result, local_process), ("remote", remote_result, remote_process)):
+            if result is None:
+                continue
+            session = getattr(result, "session_token", None)
+            if not isinstance(session, str):
+                session = getattr(process, "session_token", None)
+            parts.append(f"{side}:{trace_session_digest(session)}:{scan_generation(result)}:{getattr(result, 'timestamp', '')}")
+        correlation = opaque_trace_correlation("scan_authority|" + ("|".join(parts) or "aggregate"))
+        record(stage="scan_authority", message="scan_authority", details=details, event_type="diagnostic",
+               category="scan.authority", level="info", corr_id=correlation, flow_id=correlation, trace_scope="aggregate")
+        if recovery_gates:
+            record(stage="scan_authority", message="startup_recovery_authority",
+                   details={"gates": dict(recovery_gates), **identity}, category="scan.authority", level="info",
+                   corr_id=correlation, flow_id=correlation, trace_scope="aggregate")
+    except Exception:
+        if logger is not None:
+            try:
+                logger.debug("Ignoring scan authority breadcrumb failure", exc_info=True)
+            except Exception:
+                pass
 
 
 def _token_facts(token: object, baseline: object) -> tuple[bool | None, str]:

@@ -3,9 +3,42 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from .progressive import _ProgressiveScanAccumulator
 from .scanner_process import ScannerResult
+
+
+_AUTHORITY_IDENTITY_FIELDS = (
+    "publication_id", "model_version", "local_scan_generation", "remote_scan_generation",
+)
+
+
+def scan_authority_semantic_snapshot(snapshot: object) -> dict[str, object]:
+    """Exclude diagnostic identity from summary invalidation decisions."""
+    if not isinstance(snapshot, dict):
+        return {}
+    return {key: value for key, value in snapshot.items() if key not in _AUTHORITY_IDENTITY_FIELDS}
+
+
+def scan_authority_identity(snapshot: dict[str, object]) -> dict[str, object]:
+    return {name: snapshot[name] for name in _AUTHORITY_IDENTITY_FIELDS}
+
+
+def stamp_scan_authority_snapshot(
+        snapshot: dict[str, object], prior_id: object, prior_snapshot: object, model_version: object, *,
+        retain_model_version: bool = False,
+) -> dict[str, object]:
+    """Assign the next identity within the caller's publication transaction."""
+    previous_id = prior_id if type(prior_id) is int and prior_id >= 0 else 0
+    standing = prior_snapshot if isinstance(prior_snapshot, dict) else {}
+    standing_id = standing.get("publication_id")
+    if type(standing_id) is int and standing_id > previous_id:
+        previous_id = standing_id
+    if retain_model_version and (type(model_version) is not int or model_version < 0):
+        model_version = standing.get("model_version")
+    version = model_version if type(model_version) is int and model_version >= 0 else 0
+    return {**snapshot, "publication_id": previous_id + 1, "model_version": version}
 
 
 def scan_generation(result: ScannerResult) -> int:
@@ -62,3 +95,113 @@ def scan_side_publication(
     generation = previous_generation if not session_changed and type(previous_generation) is int \
         and previous_generation >= 0 else 0
     return ScanSidePublication(generation, progressive and complete, complete, 0, 0, 0)
+
+
+@dataclass(frozen=True)
+class SettledScanFacts:
+    """Outcomes already decided by the updater and its publication routes."""
+    progressive: bool
+    joint_final: bool
+    joint_authoritative_before: bool
+    joint_authoritative_after: bool
+    publication_required: bool
+    detached_local_adopted: bool
+    detached_local_waiting: bool
+    pair_delta_applied: bool
+    pair_delta_allowed: bool
+    pair_delta_fallback: bool
+    source_buckets_adopted: bool
+    full_build: bool
+    progressive_delta_applied: bool
+    active_transfer_delta_rejected: bool
+    active_delta_authorization_rejected: bool
+    nonempty_bucket_count: int
+    staged_pair_count: int
+    comparison_proven_count: int
+    delta_count: int
+    local_noop_count: int
+    unknown_overlay_before_count: int
+    unknown_overlay_current_count: int
+    unknown_overlay_after_count: int
+    raw_local_reconciliation_before_count: int
+    raw_local_reconciliation_after_count: int
+    effective_local_reconciliation_after_count: int
+
+
+_PublicationOutcome = Literal["adopt", "publish", "reject", "no_op"]
+
+
+def settled_scan_outcome(facts: SettledScanFacts) -> tuple[_PublicationOutcome, str]:
+    """Report the final result when an attempted fast path was superseded."""
+    if facts.detached_local_adopted:
+        return "adopt", "detached_local_addition_adopted"
+    if facts.detached_local_waiting:
+        return "no_op", "detached_local_addition_pending"
+    if facts.pair_delta_applied:
+        return "adopt", "pair_delta_adopted"
+    if facts.source_buckets_adopted:
+        return "adopt", "source_buckets_adopted_after_pair_fallback" if facts.pair_delta_fallback else "source_buckets_adopted"
+    if facts.full_build or facts.progressive_delta_applied:
+        if facts.active_transfer_delta_rejected:
+            return "publish", "published_after_active_delta_rejection"
+        return "publish", "published_after_pair_fallback" if facts.pair_delta_fallback else "published"
+    if facts.active_delta_authorization_rejected:
+        return "reject", "active_delta_rejected"
+    if facts.pair_delta_fallback:
+        return "reject", "pair_delta_fallback"
+    if not facts.joint_final:
+        return "no_op", "joint_not_final"
+    if not facts.publication_required:
+        return "no_op", "comparison_proven_noop"
+    if facts.unknown_overlay_after_count > facts.unknown_overlay_before_count:
+        return "no_op", "unknown_overlay_retained"
+    return "no_op", "no_change"
+
+
+@dataclass(frozen=True)
+class SettledScanPublication:
+    facts: SettledScanFacts
+    local: ScanSidePublication
+    remote: ScanSidePublication
+    outcome: _PublicationOutcome
+    reason: str
+
+    @classmethod
+    def decide(cls, facts: SettledScanFacts, local: ScanSidePublication,
+               remote: ScanSidePublication) -> SettledScanPublication:
+        outcome, reason = settled_scan_outcome(facts)
+        return cls(facts, local, remote, outcome, reason)
+
+    def snapshot(self) -> dict[str, object]:
+        facts, local, remote = self.facts, self.local, self.remote
+        staged = 2 if facts.staged_pair_count else min(2, facts.nonempty_bucket_count)
+        adopted = staged if facts.source_buckets_adopted or facts.pair_delta_applied else 0
+        if not facts.progressive and facts.full_build:
+            adopted = int(local.final) + int(remote.final)
+        if facts.detached_local_adopted:
+            staged = adopted = 1
+        return {
+            "local_scan_generation": local.generation,
+            "remote_scan_generation": remote.generation,
+            "final": facts.joint_final,
+            "full": local.full and remote.full,
+            "scanned_pair_count": local.scanned_count + remote.scanned_count,
+            "completed_pair_count": local.completed_count + remote.completed_count,
+            "unknown_pair_count": local.unknown_count + remote.unknown_count,
+            "joint_final": facts.joint_final,
+            "joint_authoritative_after": facts.joint_authoritative_after,
+            "joint_authoritative": facts.joint_authoritative_after,
+            "publication_required": facts.publication_required,
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "comparison_proven_count": facts.comparison_proven_count,
+            "delta_count": facts.delta_count,
+            "staged_bucket_count": staged,
+            "adopted_bucket_count": adopted,
+            "local_noop_count": facts.local_noop_count,
+            "unknown_overlay_after_count": facts.unknown_overlay_after_count,
+            "raw_local_reconciliation_after_count": facts.raw_local_reconciliation_after_count,
+            "effective_local_reconciliation_after_count": facts.effective_local_reconciliation_after_count,
+            "pair_delta_allowed": facts.pair_delta_allowed,
+            "pair_delta_fallback": facts.pair_delta_fallback,
+        }

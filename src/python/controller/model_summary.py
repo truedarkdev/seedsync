@@ -7,10 +7,7 @@ from typing import NamedTuple, NotRequired, Protocol, TypedDict
 
 from common import PathPair
 
-
-_DIAGNOSTIC_AUTHORITY_KEYS = frozenset({
-    "publication_id", "model_version", "local_scan_generation", "remote_scan_generation",
-})
+from .scan.publication import scan_authority_semantic_snapshot
 
 
 class ModelProgressPresentation(TypedDict):
@@ -145,9 +142,10 @@ class ModelSummary:
         local = frozenset(reconciled_local)
         remote = frozenset(reconciled_remote)
         names = {scope_id: getattr(pair, "name", None) for scope_id, pair in configured_pairs.items()}
-        key = _CacheKey(model_version, inventory_revision, unknown, local, remote, names, {
-            name: value for name, value in authority.items() if name not in _DIAGNOSTIC_AUTHORITY_KEYS
-        })
+        key = _CacheKey(
+            model_version, inventory_revision, unknown, local, remote, names,
+            scan_authority_semantic_snapshot(authority),
+        )
         cached = self._cached
         if max_age_seconds > 0 and cached is not None and cached.key == key and now - cached.captured_at < max_age_seconds:
             return ModelSummarySnapshot(model_version, cached.scopes, authority)
