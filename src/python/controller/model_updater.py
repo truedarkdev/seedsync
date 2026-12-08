@@ -10638,6 +10638,13 @@ class ModelUpdater(_ControllerCoreAccess):
         def cached_mirror_ownership_index() -> dict[str, tuple[int, str]]:
             return _cached_mirror_ownership_index(pre_poll_lftp_statuses, post_filter_lftp_statuses)
 
+        def refreshing_mirror_owners() -> dict[str, tuple[int, str]]:
+            if lftp_status_source in {"cached_inflight", "cached_retry", "cached_unhealthy", "cached_error"}:
+                current = getattr(controller, "_path_pair_refresh_display_owners", None)
+                if callable(current):
+                    return current()
+            return {}
+
         def cached_mirror_replacement_owners() -> dict[str, tuple[int, str]]:
             return _cached_mirror_replacement_owners(
                 cached_mirror_ownership_index,
@@ -10645,7 +10652,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 expires_at=controller._Controller__lftp_status_cache_expires_at,
                 healthy_cache=self.__healthy_status_retry_cache, snapshot_epoch=lftp_status_publication_epoch,
                 current_epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
-            )
+            ) | refreshing_mirror_owners()
 
         def publication_route_floor_context(
                 file: ModelFile, route: str, identity: object,
@@ -13400,14 +13407,14 @@ class ModelUpdater(_ControllerCoreAccess):
                     protected[file_id] = (direct_prior_overlays[file_id], direct_prior_job_identities[file_id])
             return protected, ordinary_peer_ids
 
-        def clear_rejected_overlays() -> None:
+        def clear_rejected_overlays(refresh_owners: Optional[dict[str, tuple[int, str]]] = None) -> None:
             protected, ordinary_peer_ids = protected_fallback_overlays()
-            if protected:
-                model.clear_active_progress_overlays_except(
-                    model.matching_active_progress_overlays(
-                        protected, overlay_lifecycle_epoch, counterless_base_file_ids=ordinary_peer_ids,
-                    ),
+            refresh = refreshing_mirror_owners() if refresh_owners is None else refresh_owners
+            if protected or refresh:
+                preserved = model.matching_active_progress_overlays(
+                    protected, overlay_lifecycle_epoch, counterless_base_file_ids=ordinary_peer_ids,
                 )
+                model.clear_active_progress_overlays_except(preserved.union(refresh))
             else:
                 model.clear_active_progress_overlays()
 
@@ -14054,14 +14061,15 @@ class ModelUpdater(_ControllerCoreAccess):
             def clear_overlays_for_replacement() -> None:
                 """Clear/rebase only after the replacement restore decision."""
                 nonlocal deferred_rejected_overlay_clear
-                if deferred_rejected_overlay_clear:
+                refresh = refreshing_mirror_owners()
+                if deferred_rejected_overlay_clear or refresh:
                     # Every changed root has already crossed its authoritative
                     # replacement boundary.  Clearing now publishes that new
                     # base, rather than the old raw counters that preceded it.
                     with _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR,
                     ):
-                        clear_rejected_overlays()
+                        clear_rejected_overlays(refresh)
                     deferred_rejected_overlay_clear = False
                     return
                 with _ModelUpdateDurationSpan(

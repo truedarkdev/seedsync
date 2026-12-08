@@ -3,7 +3,7 @@
 from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import posixpath
 from threading import Thread, get_ident
@@ -61,6 +61,7 @@ class _PositiveStatusRows:
     statuses: list[LftpJobStatus]
     identities: tuple
     publication_epoch: int
+    accepted_ns: int = field(default_factory=monotonic_ns)
 
 
 @dataclass(frozen=True)

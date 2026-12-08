@@ -33,6 +33,7 @@ from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
+from controller.path_pair_runtime import PathPairProgressHandoff
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -64,7 +65,8 @@ from common.performance_diagnostics import (
 from common.exclude_patterns import ExactPathExclusion
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation, trace_session_digest
 from common.path_pair import PathPair
-from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
+from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError
+from lftp.job_status_parser import LftpRunningRowProvenance
 from lftp.lftp import _incoming_recovery_child_record, _record_lftp_sidecar_breadcrumb
 from model import ActiveProgressOverlay, IModelListener, Model, ModelDiff, ModelError, ModelFile
 from system import SystemFile
@@ -3109,6 +3111,104 @@ class TestController(unittest.TestCase):
         self.assertEqual("/data/root-a", self.controller._Controller__legacy_local_path)
         self.assertEqual("/remote/source-a", self.controller._Controller__legacy_remote_path)
         self.assertEqual("/data/root-a/incomplete", self.controller._Controller__staging_path)
+
+    def test_path_pair_refresh_carries_only_the_same_native_mirror_through_cached_replacement(self):
+        controller = self.controller
+        pair_a = PathPair("/remote/source-a", "/data/root-a", "Pair Alpha", "pair-a")
+        pair_b = PathPair("/remote/source-b", "/data/root-b", "Pair Beta", "pair-b")
+        self._set_configured_runtime_fallback()
+        self._refresh_runtime_fallback([pair_a, pair_b])
+        controller._Controller__started = False
+        controller._Controller__progress_publication_epoch = 4
+        controller._Controller__transfer_lifecycle_epochs = {}
+        controller._Controller__lftp_status_cache_max_age_seconds = 3
+        model = controller._Controller__model = Model()
+        overlays, identities = {}, {}
+
+        def downloading(pair):
+            root = ModelFile("same-name", True)
+            root.path_pair_id = pair.id
+            root.state = ModelFile.State.DOWNLOADING
+            root.is_stoppable = True
+            root.local_size = root.transferred_size = root.download_progress = 0
+            root.remote_size = 100_000
+            return root
+
+        for job, pair in enumerate((pair_a, pair_b), 1):
+            root = downloading(pair)
+            identity = (job, LftpJobStatus.Type.MIRROR.value)
+            model.add_file(root, structural_job_identity=identity)
+            overlays[root.file_id] = ActiveProgressOverlay(0, 70, None, None)
+            identities[root.file_id] = identity
+        self.assertEqual((set(overlays), "accepted"), model.publish_active_lftp_root_counters(
+            overlays, identities, lambda _key: True, lambda _key: 0,
+        ))
+        previous = controller._Controller__capture_path_pair_runtime()
+        stage_a, stage_b = (previous.paths.staging_paths[pair.id] for pair in (pair_a, pair_b))
+        backend = Lftp.__new__(Lftp)
+        backend.set_path_pairs(previous.paths.transfer_pairs())
+        keep, changed = (ModelFile.build_file_id("same-name", pair.id) for pair in (pair_a, pair_b))
+
+        def accepted_status(destination):
+            parser = LftpJobStatusParser()
+            rows = parser.parse(
+                "jobs -v\n[0] queue (sftp://someone:@localhost)\n"
+                "sftp://someone:@localhost/remote\nQueue is running.\n"
+                f"[1] mirror -c /remote/source-a/same-name {destination} -- 70/100000 (0%)\n"
+                f"[2] mirror -c /remote/source-b/same-name {stage_b}/ -- 70/100000 (0%)\n"
+            )
+            self.assertIs(parser.last_running_row_provenance, LftpRunningRowProvenance.UNAMBIGUOUS)
+            backend._Lftp__annotate_status_path_pairs(rows)
+            census = tuple((row.file_id, row.path_pair_id, row.remote_path, row.local_path,
+                            row.type, row.state, row.job_correlation) for row in rows)
+            return _PositiveStatusRows(rows, census, 4)
+
+        for destination, bound in ((f"{stage_a}/same-name", True), (f"{stage_a}/wrong/", False),
+                                   (f"{stage_a}/same-name/", False)):
+            with self.subTest(destination=destination):
+                captured = PathPairProgressHandoff.capture(
+                    accepted_status(destination), time.monotonic_ns() + 1_000_000_000,
+                    model, previous.paths, previous.paths,
+                )
+                self.assertEqual(bound, keep in captured.overlays)
+        evidence = accepted_status(f"{stage_a}/")
+        rows = controller._Controller__last_lftp_statuses = evidence.statuses
+        self.assertEqual([keep, changed], [row.file_id for row in rows])
+        controller._Controller__positive_status_rows = evidence
+        version_before = model.scope_version(pair_a.id)
+
+        def rebind_runtime():
+            controller._Controller__path_pair_staging_paths = {
+                **previous.paths.staging_paths, pair_b.id: "/data/new-stage-b",
+            }
+            return previous
+
+        with patch.object(controller, "_Controller__refresh_path_pair_runtime_state", side_effect=rebind_runtime):
+            controller._Controller__apply_path_pair_refresh()
+
+        self.assertEqual(version_before, model.scope_version(pair_a.id))
+        self.assertEqual(70, model.published_file(keep).transferred_size)
+        self.assertEqual(0, model.published_file(changed).transferred_size)
+        owners = controller._path_pair_refresh_display_owners()
+        self.assertEqual({keep: identities[keep]}, owners)
+        model.apply_authoritative_root_replacement(
+            lambda: model.update_file(downloading(pair_a), structural_job_identity=identities[keep]),
+            {}, lambda _key: 0, cached_mirror_owners=owners,
+        )
+        self.assertEqual(70, model.published_file(keep).transferred_size)
+
+        for cause in ("epoch", "replacement", "expiry"):
+            with self.subTest(cause=cause):
+                after = time.monotonic_ns() + (4_000_000_000 if cause == "expiry" else 0)
+                with patch.object(controller, "_Controller__progress_publication_epoch", 6 if cause == "epoch" else 5), \
+                        patch.object(controller, "_Controller__last_lftp_statuses", list(rows) if cause == "replacement" else rows), \
+                        patch("controller.controller.time.monotonic_ns", return_value=after):
+                    handoff = controller._Controller__path_pair_progress_handoff
+                    self.assertEqual({}, controller._path_pair_refresh_display_owners())
+                    controller._Controller__path_pair_progress_handoff = handoff
+
+        controller._Controller__persist.stopped_file_names.add(keep)
+        self.assertEqual({}, controller._path_pair_refresh_display_owners())
 
     def test_path_pair_refresh_replays_old_markers_after_late_runtime_failure(self):
         controller = self.controller

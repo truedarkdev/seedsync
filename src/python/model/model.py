@@ -828,12 +828,14 @@ class Model:
             self, snapshots: Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]],
             lifecycle_epoch_for: Callable[[str], object],
             *, counterless_base_file_ids: AbstractSet[str] = frozenset(),
+            continuing_mirror_file_ids: AbstractSet[str] = frozenset(),
     ) -> Set[str]:
         """Check already-authorized older-row protection at the next Model boundary."""
         matched: Set[str] = set()
         for file_id, (overlay, identity) in snapshots.items():
             file = self.__files_by_id.get(file_id)
             epoch = self.__active_progress_overlay_lifecycle_epochs.get(file_id)
+            continuing_mirror = file_id in continuing_mirror_file_ids and identity[1] == "mirror"
             try:
                 current_epoch = lifecycle_epoch_for(file_id)
             except Exception:
@@ -844,7 +846,8 @@ class Model:
                     self.__published_file_job_identities.get(file_id) == identity and \
                     self.__candidate_can_retain_active_projection(
                         file, allow_empty_local=True, max_progress=100,
-                        bound_counters=overlay if file_id in counterless_base_file_ids else None,
+                        bound_counters=overlay if continuing_mirror or file_id in counterless_base_file_ids else None,
+                        allow_zero_base_counters=continuing_mirror,
                     ):
                 matched.add(file_id)
         return matched

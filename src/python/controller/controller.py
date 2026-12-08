@@ -61,7 +61,7 @@ from .queue_status_reconciliation import (
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
-from .path_pair_runtime import PathPairRuntime, PathPairRuntimePaths
+from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths
 from .retry_move import (
     MoveFromStagingResult, RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
     RetryMoveAdmissionSnapshot, RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
@@ -3698,7 +3698,6 @@ class Controller:
         future = getattr(self, "_Controller__lftp_status_future", None)
         if future is None:
             self.__private_status_census_snapshot = None
-            self.__positive_status_rows = None
             if callable(begin_lineage):
                 correlation = begin_lineage()
             else:
@@ -3724,7 +3723,7 @@ class Controller:
                         statuses, healthy, census = self.__lftp._status_with_private_census(
                             settle_timed_out_reply=True, **status_kwargs,
                         )
-                        positive = (statuses is not None and len(statuses) == 2 and
+                        positive = (statuses is not None and
                                     self.__lftp._running_row_provenance(statuses) is
                                     LftpRunningRowProvenance.UNAMBIGUOUS)
                     else:
@@ -5339,11 +5338,53 @@ class Controller:
         if updater is not None:
             updater.sync_persist_to_all_builders()
 
+    def _path_pair_refresh_display_owners(self) -> dict[str, tuple[int, str]]:
+        """Return only previously published owners while their refreshed poll is pending."""
+        handoff = getattr(self, "_Controller__path_pair_progress_handoff", None)
+        if handoff is None:
+            return {}
+        lifecycle_epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
+        candidates = handoff.current_owners(
+            self.__model, self.__last_lftp_statuses, self.__progress_publication_epoch,
+            time.monotonic_ns(), lambda file_id: lifecycle_epochs.get(file_id, 0),
+        )
+        owners = {}
+        for file_id, identity in candidates.items():
+            file = self.__model.get_file(file_id)
+            if not self.__is_explicitly_stopped(file.full_path, file.path_pair_id) and \
+                    not self.__has_pending_completion_transaction(file_id):
+                owners[file_id] = identity
+        if not owners:
+            self.__path_pair_progress_handoff = None
+        return owners
+
     def __apply_path_pair_refresh(self):
         with self.__model_lock:
-            self.__model.clear_active_progress_overlays()
-            self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
+            previous_epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
+            evidence = getattr(self, "_Controller__positive_status_rows", None)
+            self.__path_pair_progress_handoff = None
+            self.__progress_publication_epoch = previous_epoch + 1
             self.__retire_lftp_status_future_locked()
+        previous = None
+        try:
+            previous = self.__replace_path_pair_runtime()
+        finally:
+            # Until activation settles readers still see the prior Model generation.
+            # Compare the paths actually installed before carrying any published owner.
+            with self.__model_lock:
+                if isinstance(previous, PathPairRuntime) and isinstance(evidence, _PositiveStatusRows) and \
+                        evidence.publication_epoch == previous_epoch and evidence.statuses is self.__last_lftp_statuses:
+                    self.__path_pair_progress_handoff = PathPairProgressHandoff.capture(
+                        evidence, evidence.accepted_ns + self.__lftp_status_cache_max_age_seconds * 1_000_000_000,
+                        self.__model, previous.paths, self.__capture_path_pair_runtime().paths,
+                    )
+                owners = self._path_pair_refresh_display_owners()
+                if owners:
+                    self.__model.clear_active_progress_overlays_except(owners.keys())
+                else:
+                    self.__model.clear_active_progress_overlays()
+
+    def __replace_path_pair_runtime(self) -> PathPairRuntime | None:
         if not self.__cancel_and_settle_collision_claim_for_refresh():
             raise ControllerError("Path-pair refresh deferred until collision comparison claim is restored")
         for file_id in list(self.__deferred_queue_intents_map()):
@@ -5408,6 +5449,7 @@ class Controller:
                 self.__lftp_idle_status_authoritative = False
                 self.__teardown_path_pair_runtime_scanners(previous_runtime, "old")
             self.__clear_path_pair_runtime_error()
+            return previous_runtime
         except Exception as exc:
             if (
                     self.__path_pair_runtime_error is not None
