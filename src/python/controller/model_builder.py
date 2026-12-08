@@ -54,6 +54,11 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
 from .extract import ExtractStatus, Extract
+from .retained_transfer_progress import (
+    _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
+    build_retained_transfer_state, coalesce_resumed_progress, normalize_download_progress,
+    retained_progress_without_counters, snapshot_matches_job,
+)
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .validate import ValidateStatus
 
@@ -133,31 +138,6 @@ def _breadcrumb_effectively_enabled(
         return result if isinstance(result, bool) else False
     except Exception:
         return False
-
-
-@dataclass
-class _RecentLiveTransferSnapshot:
-    root_file_id: str
-    size_local: Optional[int]
-    percent_local: Optional[int]
-    speed: Optional[int]
-    eta: Optional[int]
-    lftp_job_id: Optional[int] = None
-    lftp_job_type: Optional[str] = None
-    subset_size_local: Optional[int] = None
-    subset_size_remote: Optional[int] = None
-    # ``dict`` replacement preserves insertion order, so it cannot identify
-    # which alias was updated most recently.  This is only used when an
-    # identity-aware lookup has more than one scoped alias candidate.
-    updated_at_ns: int = 0
-
-
-class _TransferState(NamedTuple):
-    size_local: Optional[int]
-    size_remote: Optional[int]
-    percent_local: Optional[int | float]
-    speed: Optional[int]
-    eta: Optional[int]
 
 
 @dataclass
@@ -3009,9 +2989,9 @@ class ModelBuilder:
         snapshot_job_type = lftp_job_type.value if isinstance(
             lftp_job_type, LftpJobStatus.Type,
         ) else lftp_job_type
-        snapshot_identity_matches = previous_snapshot is not None and \
-            previous_snapshot.lftp_job_id == lftp_job_id and \
-            previous_snapshot.lftp_job_type == snapshot_job_type
+        snapshot_identity_matches = previous_snapshot is not None and snapshot_matches_job(
+            previous_snapshot, lftp_job_id, snapshot_job_type,
+        )
 
         # LFTP's PGET status stream can briefly expose an ``at`` record with
         # speed/ETA but no counters between two counter-bearing ``got``
@@ -3146,7 +3126,7 @@ class ModelBuilder:
                     size_local is None or size_local < floor_size
             ):
                 size_local = floor_size
-            current_percent = ModelBuilder.__normalize_download_progress(
+            current_percent = normalize_download_progress(
                 transfer_state.percent_local,
             )
             floor_percent = previous_snapshot.percent_local
@@ -4205,18 +4185,6 @@ class ModelBuilder:
         cache[key] = result
         return result
 
-    @staticmethod
-    def __normalize_download_progress(percent_local: Optional[int | float]) -> Optional[int]:
-        if percent_local is None:
-            return None
-        if type(percent_local) == float:
-            # Treat fractional values below 1.0 as 0-1 progress fractions.
-            # Keep an exact 1.0 as a literal 1% reading rather than 100%.
-            if percent_local < 1:
-                return int(round(percent_local * 100))
-            return int(round(percent_local))
-        return int(percent_local)
-
     def __is_lifecycle_revoked_status_identity(
             self, file_id: str, job_id: Optional[int], job_type: Optional[str],
     ) -> bool:
@@ -4296,7 +4264,7 @@ class ModelBuilder:
         snapshot = _RecentLiveTransferSnapshot(
             root_file_id=root_file_id,
             size_local=transfer_state.size_local,
-            percent_local=ModelBuilder.__normalize_download_progress(transfer_state.percent_local),
+            percent_local=normalize_download_progress(transfer_state.percent_local),
             speed=transfer_state.speed,
             eta=transfer_state.eta,
             lftp_job_id=lftp_job_id,
@@ -4362,7 +4330,7 @@ class ModelBuilder:
         snapshot = _RecentLiveTransferSnapshot(
             root_file_id=root_file_id,
             size_local=transfer_state.size_local,
-            percent_local=ModelBuilder.__normalize_download_progress(transfer_state.percent_local),
+            percent_local=normalize_download_progress(transfer_state.percent_local),
             speed=transfer_state.speed,
             eta=transfer_state.eta,
             lftp_job_id=lftp_job_id,
@@ -4574,7 +4542,7 @@ class ModelBuilder:
             def progress_key(candidate: tuple[str, _RecentLiveTransferSnapshot]) -> tuple[int, int]:
                 snapshot = candidate[1]
                 size = snapshot.size_local if type(snapshot.size_local) is int else -1
-                percent = self.__normalize_download_progress(snapshot.percent_local)
+                percent = normalize_download_progress(snapshot.percent_local)
                 return size, percent if percent is not None else -1
 
             # A newer zero is an explicit reset boundary; otherwise retain the
@@ -4669,20 +4637,6 @@ class ModelBuilder:
         if root_local is not None:
             return ModelBuilder.__root_file_id(root_local.name, root_local.path_pair_id)
         return file_id
-
-    @staticmethod
-    def __build_retained_transfer_state(size_local: Optional[int],
-                                        size_remote: Optional[int],
-                                        percent_local: Optional[int | float]) -> Optional[_TransferState]:
-        if size_local is None:
-            return None
-        return _TransferState(
-            size_local,
-            size_remote,
-            ModelBuilder.__normalize_download_progress(percent_local),
-            None,
-            None
-        )
 
     def __sweep_recent_live_transfer_snapshots(self, seen_file_ids: Optional[Set[str]] = None) -> None:
         for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
@@ -4807,151 +4761,78 @@ class ModelBuilder:
             snapshot.eta
         )
 
-    @staticmethod
-    def __has_clear_transfer_reset_signal(local: Optional[SystemFile],
-                                          current_transfer_state: _TransferState,
-                                          retained_snapshot: _RecentLiveTransferSnapshot) -> bool:
-        # LFTP formats positive sub-1% byte reports as 0%.  Only a confirmed
-        # zero-byte report can reset a retained same-lifecycle progress floor.
-        return current_transfer_state.size_local == 0
+    def __coalesce_retained_stopped_transfer_state(
+            self, file_id: str, root_file_id: Optional[str], remote: Optional[SystemFile],
+            current: _TransferState, raw: Optional[_TransferState], lftp_job_id: Optional[int],
+            lftp_job_type: Optional[LftpJobStatus.Type],
+    ) -> _TransferState:
+        snapshot_key, snapshot = self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
+        if snapshot is None:
+            return current
+        job_type = lftp_job_type.value if isinstance(lftp_job_type, LftpJobStatus.Type) else lftp_job_type
+        state, eviction = coalesce_resumed_progress(
+            current, snapshot, remote_size=remote.size if remote is not None else None,
+            job_id=lftp_job_id, job_type=job_type,
+            raw_mirror_bytes=raw.size_local if raw is not None and lftp_job_type == LftpJobStatus.Type.MIRROR else None,
+        )
+        if eviction == RetainedProgressEviction.STOPPED:
+            self.__evict_retained_stopped_transfer_snapshots(
+                snapshot_key if snapshot_key is not None else file_id, snapshot.root_file_id,
+            )
+        return state
 
-    def __coalesce_retained_stopped_transfer_state(self,
-                                                   file_id: str,
-                                                   root_file_id: Optional[str],
-                                                   remote: Optional[SystemFile],
-                                                   local: Optional[SystemFile],
-                                                   current_transfer_state: _TransferState,
-                                                   raw_transfer_state: Optional[_TransferState] = None,
-                                                   lftp_job_id: Optional[int] = None,
-                                                   lftp_job_type: Optional[LftpJobStatus.Type] = None,
-                                                   ) -> _TransferState:
-        retained_snapshot_key, retained_snapshot = self.__resolve_retained_stopped_transfer_snapshot(
-            file_id,
-            root_file_id
+    def __retained_snapshot_without_counters(
+            self, file_id: str, root_file_id: Optional[str], snapshot_key: Optional[str],
+            snapshot: _RecentLiveTransferSnapshot, remote: Optional[SystemFile], local: Optional[SystemFile],
+            *, stopped_floor: bool = False, preserve_when_local_growth_only: bool = False,
+    ) -> Optional[_TransferState]:
+        final_proven = self.__local_transfer_snapshot_is_caught_up(local, remote)
+        authoritative_stopped_size = local.size if stopped_floor and not final_proven and local is not None \
+            and self.__is_authoritative_local_file(local) else None
+        state, eviction = retained_progress_without_counters(
+            snapshot, remote_size=remote.size if remote is not None else None,
+            final_proven=final_proven, authoritative_stopped_size=authoritative_stopped_size,
+            use_local_growth=stopped_floor and not preserve_when_local_growth_only
+            and not (remote is not None and remote.is_dir),
         )
-        if retained_snapshot is None or retained_snapshot.size_local is None:
-            return current_transfer_state
-        current_job_type = lftp_job_type.value if isinstance(
-            lftp_job_type, LftpJobStatus.Type,
-        ) else lftp_job_type
-        if retained_snapshot.lftp_job_id != lftp_job_id or \
-                retained_snapshot.lftp_job_type != current_job_type:
+        if eviction == RetainedProgressEviction.COMPLETED:
+            self.__evict_transfer_completion_snapshots(file_id, root_file_id)
+        elif eviction == RetainedProgressEviction.STOPPED:
             self.__evict_retained_stopped_transfer_snapshots(
-                retained_snapshot_key if retained_snapshot_key is not None else file_id,
-                retained_snapshot.root_file_id
+                snapshot_key if snapshot_key is not None else file_id, snapshot.root_file_id,
             )
-            return current_transfer_state
-        if lftp_job_type == LftpJobStatus.Type.MIRROR and raw_transfer_state is not None:
-            # The combined state includes verified final leaves, so a raw zero
-            # report must reach this boundary before it is turned into the
-            # final-only value. A replacement MIRROR job is also a new
-            # lifecycle and cannot inherit a stopped floor from the old one.
-            if raw_transfer_state.size_local == 0:
-                self.__evict_retained_stopped_transfer_snapshots(
-                    retained_snapshot_key if retained_snapshot_key is not None else file_id,
-                    retained_snapshot.root_file_id
-                )
-                return current_transfer_state
-        if self.__has_clear_transfer_reset_signal(local, current_transfer_state, retained_snapshot):
-            self.__evict_retained_stopped_transfer_snapshots(
-                retained_snapshot_key if retained_snapshot_key is not None else file_id,
-                retained_snapshot.root_file_id
-            )
-            return current_transfer_state
-        current_percent = ModelBuilder.__normalize_download_progress(current_transfer_state.percent_local)
-        retained_percent = retained_snapshot.percent_local
-        size_has_caught_up = current_transfer_state.size_local is not None and \
-            current_transfer_state.size_local >= retained_snapshot.size_local
-        percent_has_caught_up = retained_percent is None or \
-            (current_percent is not None and current_percent >= retained_percent)
-        if size_has_caught_up and percent_has_caught_up:
-            self.__evict_retained_stopped_transfer_snapshots(
-                retained_snapshot_key if retained_snapshot_key is not None else file_id,
-                retained_snapshot.root_file_id
-            )
-            return current_transfer_state
-        coalesced_size_local = retained_snapshot.size_local
-        if size_has_caught_up:
-            coalesced_size_local = current_transfer_state.size_local
-        coalesced_percent_local = retained_percent
-        if percent_has_caught_up:
-            coalesced_percent_local = current_percent
-        return _TransferState(
-            coalesced_size_local,
-            remote.size if remote is not None else current_transfer_state.size_remote,
-            coalesced_percent_local,
-            current_transfer_state.speed,
-            current_transfer_state.eta
-        )
+        return state
 
     def __get_retained_stopped_transfer_state_without_live_progress(
-            self,
-            file_id: str,
-            root_file_id: Optional[str],
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile],
-            preserve_when_local_growth_only: bool = False,
-            lftp_job_id: Optional[int] = None,
-            lftp_job_type: Optional[str] = None) -> Optional[_TransferState]:
-        retained_snapshot_key, retained_snapshot = self.__resolve_retained_stopped_transfer_snapshot(
-            file_id,
-            root_file_id
-        )
-        if retained_snapshot is None or retained_snapshot.size_local is None:
+            self, file_id: str, root_file_id: Optional[str], remote: Optional[SystemFile],
+            local: Optional[SystemFile], preserve_when_local_growth_only: bool = False,
+            lftp_job_id: Optional[int] = None, lftp_job_type: Optional[str] = None,
+    ) -> Optional[_TransferState]:
+        snapshot_key, snapshot = self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
+        if snapshot is None or snapshot.size_local is None:
             return None
-        if lftp_job_id is not None or lftp_job_type is not None:
-            if retained_snapshot.lftp_job_id != lftp_job_id or \
-                    retained_snapshot.lftp_job_type != lftp_job_type:
-                self.__evict_retained_stopped_transfer_snapshots(
-                    retained_snapshot_key if retained_snapshot_key is not None else file_id,
-                    retained_snapshot.root_file_id
-                )
-                return None
-        if self.__local_transfer_snapshot_is_caught_up(local, remote):
-            self.__evict_transfer_completion_snapshots(
-                file_id,
-                root_file_id
+        if (lftp_job_id is not None or lftp_job_type is not None) and \
+                not snapshot_matches_job(snapshot, lftp_job_id, lftp_job_type):
+            self.__evict_retained_stopped_transfer_snapshots(
+                snapshot_key if snapshot_key is not None else file_id, snapshot.root_file_id,
             )
             return None
-        if local is not None and ModelBuilder.__is_authoritative_local_file(local):
-            if local.size == 0:
-                self.__evict_retained_stopped_transfer_snapshots(
-                    retained_snapshot_key if retained_snapshot_key is not None else file_id,
-                    retained_snapshot.root_file_id
-                )
-                return None
-            if local.size > retained_snapshot.size_local and \
-                    not preserve_when_local_growth_only and \
-                    not (remote is not None and remote.is_dir):
-                return None
-        return self.__build_retained_transfer_state(
-            retained_snapshot.size_local,
-            remote.size if remote is not None else None,
-            retained_snapshot.percent_local
+        return self.__retained_snapshot_without_counters(
+            file_id, root_file_id, snapshot_key, snapshot, remote, local,
+            stopped_floor=True, preserve_when_local_growth_only=preserve_when_local_growth_only,
         )
 
-    def __get_retained_recent_transfer_state(self,
-                                             file_id: str,
-                                             remote: Optional[SystemFile],
-                                             local: Optional[SystemFile],
-                                             root_remote: Optional[SystemFile] = None,
-                                             root_local: Optional[SystemFile] = None) -> Optional[_TransferState]:
-        root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
-        resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
+    def __get_retained_recent_transfer_state(
+            self, file_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
+    ) -> Optional[_TransferState]:
+        root_file_id = self.__resolve_root_file_id(file_id, remote, local)
+        snapshot_key, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
         if snapshot is None:
             return None
         if snapshot.size_local is None:
-            self.__recent_live_transfer_snapshots.pop(
-                resolved_file_id if resolved_file_id is not None else file_id,
-                None
-            )
+            self.__recent_live_transfer_snapshots.pop(snapshot_key if snapshot_key is not None else file_id, None)
             return None
-        if self.__local_transfer_snapshot_is_caught_up(local, remote):
-            self.__evict_transfer_completion_snapshots(file_id, root_file_id)
-            return None
-        if remote is None:
-            return self.__build_retained_transfer_state(snapshot.size_local, None, snapshot.percent_local)
-        return self.__build_retained_transfer_state(snapshot.size_local, remote.size, snapshot.percent_local)
+        return self.__retained_snapshot_without_counters(file_id, root_file_id, snapshot_key, snapshot, remote, local)
 
     @staticmethod
     def __staged_remote_leaf_bytes(
@@ -7264,6 +7145,30 @@ class ModelBuilder:
         return MODEL_BUILDER_INVALIDATION_ACTIVE_FILES in self.__invalidation_reasons and \
             self.has_only_live_progress_inputs()
 
+    def __split_running_transfer_state(
+            self, file_id: str, status: LftpJobStatus, remote: Optional[SystemFile],
+            local: Optional[SystemFile], source: _TransferState,
+    ) -> _TransferState:
+        _, previous = self.__resolve_transfer_checkpoint_snapshot(
+            file_id, status.file_id, status.id, status.type, source.size_local,
+        )
+        return self.__combine_split_root_transfer_state(
+            source, remote, local, previous, status.id, status.type,
+            self.__fresh_checkpoint_bytes(file_id, remote, local),
+            self.__running_mirror_final_bytes(file_id, remote, status),
+        )
+
+    def __project_running_overlay_transfer(
+            self, file_id: str, status: LftpJobStatus, remote: Optional[SystemFile],
+            local: Optional[SystemFile],
+    ) -> tuple[_TransferState, _TransferState]:
+        source = self.__transfer_state(status.total_transfer_state)
+        current = self.__split_running_transfer_state(file_id, status, remote, local, source)
+        current = self.__coalesce_retained_stopped_transfer_state(
+            file_id, status.file_id, remote, current, source, status.id, status.type,
+        )
+        return self.__apply_persisted_display_progress_floor(file_id, current, source, remote, local, status), source
+
     def build_read_only_lftp_root_counter_overlays(
             self, known_root_file_ids: Set[str] | Callable[[str], bool],
             display_transfer_safe: Optional[Callable[[str], bool]] = None,
@@ -7295,23 +7200,8 @@ class ModelBuilder:
                     self.__is_stopped_file(file_id, remote, local, status):
                 return None
             try:
-                source = self.__transfer_state(status.total_transfer_state)
-                _, previous = self.__resolve_transfer_checkpoint_snapshot(
-                    file_id, status.file_id, status.id, status.type, source.size_local,
-                )
-                current = self.__combine_split_root_transfer_state(
-                    source, remote, local, previous, status.id, status.type,
-                    self.__fresh_checkpoint_bytes(file_id, remote, local),
-                    self.__running_mirror_final_bytes(file_id, remote, status),
-                )
-                current = self.__coalesce_retained_stopped_transfer_state(
-                    file_id, status.file_id, remote, local, current, source,
-                    status.id, status.type,
-                )
-                current = self.__apply_persisted_display_progress_floor(
-                    file_id, current, source, remote, local, status,
-                )
-                progress = self.__normalize_download_progress(current.percent_local)
+                current, _ = self.__project_running_overlay_transfer(file_id, status, remote, local)
+                progress = normalize_download_progress(current.percent_local)
             except (ModelError, TypeError, ValueError):
                 return None
             if current.size_local is None and progress is None:
@@ -7503,26 +7393,11 @@ class ModelBuilder:
             # The status total is LFTP's root counter.  It is the only value
             # this slice projects: no child/ancestor aggregation is inferred.
             try:
-                source = self.__transfer_state(status.total_transfer_state)
-                _, previous = self.__resolve_transfer_checkpoint_snapshot(
-                    file_id, status.file_id, status.id, status.type, source.size_local,
-                )
-                current = self.__combine_split_root_transfer_state(
-                    source, remote, local, previous, status.id, status.type,
-                    self.__fresh_checkpoint_bytes(file_id, remote, local),
-                    self.__running_mirror_final_bytes(file_id, remote, status),
-                )
-                current = self.__coalesce_retained_stopped_transfer_state(
-                    file_id, status.file_id, remote, local, current, source,
-                    status.id, status.type,
-                )
-                current = self.__apply_persisted_display_progress_floor(
-                    file_id, current, source, remote, local, status,
-                )
+                current, source = self.__project_running_overlay_transfer(file_id, status, remote, local)
             except (ModelError, TypeError, ValueError):
                 reject("status_shape")
                 return None
-            progress = self.__normalize_download_progress(current.percent_local)
+            progress = normalize_download_progress(current.percent_local)
             if current.size_local is None and progress is None:
                 reject("status_shape")
                 return None
@@ -8076,7 +7951,7 @@ class ModelBuilder:
                 percent_floor != min(99, int(round(bytes_floor * 100 / remote.size))):
             return state
         size_local = max(state.size_local or 0, bytes_floor)
-        percent = max(ModelBuilder.__normalize_download_progress(state.percent_local) or 0, percent_floor)
+        percent = max(normalize_download_progress(state.percent_local) or 0, percent_floor)
         return _TransferState(min(size_local, remote.size), state.size_remote, min(percent, 99), state.speed, state.eta)
 
     def evict_ambiguous_lftp_status_snapshots(self, file_ids: Set[str]) -> None:
@@ -9567,25 +9442,9 @@ class ModelBuilder:
         source_current_transfer_state = self.__transfer_state(status.total_transfer_state) if status and \
             status.state == LftpJobStatus.State.RUNNING else None
         raw_current_transfer_state = source_current_transfer_state
-        if source_current_transfer_state is not None:
-            if status is not None:
-                _, previous_snapshot = self.__resolve_transfer_checkpoint_snapshot(
-                    file_id, status.file_id, status.id, status.type,
-                    source_current_transfer_state.size_local,
-                )
-            else:
-                _, previous_snapshot = self.__resolve_recent_live_transfer_snapshot(
-                    file_id, None,
-                )
-            raw_current_transfer_state = self.__combine_split_root_transfer_state(
-                source_current_transfer_state,
-                remote,
-                local,
-                previous_snapshot,
-                status.id if status is not None else None,
-                status.type if status is not None else None,
-                self.__fresh_checkpoint_bytes(file_id, remote, local),
-                self.__running_mirror_final_bytes(file_id, remote, status),
+        if source_current_transfer_state is not None and status is not None:
+            raw_current_transfer_state = self.__split_running_transfer_state(
+                file_id, status, remote, local, source_current_transfer_state,
             )
             raw_current_transfer_state = self.__apply_persisted_display_progress_floor(
                 file_id, raw_current_transfer_state, source_current_transfer_state,
@@ -9603,7 +9462,7 @@ class ModelBuilder:
             counterless_current_transfer_state = current_transfer_state
             current_transfer_state = None
         if is_stopped and raw_current_transfer_state is not None:
-            retained_transfer_state = self.__build_retained_transfer_state(
+            retained_transfer_state = build_retained_transfer_state(
                 raw_current_transfer_state.size_local,
                 remote.size if remote else None,
                 raw_current_transfer_state.percent_local
@@ -9631,7 +9490,6 @@ class ModelBuilder:
                 file_id,
                 status.file_id if status is not None else model_file.file_id,
                 remote,
-                local,
                 current_transfer_state,
                 source_current_transfer_state,
                 status.id if status is not None else None,
@@ -9697,7 +9555,7 @@ class ModelBuilder:
             if retained_transfer_state is not None:
                 arbitration_source = "retained_stopped_snapshot"
         if retained_transfer_state is None and status is None and is_stopped:
-            retained_transfer_state = self.__get_retained_recent_transfer_state(file_id, remote, local, remote, local)
+            retained_transfer_state = self.__get_retained_recent_transfer_state(file_id, remote, local)
             if retained_transfer_state is not None:
                 self.__promote_recent_live_transfer_snapshot_to_stopped_floor(
                     file_id,
@@ -10046,7 +9904,7 @@ class ModelBuilder:
                     lftp_job_type,
                     resolve_root_alias=not ancestor_file_ids,
                 )
-            download_progress = ModelBuilder.__normalize_download_progress(transfer_state.percent_local)
+            download_progress = normalize_download_progress(transfer_state.percent_local)
             if download_progress is not None:
                 model_file.download_progress = download_progress
             if transfer_state.size_local is not None:

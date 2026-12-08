@@ -25,6 +25,7 @@ from controller.bounded_render import _copy_local_sources
 from controller.model_builder import (
     FallbackScanAuthority, FallbackSourceAuthority, _RecentLiveTransferSnapshot, _TransferState,
 )
+from controller.retained_transfer_progress import RetainedProgressEviction, coalesce_resumed_progress
 from controller.model_updater import ModelUpdater
 from controller.extract import ExtractStatus
 from controller.validate import ValidateStatus
@@ -844,16 +845,24 @@ class TestModelBuilder(unittest.TestCase):
         )[0]
         retained = _RecentLiveTransferSnapshot(
             root_file_id="sample-file", size_local=600, percent_local=60,
-            speed=10, eta=40, lftp_job_id=2,
+            speed=10, eta=40, lftp_job_id=2, lftp_job_type="pget",
         )
         current = _TransferState(*status.total_transfer_state)
+        self.assertEqual(0, current.percent_local)
 
-        self.assertFalse(ModelBuilder._ModelBuilder__has_clear_transfer_reset_signal(
-            None, current, retained,
-        ))
-        self.assertTrue(ModelBuilder._ModelBuilder__has_clear_transfer_reset_signal(
-            None, _TransferState(0, 1000, 0, 0, 0), retained,
-        ))
+        self.assertEqual(
+            (_TransferState(600, 1000, 60, current.speed, current.eta), RetainedProgressEviction.NONE),
+            coalesce_resumed_progress(
+                current, retained, remote_size=1000, job_id=2, job_type="pget", raw_mirror_bytes=None,
+            ),
+        )
+        zero = _TransferState(0, 1000, 0, 0, 0)
+        self.assertEqual(
+            (zero, RetainedProgressEviction.STOPPED),
+            coalesce_resumed_progress(
+                zero, retained, remote_size=1000, job_id=2, job_type="pget", raw_mirror_bytes=None,
+            ),
+        )
 
     def __enable_trace(self, enabled: bool = True, max_entries: int = 128) -> BreadcrumbTraceCollector:
         self.__trace_enabled = [enabled]

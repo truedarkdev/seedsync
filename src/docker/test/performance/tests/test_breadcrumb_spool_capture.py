@@ -145,7 +145,15 @@ def test_numeric_progress_actual_pipeline_finalized_identity_and_credit(tmp_path
                 if mode == "fault": stack.enter_context(patch.object(trace, "record", side_effect=RuntimeError("synthetic-detail")))
                 if mode == "fault": stack.enter_context(patch.object(builder, "_ModelBuilder__record_numeric_credit", side_effect=RuntimeError("synthetic-credit")))
                 model = builder.build_model(diagnostic_target_root_ids=("sample-root",))
-                assert model.get_file("sample-root").transferred_size == 231
+                model_root = model.get_file("sample-root")
+                child_progress = {
+                    child.name: (child.state, child.transferred_size) for child in model_root.iter_children()
+                }
+                assert child_progress == {
+                    "complete.bin": (ModelFile.State.DOWNLOADED, 200),
+                    "partial.bin": (ModelFile.State.QUEUED, 31),
+                }
+                assert model_root.transferred_size == 231
                 from controller.scan import ScannerResult
                 from copy import deepcopy
                 scan = ScannerResult(datetime.now(), [deepcopy(local)], generation=7, session_token="synthetic-active-session")
@@ -184,7 +192,9 @@ def test_numeric_progress_actual_pipeline_finalized_identity_and_credit(tmp_path
                 assert {"status", "builder", "builder_leaf", "publication", "json", "sse"} <= phases.keys()
                 values = phases["builder"]["details"]["values"]
                 assert values["status_bytes"] == "31" and values["live_root_bytes"] == "231"
-                assert values["blocked_descendant_bytes"] == "200"
+                # Both the Final leaf and the sidecar-proven queued leaf
+                # have display credit, but neither adds bytes to a live root.
+                assert values["blocked_descendant_bytes"] == str(sum(size for _, size in child_progress.values()))
                 assert phases["builder"]["details"]["live_credit"] is True
                 assert phases["json"]["details"]["values"]["serialized_bytes"] == "231"
                 assert phases["sse"]["details"]["poll_correlation"] == poll
@@ -264,6 +274,10 @@ def test_numeric_progress_actual_pipeline_finalized_identity_and_credit(tmp_path
         # Compare the registered reader against its actual persisted producer envelope.
         finalized = [row for row in (json.loads(line) for line in (spool / "breadcrumbs.jsonl").read_text().splitlines())
             if row.get("details", {}).get("schema") == "model_numeric_progress.v1"]
+        live_builders = [row["details"]["values"] for row in finalized
+                         if row["details"]["phase"] == "builder" and row["details"]["live_credit"] is True]
+        assert [(values["status_bytes"], values["live_root_bytes"], values["blocked_descendant_bytes"])
+                for values in live_builders] == [("31", "231", "231")]
         assert [row["numbers"]["version"] for row in captured] == [row["version"] for row in finalized]
         assert [row["numeric_progress"] for row in captured] == [observer._sanitize_numeric_progress(row["details"]) for row in finalized]
         assert len({row["corr_hash"] for row in captured}) == 1
@@ -1118,13 +1132,16 @@ def test_actual_queue_lifecycle_status_join_survives_finalized_capture_and_obser
         durable_enabled=True, durable_path=str(spool),
     )
     reader = _reader(spool, artifact, max_records=64)
-    producer = Controller.__new__(Controller)
-    producer._Controller__context = SimpleNamespace(breadcrumb_trace=collector)
-    producer._Controller__work_state_lock = threading.RLock()
+    fixture = _ControllerFixture()
+    fixture.setUp()
+    producer = fixture.controller
+    producer._Controller__context.breadcrumb_trace = collector
     file = ModelFile("join-target.bin", False)
-    producer._Controller__pending_queue_dispatches = {
-        file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 7),
-    }
+    registry = producer._Controller__pending_queues
+    sequence = registry.next_sequence(file.file_id)
+    dispatch = PendingQueueDispatch(0.0, file.name, None, False, sequence)
+    registry.admit(file.file_id, dispatch)
+    assert registry.owns(file.file_id, dispatch)
     status = LftpJobStatus(
         31, LftpJobStatus.Type.GET, LftpJobStatus.State.QUEUED, file.name, "/private/remote",
     )
@@ -1139,7 +1156,7 @@ def test_actual_queue_lifecycle_status_join_survives_finalized_capture_and_obser
         reader.start()
 
         recorder = Controller._Controller__incoming_recovery_flow_recorder(
-            producer, file.file_id, 7, create=False,
+            producer, file.file_id, sequence, create=False,
         )
         assert recorder is not None
         recorder("queue_admitted", {})
@@ -1153,6 +1170,7 @@ def test_actual_queue_lifecycle_status_join_survives_finalized_capture_and_obser
     finally:
         reader.close()
         collector.close()
+        fixture.doCleanups()
 
     captured = [item["capture"] for item in _artifacts(artifact) if item["capture"].get("state") == "record"]
     projections = [item["projection"] for item in captured]
@@ -1165,7 +1183,7 @@ def test_actual_queue_lifecycle_status_join_survives_finalized_capture_and_obser
         "get", status.job_correlation, poll_correlation,
     )
     assert captured_lifecycle[0]["created_ns"] < captured_lifecycle[1]["created_ns"] < captured_lifecycle[2]["created_ns"]
-    expected_flow = producer._Controller__fractional_queue_flow_id(file.file_id, 7)
+    expected_flow = producer._Controller__fractional_queue_flow_id(file.file_id, sequence)
     assert {item["flow_hash"] for item in lifecycle_records} == {capture._hash(expected_flow)}
     finalized = [observer._sanitize_capture_projection(item) for item in projections]
     finalized_lifecycle = [item["lifecycle"] for item in finalized if item.get("category") == "queue.lifecycle"]
