@@ -304,13 +304,15 @@ def sync_publish_temporary(path: str) -> None:
                 sync_file(candidate)
 
 
-def sync_directory_if_supported(path: str) -> None:
+def sync_directory_if_supported(path: str, *, identity: tuple[int, int] | None = None) -> None:
     """Flush a directory entry where the platform exposes directory fsync."""
     if os.name == "nt":
         return
     flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         flags |= os.O_DIRECTORY
+    if identity is not None:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError as error:
@@ -318,6 +320,10 @@ def sync_directory_if_supported(path: str) -> None:
             return
         raise
     try:
+        if identity is not None:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) != identity:
+                raise OSError(errno.ESTALE, "directory changed before merge sync", path)
         try:
             os.fsync(fd)
         except OSError as error:
@@ -325,6 +331,43 @@ def sync_directory_if_supported(path: str) -> None:
                 raise
     finally:
         os.close(fd)
+
+
+def _directory_identity(path: str) -> tuple[int, int] | None:
+    current = os.lstat(path)
+    if stat.S_ISDIR(current.st_mode):
+        return current.st_dev, current.st_ino
+    return None
+
+
+@dataclass(frozen=True)
+class MergedDirectorySync:
+    """Durably settle the exact directories of an already committed root removal."""
+
+    source: str
+    final: str
+    stage_parent_identity: tuple[int, int]
+    final_identity: tuple[int, int]
+
+    @classmethod
+    def bind(cls, source: str, final: str) -> MergedDirectorySync | None:
+        stage_parent = _directory_identity(os.path.dirname(source))
+        final_identity = _directory_identity(final)
+        if stage_parent is None or final_identity is None:
+            return None
+        return cls(source, final, stage_parent, final_identity)
+
+    def sync(self) -> None:
+        sync_directory_if_supported(os.path.dirname(self.source), identity=self.stage_parent_identity)
+        sync_directory_if_supported(self.final, identity=self.final_identity)
+
+    def is_current(self) -> bool:
+        try:
+            os.lstat(self.source)
+        except FileNotFoundError:
+            return (_directory_identity(os.path.dirname(self.source)) == self.stage_parent_identity and
+                    _directory_identity(self.final) == self.final_identity)
+        return False
 
 
 def copy_to_publish_temporary(

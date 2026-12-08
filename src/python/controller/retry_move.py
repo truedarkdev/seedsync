@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from logging import Logger
     from .collision_claim import CollisionClaim
     from .controller import Controller, _ManualRetryMove
+    from .placement_publication import MergedDirectorySync
     from .retry_collision_admission import RetryCollisionPaths
 
 
@@ -85,6 +86,7 @@ class RetiredRetryCollision:
     authority: RootProofAuthority
     required_sources: frozenset[str]
     claimed_paths: tuple[str, ...]
+    merge_receipt: MergedDirectorySync | None = None
 
 
 @dataclass(frozen=True)
@@ -549,6 +551,7 @@ class RetryMoveCoordinator:
                 if pending:
                     return False
                 if collision.unresolved and operations.defer_collision(command, file, collision.prior_claim):
+                    pending = retired is not None
                     return False
                 fail(RetryMoveFailure(_TEMPORARILY_UNAVAILABLE))
             else:

@@ -1,7 +1,8 @@
-"""Exercise the initial Retry Move claim through authenticated HTTP."""
+"""Exercise Retry Move collision custody through authenticated HTTP."""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+import errno
 import hashlib
 import inspect
 import os
@@ -29,6 +30,10 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "complete"), ("pair-b", "complete"), ("pair-a", "stop"),
     ("pair-a", "refresh"), ("pair-a", "shutdown"), ("pair-a", "rename-stop"),
     ("pair-a", "renew-census"), ("pair-a", "final-replaced"), ("pair-a", "unscoped-owner"),
+    ("pair-a", "final-merge"), ("pair-b", "final-merge"),
+    ("pair-a", "final-merge-error"), ("pair-a", "final-merge-replaced"),
+    ("pair-a", "final-merge-refresh"), ("pair-a", "final-merge-stop"), ("pair-a", "final-merge-late-replaced"),
+    ("pair-a", "final-merge-scan-failure"),
 ))
 def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp_path, peer_pair, case):
     controller, scans, roots, source, destination, contents, target, peer = _collision_controller(tmp_path, peer_pair)
@@ -79,10 +84,16 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
         return app.post(url, expect_errors=True)
 
     held, release, queue_ingress = Event(), Event(), Event()
-    times, queue_responses = [], []
+    times, queue_responses, retry_callbacks = [], [], []
+    final_merge = case.startswith("final-merge")
     real_queue = controller.queue_command
 
     def detect_queue(command):
+        if final_merge and command.filename == target and command.action == Controller.Command.Action.RETRY_MOVE:
+            callback = command.callbacks[0]
+            callback.on_success = Mock(wraps=callback.on_success)
+            callback.on_failure = Mock(wraps=callback.on_failure)
+            retry_callbacks.append(callback)
         real_queue(command)
         if command.filename == peer and command.action == Controller.Command.Action.QUEUE:
             queue_ingress.set()
@@ -107,9 +118,22 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
             native_fsync = os.fsync
             rename = collision_claim.placement_publication.rename_no_replace
+            if final_merge:
+                first = _settle_request(requests.submit(post, "retry_move", "collision", target), controller_turn)
+                assert (first.status_code, first.text) == (409, "Move retry is temporarily unavailable")
+                prior = controller._Controller__collision_compare_claim
+                assert isinstance(prior, collision_claim.CollisionClaim) and Path(prior.private).stat().st_ino == original_ino
+                assert controller._Controller__collision_compare_future.result(timeout=2)[0] == "equal"
+                scans[1].run_loop()
+                controller_turn()
 
             def hold():
-                assert source.stat().st_ino == original_ino
+                if final_merge:
+                    assert not source.parent.exists() and not Path(prior.private).exists()
+                    assert destination.stat().st_ino == final_ino
+                    assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
+                else:
+                    assert source.stat().st_ino == original_ino
                 times.append(time.monotonic())
                 held.set()
                 assert release.wait(5), "First Retry Move claim barrier expired"
@@ -121,7 +145,13 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         name = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
                     except OSError:
                         name = None
-                    if name is not None and name.parent == source.parent and name.name.startswith(".seedsync-retire-") and name.suffix == ".json":
+                    merge_sync_path = destination.parent if case == "final-merge-late-replaced" else stage
+                    if final_merge and name == merge_sync_path and not source.parent.exists():
+                        print(f"merge-sync frames={[frame.function for frame in inspect.stack(context=0)][:14]}")
+                        hold()
+                        if case == "final-merge-error":
+                            raise OSError(errno.EIO, "fixture retry merge fsync failed")
+                    if not final_merge and name is not None and name.parent == source.parent and name.name.startswith(".seedsync-retire-") and name.suffix == ".json":
                         assert "write_sidecar" in [frame.function for frame in inspect.stack(context=0)]
                         assert name.is_file()
                         hold()
@@ -156,7 +186,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 executor = None
                 try:
                     assert held.wait(2), f"Retry Move never reached its first claim sidecar fsync: {retry.done()}"
-                    assert not retry.done() and source.exists() and target not in persist.downloaded_file_names
+                    assert not retry.done() and source.exists() is not final_merge and target not in persist.downloaded_file_names
                     peer_started = time.monotonic()
                     queue = requests.submit(queue_peer)
                     assert queue_ingress.wait(1), "Authenticated peer Queue never reached Controller ingress"
@@ -183,7 +213,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         scoped = controller.get_model_root_updates(peer_pair, [peer])
                         print(f"first-claim {peer_pair} elapsed_ms={(time.monotonic() - peer_started) * 1000:.1f} "
                               f"locks={available!r} queue_done={queue.done()} bytes={scoped['records'][0]['transferred_size']}")
-                    assert all(available.values()), "native Retry Move first claim retained shared state"
+                    assert all(available.values()), "native Retry Move retained shared state"
                     work.result(timeout=1)
                     versions, publications = [], []
                     for transferred in (15, 35, 60):
@@ -205,7 +235,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     assert not retry.done() and not release.is_set() and target not in persist.downloaded_file_names
                     print(f"first-claim {peer_pair} {case} ack_ms={(queue_responses[0] - peer_started) * 1000:.1f} "
                           f"bytes_ms={[round((t - peer_started) * 1000, 1) for t in publications]} versions={versions}")
-                    if case in ("stop", "rename-stop"):
+                    if final_merge:
+                        assert controller._Controller__model.get_file(target).state is not ModelFile.State.DOWNLOADED
+                    if case in ("stop", "rename-stop", "final-merge-stop"):
                         stop = _settle_request(requests.submit(post, "stop", "collision", target), controller_turn)
                         assert stop.status_code == 409 and not retry.done()
                     elif case == "refresh":
@@ -215,6 +247,20 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         executor = controller._Controller__collision_compare_executor
                         controller.exit()
                         assert retry.result(timeout=2).status_code == 503
+                    elif case in ("final-merge-replaced", "final-merge-late-replaced"):
+                        saved_final = final / "retained-fixture-directory"
+                        destination.parent.rename(saved_final)
+                        destination.parent.mkdir()
+                        destination.write_bytes(b"replacement Final must remain untouched")
+                        final_ino = destination.stat().st_ino
+                        digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+                    elif case == "final-merge-refresh":
+                        assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                        assert not retry.done()
+                    elif case == "final-merge-scan-failure":
+                        failed_scan = barriers.enter_context(patch.object(
+                            scans[1], "force_scan", side_effect=OSError(errno.EIO, "fixture force-scan request failed"),
+                        ))
                     elif case == "final-replaced":
                         changed = destination.with_suffix(".replacement")
                         changed.write_bytes(b"other final")
@@ -252,6 +298,34 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         executor.shutdown(wait=True)
                     elif queue is not None:
                         _settle_request(queue, controller_turn)
+                if final_merge:
+                    response = _settle_request(retry, controller_turn)
+                    expected_status = {
+                        "final-merge": 200,
+                        "final-merge-error": 500,
+                        "final-merge-replaced": 500,
+                        "final-merge-late-replaced": 409,
+                        "final-merge-refresh": 409,
+                        "final-merge-stop": 409,
+                        "final-merge-scan-failure": 200,
+                    }
+                    assert response.status_code == expected_status[case]
+                    assert not source.parent.exists()
+                    assert (target in persist.downloaded_file_names) is (response.status_code == 200)
+                    assert [cb.on_success.call_count + cb.on_failure.call_count for cb in retry_callbacks] == [1, 1]
+                    assert target not in controller._Controller__move_attempt_reservations
+                    assert destination.stat().st_ino == final_ino
+                    assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
+                    if case in ("final-merge-replaced", "final-merge-late-replaced"):
+                        assert (saved_final / destination.name).read_bytes() == contents
+                    if case == "final-merge-scan-failure":
+                        failed_scan.assert_called_once()
+                        progressive = controller._Controller__progressive_local_scan_state
+                        assert progressive.has_root_move_invalidation("pair-a", "collision")
+                        scans[1].run_loop()
+                        controller_turn()
+                        assert not progressive.has_root_move_invalidation("pair-a", "collision")
+                    return
                 if case not in ("complete", "renew-census"):
                     response = retry.result(timeout=2) if case == "shutdown" else _settle_request(retry, controller_turn)
                     assert response.status_code == (503 if case == "shutdown" else 409)

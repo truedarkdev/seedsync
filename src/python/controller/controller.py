@@ -1081,6 +1081,7 @@ class _RetryCollisionTerminal(_CollisionTerminalFence):
     retired: RetiredRetryCollision
     admission: RetryCollisionAdmission | None = None
     scan_deadline: float | None = None
+    merge_sync: placement_publication.MergedDirectorySync | None = None
 
 
 @dataclass(slots=True)
@@ -8365,6 +8366,7 @@ class Controller:
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             *, automatic_move_boundary: Optional[object] = None,
             retry_first_claim: _RetryFirstClaim | None = None,
+            defer_root_sync: bool = False,
     ) -> bool:
         """Publish missing descendants and retain every collision in staging.
 
@@ -8495,8 +8497,9 @@ class Controller:
             if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
                 return False
             raise
-        placement_publication.sync_directory_if_supported(os.path.dirname(src))
-        placement_publication.sync_directory_if_supported(dst)
+        if not defer_root_sync:
+            placement_publication.sync_directory_if_supported(os.path.dirname(src))
+            placement_publication.sync_directory_if_supported(dst)
         return True
 
     def __collision_move_source_has_physical_proof(
@@ -8875,14 +8878,29 @@ class Controller:
                     # The accepted route owns an absent destination. Leave a
                     # newly appeared tree for normal collision admission.
                     return Controller.MoveFromStagingResult.DEFERRED
+                merge_sync = None
+                if retired_collision is not None and local_root_invalidation is not None and \
+                        self.__collision_lane_idle() and getattr(self, "_Controller__collision_settlement", None) is None:
+                    merge_sync = placement_publication.MergedDirectorySync.bind(src, dst)
                 self.__collision_merge_deferred = False
                 if not self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
                         automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
+                        defer_root_sync=merge_sync is not None,
                 ):
                     if self.__collision_merge_deferred:
                         return Controller.MoveFromStagingResult.DEFERRED
                     return Controller.MoveFromStagingResult.CONFLICT
+                if merge_sync is not None:
+                    scope = _RetryCollisionTerminal(
+                        root=root_name, pair_id=retired_collision.authority.target.pair_id,
+                        scanner=self.__local_scan_process, invalidation=local_root_invalidation[1],
+                        tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merge_sync,
+                    )
+                    if not self.__start_collision_terminal(retired_collision.claim, scope):
+                        raise OSError(errno.EAGAIN, "could not settle retry merge durability")
+                    local_root_invalidation = None
+                    return Controller.MoveFromStagingResult.DEFERRED
             elif require_collision_proof and self.__staging_collision_is_verified_equivalent(
                     os.lstat(src), os.lstat(dst),
             ):
@@ -9266,8 +9284,7 @@ class Controller:
 
         self.__ensure_collision_worker_state()
         with self.__collision_compare_lock:
-            if (self.__collision_compare_future is not None or self.__collision_compare_claim is not None or
-                    getattr(self, "_Controller__collision_preparation", None) is not None):
+            if not self.__collision_lane_idle():
                 mark("busy")
                 return "pending"
             owner_file_id = mutation_tracker.file_id if mutation_tracker is not None and \
@@ -9286,6 +9303,15 @@ class Controller:
             self.__collision_compare_executor = None
             self.__collision_preparation = None
             self.__clear_collision_comparison()
+
+    def __collision_lane_idle(self) -> bool:
+        scope = getattr(getattr(self, "_Controller__collision_settlement", None), "scope", None)
+        if isinstance(scope, _RetryCollisionTerminal) and scope.merge_sync is not None:
+            return False
+        return all(getattr(self, attribute, None) is None for attribute in (
+            "_Controller__collision_compare_future", "_Controller__collision_compare_claim",
+            "_Controller__collision_preparation",
+        ))
 
     def __collision_executor(self) -> ThreadPoolExecutor:
         if getattr(self, "_Controller__collision_compare_executor", None) is None:
@@ -9331,8 +9357,7 @@ class Controller:
 
         self.__ensure_collision_worker_state()
         with self.__collision_compare_lock:
-            if (self.__collision_compare_future is not None or self.__collision_compare_claim is not None or
-                    getattr(self, "_Controller__collision_preparation", None) is not None):
+            if not self.__collision_lane_idle():
                 return False
             self.__collision_preparation = owner
             try:
@@ -9598,15 +9623,22 @@ class Controller:
         cancellation.settled.set_result(None)
 
     def __collision_settlement_is_current(self, cancellation: _CollisionSettlement) -> bool:
+        scope = cancellation.scope
+        retired = isinstance(scope, _RetryCollisionTerminal) and scope.merge_sync is not None
         return getattr(self, "_Controller__collision_settlement", None) is cancellation and \
-            self.__collision_compare_claim is cancellation.claim and \
+            self.__collision_compare_claim is (None if retired else cancellation.claim) and \
             getattr(self, "_Controller__collision_compare_epoch", 0) == cancellation.epoch
 
     def __start_collision_terminal(self, claim: CollisionClaim, scope: _CollisionTerminalFence) -> bool:
+        merge_sync = scope.merge_sync if isinstance(scope, _RetryCollisionTerminal) else None
         with self.__collision_compare_lock:
             future = self.__collision_compare_future
-            if self.__collision_compare_claim is not claim or future is None or not future.done() or \
-                    getattr(self, "_Controller__collision_settlement", None) is not None:
+            if getattr(self, "_Controller__collision_settlement", None) is not None:
+                return False
+            if merge_sync is not None:
+                if not self.__collision_lane_idle():
+                    return False
+            elif self.__collision_compare_claim is not claim or future is None or not future.done():
                 return False
             settlement = _CollisionSettlement(
                 claim, getattr(self, "_Controller__collision_compare_epoch", 0), scope=scope,
@@ -9615,9 +9647,10 @@ class Controller:
             )
             self.__collision_settlement = settlement
             try:
-                settlement.attempt = attempt = self.__collision_executor().submit(
-                    self.__perform_collision_terminal, settlement, future,
-                )
+                executor = self.__collision_executor()
+                attempt = (executor.submit(merge_sync.sync) if merge_sync is not None else
+                           executor.submit(self.__perform_collision_terminal, settlement, future))
+                settlement.attempt = attempt
             except RuntimeError:
                 self.__collision_settlement = None
                 return False
@@ -9709,6 +9742,9 @@ class Controller:
                 self.__request_collision_restore(settlement.claim)
             return
         if not attempt.done():
+            return
+        if isinstance(scope, _RetryCollisionTerminal) and scope.merge_sync is not None:
+            self.__finish_retry_merge_sync(settlement, scope, attempt)
             return
         claim = settlement.claim
         try:
@@ -9803,6 +9839,24 @@ class Controller:
         else:
             failure = RetryMoveFailure("Move retry is temporarily unavailable")
         self.__release_retry_collision_terminal(settlement, scope, failure, result=result)
+
+    def __finish_retry_merge_sync(
+            self, settlement: _CollisionSettlement, scope: _RetryCollisionTerminal, attempt: Future,
+    ) -> None:
+        if settlement.cancelled.is_set() or self.__path_pair_refresh_requested:
+            outcome = RetryMoveFailure.coverage("claim_changed")
+        else:
+            try:
+                attempt.result()
+            except OSError as error:
+                self.logger.warning("Could not sync Retry Move merge for '%s': %s", scope.root, error)
+                outcome = RetryMoveFailure("Final move failed", 500)
+            else:
+                outcome = replace(scope.retired, merge_receipt=scope.merge_sync)
+        self.__updater.finish_final_move_local_root_invalidation(
+            scope.root, scope.pair_id, scope.invalidation, True, datetime.now(),
+        )
+        self.__release_retry_collision_terminal(settlement, scope, outcome)
 
     def __complete_retry_collision_scan(
             self, settlement: _CollisionSettlement, scope: _RetryCollisionTerminal, file: ModelFile | None,
@@ -9941,7 +9995,7 @@ class Controller:
 
     def _has_active_collision_comparison(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         claim = getattr(self, "_Controller__collision_compare_claim", None)
-        if claim is None and getattr(self, "_Controller__collision_preparation", None) is None:
+        if self.__collision_lane_idle():
             return False
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
         return resolved is not None and (
@@ -9984,6 +10038,11 @@ class Controller:
         preparation = getattr(self, "_Controller__collision_preparation", None)
         if preparation is not None:
             preparation.cancelled.set()
+            return False
+        settlement = getattr(self, "_Controller__collision_settlement", None)
+        if settlement is not None and isinstance(settlement.scope, _RetryCollisionTerminal) and \
+                settlement.scope.merge_sync is not None:
+            settlement.cancelled.set()
             return False
         claim = getattr(self, "_Controller__collision_compare_claim", None)
         if claim is None:
@@ -10939,6 +10998,8 @@ class Controller:
         if retired is not None:
             if not self.__retired_retry_collision_current(file, retired):
                 return Controller.MoveFromStagingResult.DEFERRED
+            if retired.merge_receipt is not None:
+                return MoveFromStagingResult.COMPLETED
             return self.__move_from_staging(
                 file.full_path, file.path_pair_id, require_collision_proof=True, retired_collision=retired,
             )
@@ -10959,12 +11020,22 @@ class Controller:
         scanner = self.__local_scan_process
         with self.__move_attempt_lock:
             owns_target = self.__move_attempt_reservations.get(target.file_id) is authority
-        return owns_target and not authority.invalidated.is_set() and \
-            self.__retry_collision_target_is_current(file, target) and \
-            isinstance(scanner, ScannerProcess) and self.__retry_collision_local_scan_is_current(file, target, scanner) and \
-            self.__model_builder.has_verified_staging_collision_remote_identity(
-                file.file_id, claimed_paths=retired.claimed_paths, retired_original=True,
-            )
+        if not owns_target or authority.invalidated.is_set() or not isinstance(scanner, ScannerProcess) or \
+                not self.__retry_collision_target_is_current(file, target):
+            return False
+        receipt = retired.merge_receipt
+        if receipt is None:
+            return self.__retry_collision_local_scan_is_current(file, target, scanner) and \
+                self.__model_builder.has_verified_staging_collision_remote_identity(
+                    file.file_id, claimed_paths=retired.claimed_paths, retired_original=True,
+                )
+        selected = target.selected_scan
+        snapshot = scanner.root_scan_authority_snapshot(target.pair_id)
+        try:
+            return selected is not None and snapshot is not None and snapshot[0] == selected[0] and \
+                receipt.is_current() and collision_claim.retired_collision_is_current(retired.claim)
+        except OSError:
+            return False
 
     def __retry_collision_target_is_current(self, file: ModelFile, target: RootProofTarget) -> bool:
         pair = self.__get_path_pair(file.path_pair_id)
@@ -10981,6 +11052,12 @@ class Controller:
             (current_remote is target.remote or current_remote == target.remote)
 
     def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: CollisionClaim | None) -> bool:
+        settlement = getattr(self, "_Controller__collision_settlement", None)
+        if settlement is not None and isinstance(settlement.scope, _RetryCollisionTerminal) and \
+                settlement.scope.merge_sync is not None and settlement.claim is prior_claim:
+            if settlement.scope.command is None:
+                settlement.scope.command = command
+            return settlement.scope.command is command
         preparation = getattr(self, "_Controller__collision_preparation", None)
         if preparation is not None and isinstance(preparation.intent, _RetryFirstClaim) and \
                 preparation.intent.command is command:
@@ -11057,10 +11134,12 @@ class Controller:
             if count >= Controller.__MAX_MOVE_FAILURES
         })
         if not already_proved_final:
-            if file.path_pair_id is None:
-                force_scan_with_caller(self.__local_scan_process, caller="manual_move_retry")
-            else:
-                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
+            args = (file.path_pair_id,) if file.path_pair_id is not None else ()
+            try:
+                force_scan_with_caller(self.__local_scan_process, *args, caller="manual_move_retry")
+            except Exception:
+                # The committed root invalidation remains eligible for periodic scan intake.
+                self.logger.warning("Could not request an immediate scan after completed Retry Move", exc_info=True)
 
     def __complete_delete_local_lifecycle(
             self, file_id: str, path_pair_id: Optional[str], file_name: Optional[str] = None,
