@@ -17496,6 +17496,8 @@ class TestModelUpdater(unittest.TestCase):
                 controller._record_completion_scan_join_breadcrumb = \
                     Controller._record_completion_scan_join_breadcrumb.__get__(controller, Controller)
                 controller._Controller__collision_compare_claim = None
+                controller._Controller__collision_lane_idle = \
+                    Controller._Controller__collision_lane_idle.__get__(controller, Controller)
                 controller._has_active_collision_comparison = \
                     Controller._has_active_collision_comparison.__get__(controller, Controller)
                 if case == "stop":
