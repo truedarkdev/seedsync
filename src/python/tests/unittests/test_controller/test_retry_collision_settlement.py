@@ -50,12 +50,15 @@ def test_successor_scan_waits_for_current_coverage_until_the_original_cutoff():
 
 def test_merge_confirmation_forwards_only_the_original_bound_sync_receipt():
     sync = MergedDirectorySync("stage/folder", "final/folder", (1, 2), (1, 3))
-    owner = _settlement(merge_sync=sync)
+    command = Controller.Command(Controller.Command.Action.RETRY_MOVE, "folder")
+    owner = _settlement(command, merge_sync=sync)
     assert owner.after_verification(superseded=True, confirmed=True, now=0) is owner.SUPERSEDED
     assert owner.after_verification(superseded=False, confirmed=False, now=0) is owner.IO_FAILURE
     decision = owner.after_verification(superseded=False, confirmed=True, now=0)
     assert isinstance(decision, RetiredRetryCollision) and decision.merge_receipt is sync
     assert decision.authority is owner.retired.authority and decision.claim is owner.retired.claim
+    assert owner.take_command(owner.RETRY_LATER) is command
+    assert owner.after_verification(superseded=False, confirmed=True, now=0) is owner.RETRY_LATER
 
 
 def test_shutdown_resolves_a_queued_collision_fallback_once(tmp_path):

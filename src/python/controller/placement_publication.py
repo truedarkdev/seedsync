@@ -342,12 +342,13 @@ def _directory_identity(path: str) -> tuple[int, int] | None:
 
 @dataclass(frozen=True)
 class MergedDirectorySync:
-    """Durably settle the exact directories of an already committed root removal."""
+    """Durably settle the exact directories of a completed directory removal."""
 
     source: str
     final: str
     stage_parent_identity: tuple[int, int]
     final_identity: tuple[int, int]
+    remaining_children: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @classmethod
     def bind(cls, source: str, final: str) -> MergedDirectorySync | None:

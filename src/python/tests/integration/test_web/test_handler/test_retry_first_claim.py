@@ -34,10 +34,36 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "final-merge-error"), ("pair-a", "final-merge-replaced"),
     ("pair-a", "final-merge-refresh"), ("pair-a", "final-merge-stop"), ("pair-a", "final-merge-late-replaced"),
     ("pair-a", "final-merge-scan-failure"), ("pair-a", "final-merge-shutdown"),
+    ("pair-a", "final-merge-nested"), ("pair-b", "final-merge-nested"),
+    ("pair-a", "final-merge-nested-deep"), ("pair-a", "final-merge-nested-error"),
+    ("pair-a", "final-merge-nested-replaced"), ("pair-a", "final-merge-nested-stop"),
+    ("pair-a", "final-merge-nested-late-stage"),
+    ("pair-a", "final-merge-nested-executor-rejected"), ("pair-a", "final-merge-nested-rejected-shutdown"),
 ))
 def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp_path, peer_pair, case):
     controller, scans, roots, source, destination, contents, target, peer = _collision_controller(tmp_path, peer_pair)
     stage, remote, final = roots["pair-a"]
+    nested = case.startswith("final-merge-nested")
+    nested_error = case == "final-merge-nested-error"
+    final_tree = final / "collision"
+    nested_syncs = []
+    if nested:
+        relative = Path("season/episodes" if case == "final-merge-nested-deep" else "season")
+
+        def nest(leaf):
+            nested_leaf = leaf.parent / relative / leaf.name
+            nested_leaf.parent.mkdir(parents=True)
+            return leaf.rename(nested_leaf)
+
+        source, destination = nest(source), nest(destination)
+        nest(remote / "collision" / source.name)
+    if nested_error:
+        later_stage = stage / "collision" / "z-later"
+        later_remote = remote / "collision" / later_stage.name
+        later_final = final_tree / later_stage.name
+        for later in (later_stage, later_remote, later_final):
+            later.mkdir()
+        later_identity = later_stage.stat().st_ino, later_final.stat().st_ino
     additional = remote / "collision" / "remaining.bin"
     additional_final = final / "collision" / additional.name
     additional_final.write_bytes(additional.read_bytes())
@@ -127,9 +153,27 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 scans[1].run_loop()
                 controller_turn()
 
+            rejected = Event()
+            shutdown_on_rejection = case == "final-merge-nested-rejected-shutdown"
+            executor_rejection = shutdown_on_rejection or case == "final-merge-nested-executor-rejected"
+            if executor_rejection:
+                used_executor = controller._Controller__collision_compare_executor
+                normal_submit = used_executor.submit
+                closed_executor = ThreadPoolExecutor(max_workers=1)
+                closed_executor.shutdown()
+
+                def reject_first_merge_submit(work, *args, **kwargs):
+                    if not rejected.is_set() and isinstance(
+                            getattr(work, "__self__", None), collision_claim.placement_publication.MergedDirectorySync):
+                        rejected.set()
+                        return closed_executor.submit(work, *args, **kwargs)
+                    return normal_submit(work, *args, **kwargs)
+
             def hold():
                 if final_merge:
                     assert not source.parent.exists() and not Path(prior.private).exists()
+                    if nested:
+                        assert (stage / "collision").is_dir()
                     assert destination.stat().st_ino == final_ino
                     assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
                 else:
@@ -140,16 +184,19 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 times.append(time.monotonic())
 
             def held_sidecar_sync(descriptor):
+                try:
+                    name = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+                except OSError:
+                    name = None
+                if nested and name is not None and (name == final_tree or final_tree in name.parents):
+                    if not (stage / name.relative_to(final)).exists():
+                        nested_syncs.append(name)
                 if not held.is_set():
-                    try:
-                        name = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
-                    except OSError:
-                        name = None
-                    merge_sync_path = destination.parent if case == "final-merge-late-replaced" else stage
+                    merge_sync_path = destination.parent if nested or case == "final-merge-late-replaced" else stage
                     if final_merge and name == merge_sync_path and not source.parent.exists():
                         print(f"merge-sync frames={[frame.function for frame in inspect.stack(context=0)][:14]}")
                         hold()
-                        if case == "final-merge-error":
+                        if case == "final-merge-error" or nested_error:
                             raise OSError(errno.EIO, "fixture retry merge fsync failed")
                     if not final_merge and name is not None and name.parent == source.parent and name.name.startswith(".seedsync-retire-") and name.suffix == ".json":
                         assert "write_sidecar" in [frame.function for frame in inspect.stack(context=0)]
@@ -170,11 +217,14 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
 
             def reach_admission():
                 deadline = time.monotonic() + 2
-                while not held.is_set() and not retry.done() and time.monotonic() < deadline:
+                ready = rejected if shutdown_on_rejection else held
+                while not ready.is_set() and (executor_rejection or not retry.done()) and time.monotonic() < deadline:
                     controller_turn()
-                    held.wait(0.01)
+                    ready.wait(0.01)
 
             with ExitStack() as barriers:
+                if executor_rejection:
+                    barriers.enter_context(patch.object(used_executor, "submit", side_effect=reject_first_merge_submit))
                 if case == "rename-stop":
                     barriers.enter_context(patch.object(collision_claim.placement_publication, "rename_no_replace",
                                                         side_effect=held_rename))
@@ -185,8 +235,30 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 queue = None
                 executor = None
                 try:
+                    if shutdown_on_rejection:
+                        assert rejected.wait(2)
+                        work.result(timeout=1)
+                        settlement = controller._Controller__collision_settlement
+                        assert settlement.attempt is None and settlement.scope.merge_sync.is_current()
+                        assert not held.is_set() and not retry.done()
+                        controller.exit()
+                        assert retry.result(timeout=2).status_code == 503
+                        assert [cb.on_success.call_count + cb.on_failure.call_count for cb in retry_callbacks] == [1, 1]
+                        assert target not in controller._Controller__move_attempt_reservations
+                        assert (stage / "collision").is_dir() and not source.parent.exists()
+                        assert destination.stat().st_ino == final_ino
+                        assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
+                        assert target not in persist.downloaded_file_names
+                        return
                     assert held.wait(2), f"Retry Move never reached its first claim sidecar fsync: {retry.done()}"
-                    assert not retry.done() and source.exists() is not final_merge and target not in persist.downloaded_file_names
+                    assert source.exists() is not final_merge and target not in persist.downloaded_file_names
+                    if executor_rejection:
+                        assert retry.result(timeout=1).status_code == 409
+                        settlement = controller._Controller__collision_settlement
+                        assert controller._Controller__move_attempt_reservations[target] is settlement.scope.retired.authority
+                        assert controller._Controller__collision_compare_executor is not used_executor
+                    else:
+                        assert not retry.done()
                     peer_started = time.monotonic()
                     queue = requests.submit(queue_peer)
                     assert queue_ingress.wait(1), "Authenticated peer Queue never reached Controller ingress"
@@ -213,6 +285,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         scoped = controller.get_model_root_updates(peer_pair, [peer])
                         print(f"first-claim {peer_pair} elapsed_ms={(time.monotonic() - peer_started) * 1000:.1f} "
                               f"locks={available!r} queue_done={queue.done()} bytes={scoped['records'][0]['transferred_size']}")
+                    if executor_rejection:
+                        assert rejected.is_set()
                     assert all(available.values()), "native Retry Move retained shared state"
                     work.result(timeout=1)
                     versions, publications = [], []
@@ -232,12 +306,13 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                             pytest.fail(f"peer progress {transferred} did not publish while Retry Move admission held")
                     response = queue.result(timeout=1)
                     assert response.status_code == 200 and versions[0] < versions[1] < versions[2]
-                    assert not retry.done() and not release.is_set() and target not in persist.downloaded_file_names
+                    assert (executor_rejection or not retry.done()) and not release.is_set()
+                    assert target not in persist.downloaded_file_names
                     print(f"first-claim {peer_pair} {case} ack_ms={(queue_responses[0] - peer_started) * 1000:.1f} "
                           f"bytes_ms={[round((t - peer_started) * 1000, 1) for t in publications]} versions={versions}")
                     if final_merge:
                         assert controller._Controller__model.get_file(target).state is not ModelFile.State.DOWNLOADED
-                    if case in ("stop", "rename-stop", "final-merge-stop"):
+                    if case in ("stop", "rename-stop", "final-merge-stop", "final-merge-nested-stop"):
                         stop = _settle_request(requests.submit(post, "stop", "collision", target), controller_turn)
                         assert stop.status_code == 409 and not retry.done()
                     elif case == "refresh":
@@ -247,7 +322,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         executor = controller._Controller__collision_compare_executor
                         controller.exit()
                         assert retry.result(timeout=2).status_code == 503
-                    elif case in ("final-merge-replaced", "final-merge-late-replaced"):
+                    elif case in ("final-merge-replaced", "final-merge-late-replaced", "final-merge-nested-replaced"):
                         saved_final = final / "retained-fixture-directory"
                         destination.parent.rename(saved_final)
                         destination.parent.mkdir()
@@ -257,6 +332,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     elif case == "final-merge-refresh":
                         assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
                         assert not retry.done()
+                    elif case == "final-merge-nested-late-stage":
+                        late_stage = stage / "collision" / "z-new.bin"
+                        late_stage.write_bytes(b"synthetic Stage data arriving during sync")
+                        late_final = final_tree / late_stage.name
                     elif case == "final-merge-scan-failure":
                         failed_scan = barriers.enter_context(patch.object(
                             scans[1], "force_scan", side_effect=OSError(errno.EIO, "fixture force-scan request failed"),
@@ -301,6 +380,12 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 if final_merge:
                     response = (retry.result(timeout=2) if case == "final-merge-shutdown" else
                                 _settle_request(retry, controller_turn))
+                    if executor_rejection:
+                        deadline = time.monotonic() + 2
+                        while controller._Controller__collision_settlement is not None and time.monotonic() < deadline:
+                            controller_turn()
+                            time.sleep(0.01)
+                        assert controller._Controller__collision_settlement is None
                     expected_status = {
                         "final-merge": 200,
                         "final-merge-error": 500,
@@ -310,7 +395,18 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         "final-merge-stop": 409,
                         "final-merge-scan-failure": 200,
                         "final-merge-shutdown": 503,
+                        "final-merge-nested": 200,
+                        "final-merge-nested-deep": 200,
+                        "final-merge-nested-error": 500,
+                        "final-merge-nested-replaced": 409,
+                        "final-merge-nested-stop": 409,
+                        "final-merge-nested-late-stage": 500,
+                        "final-merge-nested-executor-rejected": 409,
                     }
+                    if case == "final-merge-nested-late-stage":
+                        print(f"late-stage custody: Stage={late_stage.is_file()} Final={late_final.is_file()}")
+                        assert late_stage.read_bytes() == b"synthetic Stage data arriving during sync"
+                        assert not late_final.exists()
                     assert response.status_code == expected_status[case]
                     assert not source.parent.exists()
                     assert (target in persist.downloaded_file_names) is (response.status_code == 200)
@@ -318,7 +414,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     assert target not in controller._Controller__move_attempt_reservations
                     assert destination.stat().st_ino == final_ino
                     assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
-                    if case in ("final-merge-replaced", "final-merge-late-replaced"):
+                    if case in ("final-merge-replaced", "final-merge-late-replaced", "final-merge-nested-replaced"):
                         assert (saved_final / destination.name).read_bytes() == contents
                     if case == "final-merge-scan-failure":
                         failed_scan.assert_called_once()
@@ -327,6 +423,13 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         scans[1].run_loop()
                         controller_turn()
                         assert not progressive.has_root_move_invalidation("pair-a", "collision")
+                    if nested:
+                        assert (stage / "collision").exists() is (response.status_code != 200)
+                        if response.status_code == 200:
+                            assert nested_syncs == [p for p in destination.parents if p == final_tree or final_tree in p.parents]
+                    if nested_error:
+                        assert (later_stage.stat().st_ino, later_final.stat().st_ino) == later_identity
+                        assert later_final not in nested_syncs
                     return
                 if case not in ("complete", "renew-census"):
                     response = retry.result(timeout=2) if case == "shutdown" else _settle_request(retry, controller_turn)

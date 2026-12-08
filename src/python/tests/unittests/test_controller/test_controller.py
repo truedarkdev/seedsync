@@ -15266,7 +15266,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__safe_existing_directory = MagicMock(return_value=True)
 
         def partial_merge(src, dst, path_pair_id=None, required_collision_sources=None,
-                          mutation_tracker=None, *, automatic_move_boundary=None):
+                          mutation_tracker=None, *, automatic_move_boundary=None, retry_first_claim=None,
+                          defer_merge_sync=False, merge_resume=None):
+            self.assertIsNone(retry_first_claim)
+            self.assertFalse(defer_merge_sync)
+            self.assertIsNone(merge_resume)
             mutation_tracker.mutated()
             return False
 

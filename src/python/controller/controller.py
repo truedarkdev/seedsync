@@ -8206,8 +8206,9 @@ class Controller:
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             *, automatic_move_boundary: Optional[object] = None,
             retry_first_claim: _RetryFirstClaim | None = None,
-            defer_root_sync: bool = False,
-    ) -> bool:
+            defer_merge_sync: bool = False,
+            merge_resume: dict[str, tuple[str, ...]] | None = None,
+    ) -> bool | placement_publication.MergedDirectorySync:
         """Publish missing descendants and retain every collision in staging.
 
         A split-root directory is expected after an interrupted portable
@@ -8218,6 +8219,10 @@ class Controller:
         """
         if not self.__safe_existing_directory(src) or not self.__safe_existing_directory(dst):
             raise OSError(errno.ELOOP, "directory merge encountered unsafe path")
+        merge_sync = None
+        if defer_merge_sync and self.__collision_lane_idle() and \
+                getattr(self, "_Controller__collision_settlement", None) is None:
+            merge_sync = placement_publication.MergedDirectorySync.bind(src, dst)
         owner_file_id = mutation_tracker.file_id if mutation_tracker is not None and \
             isinstance(mutation_tracker.file_id, str) else None
         placement_publication.reject_nested_mounts_or_reparse_points(src)
@@ -8242,28 +8247,27 @@ class Controller:
                 for path in required_collision_sources
         ):
             return False
-        active_claim = getattr(self, "_Controller__collision_compare_claim", None)
-        active_claimed_path = active_claim.private if active_claim is not None else None
-        active_sidecar_path = active_claim.sidecar if active_claim is not None else None
-        private_claim_artifacts, recovery_overflow = self.__recover_collision_claims(
-            src, path_pair_id, active_claimed_path, mutation_tracker,
-        )
-        if recovery_overflow:
-            # No descendant publication has started.  Retain the whole
-            # directory rather than allowing a second scandir to expose an
-            # exact-token artifact that was beyond the bounded recovery scan.
-            return False
-        if active_claimed_path is not None and path_is_within(active_claimed_path, src):
-            private_claim_artifacts.add(active_claimed_path)
-            if active_sidecar_path is not None:
-                private_claim_artifacts.add(active_sidecar_path)
-        for entry in sorted(os.scandir(src), key=lambda item: item.name):
-            source_child = self.__safe_merge_child(src, entry.name)
-            destination_child = self.__safe_merge_child(dst, entry.name)
+        children = merge_resume.get(src) if merge_resume is not None else None
+        if children is None:
+            active_claim = getattr(self, "_Controller__collision_compare_claim", None)
+            active_claimed_path = active_claim.private if active_claim is not None else None
+            private_claim_artifacts, recovery_overflow = self.__recover_collision_claims(
+                src, path_pair_id, active_claimed_path, mutation_tracker,
+            )
+            if recovery_overflow:
+                # The bounded recovery did not account for every private path.
+                return False
+            if active_claim is not None and path_is_within(active_claim.private, src):
+                private_claim_artifacts.add(active_claim.private)
+                if active_claim.sidecar is not None:
+                    private_claim_artifacts.add(active_claim.sidecar)
+            with os.scandir(src) as entries:
+                children = tuple(sorted(entry.name for entry in entries if entry.path not in private_claim_artifacts))
+        for index, name in enumerate(children):
+            source_child = self.__safe_merge_child(src, name)
+            destination_child = self.__safe_merge_child(dst, name)
             if source_child is None or destination_child is None:
-                raise OSError(errno.ELOOP, "directory merge child escapes root", entry.name)
-            if source_child in private_claim_artifacts:
-                continue
+                raise OSError(errno.ELOOP, "directory merge child escapes root", name)
             active_claim = getattr(self, "_Controller__collision_compare_claim", None)
             if active_claim is not None and os.path.normcase(os.path.abspath(source_child)) == \
                     os.path.normcase(os.path.abspath(active_claim.private)):
@@ -8290,12 +8294,18 @@ class Controller:
                 continue
             if stat.S_ISDIR(source_stat.st_mode) and not stat.S_ISLNK(source_stat.st_mode) and \
                     stat.S_ISDIR(destination_stat.st_mode) and not stat.S_ISLNK(destination_stat.st_mode):
-                nested_merge_succeeded = self.__merge_staging_directory_no_replace(
+                nested_merge = self.__merge_staging_directory_no_replace(
                     source_child, destination_child, path_pair_id, required_collision_sources,
                     mutation_tracker, automatic_move_boundary=automatic_move_boundary,
-                    retry_first_claim=retry_first_claim,
+                    retry_first_claim=retry_first_claim, defer_merge_sync=defer_merge_sync, merge_resume=merge_resume,
                 )
-                if required_collision_sources is not None and not nested_merge_succeeded and any(
+                if isinstance(nested_merge, placement_publication.MergedDirectorySync):
+                    # Preserve the original remaining entries and settle the removal before advancing.
+                    resume_at = index + 1 if nested_merge.source == source_child else index
+                    return replace(nested_merge, remaining_children=(
+                        *nested_merge.remaining_children, (src, children[resume_at:]),
+                    ))
+                if required_collision_sources is not None and not nested_merge and any(
                         path_is_within(path, source_child)
                         for path in required_collision_sources
                 ):
@@ -8337,9 +8347,10 @@ class Controller:
             if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
                 return False
             raise
-        if not defer_root_sync:
-            placement_publication.sync_directory_if_supported(os.path.dirname(src))
-            placement_publication.sync_directory_if_supported(dst)
+        if merge_sync is not None and self.__collision_lane_idle():
+            return merge_sync
+        placement_publication.sync_directory_if_supported(os.path.dirname(src))
+        placement_publication.sync_directory_if_supported(dst)
         return True
 
     def __collision_move_source_has_physical_proof(
@@ -8718,24 +8729,24 @@ class Controller:
                     # The accepted route owns an absent destination. Leave a
                     # newly appeared tree for normal collision admission.
                     return Controller.MoveFromStagingResult.DEFERRED
-                merge_sync = None
-                if retired_collision is not None and local_root_invalidation is not None and \
-                        self.__collision_lane_idle() and getattr(self, "_Controller__collision_settlement", None) is None:
-                    merge_sync = placement_publication.MergedDirectorySync.bind(src, dst)
                 self.__collision_merge_deferred = False
-                if not self.__merge_staging_directory_no_replace(
+                receipt = retired_collision.merge_receipt if retired_collision is not None else None
+                merged = self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
                         automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
-                        defer_root_sync=merge_sync is not None,
-                ):
+                        defer_merge_sync=retired_collision is not None and local_root_invalidation is not None,
+                        merge_resume=dict(receipt.remaining_children) if receipt is not None else None,
+                )
+                if not merged:
                     if self.__collision_merge_deferred:
                         return Controller.MoveFromStagingResult.DEFERRED
                     return Controller.MoveFromStagingResult.CONFLICT
-                if merge_sync is not None:
+                if isinstance(merged, placement_publication.MergedDirectorySync):
+                    assert retired_collision is not None and local_root_invalidation is not None
                     scope = RetryCollisionSettlement(
                         root=root_name, pair_id=retired_collision.authority.target.pair_id,
                         scanner=self.__local_scan_process, invalidation=local_root_invalidation[1],
-                        tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merge_sync,
+                        tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merged,
                     )
                     if not self.__start_collision_terminal(retired_collision.claim, scope):
                         raise OSError(errno.EAGAIN, "could not settle retry merge durability")
@@ -9485,16 +9496,39 @@ class Controller:
                 else self.__collision_compare_cancel_event,
             )
             self.__collision_settlement = settlement
-            try:
-                executor = self.__collision_executor()
-                attempt = (executor.submit(merge_sync.sync) if merge_sync is not None else
-                           executor.submit(self.__perform_collision_terminal, settlement, future))
-                settlement.attempt = attempt
-            except RuntimeError:
-                self.__collision_settlement = None
-                return False
-        attempt.add_done_callback(lambda _: self.wake_process())
+            if merge_sync is None:
+                try:
+                    attempt = self.__collision_executor().submit(self.__perform_collision_terminal, settlement, future)
+                    settlement.attempt = attempt
+                except RuntimeError:
+                    self.__collision_settlement = None
+                    return False
+        if merge_sync is not None:
+            self.__submit_merge_sync(settlement, merge_sync)
+        else:
+            attempt.add_done_callback(lambda _: self.wake_process())
         return True
+
+    def __submit_merge_sync(self, settlement: _CollisionSettlement, merge_sync: placement_publication.MergedDirectorySync) -> None:
+        if time.monotonic() < settlement.retry_at:
+            return
+        with self.__collision_compare_lock:
+            if not self.__collision_settlement_is_current(settlement) or settlement.attempt is not None:
+                return
+            executor = self.__collision_executor()
+            try:
+                settlement.attempt = attempt = executor.submit(merge_sync.sync)
+            except RuntimeError as error:
+                # This lane owns the receipt and has no competing jobs in the executor.
+                if not settlement.retry_at:
+                    self.logger.warning("Retaining Retry Move merge durability after executor refusal: %s", error)
+                self.__collision_compare_executor = None
+                settlement.retry_at = time.monotonic() + 0.25
+                attempt = None
+        if attempt is None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            attempt.add_done_callback(lambda _: self.wake_process())
 
     def __perform_collision_terminal(
             self, settlement: _CollisionSettlement, compared: Future,
@@ -9580,6 +9614,11 @@ class Controller:
                 self.__commit_retry_collision(settlement, scope, scope.after_verification(
                     superseded=superseded, confirmed=current, now=time.monotonic(),
                 ))
+                return
+            if scope.merge_sync is not None and attempt is None:
+                if (command := scope.take_command(scope.RETRY_LATER)) is not None:
+                    self.__command_queue.put(command)
+                self.__submit_merge_sync(settlement, scope.merge_sync)
                 return
         if scope is None or attempt is None:
             if settlement.cancelled.is_set():
@@ -10781,7 +10820,7 @@ class Controller:
         if retired is not None:
             if not self.__retired_retry_collision_current(file, retired):
                 return Controller.MoveFromStagingResult.DEFERRED
-            if retired.merge_receipt is not None:
+            if retired.merged_root:
                 return MoveFromStagingResult.COMPLETED
             return self.__move_from_staging(
                 file.full_path, file.path_pair_id, require_collision_proof=True, retired_collision=retired,

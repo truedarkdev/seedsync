@@ -89,6 +89,12 @@ class RetiredRetryCollision:
     claimed_paths: tuple[str, ...]
     merge_receipt: MergedDirectorySync | None = None
 
+    @property
+    def merged_root(self) -> bool:
+        target = self.authority.target
+        return self.merge_receipt is not None and self.merge_receipt.source == \
+            os.path.abspath(os.path.join(target.staging_root, target.name))
+
 
 class RetainCollisionClaim(Enum):
     FALLBACK = None
@@ -131,6 +137,8 @@ class RetryCollisionSettlement(CollisionTerminalFence):
         if superseded:
             return self.SUPERSEDED
         if self.merge_sync is not None:
+            if self.command is None:
+                return self.RETRY_LATER
             return replace(self.retired, merge_receipt=self.merge_sync) if confirmed else self.IO_FAILURE
         if confirmed:
             return self.retired
