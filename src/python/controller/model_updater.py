@@ -92,6 +92,10 @@ from transfer import RcloneTransferBackend
 from common.exclude_patterns import filter_excluded_files
 
 from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
+from .active_progress_publication import (
+    older_counterless_overlay_ids, other_roots_need_reconciliation, replacement_status_evidence,
+    status_rows_by_file_id, unique_status_rows,
+)
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
 from .bounded_render import DetachedRender, PreparedRenderReturn
@@ -1045,36 +1049,6 @@ def _record_scan_adoption_breadcrumb(
     )
 
 
-def _fresh_unique_replacement_statuses(
-        raw_statuses: Sequence[object], filtered_statuses: Sequence[object],
-        *, poll_healthy: bool, snapshot_fresh: bool, source: object,
-) -> dict[str, object]:
-    """Build one shared, fail-closed status adapter for Model replacements."""
-    if not poll_healthy or not snapshot_fresh or source != "fresh_healthy":
-        return {}
-    return _unique_root_statuses(raw_statuses, filtered_statuses)
-
-
-def _unique_root_statuses(
-        raw_statuses: Sequence[object], filtered_statuses: Sequence[object],
-) -> dict[str, object]:
-    filtered_by_file_id: dict[str, list[object]] = {}
-    for status in filtered_statuses:
-        file_id = getattr(status, "file_id", None)
-        if isinstance(file_id, str):
-            filtered_by_file_id.setdefault(file_id, []).append(status)
-    raw_by_file_id: dict[str, list[object]] = {}
-    for status in raw_statuses:
-        file_id = getattr(status, "file_id", None)
-        if isinstance(file_id, str):
-            raw_by_file_id.setdefault(file_id, []).append(status)
-    return {
-        file_id: statuses[0]
-        for file_id, statuses in filtered_by_file_id.items()
-        if len(statuses) == 1 and len(raw_by_file_id.get(file_id, [])) == 1
-    }
-
-
 def _cached_mirror_replacement_owners(
         ownership_index: Callable[[], dict[str, tuple[int, str]]], *,
         source: str, now: datetime, expires_at: Optional[datetime],
@@ -1094,7 +1068,7 @@ def _cached_mirror_ownership_index(
     prior_rows = {id(status) for status in prior_statuses}
     return {
         file_id: (status.id, status.type.value)
-        for file_id, status in _unique_root_statuses(prior_statuses, filtered_statuses).items()
+        for file_id, status in unique_status_rows(status_rows_by_file_id(prior_statuses), filtered_statuses).items()
         if isinstance(status, LftpJobStatus) and id(status) in prior_rows
         and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
         and type(status.id) is int and status.id >= 0
@@ -8556,11 +8530,8 @@ class ModelUpdater(_ControllerCoreAccess):
         # Update list of active file names.
         raw_lftp_statuses = lftp_statuses
         raw_lftp_status_count = len(raw_lftp_statuses)
-        raw_status_id_counts: dict[str, int] = {}
-        for status in raw_lftp_statuses:
-            raw_file_id = getattr(status, "file_id", None)
-            if isinstance(raw_file_id, str):
-                raw_status_id_counts[raw_file_id] = raw_status_id_counts.get(raw_file_id, 0) + 1
+        raw_status_rows = status_rows_by_file_id(raw_lftp_statuses)
+        raw_status_id_counts = {file_id: len(rows) for file_id, rows in raw_status_rows.items()}
         raw_duplicate_status_file_ids = {
             file_id for file_id, count in raw_status_id_counts.items() if count > 1
         }
@@ -8658,43 +8629,16 @@ class ModelUpdater(_ControllerCoreAccess):
             poll_correlation=lftp_status_poll_correlation,
         )
 
-        def replacement_statuses_by_file_id() -> dict[str, object]:
-            """Return only fresh, unique raw/filtered status provenance.
-
-            Every Model authoritative-replacement path shares this adapter.
-            Display-only queue rows and cached/unhealthy polls cannot establish
-            continuity, and duplicate raw rows must not collapse through a
-            dict before the Model sees the ambiguity.
-            """
-            statuses = _fresh_unique_replacement_statuses(
-                raw_lftp_statuses,
-                post_filter_lftp_statuses,
-                poll_healthy=lftp_status_poll_healthy,
-                snapshot_fresh=lftp_status_snapshot_fresh,
-                source=lftp_status_source,
-            )
-            # A duplicate with usable but conflicting counters is explicit
-            # replacement evidence, although it is not usable continuity.
-            # Preserve that distinction for the Model boundary: it must
-            # retire any old overlay without copying a prior scanned base
-            # over the rejected candidate. Fully malformed rows remain
-            # absent, allowing the bounded physical-base fallback.
-            for file_id in raw_duplicate_status_file_ids:
-                conflicting = any(
-                    getattr(status, "file_id", None) == file_id and (
-                        type(getattr(getattr(status, "total_transfer_state", None), "size_local", None)) is int or
-                        type(getattr(getattr(status, "total_transfer_state", None), "percent_local", None)) is int
-                    )
-                    for status in raw_lftp_statuses
-                )
-                if conflicting:
-                    statuses.setdefault(file_id, object())
-            return statuses
+        # Every replacement in this tick sees the same transport input.
+        # Lifecycle epochs and Stop authority are still read at each commit.
+        replacement_statuses = replacement_status_evidence(
+            raw_status_rows, post_filter_lftp_statuses, fresh_healthy=fresh_healthy_status,
+        )
 
         def structural_identity_for(file: ModelFile) -> Optional[tuple[int, str]]:
             current_epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
             return _accepted_structural_mirror_identity(
-                file, replacement_statuses_by_file_id().get(file.file_id),
+                file, replacement_statuses.get(file.file_id),
                 publication_current=(
                     type(current_epoch) is int and current_epoch >= 0 and
                     type(lftp_status_publication_epoch) is int and
@@ -9099,7 +9043,7 @@ class ModelUpdater(_ControllerCoreAccess):
             completion_status_membership_by_file_id = None
             retired_identity_sources = None
         self._revoke_stale_model_published_provenance(
-            replacement_statuses_by_file_id(),
+            replacement_statuses,
         )
         completion_snapshot_evictions = self._handle_lftp_completion_detection(
             completion_downloading_file_names,
@@ -10810,7 +10754,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 next_tree_count += tree_file_count(new_file) - tree_file_count(old_file)
                                 progressive_delta_applied = True
                 model.apply_authoritative_root_replacement(
-                    apply_progressive_delta, replacement_statuses_by_file_id(),
+                    apply_progressive_delta, replacement_statuses,
                     lambda file_id: getattr(
                         controller, "_Controller__transfer_lifecycle_epochs", {},
                     ).get(file_id, 0),
@@ -11013,7 +10957,6 @@ class ModelUpdater(_ControllerCoreAccess):
         direct_published_target_file_id: Optional[str] = None
         direct_target_file_id: Optional[str] = None
         direct_job_identities: dict[str, tuple[int, str]] = {}
-        late_older_overlay_preserved = False
         late_older_overlay_preserved_file_ids: set[str] = set()
         late_older_overlay_reconciliation_required = False
         # A rejected direct projection normally retires its live overlay
@@ -11145,9 +11088,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     direct_publish_started_ns = time.monotonic_ns()
                     direct_outcome = "status_shape"
                     if lftp_statuses and all(status.state == LftpJobStatus.State.RUNNING for status in lftp_statuses):
-                        raw_status_file_ids = [getattr(status, "file_id", None) for status in raw_lftp_statuses]
-                        if not all(isinstance(file_id, str) for file_id in raw_status_file_ids) or \
-                                len(set(raw_status_file_ids)) != len(raw_status_file_ids):
+                        if len(raw_status_rows) != raw_lftp_status_count:
                             # A duplicate root has no unambiguous direct
                             # projection. Preserve the normal authoritative
                             # fallback rather than allowing dict last-write-wins.
@@ -11218,77 +11159,26 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                         if len(prior_targets) == 1:
                             direct_target_file_id = next(iter(prior_targets))
-                    preserve_late_older_overlay = False
-                    preserved_file_ids: set[str] = set()
-                    if direct_outcome not in {"accepted", "status_identity"} and \
-                            direct_prior_overlays and lftp_statuses:
-                        statuses_by_file_id: dict[str, list[LftpJobStatus]] = {}
-                        for status in lftp_statuses:
-                            statuses_by_file_id.setdefault(status.file_id, []).append(status)
-                        raw_identity_statuses_by_file_id: dict[str, list[LftpJobStatus]] = {}
-                        for status in raw_lftp_statuses:
-                            raw_file_id = getattr(status, "file_id", None)
-                            raw_job_id = getattr(status, "id", None)
-                            raw_state = getattr(status, "state", None)
-                            if isinstance(raw_file_id, str) and type(raw_job_id) is int and \
-                                    raw_job_id >= 0 and raw_state == LftpJobStatus.State.RUNNING:
-                                raw_identity_statuses_by_file_id.setdefault(raw_file_id, []).append(status)
-                        malformed_status_file_ids = set(getattr(
-                            controller, "_Controller__malformed_status_only_file_ids", set(),
-                        ))
-                        for file_id, previous_identity in direct_prior_job_identities.items():
-                            if file_id not in direct_prior_overlays:
-                                continue
-                            if file_id in malformed_status_file_ids or file_id in raw_duplicate_status_file_ids:
-                                # The raw row is deliberately filtered from
-                                # authoritative intake; do not let its
-                                # partially parseable identity preserve an
-                                # overlay through that ambiguity.
-                                continue
+                    if (direct_outcome not in {"accepted", "status_identity"}
+                            and direct_prior_overlays and lftp_statuses):
+                        eligible = older_counterless_overlay_ids(
+                            direct_prior_job_identities, direct_prior_overlays.keys(),
+                            raw_status_rows, lftp_statuses, raw_observed=bool(raw_lftp_statuses),
+                            excluded_ids=controller._Controller__malformed_status_only_file_ids,
+                        )
+                        for file_id in eligible:
                             try:
                                 prior_file = model.get_file(file_id)
                             except ModelError:
                                 continue
-                            if prior_file.explicitly_stopped or \
-                                    controller._Controller__is_explicitly_stopped(
-                                        prior_file.full_path, prior_file.path_pair_id,
-                                    ):
-                                continue
-                            # Prefer raw identity evidence when it is usable.
-                            # A filtered status list can hide a malformed older
-                            # row; retaining a root is safe only when the raw
-                            # row independently proves its older identity.
-                            late_statuses = raw_identity_statuses_by_file_id.get(file_id) \
-                                if raw_lftp_statuses else statuses_by_file_id.get(file_id, [])
-                            if len(late_statuses) != 1 or not all(
-                                    status.state == LftpJobStatus.State.RUNNING and
-                                    type(status.id) is int and
-                                    status.id < previous_identity[0] and
-                                    getattr(getattr(status, "type", None), "value", None) == previous_identity[1]
-                                    for status in late_statuses
+                            if not prior_file.explicitly_stopped and not controller._Controller__is_explicitly_stopped(
+                                    prior_file.full_path, prior_file.path_pair_id,
                             ):
-                                continue
-                            counterless = all(
-                                getattr(status.total_transfer_state, "size_local", None) is None and
-                                getattr(status.total_transfer_state, "percent_local", None) is None
-                                for status in late_statuses
-                            )
-                            if counterless:
-                                preserved_file_ids.add(file_id)
-                        preserve_late_older_overlay = bool(preserved_file_ids)
-                        status_file_ids = {
-                            status.file_id for status in lftp_statuses
-                            if isinstance(getattr(status, "file_id", None), str)
-                        }
-                        status_file_ids.update(raw_identity_statuses_by_file_id)
-                        normal_root_ids = (
-                            set(direct_prior_overlays).union(status_file_ids)
-                        ).difference(preserved_file_ids)
-                        late_older_overlay_reconciliation_required = bool(
-                            preserved_file_ids and normal_root_ids
+                                late_older_overlay_preserved_file_ids.add(file_id)
+                        late_older_overlay_reconciliation_required = other_roots_need_reconciliation(
+                            late_older_overlay_preserved_file_ids, direct_prior_overlays.keys(),
+                            raw_status_rows, lftp_statuses,
                         )
-                    late_older_overlay_preserved = preserve_late_older_overlay
-                    late_older_overlay_preserved_file_ids = preserved_file_ids
                     if direct_outcome != "accepted":
                         deferred_rejected_overlay_clear = True
                         changed = set()
@@ -11412,21 +11302,22 @@ class ModelUpdater(_ControllerCoreAccess):
             else:
                 model.clear_active_progress_overlays()
 
-        def apply_progress_replacement(operation: Callable[[], object], statuses: dict[str, object]) -> object:
+        def apply_progress_replacement(operation: Callable[[], object]) -> object:
             protected, ordinary_peer_ids = protected_fallback_overlays()
             return model.apply_authoritative_root_replacement(
-                operation, statuses, overlay_lifecycle_epoch,
+                operation, replacement_statuses, overlay_lifecycle_epoch,
                 protected_overlays=protected, counterless_base_file_ids=ordinary_peer_ids,
                 cached_mirror_owners=cached_mirror_replacement_owners(),
             )
 
         active_transfer_delta_applied = False
         active_transfer_delta_adopted = False
-        late_older_overlay_only = late_older_overlay_preserved and not \
+        late_older_overlay_only = bool(late_older_overlay_preserved_file_ids) and not (
             late_older_overlay_reconciliation_required
+        )
         active_transfer_delta_rejected = late_older_overlay_only or \
             overlay_admission_outcome in {"lifecycle_epoch", "job_identity"} or \
-            (overlay_admission_outcome == "status_identity" and not late_older_overlay_preserved) or \
+            (overlay_admission_outcome == "status_identity" and not late_older_overlay_preserved_file_ids) or \
             not fresh_healthy_status
         active_delta_selection_rejected = False
         active_delta_selector = getattr(model_builder, "active_transfer_delta_file_ids", None)
@@ -11610,7 +11501,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     _record_progress_lineage(
                         controller, lftp_status_poll_correlation, "active_delta_adoption",
                     )
-                    apply_progress_replacement(apply_replacement_roots, replacement_statuses_by_file_id())
+                    apply_progress_replacement(apply_replacement_roots)
                     if active_transfer_delta_applied:
                         model.set_tree_file_count(max(0, next_tree_count))
                         refresh_identities = getattr(
@@ -11850,7 +11741,7 @@ class ModelUpdater(_ControllerCoreAccess):
             )
             if (global_full_build_triggered and current_census and render_source_current
                     and detached_source_obligations_known and retained_history_current
-                    and not deferred_rejected_overlay_clear and not late_older_overlay_preserved):
+                    and not deferred_rejected_overlay_clear and not late_older_overlay_preserved_file_ids):
                 with controller._Controller__model_lock:
                     if _detached_owner_effects_clear(controller, model_builder, persist):
                         journal = controller._empty_retirement_journal_witness()
@@ -11917,7 +11808,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         if (global_full_build_triggered and render_state == "ready"
                                 and private_effective_join is None and not full_diagnostic_kwargs
                                 and fresh_healthy_status
-                                and not deferred_rejected_overlay_clear and not late_older_overlay_preserved
+                                and not deferred_rejected_overlay_clear and not late_older_overlay_preserved_file_ids
                                 and (not progressive_scan_event_arrived or
                                      render_state == "ready" and detached_source_obligations_known)):
                             with controller._Controller__model_lock:
@@ -11994,8 +11885,7 @@ class ModelUpdater(_ControllerCoreAccess):
             ) -> object:
                 """Use the Model's one progress-provenance publication boundary."""
                 try:
-                    statuses = replacement_statuses_by_file_id()
-                    return apply_progress_replacement(operation, statuses)
+                    return apply_progress_replacement(operation)
                 except Exception:
                     retry_was_pending = self.__publication_retry_pending
                     try:

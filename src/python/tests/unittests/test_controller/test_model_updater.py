@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from controller import placement_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist, ModelBuilder
+from controller.active_progress_publication import replacement_status_evidence, status_rows_by_file_id
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
 from controller.lftp_operation_owner import LftpOperationOwner
@@ -41,7 +42,6 @@ from controller.model_updater import (
     _active_delta_poll_decision_diagnostics,
     _active_delta_status_match_evidence,
     _active_delta_status_missing_provenance,
-    _fresh_unique_replacement_statuses,
     _local_scan_tick_details,
     _record_active_delta_rejection_summary,
     _record_scan_adoption_breadcrumb,
@@ -2138,28 +2138,30 @@ class TestModelUpdater(unittest.TestCase):
         file_id = status.file_id
         self.assertEqual(
             {file_id: status},
-            _fresh_unique_replacement_statuses(
-                [status], [status], poll_healthy=True,
-                snapshot_fresh=True, source="fresh_healthy",
+            replacement_status_evidence(
+                status_rows_by_file_id([status]), [status], fresh_healthy=True,
             ),
         )
-        for label, kwargs in (
-                ("cached", {"snapshot_fresh": False, "source": "cached_idle"}),
-                ("unhealthy", {"poll_healthy": False}),
-                ("duplicate-raw", {"raw_statuses": [status, status]}),
-                ("duplicate-filtered", {"filtered_statuses": [status, status]}),
-                ("synthetic", {"raw_statuses": [], "filtered_statuses": [status]}),
+        for label, raw, filtered, fresh_healthy in (
+                ("cached_or_unhealthy", [status], [status], False),
+                ("duplicate-raw", [status, status], [status], True),
+                ("duplicate-filtered", [status], [status, status], True),
+                ("synthetic", [], [status], True),
         ):
             with self.subTest(label=label):
-                values = {
-                    "raw_statuses": [status],
-                    "filtered_statuses": [status],
-                    "poll_healthy": True,
-                    "snapshot_fresh": True,
-                    "source": "fresh_healthy",
-                }
-                values.update(kwargs)
-                self.assertEqual({}, _fresh_unique_replacement_statuses(**values))
+                self.assertEqual({}, replacement_status_evidence(
+                    status_rows_by_file_id(raw), filtered, fresh_healthy=fresh_healthy,
+                ))
+        conflict = LftpJobStatus(8, status.type, status.state, status.name, "")
+        conflict.total_transfer_state = LftpJobStatus.TransferState(0, 100, None, None, None)
+        peer = LftpJobStatus(7, status.type, status.state, status.name, "")
+        peer.path_pair_id = "other-pair"
+        evidence = replacement_status_evidence(
+            status_rows_by_file_id([status, conflict, peer]), [status, peer], fresh_healthy=True,
+        )
+        self.assertIn(file_id, evidence)
+        self.assertNotIsInstance(evidence[file_id], LftpJobStatus)
+        self.assertIs(peer, evidence[peer.file_id])
 
     @staticmethod
     def _restart_progress_builder(

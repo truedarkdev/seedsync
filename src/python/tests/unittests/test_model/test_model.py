@@ -8,7 +8,8 @@ from unittest.mock import MagicMock, call, patch
 
 from common import BreadcrumbTraceCollector, overrides
 from model import ActiveProgressOverlay, Model, ModelFile, IModelListener, ModelError
-from controller.model_updater import _accepted_structural_mirror_identity, _fresh_unique_replacement_statuses
+from controller.active_progress_publication import replacement_status_evidence, status_rows_by_file_id
+from controller.model_updater import _accepted_structural_mirror_identity
 from lftp import LftpJobStatus
 
 
@@ -323,9 +324,9 @@ class TestStructuralMirrorPublication(unittest.TestCase):
                                                  (True, False, "cached", False),
                                                  (True, True, "fresh_healthy", True)):
             file, status = self.fixture()
-            accepted = _fresh_unique_replacement_statuses(
-                [status, status] if duplicate else [status], [status],
-                poll_healthy=healthy, snapshot_fresh=fresh, source=source,
+            accepted = replacement_status_evidence(
+                status_rows_by_file_id([status, status] if duplicate else [status]), [status],
+                fresh_healthy=healthy and fresh and source == "fresh_healthy",
             )
             self.assertIsNone(_accepted_structural_mirror_identity(
                 file, accepted.get(file.file_id), publication_current=True))
