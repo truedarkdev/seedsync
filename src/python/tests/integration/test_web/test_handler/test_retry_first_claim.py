@@ -33,7 +33,7 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "final-merge"), ("pair-b", "final-merge"),
     ("pair-a", "final-merge-error"), ("pair-a", "final-merge-replaced"),
     ("pair-a", "final-merge-refresh"), ("pair-a", "final-merge-stop"), ("pair-a", "final-merge-late-replaced"),
-    ("pair-a", "final-merge-scan-failure"),
+    ("pair-a", "final-merge-scan-failure"), ("pair-a", "final-merge-shutdown"),
 ))
 def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp_path, peer_pair, case):
     controller, scans, roots, source, destination, contents, target, peer = _collision_controller(tmp_path, peer_pair)
@@ -243,7 +243,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     elif case == "refresh":
                         assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
                         assert not retry.done()
-                    elif case == "shutdown":
+                    elif case in ("shutdown", "final-merge-shutdown"):
                         executor = controller._Controller__collision_compare_executor
                         controller.exit()
                         assert retry.result(timeout=2).status_code == 503
@@ -299,7 +299,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     elif queue is not None:
                         _settle_request(queue, controller_turn)
                 if final_merge:
-                    response = _settle_request(retry, controller_turn)
+                    response = (retry.result(timeout=2) if case == "final-merge-shutdown" else
+                                _settle_request(retry, controller_turn))
                     expected_status = {
                         "final-merge": 200,
                         "final-merge-error": 500,
@@ -308,6 +309,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         "final-merge-refresh": 409,
                         "final-merge-stop": 409,
                         "final-merge-scan-failure": 200,
+                        "final-merge-shutdown": 503,
                     }
                     assert response.status_code == expected_status[case]
                     assert not source.parent.exists()

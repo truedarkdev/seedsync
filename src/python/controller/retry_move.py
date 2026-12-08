@@ -15,15 +15,16 @@ from typing import TYPE_CHECKING
 from lftp import LftpJobStatus
 from model import ModelFile
 
+from .collision_claim import CollisionTerminalFence
 from .retry_root_proof import CompletedRootRetries, RootProof, RootProofAuthority, RootProofKind, RootProofTarget
 from .storage_geometry import MountRoots, retry_root_layout_is_disjoint
 
 if TYPE_CHECKING:
     from logging import Logger
-    from .collision_claim import CollisionClaim
+    from .collision_claim import CollisionClaim, CollisionSettlement
     from .controller import Controller, _ManualRetryMove
     from .placement_publication import MergedDirectorySync
-    from .retry_collision_admission import RetryCollisionPaths
+    from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths
 
 
 _COVERAGE_REQUIRED = "Final move requires current collision-free coverage"
@@ -87,6 +88,61 @@ class RetiredRetryCollision:
     required_sources: frozenset[str]
     claimed_paths: tuple[str, ...]
     merge_receipt: MergedDirectorySync | None = None
+
+
+class RetainCollisionClaim(Enum):
+    FALLBACK = None
+    PROOF_UNAVAILABLE = RetryMoveFailure.coverage("collision_native_proof_unavailable")
+
+
+RetryCollisionDecision = RetiredRetryCollision | RetryMoveFailure | RetainCollisionClaim
+
+
+@dataclass(slots=True, kw_only=True)
+class RetryCollisionSettlement(CollisionTerminalFence):
+    """Translate native facts and transfer the one pending Retry Move command."""
+
+    command: Controller.Command | None
+    retired: RetiredRetryCollision
+    admission: RetryCollisionAdmission | None = None
+    scan_deadline: float | None = None
+    merge_sync: MergedDirectorySync | None = None
+
+    IO_FAILURE = RetryMoveFailure("Final move failed", 500)
+    SCAN_UNAVAILABLE = RetryMoveFailure.coverage("selected_scan_unreconciled")
+    SUPERSEDED = RetryMoveFailure.coverage("claim_changed")
+    RETRY_LATER = RetryMoveFailure(_TEMPORARILY_UNAVAILABLE)
+
+    def after_comparison(self, result: CollisionSettlement, superseded: bool) -> RetryCollisionDecision | None:
+        if superseded:
+            return self.SUPERSEDED
+        match result.disposition:
+            case "fallback":
+                return RetainCollisionClaim.FALLBACK
+            case "proof_refused":
+                return RetainCollisionClaim.PROOF_UNAVAILABLE
+            case "equal" if self.command is not None:
+                return None
+            case "terminal":
+                return self.IO_FAILURE
+        return self.RETRY_LATER
+
+    def after_verification(self, *, superseded: bool, confirmed: bool, now: float) -> RetryCollisionDecision | None:
+        if superseded:
+            return self.SUPERSEDED
+        if self.merge_sync is not None:
+            return replace(self.retired, merge_receipt=self.merge_sync) if confirmed else self.IO_FAILURE
+        if confirmed:
+            return self.retired
+        if self.scan_deadline is not None and now >= self.scan_deadline:
+            return self.SCAN_UNAVAILABLE
+        return None
+
+    def take_command(self, decision: RetryCollisionDecision | None = None) -> Controller.Command | None:
+        command, self.command = self.command, None
+        if command is not None and decision is not None:
+            command.retry_collision_result = decision
+        return command
 
 
 @dataclass(frozen=True)
@@ -440,6 +496,9 @@ class RetryMoveCoordinator:
         # A deferred command leaves its callback with the associated owner.
         retired = command.retry_collision_result
         command.retry_collision_result = None
+        if isinstance(retired, RetainCollisionClaim):
+            command.retry_collision_fallback = retired is RetainCollisionClaim.FALLBACK
+            retired = retired.value
         if isinstance(retired, RetryMoveFailure):
             fail(retired)
             return False

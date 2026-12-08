@@ -10,11 +10,14 @@ import os
 import secrets
 import stat
 from threading import Event
-from typing import Callable, Literal, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Optional
 
 from . import placement_publication, retirement_journal
 from .placement_observation import _MoveMutationTracker
 from .queue_collision import Signature
+
+if TYPE_CHECKING:
+    from .scan.scanner_process import ScannerProcess
 
 COMPARE_MAX_BYTES = 16 * 1024 * 1024 * 1024
 _COMPARE_CHUNK_BYTES = 128 * 1024
@@ -61,6 +64,16 @@ class CollisionSettlement(NamedTuple):
     disposition: Literal["equal", "terminal", "retry", "cancelled", "fallback", "proof_refused"]
     terminal_key: ClaimKey | None = None
     terminal_outcome: str | None = None
+
+
+@dataclass(slots=True, kw_only=True)
+class CollisionTerminalFence:
+    root: str
+    pair_id: str
+    scanner: ScannerProcess
+    invalidation: int
+    tracker: _MoveMutationTracker
+    retirement_pending: bool = False
 
 
 class CollisionRetirementPending(OSError):
