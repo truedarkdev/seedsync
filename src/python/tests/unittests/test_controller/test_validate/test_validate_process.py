@@ -176,7 +176,9 @@ class TestValidateProcess(unittest.TestCase):
 
         with patch(
             "controller.validate.validate_process.multiprocessing.Queue",
-            side_effect=[exception_queue, command_queue, status_queue],
+            side_effect=[exception_queue, status_queue],
+        ), patch(
+            "controller.validate.validate_process.AuxiliaryCommandQueue", return_value=command_queue,
         ), patch("controller.validate.validate_process.Sshcp") as mock_sshcp:
             process = ValidateProcess(
                 remote_address="example.com",
@@ -194,13 +196,12 @@ class TestValidateProcess(unittest.TestCase):
             user="user",
             password=None
         )
-        process._AppProcess__exception_queue = MagicMock()
-
         process.close_queues()
         process.close_queues()
 
-        command_queue.close.assert_called_once_with()
-        command_queue.join_thread.assert_called_once_with()
+        command_queue.close_after_consumer.assert_called_once_with()
+        exception_queue.close.assert_called_once_with()
+        exception_queue.join_thread.assert_called_once_with()
         status_queue.close.assert_called_once_with()
         status_queue.join_thread.assert_called_once_with()
         self.assertIsNone(process._ValidateProcess__command_queue)

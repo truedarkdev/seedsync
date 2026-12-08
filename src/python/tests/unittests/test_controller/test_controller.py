@@ -2459,7 +2459,7 @@ class TestController(unittest.TestCase):
 
         return AuxiliaryProcess(
             name, build, self.controller._Controller__mp_logger,
-            self.controller._Controller__teardown_process, self.controller.logger,
+            self.controller._Controller__teardown_process, self.controller.logger, self.controller.wake_process,
         )
 
     def _set_exit_worker_processes_not_alive(self):
@@ -13279,65 +13279,112 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_called_once_with("Validate worker unavailable", 500)
         self.assertEqual({file.file_id}, controller._Controller__pending_validation_file_ids)
 
-    def test_idle_auxiliary_teardown_does_not_hold_persistence_or_work_locks(self):
+    def test_idle_auxiliary_teardown_leaves_peer_queue_acknowledgment_responsive(self):
         controller = self.controller
         controller._Controller__persist = ControllerPersist()
         controller._Controller__started = True
-        controller._Controller__propagate_exceptions = MagicMock()
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__log_memory_usage = MagicMock()
         peer = ModelFile("peer.bin", False)
         peer.remote_size = 100
+        later = ModelFile("later.bin", False)
+        later.remote_size = 100
         model = Model()
         model.set_base_logger(controller.logger)
         model.add_file(peer)
+        model.add_file(later)
         controller._Controller__model = model
         controller._Controller__lftp.backend_name = "lftp"
         peer_command = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id)
         peer_callback = MagicMock()
+        peer_acknowledged = threading.Event()
+        peer_callback.on_success.side_effect = peer_acknowledged.set
         peer_command.add_callback(peer_callback)
+        later_command = Controller.Command(Controller.Command.Action.QUEUE, later.file_id)
+        later_callback = MagicMock()
+        later_acknowledged = threading.Event()
+        later_callback.on_success.side_effect = later_acknowledged.set
+        later_command.add_callback(later_callback)
         worker = controller._Controller__validate_worker
         process = worker.process
         process.pid = 123
         process.is_alive.return_value = False
-        worker.reap(False, 0, 0, nullcontext)
+        worker._deadline = 0
         entered_teardown = threading.Event()
+        drained_old_results = threading.Event()
+        entered_disposal = threading.Event()
         release_teardown = threading.Event()
+        release_disposal = threading.Event()
+        stop_ticks = threading.Event()
 
         def held_teardown():
             entered_teardown.set()
             assert release_teardown.wait(2)
 
+        def finish_old_results():
+            reap = worker._idle_reap
+            if reap is not None and reap.stop_observed and reap.disposal is None:
+                self.assertIs(worker.process, process)
+                process.pop_latest_statuses()
+                drained_old_results.set()
+
+        def held_disposal():
+            assert drained_old_results.is_set()
+            entered_disposal.set()
+            assert release_disposal.wait(2)
+
+        def drive_controller():
+            while not stop_ticks.is_set():
+                controller.process()
+                stop_ticks.wait(0.005)
+
         process.terminate.side_effect = held_teardown
+        controller._Controller__updater.update.side_effect = finish_old_results
+        process.close_queues.side_effect = held_disposal
         with ThreadPoolExecutor(max_workers=1) as executor:
-            tick = executor.submit(controller.process)
+            tick = executor.submit(drive_controller)
             try:
                 self.assertTrue(entered_teardown.wait(2))
-                with controller._Controller__persist.try_state_transaction() as acquired:
-                    self.assertTrue(acquired)
+                for _ in range(100):
+                    with controller._Controller__persist.try_state_transaction() as acquired:
+                        if acquired:
+                            break
+                    time.sleep(0.005)
+                self.assertTrue(acquired)
                 work_lock = controller._Controller__work_state_lock
-                self.assertTrue(work_lock.acquire(blocking=False))
+                self.assertTrue(work_lock.acquire(timeout=0.5))
                 try:
                     self.assertIs(worker.process, process)
                     process.close_queues.assert_not_called()
                 finally:
                     work_lock.release()
                 controller.queue_command(peer_command)
-                self.assertEqual(1, controller._Controller__command_queue.qsize())
-                peer_callback.on_success.assert_not_called()
-                self.assertNotIn(peer.file_id, controller._Controller__pending_queues)
+                self.assertTrue(peer_acknowledged.wait(1), "peer Queue waited for idle teardown release")
+                self.assertIn(peer.file_id, controller._Controller__pending_queues)
+                self.assertIs(worker.process, process)
+                process.close_queues.assert_not_called()
+                process.clear.assert_not_called()
+                worker.control_process.clear.assert_called_once_with(peer.file_id)
+                release_teardown.set()
+                self.assertTrue(entered_disposal.wait(2))
+                self.assertIsNot(worker.process, process)
+                controller.queue_command(later_command)
+                self.assertTrue(later_acknowledged.wait(1), "peer Queue waited for idle queue disposal")
+                self.assertIn(later.file_id, controller._Controller__pending_queues)
             finally:
                 release_teardown.set()
+                release_disposal.set()
+                stop_ticks.set()
             tick.result(timeout=2)
 
-        process.close_queues.assert_called_once_with()
-        self.assertIsNot(worker.process, process)
-        self.assertIsNone(worker.process.pid)
-        controller.process()
         controller._Controller__lftp_owner._executor.shutdown(wait=True)
+        worker.close()
         peer_callback.on_success.assert_called_once_with()
         peer_callback.on_failure.assert_not_called()
         self.assertIn(peer.file_id, controller._Controller__pending_queues)
+        later_callback.on_success.assert_called_once_with()
+        later_callback.on_failure.assert_not_called()
+        process.close_queues.assert_called_once_with()
 
     def test_exit_before_first_auxiliary_dispatch_closes_dormant_workers(self):
         self.controller._Controller__started = True

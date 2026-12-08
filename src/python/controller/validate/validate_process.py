@@ -12,6 +12,8 @@ from common import escape_remote_path_for_shell, overrides, AppProcess
 from model import ModelFile
 from ssh import Sshcp
 
+from ..auxiliary_command_queue import AuxiliaryCommandQueue
+
 
 @dataclass(eq=True)
 class ValidateStatus:
@@ -42,7 +44,7 @@ class ValidateProcess(AppProcess):
                  remote_path: str,
         path_pairs_by_id: Dict[str, object]):
         super().__init__(name=self.__class__.__name__)
-        self.__command_queue: multiprocessing.Queue[Tuple[str, object]] | None = multiprocessing.Queue()
+        self.__command_queue: AuxiliaryCommandQueue[Tuple[str, object]] | None = AuxiliaryCommandQueue()
         self.__status_result_queue: multiprocessing.Queue[ValidateStatusResult] | None = multiprocessing.Queue()
         self.__ssh = Sshcp(
             host=remote_address,
@@ -148,7 +150,9 @@ class ValidateProcess(AppProcess):
 
     @overrides(AppProcess)
     def close_queues(self) -> None:
-        self.__command_queue = self._close_multiprocessing_queue(self.__command_queue)
+        if self.__command_queue is not None:
+            self.__command_queue.close_after_consumer()
+            self.__command_queue = None
         self.__status_result_queue = self._close_multiprocessing_queue(self.__status_result_queue)
         super().close_queues()
 

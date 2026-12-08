@@ -169,14 +169,15 @@ class TestExtractProcess(unittest.TestCase):
 
         with patch(
             "controller.extract.extract_process.multiprocessing.Queue",
-            side_effect=[exception_queue, command_queue, status_queue, completed_queue, failed_queue],
-        ):
+            side_effect=[exception_queue, status_queue, completed_queue, failed_queue],
+        ), patch("controller.extract.extract_process.AuxiliaryCommandQueue", return_value=command_queue):
             process = ExtractProcess(out_dir_path="/test/out/path", local_path="/test/local/path")
 
         process.close_queues()
         process.close_queues()
 
-        for queue in (exception_queue, command_queue, status_queue, completed_queue, failed_queue):
+        command_queue.close_after_consumer.assert_called_once_with()
+        for queue in (exception_queue, status_queue, completed_queue, failed_queue):
             queue.close.assert_called_once_with()
             queue.join_thread.assert_called_once_with()
         self.assertIsNone(process._ExtractProcess__command_queue)

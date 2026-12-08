@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import json
 import os
 import tempfile
+import threading
 import shutil
 import shlex
 import signal
@@ -1650,10 +1651,58 @@ class TestController(unittest.TestCase):
                 timeout_seconds=4, sleep_seconds=0.02,
             )
             if generation == 0:
-                self.__process_until(
-                    lambda: self.controller.validate_process is not process,
-                    "Idle Validate process was not replaced", timeout_seconds=4, sleep_seconds=0.02,
-                )
+                entered_stop, release_stop = threading.Event(), threading.Event()
+                terminate = process.terminate
+
+                def held_stop():
+                    entered_stop.set()
+                    assert release_stop.wait(5)
+                    terminate()
+
+                with patch.object(process, "terminate", side_effect=held_stop):
+                    try:
+                        self.__process_until(
+                            entered_stop.is_set, "Idle validation teardown did not start",
+                            timeout_seconds=4, sleep_seconds=0.02,
+                        )
+                        retry = Controller.Command(Controller.Command.Action.VALIDATE, downloaded.file_id)
+                        retry_callback = MagicMock()
+                        retry.add_callback(retry_callback)
+                        self.controller.queue_command(retry)
+                        self.__wait_for_command_callback(retry_callback, "Retiring Validate did not reject promptly")
+                        retry_callback.on_failure.assert_called_once_with(
+                            "Validate worker unavailable", 503,
+                        )
+                        retry_callback.on_success.assert_not_called()
+                        self.assertNotIn(downloaded.file_id, self.controller._Controller__pending_validation_file_ids)
+
+                        peer = Controller.Command(Controller.Command.Action.QUEUE, "rb")
+                        peer_callback = MagicMock()
+                        peer.add_callback(peer_callback)
+                        self.controller.queue_command(peer)
+                        self.__wait_for_command_callback(peer_callback, "Peer Queue waited for validation teardown")
+                        peer_callback.on_success.assert_called_once_with()
+                        peer_callback.on_failure.assert_not_called()
+                        self.__wait_for_model_file(
+                            "rb", lambda file: file.state == ModelFile.State.DOWNLOADED,
+                            "Peer payload did not reach Final during the hold",
+                            timeout_seconds=4, sleep_seconds=0.02,
+                        )
+                        for leaf in ("rba", "rbb"):
+                            self.assertTrue(cmp(
+                                os.path.join(self.temp_dir, "remote", "rb", leaf),
+                                os.path.join(self.temp_dir, "local", "rb", leaf),
+                                shallow=False,
+                            ))
+                        self.assertIs(self.controller.validate_process, process)
+                    finally:
+                        release_stop.set()
+                    self.__process_until(
+                        lambda: self.controller._Controller__validate_worker._idle_reap is None,
+                        "Idle Validate retirement did not settle",
+                        timeout_seconds=4, sleep_seconds=0.02,
+                    )
+                self.assertIsNot(self.controller.validate_process, process)
                 self.assertFalse(process.is_alive())
         self.assertIsNone(self.controller.extract_process.pid)
 

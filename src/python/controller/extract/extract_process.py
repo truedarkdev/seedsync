@@ -13,6 +13,7 @@ from collections import defaultdict, deque
 from _thread import LockType
 from multiprocessing.queues import Queue as MPQueue
 
+from ..auxiliary_command_queue import AuxiliaryCommandQueue
 from .dispatch import ExtractDispatch, ExtractStatus, ExtractListener, ExtractDispatchError
 from .extract_request import ExtractRequest
 from common import overrides, AppProcess
@@ -185,7 +186,9 @@ class ExtractProcess(AppProcess):
         self.__local_path = local_path
         self.__local_path_fallback = local_path_fallback
         self.__managed_extract_folders_enabled = managed_extract_folders_enabled
-        self.__command_queue: Optional[MPQueue[ExtractCommand | ExtractItem]] = multiprocessing.Queue()
+        self.__command_queue: AuxiliaryCommandQueue[ExtractCommand | ExtractItem | ExtractBasePathsCommand] | None = (
+            AuxiliaryCommandQueue()
+        )
         self.__status_result_queue: Optional[MPQueue[ExtractStatusResult]] = multiprocessing.Queue()
         self.__completed_result_queue: Optional[MPQueue[ExtractCompletedResult]] = multiprocessing.Queue()
         self.__failed_result_queue: Optional[MPQueue[ExtractFailedResult]] = multiprocessing.Queue()
@@ -414,7 +417,9 @@ class ExtractProcess(AppProcess):
 
     @overrides(AppProcess)
     def close_queues(self) -> None:
-        self.__command_queue = self._close_multiprocessing_queue(self.__command_queue)
+        if self.__command_queue is not None:
+            self.__command_queue.close_after_consumer()
+            self.__command_queue = None
         self.__status_result_queue = self._close_multiprocessing_queue(self.__status_result_queue)
         self.__completed_result_queue = self._close_multiprocessing_queue(self.__completed_result_queue)
         self.__failed_result_queue = self._close_multiprocessing_queue(self.__failed_result_queue)
