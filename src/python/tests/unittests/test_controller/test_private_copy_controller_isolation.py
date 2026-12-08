@@ -1,7 +1,9 @@
 """Exercise the normal controller during blocked staged-copy preparation."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import errno
+import hashlib
 import hashlib
 import inspect
 import json
@@ -337,6 +339,210 @@ def _collision_command(action, file_id, results):
         on_failure=lambda _, code: results.append((code, time.monotonic())),
     ))
     return value
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
+@pytest.mark.parametrize(("peer_pair", "case"), [
+    ("pair-a", "equal"), ("pair-b", "equal"), ("pair-a", "unequal"), ("pair-b", "unequal"),
+    ("pair-a", "nested-equal"),
+    ("pair-a", "stop"), ("pair-a", "refresh"), ("pair-a", "shutdown"),
+    ("pair-a", "final-replaced"), ("pair-a", "stage-replaced"), ("pair-a", "remote-changed"),
+])
+def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path, peer_pair, case):
+    equal = case != "unequal"
+    controller, scans, roots, source, destination, contents, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
+    stage_root, remote_root, final_root = roots["pair-a"]
+    remaining = remote_root / "collision" / "remaining.bin"
+    if case == "nested-equal":
+        remaining.unlink()
+        for root in (stage_root, remote_root, final_root):
+            folder = root / "collision"
+            nested = folder / "volume"
+            nested.mkdir()
+            (folder / source.name).rename(nested / source.name)
+        source = source.parent / "volume" / source.name
+        destination = destination.parent / "volume" / destination.name
+    else:
+        remaining_final = final_root / "collision" / remaining.name
+        remaining_final.write_bytes(remaining.read_bytes())
+        os.utime(remaining_final, ns=(remaining.stat().st_atime_ns, remaining.stat().st_mtime_ns))
+    final_contents = contents if equal else b"z" * len(contents)
+    if not equal:
+        destination.write_bytes(final_contents)
+        os.utime(destination, ns=(1_700_000_000_000_000_000,) * 2)
+    original_inode, final_inode = source.stat().st_ino, destination.stat().st_ino
+    destination_digest = hashlib.sha256(final_contents).hexdigest()
+    persist = controller._Controller__persist
+    persist.move_failure_counts[target_id] = Controller._Controller__MAX_MOVE_FAILURES
+    builder = controller._Controller__model_builder
+    builder.set_move_failed_files({target_id})
+    status_deadline = datetime.now() + timedelta(seconds=30)
+    controller._Controller__lftp_status_cache_expires_at = status_deadline
+    controller._Controller__next_lftp_status_poll_at = status_deadline
+    controller._Controller__last_lftp_statuses = []
+
+    held, release = Event(), Event()
+    first_results, retry_results, peer_results, stop_results, times = [], [], [], [], []
+    operation = "_retire_equal" if equal else "restore_source"
+    native = getattr(collision_claim, operation)
+
+    def held_operation(*args, **kwargs):
+        assert "settle_comparison" in [frame.function for frame in inspect.stack(context=0)]
+        times.append(time.monotonic())
+        held.set()
+        assert release.wait(5), "native Retry Move barrier expired"
+        times.append(time.monotonic())
+        return native(*args, **kwargs)
+
+    def reach_settlement():
+        deadline = time.monotonic() + 2
+        while not held.is_set() and not retry_results and time.monotonic() < deadline:
+            controller.process()
+            held.wait(0.01)
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        assert controller._Controller__model.get_file(target_id).state is ModelFile.State.MOVE_FAILED
+        assert builder.has_verified_staging_collision_remote_identity(target_id)
+        controller.queue_command(_collision_command(Controller.Command.Action.RETRY_MOVE, target_id, first_results))
+        controller.process()
+        assert [code for code, _ in first_results] == [409]
+        claim = controller._Controller__collision_compare_claim
+        assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target_id
+        assert Path(claim.private).stat().st_ino == original_inode and Path(claim.sidecar).is_file()
+        assert controller._Controller__collision_compare_future.result(timeout=2)[0] == ("equal" if equal else "mismatch")
+        scans[1].run_loop()
+        controller.process()
+        file = controller._Controller__model.get_file(target_id)
+        claimed_paths = controller._Controller__manual_retry_collision_paths(file, claim)
+        assert claimed_paths is not None and builder.has_verified_staging_collision_remote_identity(
+            target_id, claimed_paths=claimed_paths,
+        )
+
+        with patch.object(collision_claim, operation, side_effect=held_operation), \
+                ThreadPoolExecutor(max_workers=1) as processing:
+            controller.queue_command(_collision_command(Controller.Command.Action.RETRY_MOVE, target_id, retry_results))
+            work = processing.submit(reach_settlement)
+            try:
+                assert held.wait(2), f"Retry Move never reached terminal custody: {retry_results!r}"
+                assert not retry_results and not source.exists() and target_id not in persist.downloaded_file_names
+                assert controller._Controller__progressive_local_scan_state.has_root_move_invalidation("pair-a", "collision")
+                start = time.monotonic()
+                controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, peer_results))
+                try:
+                    work.result(timeout=0.25)
+                except TimeoutError:
+                    pass
+                available = {}
+                for label, mutex in (
+                    ("work_state", controller._Controller__work_state_lock),
+                    ("persist", persist._ControllerPersist__lock),
+                    ("collision", controller._Controller__collision_compare_lock),
+                    ("scanner", scans[1].root_scan_admission_lock),
+                ):
+                    available[label] = mutex.acquire(blocking=False)
+                    if available[label]:
+                        mutex.release()
+                if not all(available.values()):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, 15)]
+                    deadline = time.monotonic() + 0.15
+                    while time.monotonic() < deadline and not peer_results:
+                        time.sleep(0.01)
+                    scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                    print(f"retry {operation} {peer_pair} elapsed_ms={(time.monotonic() - start) * 1000:.1f} "
+                          f"locks={available!r} callbacks={peer_results!r} bytes={scoped['records'][0]['transferred_size']}")
+                assert all(available.values()), "native Retry Move terminal custody retained shared state"
+                work.result(timeout=1)
+                versions = []
+                for transferred in (15, 35, 60):
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                    controller._Controller__next_lftp_status_poll_at = None
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        controller.process()
+                        scoped = controller.get_model_root_updates(peer_pair, [peer_id])
+                        if scoped["records"][0]["transferred_size"] == transferred:
+                            versions.append(scoped["model_version"])
+                            break
+                        time.sleep(0.01)
+                    else:
+                        pytest.fail(f"peer progress {transferred} did not publish while Retry Move held")
+                assert [code for code, _ in peer_results] == [200]
+                assert versions[0] < versions[1] < versions[2]
+                assert not retry_results and not release.is_set() and target_id not in persist.downloaded_file_names
+                print(f"retry {case} {peer_pair} queue_ms={(peer_results[0][1] - start) * 1000:.1f} versions={versions}")
+                if case == "stop":
+                    controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
+                    controller.process()
+                    assert not retry_results and Path(claim.private).stat().st_ino == original_inode
+                elif case == "refresh":
+                    assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                    assert not retry_results and Path(claim.private).stat().st_ino == original_inode
+                elif case == "shutdown":
+                    controller.exit()
+                    assert [code for code, _ in retry_results] == [503]
+                elif case == "final-replaced":
+                    replacement = destination.with_suffix(".replacement")
+                    replacement.write_bytes(b"other final")
+                    os.replace(replacement, destination)
+                    final_inode = destination.stat().st_ino
+                    destination_digest = hashlib.sha256(b"other final").hexdigest()
+                elif case == "stage-replaced":
+                    source.write_bytes(b"independent staged bytes")
+                elif case == "remote-changed":
+                    remote_leaf = remote_root / source.relative_to(stage_root)
+                    remote_leaf.write_bytes(b"new remote generation")
+                    scans[2].run_loop()
+                    controller._Controller__updater.update()
+                    controller.process()
+                    assert controller._Controller__collision_settlement.cancelled.is_set()
+            finally:
+                release.set()
+                work.result(timeout=5)
+            deadline = time.monotonic() + 2
+            if case == "shutdown":
+                settlement = controller._Controller__collision_settlement
+                assert settlement.attempt.result(timeout=2).disposition == "cancelled"
+            while not retry_results and time.monotonic() < deadline:
+                controller.process()
+                settlement = controller._Controller__collision_settlement
+                if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
+                    scans[1].run_loop()
+                    controller._Controller__updater.update()
+                time.sleep(0.01)
+            expected_code = {"equal": 200, "nested-equal": 200, "unequal": 500,
+                             "stage-replaced": 500, "shutdown": 503}.get(case, 409)
+            assert [code for code, _ in retry_results] == [expected_code], retry_results
+            if case == "stage-replaced":
+                assert Path(claim.private).stat().st_ino == original_inode and Path(claim.sidecar).is_file()
+                assert source.read_bytes() == b"independent staged bytes"
+            else:
+                assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
+            if case in ("equal", "nested-equal"):
+                scans[1].run_loop()
+                controller.process()
+                assert not (stage_root / "collision").exists()
+                assert target_id in persist.downloaded_file_names
+                assert controller._Controller__model.get_file(target_id).state is ModelFile.State.DOWNLOADED
+            elif case != "stage-replaced":
+                assert source.stat().st_ino == original_inode and source.read_bytes() == contents
+                assert target_id not in persist.downloaded_file_names
+            if case == "stop":
+                assert len(stop_results) == 1
+            if case == "refresh":
+                assert controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+            assert destination.stat().st_ino == final_inode and hashlib.sha256(destination.read_bytes()).hexdigest() == destination_digest
+    finally:
+        release.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+        if len(times) == 2:
+            print(f"retry {operation} {peer_pair} held_at={times[0]:.6f} released_at={times[1]:.6f}")
 
 
 def test_collision_sidecar_is_hidden_only_from_staging_enumeration(tmp_path):
@@ -1006,7 +1212,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 scans[1].force_scan("pair-a", caller="queue_rescan")
                 scans[1].run_loop()
                 controller.process()
-                assert fences[("pair-a", "collision")][settlement.queue.invalidation][1] == "pending"
+                assert fences[("pair-a", "collision")][settlement.scope.invalidation][1] == "pending"
                 if scenario in ("final-changed", "final-changed-after-retire"):
                     saved_final = destination.with_name("retained-original.bin")
                     destination.rename(saved_final)
@@ -1061,7 +1267,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 assert settlement.settled.done()
                 assert [code for code, _ in target_results] == [409]
             if scenario == "retire-sync-failure":
-                assert failed_sync.is_set() and settlement.queue.retirement_pending
+                assert failed_sync.is_set() and settlement.scope.retirement_pending
                 assert not source.exists() and not Path(claim.private).exists()
                 assert Path(claim.sidecar).is_file() and not settlement.settled.done()
                 assert destination.stat().st_ino == final_inode and destination.read_bytes() == final_contents

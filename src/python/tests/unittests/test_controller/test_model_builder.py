@@ -5891,6 +5891,31 @@ class TestModelBuilder(unittest.TestCase):
                     is expected
                 )
 
+    def test_retired_collision_model_proof_skips_only_the_exact_retired_leaf(self):
+        stamp = 1_786_400_003_000_000_000
+        paths = ("volume/retired.bin", "volume/.claim", "volume/.claim.json")
+        for remaining_is_current in (True, False):
+            with self.subTest(remaining_is_current=remaining_is_current):
+                remote = SystemFile("release", 20, True)
+                remote_volume = SystemFile("volume", 20, True)
+                remote_volume.add_child(SystemFile("retired.bin", 10, mtime_ns=stamp))
+                remote_volume.add_child(SystemFile("remaining.bin", 10, mtime_ns=stamp))
+                remote.add_child(remote_volume)
+                local = SystemFile("release", 10, True)
+                local_volume = SystemFile("volume", 10, True)
+                remaining = SystemFile("remaining.bin", 10, mtime_ns=stamp if remaining_is_current else stamp * 2)
+                remaining.has_staging_collision = True
+                local_volume.add_child(remaining)
+                local.add_child(local_volume)
+                self.model_builder.set_remote_files([remote])
+                self.model_builder.set_local_files([local])
+                self.model_builder.build_model()
+
+                verified = self.model_builder.has_verified_staging_collision_remote_identity
+                self.assertFalse(verified("release", claimed_paths=paths))
+                self.model_builder.request_rebuild()
+                self.assertEqual(remaining_is_current, verified("release", claimed_paths=paths, retired_original=True))
+
     def test_same_second_different_raw_mtime_is_not_trusted_as_remote_final_leaf(self):
         remote_root = SystemFile("release", 10, True)
         remote_root.add_child(SystemFile("movie.mkv", 10, False, mtime_ns=1786400003000000100))

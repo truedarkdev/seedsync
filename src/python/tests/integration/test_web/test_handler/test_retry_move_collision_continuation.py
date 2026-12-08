@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import errno
 import hashlib
@@ -16,6 +17,15 @@ from lftp import Lftp
 from model import Model, ModelFile
 import pytest
 from tests.integration.test_web.test_handler import test_controller as controller_tests
+from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
+
+
+def _advance_retry_collision_settlement(controller, scanner):
+    controller._Controller__process_commands()
+    settlement = controller._Controller__collision_settlement
+    if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
+        scanner.run_loop()
+        controller._Controller__updater.update()
 
 
 @pytest.mark.parametrize('scenario', [
@@ -48,12 +58,20 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         updater = controller._Controller__updater
         local_scan = controller._Controller__local_scan_process
         remote_scan = controller._Controller__remote_scan_process
-        fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
+
+        def finish_collision_worker():
+            executor = controller._Controller__collision_compare_executor
+            controller._Controller__shutdown_collision_compare_worker()
+            if executor is not None:
+                executor.shutdown(wait=True)
+
+        fixture.addCleanup(finish_collision_worker)
 
         pair = 'pair-a'
         name = 'Nested release'
         file_id = ModelFile.build_file_id(name, pair)
         paths = controller._Controller__path_pairs_by_id[pair]
+        paths.enabled = True
         scoped_failure = scenario in ('renew-guard-unrelated-scan-failure', 'renew-guard-selected-scan-failure')
         peer = 'pair-b'
         if scenario != 'background-dirty':
@@ -74,7 +92,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 peer_remote.mkdir()
                 peer_stage.mkdir()
                 controller._Controller__path_pairs_by_id[peer] = SimpleNamespace(
-                    local_path=str(peer_final), remote_path=str(peer_remote),
+                    local_path=str(peer_final), remote_path=str(peer_remote), enabled=True,
                 )
                 controller._Controller__path_pair_staging_paths[peer] = str(peer_stage)
                 locals_to_scan.append(LocalScanner(str(peer_final), use_temp_file=False,
@@ -202,7 +220,6 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         assert len(list(stage.rglob('*.bin'))) == staged_count
         url = '/server/command/retry_move/{}?file_id={}'.format(quote(quote(name, safe=''), safe=''),
                                                               quote(file_id, safe=''))
-        original_queue = controller.queue_command
 
         if renew:
             if scenario == 'renew-guard-selected-scan-failure':
@@ -252,15 +269,17 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                     assert not authority['eligible_to_renew']
             return
 
-        def drain_local_command(command):
-            original_queue(command)
-            controller._Controller__process_commands()
+        def retry_request(worker):
+            return _settle_request(
+                worker.submit(app.post, url, expect_errors=True),
+                lambda: _advance_retry_collision_settlement(controller, local_scan),
+            )
 
-        controller.queue_command = drain_local_command
         if scenario == 'background-dirty':
             assert initial['raw_terminalizable'] and initial['fresh_status'] and not initial['model_cached'], initial
             assert initial['pending_invalidations'] and all(file_id not in row[1] for row in initial['pending_invalidations'].values())
-            response = app.post(url, expect_errors=True)
+            with ThreadPoolExecutor(max_workers=1) as request_worker:
+                response = retry_request(request_worker)
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert controller._Controller__collision_compare_claim is None
             assert len(list(stage.rglob('*.bin'))) == 22
@@ -280,7 +299,8 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                     assert Path(active_claim.sidecar).is_file()
                     assert Path(active_claim.sidecar).name not in observed_leaves
                     assert file_id not in builder.get_terminalizable_staging_collision_file_ids()
-            response = app.post(url, expect_errors=True)
+            with ThreadPoolExecutor(max_workers=1) as request_worker:
+                response = retry_request(request_worker)
             statuses = (response.status_code, response.text)
             emitted.append(statuses)
             if step == 1 and scenario != 'equal':
@@ -452,7 +472,7 @@ def _exercise_expired_idle_retry(
                 controller._Controller__private_status_census_snapshot = None
         original_queue(command)
         controller._Controller__process_commands()
-        if not callback.wait(0):
+        if not callback.wait(0) and controller._Controller__retry_moves.census_owner is command:
             assert callback.on_success.call_count + callback.on_failure.call_count == 0
             assert controller._Controller__retry_moves.census_owner is command
             assert controller._Controller__collision_compare_claim is comparison_before
@@ -542,6 +562,10 @@ def _exercise_expired_idle_retry(
             else:
                 controller._Controller__process_commands()
             assert controller._Controller__retry_moves.census_owner is None
+        deadline = time.monotonic() + 2
+        while not callback.wait(0) and time.monotonic() < deadline:
+            _advance_retry_collision_settlement(controller, scanner)
+            time.sleep(0.005)
         callback_counts.append(callback.on_success.call_count + callback.on_failure.call_count)
 
     controller.queue_command = drain

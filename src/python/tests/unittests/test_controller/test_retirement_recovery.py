@@ -17,6 +17,9 @@ from tests.unittests.test_controller import test_controller as controller_tests
 
 
 class TestRetirementRecovery(unittest.TestCase):
+    _make_auxiliary_worker = controller_tests.TestController._make_auxiliary_worker
+    _set_command_processes = controller_tests.TestController._set_command_processes
+
     def setUp(self):
         controller_tests.TestController.setUp(self)
         self.controller._Controller__persist = ControllerPersist()
@@ -901,6 +904,8 @@ class TestRetirementRecovery(unittest.TestCase):
 class TestRegularLinkMove(unittest.TestCase):
     setUp = TestRetirementRecovery.setUp
     configure = TestRetirementRecovery.configure
+    _make_auxiliary_worker = TestRetirementRecovery._make_auxiliary_worker
+    _set_command_processes = TestRetirementRecovery._set_command_processes
 
     def test_production_move_uses_regular_link_without_copy(self):
         with tempfile.TemporaryDirectory() as root:

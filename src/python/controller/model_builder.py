@@ -3473,7 +3473,8 @@ class ModelBuilder:
         return set(self.__cached_terminalizable_staging_collision_file_ids)
 
     def has_verified_staging_collision_remote_identity(
-            self, file_id: str, *, claimed_paths: Optional[tuple[str, str, str]] = None,
+            self, file_id: str, *, claimed_paths: Optional[tuple[str, ...]] = None,
+            retired_original: bool = False,
     ) -> bool:
         """Whether a cached terminal collision has exact remote leaf identity.
 
@@ -3487,15 +3488,20 @@ class ModelBuilder:
         Missing or malformed metadata fails closed; byte equality remains the
         final proof before staging cleanup. A controller-owned completed claim
         may account for the original leaf and its two private staging paths.
+        After the controller retires that exact leaf, its native Final receipt
+        supplies the proof for that leaf while this traversal checks the rest.
         """
-        if self.__cached_model is None or (
+        if retired_original:
+            if not claimed_paths:
+                return False
+        elif self.__cached_model is None or (
                 claimed_paths is None and file_id not in self.__cached_terminalizable_staging_collision_file_ids
         ):
             return False
         remote_root = self.__remote_file(file_id)
         effective_root = self.__build_effective_local_files().get(file_id)
         active_root = self.__active_files.get(file_id)
-        if remote_root is None or effective_root is None or remote_root.is_dir != effective_root.is_dir:
+        if remote_root is None:
             return False
         claimed_original, claim_artifacts = (None, frozenset()) if claimed_paths is None else (
             claimed_paths[0], frozenset(claimed_paths[1:]),
@@ -3510,6 +3516,12 @@ class ModelBuilder:
                 relative: str = "",
         ) -> bool:
             nonlocal verified_claimed_original
+            is_claimed_original = not remote_file.is_dir and relative == claimed_original
+            if retired_original and is_claimed_original:
+                # The surviving Final inode is checked again by the move
+                # boundary, independent of any previous Stage projection.
+                verified_claimed_original = True
+                return True
             if effective_file is None or remote_file.is_dir != effective_file.is_dir:
                 return False
             has_collision = ancestor_has_collision or effective_file.has_staging_collision
@@ -3539,7 +3551,6 @@ class ModelBuilder:
                     )
                     for remote_child in remote_file.iter_children()
                 )
-            is_claimed_original = claimed_original is not None and relative == claimed_original
             if not has_collision and not is_claimed_original:
                 return claimed_original is None or effective_file.size >= remote_file.size
             if not ModelBuilder.__leaf_matches_remote_collision_identity(remote_file, effective_file):

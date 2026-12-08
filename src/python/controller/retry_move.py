@@ -75,6 +75,14 @@ class RetryMoveCollision:
 
 
 @dataclass(frozen=True)
+class RetiredRetryCollision:
+    claim: CollisionClaim
+    authority: RootProofAuthority
+    required_sources: frozenset[str]
+    claimed_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class RetryMoveCollisionEvidence:
     held_scan: bool
     refusal: str | None
@@ -125,7 +133,8 @@ class RetryMoveOperations:
     bind_copy: Callable[[Controller.Command, RootProofAuthority, str, str], _ManualRetryMove | None]
     reserve: Callable[[str, RootProofAuthority | _ManualRetryMove | None], object | None]
     release: Callable[[str, object], None]
-    place: Callable[[ModelFile, bool, _ManualRetryMove | None], MoveFromStagingResult]
+    settle_collision: Callable[[Controller.Command, ModelFile, RetryMoveCollision], bool | RetryMoveFailure]
+    place: Callable[[ModelFile, bool, _ManualRetryMove | None, RetiredRetryCollision | None], MoveFromStagingResult]
     publish_completion: Callable[[ModelFile, MoveFromStagingResult, bool], None]
     defer_collision: Callable[[Controller.Command, ModelFile, tuple | None], None]
 
@@ -415,6 +424,16 @@ class RetryMoveCoordinator:
             fail: Callable[[RetryMoveFailure], None],
     ) -> bool:
         # A deferred command leaves its callback with the associated owner.
+        retired = command.retry_collision_result
+        command.retry_collision_result = None
+        if isinstance(retired, RetryMoveFailure):
+            fail(retired)
+            return False
+        if retired is not None:
+            return self._place(
+                command, file, RetryMoveCollision(retired.claim, None, None, False, True),
+                _PlacementAdmission.ORDINARY, None, fail, retired=retired,
+            )
         gate = self._check_initial_admission(command, file)
         if isinstance(gate, RetryMoveFailure):
             fail(gate)
@@ -472,11 +491,21 @@ class RetryMoveCoordinator:
             self, command: Controller.Command, file: ModelFile, collision: RetryMoveCollision,
             admission: _PlacementAdmission, selected_scan: tuple[str, int] | None,
             fail: Callable[[RetryMoveFailure], None],
+            *, retired: RetiredRetryCollision | None = None,
     ) -> bool:
         operations = self._operations
         manual = command.retry_move_copy
         finalized = admission is _PlacementAdmission.ALREADY_FINAL
-        if manual is not None:
+        if retired is None and collision.owned_claim is not None and not command.retry_collision_fallback:
+            settlement = operations.settle_collision(command, file, collision)
+            if isinstance(settlement, RetryMoveFailure):
+                fail(settlement)
+                return False
+            if settlement:
+                return False
+        if retired is not None:
+            reservation = retired.authority
+        elif manual is not None:
             reservation = manual
         elif admission is _PlacementAdmission.CURRENT_SCAN:
             current, reservation = operations.reserve_selected_scan(file, selected_scan)
@@ -497,7 +526,7 @@ class RetryMoveCoordinator:
             manual.waiting_for_copy = False
         try:
             result = MoveFromStagingResult.ALREADY_COMPLETED if finalized else \
-                operations.place(file, collision.unresolved, manual)
+                operations.place(file, collision.unresolved, manual, retired)
             if result in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
                 operations.publish_completion(file, result, finalized)
                 return True
