@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from logging import Logger
     from .collision_claim import CollisionClaim, CollisionSettlement
     from .controller import Controller, _ManualRetryMove
-    from .placement_publication import MergedDirectorySync
+    from .placement_publication import EmptyDirectoryMerge, MergedDirectorySync
     from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths
 
 
@@ -113,6 +113,8 @@ class RetryCollisionSettlement(CollisionTerminalFence):
     admission: RetryCollisionAdmission | None = None
     scan_deadline: float | None = None
     merge_sync: MergedDirectorySync | None = None
+    empty_merge: EmptyDirectoryMerge | None = None
+    empty_merge_floor: int | None = None
 
     IO_FAILURE = RetryMoveFailure("Final move failed", 500)
     SCAN_UNAVAILABLE = RetryMoveFailure.coverage("selected_scan_unreconciled")

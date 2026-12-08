@@ -1060,7 +1060,7 @@ class _CollisionSettlement:
     claim: CollisionClaim
     epoch: int
     settled: Future[None] = field(default_factory=Future)
-    attempt: Future[collision_claim.CollisionSettlement | None] | None = None
+    attempt: Future[collision_claim.CollisionSettlement | bool | None] | None = None
     retry_at: float = 0.0
     scope: collision_claim.CollisionTerminalFence | None = None
     cancelled: Event = field(default_factory=Event)
@@ -8719,7 +8719,20 @@ class Controller:
                     return Controller.MoveFromStagingResult.DEFERRED
                 self.__collision_merge_deferred = False
                 receipt = retired_collision.merge_receipt if retired_collision is not None else None
-                merged = self.__merge_staging_directory_no_replace(
+                scanner = self.__local_scan_process
+                empty_merge = None
+                scan_floor = None
+                if retired_collision is not None and receipt is None and not retired_collision.required_sources and \
+                        local_root_invalidation is not None and isinstance(scanner, ScannerProcess) and \
+                        self.__collision_lane_idle() and getattr(self, "_Controller__collision_settlement", None) is None:
+                    snapshot = scanner.root_scan_authority_snapshot(retired_collision.authority.target.pair_id)
+                    if snapshot is not None:
+                        scan_floor = snapshot[2]
+                        claim = retired_collision.claim
+                        empty_merge = placement_publication.EmptyDirectoryMerge.bind(
+                            src, dst, claim.original, claim.destination, self._FINALIZED_RETRY_MAX_DEPTH,
+                        )
+                merged = empty_merge.receipt if empty_merge is not None else self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
                         automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
                         defer_merge_sync=retired_collision is not None and local_root_invalidation is not None,
@@ -8733,8 +8746,9 @@ class Controller:
                     assert retired_collision is not None and local_root_invalidation is not None
                     scope = RetryCollisionSettlement(
                         root=root_name, pair_id=retired_collision.authority.target.pair_id,
-                        scanner=self.__local_scan_process, invalidation=local_root_invalidation[1],
+                        scanner=scanner, invalidation=local_root_invalidation[1],
                         tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merged,
+                        empty_merge=empty_merge, empty_merge_floor=scan_floor,
                     )
                     if not self.__start_collision_terminal(retired_collision.claim, scope):
                         raise OSError(errno.EAGAIN, "could not settle retry merge durability")
@@ -9504,8 +9518,12 @@ class Controller:
             if not self.__collision_settlement_is_current(settlement) or settlement.attempt is not None:
                 return
             executor = self.__collision_executor()
+            scope = settlement.scope
+            empty_merge = scope.empty_merge if isinstance(scope, RetryCollisionSettlement) else None
             try:
-                settlement.attempt = attempt = executor.submit(merge_sync.sync)
+                attempt = (executor.submit(self.__perform_empty_retry_merge, settlement, scope) if empty_merge is not None
+                           else executor.submit(merge_sync.sync))
+                settlement.attempt = attempt
             except RuntimeError as error:
                 # This lane owns the receipt and has no competing jobs in the executor.
                 if not settlement.retry_at:
@@ -9513,10 +9531,24 @@ class Controller:
                 self.__collision_compare_executor = None
                 settlement.retry_at = time.monotonic() + 0.25
                 attempt = None
+                if empty_merge is not None:
+                    settlement.cancelled.set()
         if attempt is None:
             executor.shutdown(wait=False, cancel_futures=True)
         else:
             attempt.add_done_callback(lambda _: self.wake_process())
+
+    def __perform_empty_retry_merge(self, settlement: _CollisionSettlement, scope: RetryCollisionSettlement) -> bool:
+        if settlement.cancelled.is_set() or scope.empty_merge is None:
+            return False
+
+        def commit(remove: placement_publication.DirectoryRemoval) -> bool:
+            return self.__retry_collision_commit_allowed(
+                settlement, scope,
+                lambda permit: collision_claim.retired_collision_is_current(settlement.claim) and remove(permit),
+            )
+
+        return scope.empty_merge.remove_and_sync(scope.tracker, commit)
 
     def __perform_collision_terminal(
             self, settlement: _CollisionSettlement, compared: Future,
@@ -9557,30 +9589,61 @@ class Controller:
             return collision_claim.CollisionSettlement("retry")
         return result
 
-    def __retry_collision_commit_allowed(self, settlement: _CollisionSettlement, scope: RetryCollisionSettlement) -> bool:
+    def __retry_collision_commit_allowed(
+            self, settlement: _CollisionSettlement, scope: RetryCollisionSettlement,
+            commit: Callable[[Callable[[], bool]], bool] | None = None,
+    ) -> bool:
         authority = scope.retired.authority
         target = authority.target
-        # Match Controller.process ordering. This checkpoint only touches
-        # in-memory authorities. The collision worker owns all native I/O.
+        selected_scan = target.selected_scan
+        if selected_scan is None:
+            return False
+
+        def overlapping_command_queued() -> bool:
+            return any(
+                command.action != Controller.Command.Action.RETRY_MOVE
+                and self.__retry_root_overlaps(authority, command.filename)
+                for command in self.__command_queue.queue
+            )
+
+        def scan_current(floor: int | None) -> bool:
+            snapshot = scope.scanner.root_scan_authority_snapshot(scope.pair_id)
+            return snapshot is not None and snapshot[0] == selected_scan[0] and \
+                floor is not None and snapshot[2] <= floor
+
+        # Match Controller.process ordering. Recursive verification ran on the worker.
         with self.__persist.state_transaction(), self.__work_state_lock:
-            with self.__command_queue.mutex:
-                superseded = any(
-                    command.action != Controller.Command.Action.RETRY_MOVE and self.__retry_root_overlaps(authority, command.filename)
-                    for command in self.__command_queue.queue
-                )
-            if superseded:
-                settlement.cancelled.set()
-            if settlement.cancelled.is_set() or time.monotonic() >= authority.deadline or \
-                    self.__local_scan_process is not scope.scanner or target.selected_scan is None:
+            if commit is None:
+                with self.__command_queue.mutex:
+                    if overlapping_command_queued():
+                        settlement.cancelled.set()
+            # The retired continuation already passed the deadline-bound
+            # claim admission. Keep its ownership through durable merge.
+            if settlement.cancelled.is_set() or (commit is None and time.monotonic() >= authority.deadline) or \
+                    self.__local_scan_process is not scope.scanner:
                 return False
             try:
                 file = self.__model.get_file(target.file_id)
             except ModelError:
                 return False
-            snapshot = scope.scanner.root_scan_authority_snapshot(scope.pair_id)
-            return self.__collision_settlement_is_current(settlement) and \
-                self.__retry_collision_target_is_current(file, target) and snapshot is not None and \
-                snapshot[0] == target.selected_scan[0] and snapshot[2] <= target.selected_scan[1]
+            if not self.__collision_settlement_is_current(settlement) or \
+                    not self.__retry_collision_target_is_current(file, target):
+                return False
+            if commit is None:
+                return scan_current(selected_scan[1])
+            with self.__move_attempt_lock:
+                if self.__move_attempt_reservations.get(target.file_id) is not authority:
+                    return False
+
+            def permit_removal() -> bool:
+                # Linearize against ingress after the final native checks.
+                # These locks protect only decisions and are released before rmdir.
+                with scope.scanner.root_scan_admission_lock, self.__path_pair_refresh_lock, self.__command_queue.mutex:
+                    if self.__path_pair_refresh_requested or overlapping_command_queued():
+                        settlement.cancelled.set()
+                    return not settlement.cancelled.is_set() and scan_current(scope.empty_merge_floor)
+
+            return commit(permit_removal)
 
     def __harvest_collision_settlement(self) -> None:
         settlement = getattr(self, "_Controller__collision_settlement", None)
@@ -9604,6 +9667,12 @@ class Controller:
                 ))
                 return
             if scope.merge_sync is not None and attempt is None:
+                if scope.empty_merge is not None:
+                    self.__updater.finish_final_move_local_root_invalidation(
+                        scope.root, scope.pair_id, scope.invalidation, False,
+                    )
+                    self.__commit_retry_collision(settlement, scope, scope.RETRY_LATER)
+                    return
                 if (command := scope.take_command(scope.RETRY_LATER)) is not None:
                     self.__command_queue.put(command)
                 self.__submit_merge_sync(settlement, scope.merge_sync)
@@ -9617,6 +9686,7 @@ class Controller:
         claim = settlement.claim
         superseded = settlement.cancelled.is_set() or self.__path_pair_refresh_requested
         merging = isinstance(scope, RetryCollisionSettlement) and scope.merge_sync is not None
+        empty_merge = merging and scope.empty_merge is not None
         result = None
         sync_failed = False
         try:
@@ -9655,10 +9725,12 @@ class Controller:
                 return
         self.__updater.finish_final_move_local_root_invalidation(
             scope.root, scope.pair_id, scope.invalidation,
-            merging or scope.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
+            (merging and not empty_merge) or scope.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
         )
         if isinstance(scope, RetryCollisionSettlement):
-            decision = (scope.after_verification(superseded=superseded, confirmed=not sync_failed, now=time.monotonic())
+            decision = (scope.after_verification(
+                superseded=superseded or (empty_merge and result is False), confirmed=not sync_failed, now=time.monotonic(),
+            )
                         if merging else scope.after_comparison(result, superseded))
             if decision is None:
                 scope.scan_deadline = time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS
@@ -9666,7 +9738,7 @@ class Controller:
                     force_scan_with_caller(scope.scanner, scope.pair_id, caller="final_move")
                 except Exception:
                     decision = scope.SCAN_UNAVAILABLE
-            self.__commit_retry_collision(settlement, scope, decision, result)
+            self.__commit_retry_collision(settlement, scope, decision, None if merging else result)
             return
         assert isinstance(scope, _QueueCollisionTerminal)
         intent = scope.intent

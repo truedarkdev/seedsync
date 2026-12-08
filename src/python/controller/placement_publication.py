@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 from functools import partial
 import os
@@ -19,7 +19,7 @@ from .move_copy_ownership import MoveCopyAdmission
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .placement_observation import _MoveMutationTracker, publication_clock, publication_elapsed, publication_timing
 from .private_move_copy import PreparedMoveCopy
-from .storage_geometry import linux_mountinfo_roots, path_is_within
+from .storage_geometry import linux_mountinfo_roots, move_path_parts, path_is_within
 
 
 class MovePublicationDeferred(Exception):
@@ -212,23 +212,7 @@ def reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directo
         raise OSError(errno.EXDEV, "reparse point staging root", path)
     if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
         return
-    root_path = os.path.normcase(os.path.abspath(path))
-    if sys.platform.startswith("linux"):
-        try:
-            mount_points = linux_mountinfo_mountpoints()
-        except (OSError, ValueError) as error:
-            raise OSError(getattr(error, "errno", None) or errno.EIO,
-                          "could not inspect Linux mount boundaries", path) from error
-        for mount_point in mount_points:
-            normalized_mount = os.path.normcase(os.path.abspath(mount_point))
-            if ignored_private_directory is not None and path_is_within(normalized_mount, ignored_private_directory):
-                continue
-            try:
-                nested = os.path.commonpath([root_path, normalized_mount]) == root_path
-            except ValueError:
-                nested = False
-            if nested and normalized_mount != root_path:
-                raise OSError(errno.EXDEV, "nested Linux mount in staging tree", mount_point)
+    _reject_linux_nested_mounts(path, ignored_private_directory)
 
     def visit(candidate: str) -> None:
         with os.scandir(candidate) as entries:
@@ -245,6 +229,26 @@ def reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directo
                     visit(entry.path)
 
     visit(path)
+
+
+def _reject_linux_nested_mounts(path: str, ignored_private_directory: str | None = None) -> None:
+    if sys.platform.startswith("linux"):
+        root_path = os.path.normcase(os.path.abspath(path))
+        try:
+            mount_points = linux_mountinfo_mountpoints()
+        except (OSError, ValueError) as error:
+            raise OSError(getattr(error, "errno", None) or errno.EIO,
+                          "could not inspect Linux mount boundaries", path) from error
+        for mount_point in mount_points:
+            normalized_mount = os.path.normcase(os.path.abspath(mount_point))
+            if ignored_private_directory is not None and path_is_within(normalized_mount, ignored_private_directory):
+                continue
+            try:
+                nested = os.path.commonpath([root_path, normalized_mount]) == root_path
+            except ValueError:
+                nested = False
+            if nested and normalized_mount != root_path:
+                raise OSError(errno.EXDEV, "nested Linux mount in staging tree", mount_point)
 
 
 def linux_mountinfo_mountpoints() -> list[str]:
@@ -369,6 +373,118 @@ class MergedDirectorySync:
             return (_directory_identity(os.path.dirname(self.source)) == self.stage_parent_identity and
                     _directory_identity(self.final) == self.final_identity)
         return False
+
+
+@dataclass(frozen=True)
+class _EmptyMergeDirectory:
+    source: str
+    final: str
+    source_identity: tuple[int, int]
+    final_identity: tuple[int, int]
+    child: str | None
+
+
+DirectoryRemoval = Callable[[Callable[[], bool]], bool]
+
+
+@dataclass(frozen=True)
+class EmptyDirectoryMerge:
+    """The first empty staging directory below a retired collision."""
+
+    receipt: MergedDirectorySync
+    directories: tuple[_EmptyMergeDirectory, ...]
+
+    @classmethod
+    def bind(cls, source: str, final: str, original: str, destination: str, max_depth: int) -> EmptyDirectoryMerge | None:
+        if not sys.platform.startswith("linux") or os.rmdir not in os.supports_dir_fd:
+            return None
+        parts = move_path_parts(os.path.relpath(os.path.dirname(original), source))
+        if not parts or len(parts) > max_depth or os.path.join(final, *parts) != os.path.dirname(destination):
+            return None
+        directories = []
+        try:
+            for depth in range(len(parts) + 1):
+                stage_dir, final_dir = os.path.join(source, *parts[:depth]), os.path.join(final, *parts[:depth])
+                stage_id, final_id = _directory_identity(stage_dir), _directory_identity(final_dir)
+                if stage_id is None or final_id is None:
+                    return None
+                child = parts[depth] if depth < len(parts) else None
+                directories.append(_EmptyMergeDirectory(stage_dir, final_dir, stage_id, final_id, child))
+            receipt = MergedDirectorySync.bind(stage_dir, final_dir)
+            if receipt is None:
+                return None
+            remaining = tuple(
+                (directory.source, () if index == len(parts) - 1 else (parts[index],))
+                for index, directory in enumerate(directories[:-1])
+            )
+            plan = cls(replace(receipt, remaining_children=remaining), tuple(directories))
+            return plan if plan.is_current() else None
+        except OSError:
+            return None
+
+    def is_current(self) -> bool:
+        if not self._directories_current():
+            return False
+        for directory in self.directories:
+            with os.scandir(directory.source) as entries:
+                entry = next(entries, None)
+                if directory.child is None:
+                    if entry is not None:
+                        return False
+                elif entry is None or entry.name != directory.child or next(entries, None) is not None:
+                    return False
+        return True
+
+    def _directories_current(self) -> bool:
+        return all(
+            _directory_identity(directory.source) == directory.source_identity and
+            _directory_identity(directory.final) == directory.final_identity for directory in self.directories
+        )
+
+    def remove_and_sync(
+            self, tracker: _MoveMutationTracker, commit: Callable[[DirectoryRemoval], bool],
+    ) -> bool:
+        receipt = self.receipt
+        parent, name = os.path.split(receipt.source)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(parent, flags)
+        try:
+            leaf_fd = os.open(name, flags, dir_fd=parent_fd)
+            try:
+                parent_info, leaf_info = os.fstat(parent_fd), os.fstat(leaf_fd)
+                leaf_identity = self.directories[-1].source_identity
+                if (parent_info.st_dev, parent_info.st_ino) != receipt.stage_parent_identity or \
+                        (leaf_info.st_dev, leaf_info.st_ino) != leaf_identity or not self.is_current():
+                    return False
+                root = self.directories[0]
+                source_root, final_root = root.source, root.final
+                reject_nested_mounts_or_reparse_points(source_root)
+                reject_nested_mounts_or_reparse_points(final_root)
+                if not self.is_current():
+                    return False
+
+                def remove(permit: Callable[[], bool]) -> bool:
+                    if not self._directories_current():
+                        return False
+                    _reject_linux_nested_mounts(source_root)
+                    _reject_linux_nested_mounts(final_root)
+                    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not os.path.samestat(leaf_info, current) or not permit():
+                        return False
+                    os.rmdir(name, dir_fd=parent_fd)
+                    tracker.mutated()
+                    if os.fstat(leaf_fd).st_nlink != 0:
+                        raise OSError(errno.ESTALE, "staging directory changed during removal", receipt.source)
+                    return True
+
+                if not commit(remove):
+                    return False
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(parent_fd)
+        receipt.sync()
+        return True
 
 
 def copy_to_publish_temporary(
