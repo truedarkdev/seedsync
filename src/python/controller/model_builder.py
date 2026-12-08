@@ -53,6 +53,9 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
+from .child_transfer_projection import (
+    RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
+)
 from .effective_local_source import (
     EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
     select_effective_local_source,
@@ -8916,34 +8919,31 @@ class ModelBuilder:
         input_witness: Optional[dict] = None,
         input_facts: Optional[dict] = None,
     ) -> Optional[int]:
-        # Traverse SystemFile children tree in BFS order
-        # Store (remote, local, status, model_file) tuple in traversal frontier where remote and local
-        # correspond to the same node in both remote and local SystemFile trees, status corresponds
-        # to the LFTP status for the entire tree, and model_file corresponds to the generated ModelFile
-        # for the pair
-        # Note: in this case the frontier contains nodes that have already been process, it is
-        #       merely used for traversing children
+        # Each frontier row has already been rendered. Root status, sources,
+        # and Stop admission are fixed for the duration of this traversal.
         frontier: deque[tuple[
-            Optional[SystemFile], Optional[SystemFile], Optional[LftpJobStatus],
-            ModelFile, Optional[SystemFile], Optional[SystemFile], bool,
-            str, str, tuple[str, ...]
+            Optional[SystemFile], Optional[SystemFile], ModelFile, bool, str, str, tuple[str, ...]
         ]] = deque()
         trace_arbitration = self.__is_stop_resume_trace_enabled()
         inherited_remote_queued_child_count = 0
         downloaded_files = self.__downloaded_files
+        root_transfers = None
+        root_has_status = status is not None
+        root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
         if remote or local:
             _root_full_path = root_model_file.full_path
             _root_file_id = root_file_id if root_file_id is not None else root_model_file.file_id
+            if status is not None and status.state == LftpJobStatus.State.RUNNING and \
+                    not self.__is_stopped_file(status.file_id, remote, local, status):
+                root_transfers = RootChildTransferIndex(status)
             frontier.append((
-                remote, local, status, root_model_file, remote, local,
-                bool(getattr(local, "has_staging_collision", False)),
+                remote, local, root_model_file, bool(getattr(local, "has_staging_collision", False)),
                 _root_full_path, _root_file_id, (),
             ))
         while frontier:
             (
-                _remote, _local, _status, _model_file, _root_remote, _root_local,
-                _ancestor_has_staging_collision, _model_full_path, _model_file_id,
-                _ancestor_file_ids,
+                _remote, _local, _model_file, _ancestor_has_staging_collision,
+                _model_full_path, _model_file_id, _ancestor_file_ids,
             ) = frontier.popleft()
             _remote_children: dict[str, SystemFile] = {sf.name: sf for sf in _remote.iter_children()} if _remote else {}
             _local_children: dict[str, SystemFile] = {sf.name: sf for sf in _local.iter_children()} if _local else {}
@@ -8992,79 +8992,34 @@ class ModelBuilder:
                     )
                 )
 
-                # Set the state, first matching criteria below decides state
-                #   child is a directory: Default
-                #   child is active: Downloading
-                #   child local_size >= remote_size: Downloaded
-                #   remote child exists and root is Queued or Downloading: Queued
-                #   Default
-                # Result:
-                #   subdirectories are always Default
-                #   downloading files are Downloading
-                #   finished files are Downloaded
-                #   Queued and Downloading root's unfinished files are Queued
-                #   Local-only files are Default
-                _child_current_transfer_state: Optional[_TransferState] = None
-                _child_recent_transfer_state: Optional[_TransferState] = None
-                _child_arbitration_source = "scan_only"
                 _child_status = self.__lftp_statuses.get(_child_file_id)
-                _child_live_status: Optional[LftpJobStatus] = None
-                if _child_status is not None and _child_status.state == LftpJobStatus.State.RUNNING and \
-                        _child_status.type in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.GET) and \
-                        not self.__is_stopped_file(_child_status.file_id, _root_remote, _root_local, _child_status) and \
-                        not _child_is_stopped:
-                    _child_live_status = _child_status
-                    _child_current_transfer_state = self.__transfer_state(_child_status.total_transfer_state)
-                    _child_arbitration_source = "canonical_child_status"
-                elif _child_status is not None and _child_status.state == LftpJobStatus.State.QUEUED and \
-                        _child_status.type in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.GET) and _status is None and \
-                        not self.__is_stopped_file(_child_status.file_id, _root_remote, _root_local, _child_status) and \
-                        not _child_is_stopped:
-                    _child_live_status = _child_status
-                    _child_arbitration_source = "canonical_child_queued_status"
-                elif _status and _status.state == LftpJobStatus.State.RUNNING and \
-                        not self.__is_stopped_file(_status.file_id, _root_remote, _root_local, _status) and \
-                        not _child_is_stopped:
-                    # Transfer states are in root-relative paths.
-                    _child_status_path = "/".join(_child_full_path.split(os.sep)[1:])
-                    for active_name, active_state in _status.get_active_file_transfer_states():
-                        if active_name == _child_status_path:
-                            _child_current_transfer_state = self.__transfer_state(active_state)
-                            break
-                    if _child_current_transfer_state is not None:
-                        _child_live_status = _status
-                        _child_arbitration_source = "live_status"
-                if _child_current_transfer_state is None and _status is None and _child_status is None:
+                canonical = None
+                if not _child_is_stopped and _child_status is not None and \
+                        canonical_child_status_eligible(_child_status, root_has_status=root_has_status) and \
+                        not self.__is_stopped_file(_child_status.file_id, remote, local, _child_status):
+                    canonical = _child_status
+                live = select_child_live_status(
+                    canonical, root_transfers if not _child_is_stopped else None, _child_full_path,
+                )
+                _child_live_status = live.status
+                _child_current_transfer_state = self.__transfer_state(live.raw_transfer) \
+                    if live.has_current_transfer else None
+                _child_recent_transfer_state = None
+                if _child_current_transfer_state is None and not root_has_status and _child_status is None:
                     _child_recent_transfer_state = self.__get_recent_live_transfer_state(
-                        _child_file_id,
-                        _remote_child,
-                        _local_child,
-                        _root_remote,
-                        _root_local
+                        _child_file_id, _remote_child, _local_child, remote, local,
                     )
-                    if _child_recent_transfer_state is not None:
-                        _child_arbitration_source = "recent_live_snapshot"
-                if _is_dir:
-                    _child_model_file.state = ModelFile.State.DEFAULT
-                elif _child_current_transfer_state:
-                    _child_model_file.state = ModelFile.State.DOWNLOADING
-                elif _child_recent_transfer_state:
-                    _child_model_file.state = ModelFile.State.DOWNLOADING
-                elif _child_status is not None and _child_live_status is _child_status and \
-                        _child_status.state == LftpJobStatus.State.QUEUED and _status is None:
-                    _child_model_file.state = ModelFile.State.QUEUED
-                elif _remote_child and _local_child is not None and \
-                        self.__is_authoritative_local_file(_local_child) and \
-                        _local_child.size >= _remote_child.size:
-                    _child_model_file.state = ModelFile.State.DOWNLOADED
-                elif _remote_child and not _child_is_stopped and \
-                        root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING):
-                    _child_model_file.state = ModelFile.State.QUEUED
-                    _child_arbitration_source = "queued_by_root_state"
-                else:
-                    _child_model_file.state = ModelFile.State.DEFAULT
-                    if _child_is_stopped and _status is not None:
-                        _child_arbitration_source = "suppressed_stopped_live_status"
+                rendering = select_child_rendering(
+                    live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,
+                    local_complete=(
+                        _remote_child is not None and _local_child is not None and
+                        self.__is_authoritative_local_file(_local_child) and _local_child.size >= _remote_child.size
+                    ),
+                    remote_present=_remote_child is not None, root_active=root_active,
+                    root_has_status=root_has_status, explicitly_stopped=_child_is_stopped,
+                )
+                _child_model_file.state = rendering.state
+                _child_arbitration_source = rendering.source
 
                 _child_raw_transfer_state = _child_current_transfer_state
                 if _child_current_transfer_state is not None and \
@@ -9164,7 +9119,7 @@ class ModelBuilder:
                         )
                 # add child to frontier
                 frontier.append((
-                    _remote_child, _local_child, _status, _child_model_file, _root_remote, _root_local,
+                    _remote_child, _local_child, _child_model_file,
                     _ancestor_has_staging_collision or
                     bool(getattr(_local_child, "has_staging_collision", False)),
                     _child_full_path, _child_file_id, (_model_file_id,) + _ancestor_file_ids,
