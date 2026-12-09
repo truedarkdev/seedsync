@@ -6156,28 +6156,32 @@ class Controller:
         except Exception:
             selected = None
         diagnostic = None
+        root_ids: set[str] = set()
+        for file_id in file_ids:
+            try:
+                path = self.__scoped_file_path(scope_id, file_id)
+            except ModelPageCursorError:
+                continue
+            root_name, separator, _ = path.partition(os.sep)
+            root_ids.add(ModelFile.build_file_id(root_name, expected_path_pair_id) if separator else file_id)
+        ordered_root_ids = sorted(root_ids)
         with self.__model_lock:
-            root_ids: set[str] = set()
-            for file_id in file_ids:
-                try:
-                    path = self.__scoped_file_path(scope_id, file_id)
-                except ModelPageCursorError:
-                    continue
-                root_name = path.split(os.sep)[0]
-                root_ids.add(ModelFile.build_file_id(root_name, expected_path_pair_id))
+            model = self.__model
             records: list[dict[str, object]] = []
             removed_root_ids: list[str] = []
-            for root_id in sorted(root_ids):
+            for root_id in ordered_root_ids:
                 try:
-                    root = self.__model.get_file(root_id)
+                    root = model.get_file(root_id)
                 except ModelError:
                     removed_root_ids.append(root_id)
                     continue
                 if root.path_pair_id == expected_path_pair_id:
-                    records.append(self._model_file_page_record_with_overlay(root))
+                    # The legacy name fallback can resolve a different indexed identity.
+                    indexed_id = root_id if model.has_root_file(root_id) else None
+                    records.append(self._model_file_page_record_with_overlay(root, indexed_id))
                     if selected is not None and root_id == selected[0]:
                         try:
-                            source = self.__model.private_selected_publication(root_id)
+                            source = model.private_selected_publication(root_id)
                             diagnostic = {"source": source or {"source": "omitted"},
                                           "projection_ref": secrets.token_hex(12)}
                         except Exception:
@@ -6185,8 +6189,8 @@ class Controller:
                 else:
                     removed_root_ids.append(root_id)
             result = {
-                "model_version": self.__model.scope_version(expected_path_pair_id),
-                "_global_model_version": self.__model.version,
+                "model_version": model.scope_version(expected_path_pair_id),
+                "_global_model_version": model.version,
                 "records": records,
                 "removed_file_ids": removed_root_ids,
             }

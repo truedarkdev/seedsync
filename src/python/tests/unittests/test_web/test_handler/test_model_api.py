@@ -1536,6 +1536,54 @@ class TestModelApi(unittest.TestCase):
         self.assertEqual([], removed["records"])
         self.assertEqual([root.file_id], removed["removed_file_ids"])
 
+    def test_scoped_patch_reads_model_after_primitive_batch_preparation(self):
+        pair = "pair-a"
+        root = self._file("published-during-preparation", pair, directory=True)
+        child = self._file("child", pair)
+        root.add_child(child)
+        missing = self._file("missing", pair)
+        peer = self._file("unrelated", "pair-b")
+        lock = self.controller._Controller__model_lock
+        prepared, resume = threading.Event(), threading.Event()
+
+        def updates():
+            yield child.file_id
+            prepared.set()
+            self.assertTrue(resume.wait(3))
+            yield from (root.file_id, peer.file_id, missing.file_id, "malformed")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            snapshot = pool.submit(self.controller.get_model_root_updates, pair, updates())
+            try:
+                self.assertTrue(prepared.wait(2))
+                self.assertTrue(lock.acquire(blocking=False), "root identity preparation held the model lock")
+                try:
+                    self.model.add_file(root)
+                    self.model.add_file(peer)
+                finally:
+                    lock.release()
+            finally:
+                resume.set()
+            first = snapshot.result(timeout=2)
+        self.assertEqual([root.file_id], [row["file_id"] for row in first["records"]])
+        self.assertEqual([missing.file_id], first["removed_file_ids"])
+        self.assertEqual(1, first["model_version"])
+        self.assertEqual(2, first["_global_model_version"])
+
+    def test_scoped_patch_name_fallback_uses_the_resolved_identity(self):
+        pair = "pair-a"
+        requested = ModelFile.build_file_id("missing", pair)
+        lookalike = self._file(requested, pair)
+        lookalike.state = ModelFile.State.DOWNLOADING
+        lookalike.transferred_size = 27
+        self.model.add_file(lookalike)
+        self.assertFalse(self.model.has_root_file(requested))
+
+        updates = self.controller.get_model_root_updates(pair, [requested])
+        self.assertEqual([], updates["removed_file_ids"])
+        self.assertEqual([lookalike.file_id], [row["file_id"] for row in updates["records"]])
+        self.assertEqual(27, updates["records"][0]["transferred_size"])
+
     def test_scoped_stream_update_uses_root_patch_without_a_page_rescan(self):
         root = self._file("root", "pair-a")
         self.model.add_file(root)
