@@ -81,7 +81,7 @@ from .queue_trace import (
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
-from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths
+from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners
 from .retry_move import (
     MoveFromStagingResult, RetainCollisionClaim, RetiredRetryCollision, RetryCollisionDecision, RetryCollisionSettlement,
     RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
@@ -1724,6 +1724,7 @@ class Controller:
         self.__path_pair_refresh_requested = False
         self.__path_pair_refresh_generation = 0
         self.__path_pair_refresh_completed_generation = 0
+        self.__deferred_path_pair_refresh: Future[int] | None = None
         self.__reconciled_local_path_pair_ids: set[str | None] = set()
         self.__reconciled_remote_path_pair_ids: set[str | None] = set()
         self.__scan_authority_tokens: dict[
@@ -3659,6 +3660,17 @@ class Controller:
     ) -> PathPairRuntime:
         if enabled_path_pairs is None:
             enabled_path_pairs = self.__get_enabled_path_pairs()
+        retirement = None
+        if active_files is not None and self.__started:
+            retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
+            if retirement is None:
+                retirement = self.__retired_path_pair_scanners = RetiredPathPairScanners(
+                    lambda process: self.__teardown_process("retired scanner", process, terminate=False),
+                    partial(self.__close_path_pair_active_scanner, "old"),
+                    self.wake_process, self.logger,
+                )
+            if not retirement.available():
+                raise ControllerError("Path pair refresh is waiting for retired scanners")
         with ExitStack() as cleanup:
             replacement = self.__prepare_path_pair_runtime(enabled_path_pairs, cleanup)
             previous = self.__capture_path_pair_runtime()
@@ -3692,7 +3704,6 @@ class Controller:
                         self.__next_lftp_status_poll_at = None
                         self.__lftp_status_poll_correlation = None
                         self.__lftp_idle_status_authoritative = False
-                        self.__teardown_path_pair_runtime_scanners(previous, "old")
             except Exception:
                 if activating_scanners:
                     cleanup.close()
@@ -3707,6 +3718,8 @@ class Controller:
                     raise _PathPairRuntimeRestoreError(message) from restore_exc
                 raise
             cleanup.pop_all()
+        if retirement is not None:
+            retirement.retire(previous)
         return previous
 
     def __configure_path_pair_runtime_paths(self, paths: PathPairRuntimePaths, *, transfer_first: bool = False) -> None:
@@ -4637,9 +4650,14 @@ class Controller:
                 raise ControllerError(self.__path_pair_runtime_error)
             return
         with self.__path_pair_refresh_lock:
-            self.__path_pair_refresh_requested = True
-            self.__path_pair_refresh_generation += 1
-            requested_generation = self.__path_pair_refresh_generation
+            request: int | Future[int]
+            if self.__path_pair_refresh_requested or self.__path_pair_refresh_has_capacity_locked():
+                request = self.__admit_path_pair_refresh_locked()
+            else:
+                # Waiting for the previous activation or retired scanners
+                # changes no current placement authority until admission.
+                request = getattr(self, "_Controller__deferred_path_pair_refresh", None) or Future()
+                self.__deferred_path_pair_refresh = request
         self.wake_process()
 
         if not wait:
@@ -4650,7 +4668,9 @@ class Controller:
         deadline = time.monotonic() + timeout_secs
         while time.monotonic() < deadline:
             with self.__path_pair_refresh_lock:
-                if self.__path_pair_refresh_completed_generation >= requested_generation:
+                if isinstance(request, Future) and request.done():
+                    request = request.result()
+                if isinstance(request, int) and self.__path_pair_refresh_completed_generation >= request:
                     break
             time.sleep(Constants.MAIN_THREAD_SLEEP_INTERVAL_IN_SECS)
         else:
@@ -4658,6 +4678,21 @@ class Controller:
 
         if self.__path_pair_runtime_error is not None:
             raise ControllerError(self.__path_pair_runtime_error)
+
+    def __path_pair_refresh_has_capacity_locked(self) -> bool:
+        retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
+        return (self.__path_pair_refresh_completed_generation >= self.__path_pair_refresh_generation and
+                (retirement is None or retirement.available()))
+
+    def __admit_path_pair_refresh_locked(self) -> int:
+        self.__path_pair_refresh_requested = True
+        self.__path_pair_refresh_generation += 1
+        generation = self.__path_pair_refresh_generation
+        deferred = getattr(self, "_Controller__deferred_path_pair_refresh", None)
+        if deferred is not None:
+            self.__deferred_path_pair_refresh = None
+            deferred.set_result(generation)
+        return generation
 
     def request_lftp_reconfigure(self):
         with self.__model_lock:
@@ -4869,7 +4904,10 @@ class Controller:
     def __consume_path_pair_refresh_request(self):
         with self.__path_pair_refresh_lock:
             if not self.__path_pair_refresh_requested:
-                return None
+                if getattr(self, "_Controller__deferred_path_pair_refresh", None) is None or \
+                        not self.__path_pair_refresh_has_capacity_locked():
+                    return None
+                self.__admit_path_pair_refresh_locked()
             if (getattr(self, "_Controller__collision_preparation", None) is not None or
                     getattr(self, "_Controller__collision_compare_claim", None) is not None) and \
                     not self.__cancel_and_settle_collision_claim_for_refresh():
@@ -4904,15 +4942,9 @@ class Controller:
         )
 
     def __teardown_path_pair_runtime_scanners(self, runtime: PathPairRuntime, label: str) -> None:
-        def stop_process(process: AppProcess | None) -> bool:
-            return self.__teardown_process(
-                "refresh process {}".format(getattr(process, "name", "?")),
-                process,
-            )
-
-        active_stopped = stop_process(runtime.active_process)
-        stop_process(runtime.local_process)
-        stop_process(runtime.remote_process)
+        active_stopped = self.__teardown_process("refresh active scanner", runtime.active_process)
+        self.__teardown_process("refresh local scanner", runtime.local_process)
+        self.__teardown_process("refresh remote scanner", runtime.remote_process)
         if active_stopped:
             self.__close_path_pair_active_scanner(label, runtime.active_scanner)
 
@@ -5337,6 +5369,9 @@ class Controller:
                 self.__validate_worker.close()
                 if active_scan_process_stopped:
                     self.__best_effort_teardown("active scanner close", self.__active_scanner.close)
+                retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
+                if retirement is not None:
+                    retirement.close(self.__JOIN_TIMEOUT_IN_SECS * 3)
                 self.__best_effort_teardown("mp logger stop", self.__mp_logger.stop)
                 self.__started = False
                 self.__startup_failed = False

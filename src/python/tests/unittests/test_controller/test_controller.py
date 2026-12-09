@@ -44,7 +44,9 @@ from controller.stop_settlement import StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
-from controller.path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths
+from controller.path_pair_runtime import (
+    PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners,
+)
 from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
@@ -5417,6 +5419,7 @@ class TestController(unittest.TestCase):
 
         with patch.object(self.controller, "_Controller__preflight_runtime_storage_roots") as preflight:
             self.controller._Controller__apply_path_pair_refresh()
+        self.controller._Controller__retired_path_pair_scanners.close(3)
 
         preflight.assert_called_once_with(
             [pair_a],
@@ -5571,7 +5574,7 @@ class TestController(unittest.TestCase):
         })
 
     @patch("controller.controller.ScannerProcess")
-    def test_refresh_path_pairs_skips_old_active_scanner_close_when_old_active_process_stays_alive(self, scanner_process_cls):
+    def test_refresh_path_pairs_retains_old_active_scanner_until_its_process_stops(self, scanner_process_cls):
         movies_pair = PathPair(
             id="movies",
             name="Movies",
@@ -5602,6 +5605,15 @@ class TestController(unittest.TestCase):
         self.controller._Controller__set_active_scanner_files = MagicMock()
         old_active_process.is_alive.return_value = True
         old_active_process.name = "old active scan process"
+        retry_join, release = threading.Event(), threading.Event()
+
+        def held_retry_join(timeout):
+            if old_active_process.join.call_count > 1:
+                retry_join.set()
+                assert release.wait(5)
+                old_active_process.is_alive.return_value = False
+
+        old_active_process.join.side_effect = held_retry_join
         old_local_process.is_alive.return_value = False
         old_remote_process.is_alive.return_value = False
         new_active_process = MagicMock()
@@ -5612,12 +5624,74 @@ class TestController(unittest.TestCase):
         with patch.object(self.controller, "_Controller__preflight_runtime_storage_roots"):
             self.controller._Controller__apply_path_pair_refresh()
 
+        retirement = self.controller._Controller__retired_path_pair_scanners
+        try:
+            self.assertTrue(retry_join.wait(3))
+            self.assertFalse(retirement.available())
+            self.controller.refresh_path_pairs()
+            self.assertIsNone(self.controller._Controller__consume_path_pair_refresh_request())
+            self.assertFalse(self.controller._Controller__path_pair_refresh_requested)
+            self.assertEqual(0, self.controller._Controller__path_pair_refresh_generation)
+            waiting = self.controller._Controller__deferred_path_pair_refresh
+            self.assertFalse(waiting.done())
+            old_active_process.close_queues.assert_not_called()
+            old_active_scanner.close.assert_not_called()
+            old_local_process.close_queues.assert_called_once_with()
+            old_remote_process.close_queues.assert_called_once_with()
+            for worker in (new_active_process, new_local_process, new_remote_process):
+                worker.close_queues.assert_not_called()
+        finally:
+            release.set()
+            deadline = time.monotonic() + 3
+            try:
+                while not retirement.available() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertTrue(retirement.available())
+                self.assertEqual(1, self.controller._Controller__consume_path_pair_refresh_request())
+                self.assertEqual(1, waiting.result(timeout=0))
+            finally:
+                retirement.close(3)
         old_active_process.terminate.assert_called_once_with()
-        old_active_process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
-        old_active_process.close_queues.assert_not_called()
-        old_active_scanner.close.assert_not_called()
-        old_local_process.close_queues.assert_called_once_with()
-        old_remote_process.close_queues.assert_called_once_with()
+        self.assertEqual(2, old_active_process.join.call_count)
+        old_active_process.close_queues.assert_called_once_with()
+        old_active_scanner.close.assert_called_once_with()
+
+    def test_retired_scanner_retries_unexpected_settlement_failure_and_keeps_custody_at_close(self):
+        runtime = self.controller._Controller__capture_path_pair_runtime()
+        entered, release = threading.Event(), threading.Event()
+        drained = []
+        local_attempts = 0
+
+        def settle(process):
+            nonlocal local_attempts
+            if process is runtime.local_process:
+                local_attempts += 1
+                if local_attempts == 1:
+                    raise RuntimeError("unexpected local scanner join error")
+                entered.set()
+                assert release.wait(5)
+            drained.append(process)
+            return True
+
+        close_active = MagicMock()
+        owner = RetiredPathPairScanners(settle, close_active, self.controller.wake_process, self.controller.logger)
+        try:
+            owner.retire(runtime)
+            self.assertTrue(entered.wait(2))
+            owner.close(0)
+            self.assertFalse(owner.available())
+            self.assertEqual([runtime.active_process, runtime.remote_process], drained)
+            with self.assertRaises(RuntimeError):
+                owner.retire(runtime)
+        finally:
+            release.set()
+            owner.close(3)
+        owner.close(0)
+        self.assertEqual([runtime.active_process, runtime.remote_process, runtime.local_process], drained)
+        self.assertEqual(2, local_attempts)
+        for process in (runtime.active_process, runtime.local_process, runtime.remote_process):
+            process.terminate.assert_called_once_with()
+        close_active.assert_called_once_with(runtime.active_scanner)
 
     def test_refresh_path_pairs_marks_pending_refresh_when_started(self):
         self.controller._Controller__started = True
@@ -5654,9 +5728,15 @@ class TestController(unittest.TestCase):
 
         self.controller.process()
 
-        self.assertEqual(2, self.controller._Controller__path_pair_refresh_generation)
+        self.assertEqual(1, self.controller._Controller__path_pair_refresh_generation)
         self.assertEqual(1, self.controller._Controller__path_pair_refresh_completed_generation)
-        self.assertTrue(self.controller._Controller__path_pair_refresh_requested)
+        self.assertFalse(self.controller._Controller__path_pair_refresh_requested)
+        waiting = self.controller._Controller__deferred_path_pair_refresh
+        self.assertFalse(waiting.done())
+        self.controller._Controller__apply_path_pair_refresh.side_effect = None
+        self.controller.process()
+        self.assertEqual(2, waiting.result(timeout=0))
+        self.assertEqual(2, self.controller._Controller__path_pair_refresh_completed_generation)
 
     def test_refresh_path_pairs_clears_runtime_error_after_recovery(self):
         self.controller._Controller__started = True

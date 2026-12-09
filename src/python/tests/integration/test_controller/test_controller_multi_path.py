@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import shlex
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from multiprocessing.process import BaseProcess
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -1128,6 +1128,175 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertFalse(os.path.exists(stage))
         with open(final, "rb") as file:
             self.assertEqual(bytes([255]) * size, file.read())
+
+    def test_committed_refresh_does_not_wait_for_retired_scanner_before_peer_queue(self):
+        self._exercise_refresh_during_old_join(followup=False)
+
+    def test_followup_refresh_waits_without_fencing_peer_final_placement(self):
+        self._exercise_refresh_during_old_join(followup=True)
+
+    def _exercise_refresh_during_old_join(self, *, followup):
+        names = ("existing-peer", "queued-peer")
+        for name, size in zip(names, (4 * 1024 * 1024, 256 * 1024)):
+            remote = os.path.join(self.remote_tv, name)
+            os.mkdir(remote)
+            self._write_file(remote, "part.bin", size)
+        self._allow_group_access(self.remote_tv)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (
+            self.movies_pair_id, self.tv_pair_id,
+        )), "Both pairs must reconcile before the peer is queued")
+        app = self._authenticated_delete_app()
+
+        def queue_folder(name):
+            file_id = ModelFile.build_file_id(name, self.tv_pair_id)
+            query = urlencode({"file_id": file_id, "path_pair_id": self.tv_pair_id})
+            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+
+        def current_scanners():
+            return tuple(getattr(controller, f"_Controller__{role}_scan_process")
+                         for role in ("active", "local", "remote"))
+
+        running = ModelFile.build_file_id(names[0], self.tv_pair_id)
+        stage = os.path.join(controller._Controller__get_staging_path(self.tv_pair_id), names[0], "part.bin")
+        def running_bytes():
+            frame = controller.get_model_root_updates(self.tv_pair_id, [running])
+            return frame["records"][0]["transferred_size"]
+
+        def stage_bytes():
+            return os.path.getsize(stage) if os.path.isfile(stage) else 0
+
+        previous = current_scanners()
+        retired_local = previous[1]
+        native_join = ScannerProcess.join
+        entered, release, stop, progressed, followup_request = (Event() for _ in range(5))
+        wait_started = []
+        native_refresh = controller.refresh_path_pairs
+        refresh_requests = 0
+
+        def observe_refresh(*args, **kwargs):
+            nonlocal refresh_requests
+            refresh_requests += 1
+            if refresh_requests == 2:
+                followup_request.set()
+            return native_refresh(*args, **kwargs)
+
+        def held_join(process, timeout=None):
+            if process is retired_local:
+                wait_started.append(time.monotonic())
+                entered.set()
+                assert release.wait(12), "Retirement barrier expired"
+            return native_join(process, timeout)
+
+        def pump():
+            while not stop.is_set():
+                controller.process()
+                if entered.is_set() and (running_bytes() or 0) > bytes_before:
+                    progressed.set()
+                stop.wait(0.02)
+
+        with ThreadPoolExecutor(max_workers=2) as http, ThreadPoolExecutor(max_workers=1) as turns:
+            initial_queue = http.submit(queue_folder, names[0])
+            self._process_until(initial_queue.done, "Initial authenticated peer Queue did not return")
+            self.assertEqual(200, initial_queue.result().status_int)
+            self._process_until(lambda: stage_bytes() > 0 and (running_bytes() or 0) > 0,
+                                "Existing peer must publish actual Stage progress")
+            bytes_before, stage_before = running_bytes(), stage_bytes()
+            with patch.object(ScannerProcess, "join", held_join), \
+                    patch.object(controller, "refresh_path_pairs", observe_refresh):
+                refresh = http.submit(app.put_json, f"/server/path-pairs/{self.movies_pair_id}", {"enabled": False})
+                ticker = turns.submit(pump)
+                second = None
+                try:
+                    self.assertTrue(entered.wait(4), "Refresh did not reach retirement of the exact old scanner")
+                    replacement = current_scanners()
+                    self.assertTrue(all(old is not new and new.is_alive() for old, new in zip(previous, replacement)))
+                    self.assertNotIn(self.movies_pair_id, controller._Controller__path_pairs_by_id)
+                    if followup:
+                        self.assertEqual(200, refresh.result(timeout=2).status_int)
+                        second = http.submit(app.put_json, f"/server/path-pairs/{self.movies_pair_id}", {"enabled": True})
+                        self.assertTrue(followup_request.wait(2), "Follow-up did not reach refresh after saving")
+                        self.assertTrue(self.context.path_pair_manager.get_pair_by_id(self.movies_pair_id).enabled)
+                        deadline = time.monotonic() + 2
+                        while not (controller._Controller__path_pair_refresh_requested or
+                                   getattr(controller, "_Controller__deferred_path_pair_refresh", None) is not None):
+                            self.assertLess(time.monotonic(), deadline, "Follow-up refresh was never recorded")
+                            time.sleep(0.01)
+                    queue = http.submit(queue_folder, names[1])
+                    try:
+                        self.assertEqual(200, queue.result(timeout=2.5).status_int)
+                    except TimeoutError:
+                        print(f"retired scanner held: elapsed_ms={(time.monotonic()-wait_started[0])*1000:.1f} "
+                              f"queue_done={queue.done()} refresh_done={refresh.done()} "
+                              f"stage_before={stage_before} stage_now={stage_bytes()} "
+                              f"bytes_before={bytes_before} bytes_now={running_bytes()}", flush=True)
+                        self.fail("Retired scanner join still blocks independent authenticated Queue")
+                    self.assertEqual(200, refresh.result(timeout=1).status_int)
+                    self.assertTrue(progressed.wait(1), "Existing peer did not publish newer bytes during old join")
+                    self.assertGreater(stage_bytes(), stage_before)
+                    if second is not None:
+                        peer_final = os.path.join(self.local_tv, names[1], "part.bin")
+                        deadline = time.monotonic() + 2.5
+                        while not os.path.isfile(peer_final) and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        print(f"follow-up refresh before drain release: "
+                              f"generation={controller._Controller__path_pair_refresh_generation} "
+                              f"requested={controller._Controller__path_pair_refresh_requested} "
+                              f"queue_status={queue.result().status_int} final={os.path.isfile(peer_final)} "
+                              f"followup_done={second.done()}", flush=True)
+                        self.assertFalse(second.done())
+                        self.assertTrue(os.path.isfile(peer_final), "Follow-up refresh fenced disjoint Final placement")
+                        self.assertEqual(1, controller._Controller__path_pair_refresh_generation)
+                        self.assertFalse(controller._Controller__path_pair_refresh_requested)
+                    self.assertFalse(release.is_set())
+                    print(f"retired scanner held: elapsed_ms={(time.monotonic()-wait_started[0])*1000:.1f} "
+                          f"queue_done={queue.done()} refresh_done={refresh.done()} "
+                          f"stage_before={stage_before} stage_now={stage_bytes()} "
+                          f"bytes_before={bytes_before} bytes_now={running_bytes()}", flush=True)
+                finally:
+                    release.set()
+                    stop.set()
+                    ticker.result(timeout=6)
+                    if second is not None:
+                        self._process_until(second.done, "Follow-up refresh did not run after the old scanner drained")
+            if second is not None:
+                self.assertEqual(200, second.result().status_int)
+                self.assertIn(self.movies_pair_id, controller._Controller__path_pairs_by_id)
+                self.assertEqual(2, controller._Controller__path_pair_refresh_completed_generation)
+            self.assertEqual(1, len(wait_started))
+            for name in names:
+                final = os.path.join(self.local_tv, name, "part.bin")
+                file_id = ModelFile.build_file_id(name, self.tv_pair_id)
+                self._process_until(lambda: controller._Controller__model.get_file(file_id).state ==
+                                    ModelFile.State.DOWNLOADED, "Peer did not publish verified Downloaded")
+                with open(final, "rb") as downloaded, open(os.path.join(self.remote_tv, name, "part.bin"), "rb") as source:
+                    self.assertEqual(source.read(), downloaded.read())
+
+    def test_new_controller_after_exit_can_lazily_retire_its_own_scanners(self):
+        self._start_controller()
+        stopped_controller = self.controller
+        stopped_controller.refresh_path_pairs()
+        self._process_until(lambda: stopped_controller._Controller__path_pair_refresh_completed_generation == 1,
+                            "Initial runtime refresh did not complete")
+        previous_owner = stopped_controller._Controller__retired_path_pair_scanners
+        stopped_local = stopped_controller._Controller__local_scan_process
+        stopped_controller.exit()
+        self.controller = None
+        self.assertFalse(previous_owner.available())
+        with self.assertRaisesRegex(RuntimeError, "Scanner coordinator has already been started"):
+            stopped_local.start()
+
+        self._start_controller()
+        self.assertFalse(hasattr(self.controller, "_Controller__retired_path_pair_scanners"))
+        self.controller.refresh_path_pairs()
+        self._process_until(lambda: self.controller._Controller__path_pair_refresh_completed_generation == 1,
+                            "New runtime refresh did not complete")
+        self.assertIsNot(previous_owner, self.controller._Controller__retired_path_pair_scanners)
+        self.assertTrue(self.controller._Controller__local_scan_process.is_alive())
 
 
 if __name__ == "__main__":
