@@ -10543,13 +10543,14 @@ class TestModelUpdater(unittest.TestCase):
         builder.set_local_files([old])
         builder.set_remote_files([old])
         old_id = ModelFile.build_file_id("old.bin", "pair-a")
+        retained_failure_id = ModelFile.build_file_id("old.bin", "disabled-pair")
         # These persisted values are already reflected in the cached live
         # model. The final scan alone must therefore be enough to remove them.
         builder.set_downloaded_files({old_id})
         builder.set_downloaded_timestamps({old_id: 1.0})
         builder.set_extracted_files({old_id})
         builder.set_final_move_succeeded_files({old_id})
-        builder.set_move_failed_files({old_id})
+        builder.set_move_failed_files({old_id, retained_failure_id})
         live_model = builder.build_model()
         builder.build_model = MagicMock(wraps=builder.build_model)
         empty_final = ScannerResult(
@@ -10566,16 +10567,22 @@ class TestModelUpdater(unittest.TestCase):
         persist.downloaded_timestamps = {old_id: 1.0}
         persist.extracted_file_names = {old_id}
         persist.final_move_succeeded_file_names = {old_id}
-        persist.move_failure_counts = {old_id: controller._Controller__MAX_MOVE_FAILURES}
+        persist.move_failure_counts = {
+            old_id: controller._Controller__MAX_MOVE_FAILURES,
+            retained_failure_id: controller._Controller__MAX_MOVE_FAILURES,
+        }
 
-        ModelUpdater(controller).update()
+        with patch.object(ModelUpdater, "_safe_stale_marker_ids", wraps=ModelUpdater._safe_stale_marker_ids) as stale:
+            ModelUpdater(controller).update()
 
+        marker_snapshots = [call.args[0] for call in stale.call_args_list]
+        self.assertEqual(1, marker_snapshots.count({old_id, retained_failure_id}))
         self.assertEqual(set(), live_model.get_file_ids())
         self.assertEqual(set(), persist.downloaded_file_names)
         self.assertEqual({}, persist.downloaded_timestamps)
         self.assertEqual(set(), persist.extracted_file_names)
         self.assertEqual(set(), persist.final_move_succeeded_file_names)
-        self.assertEqual({}, persist.move_failure_counts)
+        self.assertEqual({retained_failure_id: controller._Controller__MAX_MOVE_FAILURES}, persist.move_failure_counts)
         builder.build_model.assert_not_called()
 
     def test_pair_candidate_runs_existing_auto_purge_lifecycle_for_new_local_only_root(self):
@@ -20374,7 +20381,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(
             {stale},
             ModelUpdater._safe_stale_marker_ids(
-                {active, stale}, {active}, set(), set(), set(),
+                {active, stale}, {active}, set(), set(),
             ),
         )
 

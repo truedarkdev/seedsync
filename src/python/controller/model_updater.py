@@ -6378,7 +6378,6 @@ class ModelUpdater(_ControllerCoreAccess):
         cls,
         markers: set[str],
         active_model_ids: set[str],
-        active_model_names: set[str],
         pending_ids: set[str],
         path_pair_ids: set[str],
     ) -> set[str]:
@@ -13749,10 +13748,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 # just reconciled, not of the root collection captured when
                 # this tick began.  This is material for a pair candidate
                 # whose selected root was removed.
-                existing_file_ids = new_model.get_file_ids()
+                active_model_ids = new_model.get_file_ids()
                 if reconciliation_healthy:
                     for extracted_file_name in persist.extracted_file_names:
-                        if extracted_file_name in existing_file_ids:
+                        if extracted_file_name in active_model_ids:
                             file = new_model.get_file(extracted_file_name)
                             if file.state == ModelFile.State.DELETED:
                                 remove_extracted_file_names.add(extracted_file_name)
@@ -13771,8 +13770,6 @@ class ModelUpdater(_ControllerCoreAccess):
                                 })
                     model_builder.set_extracted_files(persist.extracted_file_names)
 
-                active_model_names = set(new_model.get_file_names())
-                active_model_ids = set(new_model.get_file_ids())
                 if reconciliation_healthy:
                     enabled_path_pair_ids = set(
                         getattr(controller, "_Controller__path_pairs_by_id", {}).keys()
@@ -13804,16 +13801,12 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        stale_move_failure_ids = {
-                            file_id for file_id in persist.move_failure_counts
-                            if file_id in self._safe_stale_marker_ids(
-                                set(persist.move_failure_counts),
-                                active_model_ids,
-                                active_model_names,
-                                pending_ids,
-                                enabled_path_pair_ids,
-                            )
-                        }
+                        stale_move_failure_ids = self._safe_stale_marker_ids(
+                            set(persist.move_failure_counts),
+                            active_model_ids,
+                            pending_ids,
+                            enabled_path_pair_ids,
+                        )
                     if stale_move_failure_ids:
                         for file_id in stale_move_failure_ids:
                             persist.move_failure_counts.pop(file_id, None)
@@ -13832,7 +13825,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         remove_downloaded_file_names = self._safe_stale_marker_ids(
                             set(persist.downloaded_file_names),
                             lifecycle_active_model_ids,
-                            active_model_names,
                             pending_ids,
                             enabled_path_pair_ids,
                         )
@@ -13870,7 +13862,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         stale_downloaded_timestamp_ids = self._safe_stale_marker_ids(
                             set(downloaded_timestamps),
                             lifecycle_active_model_ids,
-                            active_model_names,
                             pending_ids,
                             enabled_path_pair_ids,
                         )
@@ -13891,7 +13882,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         stale_extracted_file_names = self._safe_stale_marker_ids(
                             set(persist.extracted_file_names),
                             active_model_ids,
-                            active_model_names,
                             pending_ids,
                             enabled_path_pair_ids,
                         )
@@ -13911,7 +13901,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         stale_final_move_succeeded_file_names = self._safe_stale_marker_ids(
                             set(persist.final_move_succeeded_file_names),
                             lifecycle_active_model_ids,
-                            active_model_names,
                             pending_ids,
                             enabled_path_pair_ids,
                         )
