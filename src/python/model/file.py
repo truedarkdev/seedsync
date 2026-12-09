@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime
 from enum import Enum
 import json
+from json.encoder import encode_basestring_ascii
 from typing import Optional, List, TypeVar, cast
 import copy
 import os
@@ -608,6 +609,8 @@ class ModelFile:
     def build_file_id(full_path: str, path_pair_id: Optional[str]) -> str:
         if path_pair_id is None:
             return full_path
+        if type(full_path) is str and type(path_pair_id) is str:
+            return f"[{encode_basestring_ascii(path_pair_id)},{encode_basestring_ascii(full_path)}]"
         return json.dumps([path_pair_id, full_path], separators=(",", ":"))
 
     @property

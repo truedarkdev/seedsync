@@ -139,6 +139,7 @@ from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_statu
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
 from model.file import rendered_descendant_matches
+from model.model import ModelFileCommandIdentity
 from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
@@ -572,11 +573,6 @@ def _incoming_recovery_debug_enabled(controller: object) -> bool:
 # model API exposes it through this explicit synthetic scope without changing
 # command/file identities (which remain the legacy unscoped file ids).
 MODEL_LEGACY_SCOPE_ID = "__legacy__"
-
-# Primitive root metadata used to resolve web commands without copying model
-# trees.  The tuple is (file_id, name, path_pair_id); callers must treat the
-# returned collection and values as immutable.
-ModelFileCommandIdentity = tuple[str, str, Optional[str]]
 
 
 class _PathPairTransferBackend(Protocol):
@@ -5622,37 +5618,11 @@ class Controller:
         """
         return getattr(self, "_Controller__model_file_command_identities", ())
 
-    @staticmethod
-    def _prepare_model_file_command_identities(shape, *, limit=None):
-        """Read exactly the rendered shape; ordinary publication is unlimited."""
-        identities: list[ModelFileCommandIdentity] = []
-        roots = shape.iter_files_by_id()
-        if limit is None:
-            frontier = list(roots)
-        else:
-            frontier = []
-            for root in roots:
-                if len(frontier) >= limit:
-                    return None
-                frontier.append(root)
-        seen = set()
-        while frontier:
-            file = frontier.pop()
-            if limit is not None:
-                if len(identities) + 1 + len(frontier) + file.child_count > limit or file.file_id in seen:
-                    return None
-                if file.file_id != ModelFile.build_file_id(file.full_path, file.path_pair_id):
-                    return None
-                seen.add(file.file_id)
-            identities.append((file.file_id, file.name, file.path_pair_id))
-            frontier.extend(file.get_children())
-        return tuple(identities)
-
     def _prepare_owner_command_additions(self, additions: Model, live: Model):
         """Splice changed roots into the current immutable command order."""
         if getattr(self, "_Controller__model_file_command_identity_generation", None) != live.structure_generation:
             return None
-        inserted = self._prepare_model_file_command_identities(additions, limit=64)
+        inserted = additions.rendered_command_identities(limit=64)
         if not inserted:
             return None
         previous = self.get_model_file_command_identities()
@@ -5702,20 +5672,35 @@ class Controller:
 
     def _refresh_model_file_command_identities_locked(self) -> None:
         """Publish all rendered command identities while the model lock is held."""
-        self.__model_file_command_identities = Controller._prepare_model_file_command_identities(self.__model)
-        self.__model_file_command_identity_generation = self.__model.structure_generation
+        identities = self.__model.rendered_command_identities()
+        assert identities is not None
+        Controller._install_owner_model_file_command_identities_locked(self, identities)
 
     def __get_command_model_file(self, file_id: str) -> ModelFile:
         """Resolve a root directly, or an exact rendered descendant for commands."""
         try:
             return self.__model.get_file(file_id)
         except ModelError:
-            frontier = list(self.__model.iter_files_by_id())
-            while frontier:
-                file = frontier.pop()
-                if file.file_id == file_id:
-                    return file
-                frontier.extend(file.get_children())
+            pass
+        if isinstance(file_id, str) and file_id.startswith("[") and isinstance(self.__model, Model) and getattr(
+                self, "_Controller__model_file_command_identity_generation", None) == self.__model.structure_generation:
+            try:
+                scope, path = json.loads(file_id)
+                if isinstance(scope, str) and scope and isinstance(path, str) and os.sep in path:
+                    candidates = (key for key, _, _ in self.get_model_file_command_identities() if key == file_id)
+                    if next(candidates, None) is not None and next(candidates, None) is None:
+                        file = self.__resolve_scoped_model_file(scope, file_id)
+                        if file.file_id == file_id:
+                            return file
+            except (TypeError, ValueError, RecursionError, ModelPageCursorError):
+                pass
+        # Older unscoped or unusual rendered shapes still use their historic order.
+        frontier = list(self.__model.iter_files_by_id())
+        while frontier:
+            file = frontier.pop()
+            if file.file_id == file_id:
+                return file
+            frontier.extend(file.get_children())
         raise ModelError("File does not exist in the model")
 
     def _get_model_root_references(self) -> List[ModelFile]:

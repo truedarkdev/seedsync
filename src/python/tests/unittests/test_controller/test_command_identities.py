@@ -1,10 +1,12 @@
+import json
+import os
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from controller import Controller
-from model import Model, ModelFile
+from model import Model, ModelError, ModelFile
 
 
 class TestControllerCommandIdentities(unittest.TestCase):
@@ -109,7 +111,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
         scoped_render.set_tree_file_count(6)
         plan = model.prepare_owner_additions(scoped_render, frozenset(scoped_render.get_file_ids()), 0)
         self.assertIsNotNone(plan)
-        expected = controller._prepare_model_file_command_identities(plan.shape)
+        expected = plan.shape.rendered_command_identities()
         identities = controller._prepare_owner_command_additions(scoped_render, model)
         self.assertEqual(identities, expected)
         self.assertEqual(len(identities), 606)
@@ -139,3 +141,45 @@ class TestControllerCommandIdentities(unittest.TestCase):
             tuple((file.file_id, file.name, file.path_pair_id) for file in model.iter_files_by_id()),
             controller.get_model_file_command_identities(),
         )
+
+    def test_exact_named_descendant_uses_current_root_without_scanning_other_trees(self):
+        model = Model()
+        selected = None
+        for pair in ("pair-a", "pair-b"):
+            root = ModelFile("same-name", True)
+            root.path_pair_id = pair
+            child = ModelFile("selected.bin", False)
+            child.path_pair_id = pair
+            root.add_child(child)
+            model.add_file(root)
+            selected = child
+        controller = self._controller_for_model(model)
+        controller._refresh_model_file_command_identities_locked()
+        target = selected.file_id
+        with patch.object(model, "iter_files_by_id", side_effect=AssertionError("unrelated trees were scanned")):
+            self.assertIs(selected, controller._Controller__get_command_model_file(target))
+
+        model.remove_file(selected.parent.file_id)
+        with self.assertRaises(ModelError):
+            controller._Controller__get_command_model_file(target)
+
+    def test_duplicate_rendered_identity_uses_established_lookup_order(self):
+        model = Model()
+        root = ModelFile("release", True)
+        nested = ModelFile("season", True)
+        leaf = ModelFile("same.bin", False)
+        alias = ModelFile(os.path.join("season", "same.bin"), False)
+        for file in (root, nested, leaf, alias):
+            file.path_pair_id = "pair-a"
+        nested.add_child(leaf)
+        root.add_child(nested)
+        root.add_child(alias)
+        model.add_file(root)
+        controller = self._controller_for_model(model)
+        controller._refresh_model_file_command_identities_locked()
+        self.assertEqual(leaf.file_id, alias.file_id)
+        self.assertIs(alias, controller._Controller__get_command_model_file(leaf.file_id))
+
+    def test_named_file_identity_keeps_the_exact_json_encoding(self):
+        for path, pair in (("film/日本語😀.mkv", "Ä"), ('folder/"quote".bin', 'one\\two'), ("\n\t", "")):
+            self.assertEqual(json.dumps([pair, path], separators=(",", ":")), ModelFile.build_file_id(path, pair))

@@ -16,6 +16,9 @@ from common import AppError
 from .file import ModelFile
 
 
+ModelFileCommandIdentity = tuple[str, str, Optional[str]]
+
+
 class ModelError(AppError):
     """
     Exception indicating a model error
@@ -586,6 +589,25 @@ class Model:
     def iter_files_by_id(self) -> Iterator[ModelFile]:
         """Stable canonical root order without allocating/sorting a snapshot."""
         return (self.__files_by_id[file_id] for file_id in self.__ordered_file_ids)
+
+    def rendered_command_identities(self, *, limit: int | None = None) -> tuple[ModelFileCommandIdentity, ...] | None:
+        """Capture rendered identities in the command layer's established order."""
+        if limit is not None and len(self.__ordered_file_ids) > limit:
+            return None
+        frontier = list(self.iter_files_by_id())
+        identities: list[ModelFileCommandIdentity] = []
+        seen: set[str] = set()
+        while frontier:
+            file = frontier.pop()
+            file_id = file.file_id
+            if limit is not None:
+                if (len(identities) + 1 + len(frontier) + file.child_count > limit or file_id in seen
+                        or file_id != ModelFile.build_file_id(file.full_path, file.path_pair_id)):
+                    return None
+                seen.add(file_id)
+            identities.append((file_id, file.name, file.path_pair_id))
+            frontier.extend(file.iter_children() if type(file) is ModelFile else file.get_children())
+        return tuple(identities)
 
     def scoped_root_page(
             self, path_pair_id: Optional[str], limit: int, after_id: Optional[str],
