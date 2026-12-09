@@ -3787,16 +3787,17 @@ class _AutomaticMoveBoundary:
 class _ProgressiveScanAccumulator:
     """Reconcile manifest/root events without exposing unknown absence."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, retain_remote_fingerprints: bool = True) -> None:
         self.__session_token: Optional[str] = None
         self.__committed_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
         # A completed pair may be intentionally empty.  Keep that authority
         # separate from the file map so a later empty full snapshot can be
         # proven unchanged without confusing it with a fresh accumulator.
         self.__committed_pairs: set[Optional[str]] = set()
-        # These are derived from the sole committed tree authority, never a
-        # remote cache.  A new scanner session deliberately starts without
-        # them so restart/first-run behavior remains a full-tree baseline.
+        # Only the remote transport can elide unchanged roots. Derive its
+        # fingerprints from committed trees and clear them on session changes.
+        # Local scans publish full roots and require no wire serialization.
+        self.__retain_remote_fingerprints = retain_remote_fingerprints
         self.__committed_root_fingerprints: dict[Optional[str], dict[str, str]] = {}
         self.__working: dict[int, dict[Optional[str], dict[str, SystemFile]]] = {}
         self.__manifests: dict[int, dict[Optional[str], Optional[set[str]]]] = {}
@@ -4907,14 +4908,15 @@ class _ProgressiveScanAccumulator:
                     for name in [name for name in self.__committed_by_pair.get(pair_id, {}) if name not in working]:
                         self.__committed_by_pair[pair_id].pop(name, None)
                         self.__authoritative_by_pair.get(pair_id, {}).pop(name, None)
-                    self.__committed_root_fingerprints[pair_id] = {
-                        name: (
-                            retained_fingerprints[name]
-                            if name in retained_fingerprints and file is previous_committed.get(name)
-                            else stream_root_fingerprint(file)
-                        )
-                        for name, file in working.items()
-                    }
+                    if self.__retain_remote_fingerprints:
+                        self.__committed_root_fingerprints[pair_id] = {
+                            name: (
+                                retained_fingerprints[name]
+                                if name in retained_fingerprints and file is previous_committed.get(name)
+                                else stream_root_fingerprint(file)
+                            )
+                            for name, file in working.items()
+                        }
                     if comparison_proven:
                         self.__last_final_comparison_proven_pairs.add(pair_id)
                     self.__committed_pairs.add(pair_id)
@@ -5896,7 +5898,7 @@ def _ensure_progressive_scan_state(
     state_name = "_Controller__progressive_{}_scan_state".format(side)
     accumulator = getattr(controller, state_name, None)
     if not isinstance(accumulator, _ProgressiveScanAccumulator):
-        accumulator = _ProgressiveScanAccumulator()
+        accumulator = _ProgressiveScanAccumulator(retain_remote_fingerprints=side == "remote")
         setattr(controller, state_name, accumulator)
         setattr(controller, "_Controller__progressive_{}_scan_state_eager".format(side), eager)
     updater = getattr(controller, "_Controller__updater", None)
