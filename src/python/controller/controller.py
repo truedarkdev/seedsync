@@ -63,6 +63,7 @@ from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
     dispatch_fields, queue_operation_flow_id, queue_trace_correlation, readiness_fields, record_queue_trace,
+    status_membership_fields,
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
@@ -11776,11 +11777,7 @@ class Controller:
         retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
         for observation in pending.observe(operational_rows, self.__lftp_owner.operations(), idle_completion_proven_file_ids):
             file_id, dispatch = observation.file_id, observation.dispatch
-            # This is the only Queue lifecycle status-membership attribution.
-            # The caller invokes this method only after a fresh healthy poll,
-            # and the file-specific pending dispatch supplies the exact flow.
-            # Do not infer identity from a global status poll or oldest pending
-            # dispatch.
+            # Attribute a fresh poll only to the exact pending dispatch.
             try:
                 membership_recorder = self.__incoming_recovery_flow_recorder(
                     file_id, dispatch.operation_sequence, create=False,
@@ -11788,64 +11785,10 @@ class Controller:
                 if membership_recorder is not None:
                     status_count = status_counts.get(file_id, 1 if file_id in operational_rows.active_ids else 0)
                     filtered = isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids
-                    if diagnostic_statuses is None:
-                        # A caller that has no raw snapshot cannot establish
-                        # exact membership; the supplied status list may have
-                        # already been filtered.
-                        membership = "unknown"
-                        status_state = "unknown"
-                        membership_reason = "unknown"
-                    elif filtered:
-                        membership = "unknown"
-                        status_state = "unknown"
-                        membership_reason = "filtered"
-                    elif status_count == 0:
-                        membership = "absent"
-                        status_state = "none"
-                        membership_reason = "none"
-                    elif status_count == 1:
-                        status = membership_rows.by_id.get(file_id)
-                        status_state = (
-                            "queued" if status is not None and status.state == LftpJobStatus.State.QUEUED
-                            else "running" if status is not None and status.state == LftpJobStatus.State.RUNNING
-                            else "unknown"
-                        )
-                        membership = "present" if status_state != "unknown" else "unknown"
-                        membership_reason = "none" if membership == "present" else "unknown"
-                    else:
-                        membership = "ambiguous"
-                        status_state = "unknown"
-                        membership_reason = "unknown"
-                    membership_fields: dict[str, object] = {
-                        "phase": "status",
-                        "status_health": "healthy",
-                        "membership": membership,
-                        "membership_reason": membership_reason,
-                        "status_state": status_state,
-                        "status_count_bucket": (
-                            "unknown" if diagnostic_statuses is None else
-                            "0" if status_count == 0 else "1" if status_count == 1 else "2+"
-                        ),
-                        "fresh": True,
-                        "healthy": True,
-                    }
-                    if membership == "present" and status_count == 1 and status is not None:
-                        try:
-                            status_type = status.type
-                            if isinstance(status_type, LftpJobStatus.Type):
-                                membership_fields["job_type"] = status_type.value
-                            job_correlation = status.job_correlation
-                        except Exception:
-                            job_correlation = None
-                        if type(job_correlation) is str and re.fullmatch(
-                                r"lftp-job:[0-9a-f]{16}", job_correlation,
-                        ):
-                            membership_fields["job_correlation"] = job_correlation
-                        if type(poll_correlation) is str and re.fullmatch(
-                                r"lftp-poll:[0-9a-f]{16}", poll_correlation,
-                        ):
-                            membership_fields["poll_correlation"] = poll_correlation
-                    membership_recorder("status_membership", membership_fields)
+                    membership_recorder("status_membership", status_membership_fields(
+                        membership_rows.by_id.get(file_id), status_count, raw_available=diagnostic_statuses is not None,
+                        filtered=filtered, poll_correlation=poll_correlation,
+                    ))
             except Exception:
                 pass
             acknowledgement = observation.acknowledgement

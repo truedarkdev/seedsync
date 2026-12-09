@@ -1,9 +1,11 @@
 """Publish Queue readiness and exclusion breadcrumbs with opaque identities."""
 
+import re
 from collections.abc import Callable
 from logging import Logger
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
+from lftp import LftpJobStatus
 
 
 def queue_trace_correlation(file_id: str) -> str:
@@ -31,6 +33,47 @@ def dispatch_fields(
     fields["result"] = result
     if reason is not None:
         fields["reason"] = reason
+    return fields
+
+
+def status_membership_fields(
+        status: LftpJobStatus | None, count: int, *, raw_available: bool, filtered: bool,
+        poll_correlation: str | None,
+) -> dict[str, object]:
+    """Describe membership from one fresh, healthy poll for an exact Queue target."""
+    membership, reason, state = "unknown", "unknown", "unknown"
+    count_bucket = "unknown"
+    if raw_available:
+        count_bucket = str(count) if count in (0, 1) else "2+"
+        if filtered:
+            reason = "filtered"
+        elif count == 0:
+            membership, reason, state = "absent", "none", "none"
+        elif count != 1:
+            membership = "ambiguous"
+        elif status is not None:
+            if status.state == LftpJobStatus.State.QUEUED:
+                membership, reason, state = "present", "none", "queued"
+            elif status.state == LftpJobStatus.State.RUNNING:
+                membership, reason, state = "present", "none", "running"
+
+    fields: dict[str, object] = {
+        "phase": "status", "status_health": "healthy", "membership": membership, "membership_reason": reason,
+        "status_state": state, "status_count_bucket": count_bucket,
+        "fresh": True, "healthy": True,
+    }
+    if membership == "present" and status is not None:
+        try:
+            status_type = status.type
+            if isinstance(status_type, LftpJobStatus.Type):
+                fields["job_type"] = status_type.value
+            job_correlation = status.job_correlation
+        except Exception:
+            job_correlation = None
+        if type(job_correlation) is str and re.fullmatch(r"lftp-job:[0-9a-f]{16}", job_correlation):
+            fields["job_correlation"] = job_correlation
+        if type(poll_correlation) is str and re.fullmatch(r"lftp-poll:[0-9a-f]{16}", poll_correlation):
+            fields["poll_correlation"] = poll_correlation
     return fields
 
 
