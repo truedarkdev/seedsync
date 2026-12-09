@@ -493,6 +493,12 @@ class Model:
                 not (file.complete_local_coverage or file.final_move_active or file.final_move_succeeded) and \
                 file.file_id in self.__pending_startup_folders:
             file.state = ModelFile.State.QUEUED
+            # The saved intent is a Queue request, with no transfer counter
+            # until the current source and staged prefix have been verified.
+            file.transferred_size = None
+            file.download_progress = None
+            file.display_transferred_size = None
+            file.display_size_total = None
 
     def has_startup_folder_queue(self, file_id: str) -> bool:
         return file_id in self.__pending_startup_folders

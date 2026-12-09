@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from collections import OrderedDict, deque
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
 import math
@@ -166,6 +166,19 @@ class _BuiltRootFile:
     normalized_local_root_path: Optional[str]
     is_local_only: bool
     seen_file_ids: set[str]
+
+
+@dataclass(frozen=True)
+class _StartupFolderProgress:
+    source: SystemFile
+    fingerprint: str
+    stage_bytes: int
+    job_id: Optional[int] = None
+    positive_counter_seen: bool = False
+    accepted_successor: Optional[SystemFile] = None
+
+    def matches_source(self, source: Optional[SystemFile]) -> bool:
+        return source is not None and (source is self.source or source is self.accepted_successor)
 
 
 @dataclass
@@ -336,6 +349,7 @@ class ModelBuilder:
         self.__recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = {}
         # Restart handoff only: these are display floors persisted by the
         # controller, never lifecycle/completion evidence.
+        self.__startup_folder_progress: dict[str, _StartupFolderProgress] = {}
         self.__persisted_display_progress_floors: dict[str, tuple[int, int, int, int, int]] = {}
         # Exact old LFTP identities revoked by a Controller lifecycle epoch.
         # This is bounded transient suppression, not lifecycle authority.
@@ -2507,6 +2521,11 @@ class ModelBuilder:
             path_pair_id: path for path_pair_id, path in (local_staging_paths or {}).items() if path
         }
         if next_local_root_paths != self.__local_root_paths or next_local_staging_paths != self.__local_staging_paths:
+            for file_id in tuple(self.__startup_folder_progress):
+                pair_id = self.__file_id_path_pair_id(file_id)
+                if next_local_root_paths.get(pair_id) != self.__local_root_paths.get(pair_id) or \
+                        next_local_staging_paths.get(pair_id) != self.__local_staging_paths.get(pair_id):
+                    self.clear_startup_folder_progress(file_id)
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS)
             self.__verified_mirror_final_views.clear()
             self.__verified_staged_placement_views.clear()
@@ -2990,6 +3009,16 @@ class ModelBuilder:
         return verified_bytes
 
     @staticmethod
+    def __transfer_with_root_bytes(
+            transfer: _TransferState, remote: Optional[SystemFile], bytes_local: int,
+    ) -> _TransferState:
+        if remote is None:
+            return transfer._replace(size_local=bytes_local)
+        size = min(bytes_local, remote.size)
+        percent = int(round(size * 100 / remote.size)) if remote.size > 0 else transfer.percent_local
+        return transfer._replace(size_local=size, size_remote=remote.size, percent_local=percent)
+
+    @staticmethod
     def __combine_split_root_transfer_state(transfer_state: _TransferState,
                                             remote_file: Optional[SystemFile],
                                             local_file: Optional[SystemFile],
@@ -2997,7 +3026,8 @@ class ModelBuilder:
                                             lftp_job_id: Optional[int] = None,
                                             lftp_job_type: Optional[LftpJobStatus.Type] = None,
                                             fresh_checkpoint_bytes: int = 0,
-                                            verified_mirror_final_bytes: Optional[int] = None) -> _TransferState:
+                                            verified_mirror_final_bytes: Optional[int] = None,
+                                            resumed_mirror_stage_bytes: int = 0) -> _TransferState:
         def has_staging_descendant(candidate: Optional[SystemFile]) -> bool:
             if candidate is None:
                 return False
@@ -3136,7 +3166,8 @@ class ModelBuilder:
                 transfer_state.size_local != 0:
             floor_size = previous_snapshot.size_local
             if lftp_job_type == LftpJobStatus.Type.MIRROR and \
-                    (verified_mirror_final_bytes is not None or has_staging_descendant(local_file)):
+                    (resumed_mirror_stage_bytes or verified_mirror_final_bytes is not None or
+                     has_staging_descendant(local_file)):
                 # Mirror snapshots include verified final leaves in
                 # ``size_local``; the staged portion is added again below.
                 # Preserve only that raw subset floor at this boundary.
@@ -3163,12 +3194,14 @@ class ModelBuilder:
                 transfer_state.eta,
             )
 
-        if verified_mirror_final_bytes is None and not has_staging_descendant(local_file):
+        has_staging = verified_mirror_final_bytes is None and has_staging_descendant(local_file)
+        if not resumed_mirror_stage_bytes and (
+                (verified_mirror_final_bytes is None and not has_staging) or
+                (verified_mirror_final_bytes is not None and transfer_state.size_local is None)):
             return transfer_state
-        if verified_mirror_final_bytes is not None and transfer_state.size_local is None:
-            return transfer_state
-        final_bytes = verified_mirror_final_bytes if verified_mirror_final_bytes is not None else \
-            ModelBuilder.__trusted_final_leaf_bytes(remote_file, local_file)
+        final_bytes = verified_mirror_final_bytes
+        if final_bytes is None:
+            final_bytes = ModelBuilder.__trusted_final_leaf_bytes(remote_file, local_file) if has_staging else 0
         # A scan may bootstrap a newly observed running owner, but must not
         # resurrect coverage after that owner's explicit reset or replacement.
         # Raw zero plus credited bytes identifies the still-resuming bootstrap
@@ -3195,24 +3228,13 @@ class ModelBuilder:
             # current scan still proves. Never add it to overlapping counters.
             checkpoint_bytes = min(current_checkpoint_bytes,
                 max(0, previous_snapshot.size_local - final_bytes))
-        # Parsed coverage and current LFTP counters overlap: choose once.
-        staged_bytes = max(transfer_state.size_local or 0, checkpoint_bytes)
+        # A verified restart prefix precedes this MIRROR's received bytes.
+        # Current scan coverage can include both, so combine it with max.
+        staged_bytes = max((transfer_state.size_local or 0) + resumed_mirror_stage_bytes, checkpoint_bytes)
         if verified_mirror_final_bytes is None and final_bytes == 0 and \
                 staged_bytes == (transfer_state.size_local or 0):
             return transfer_state
-        size_local = final_bytes + staged_bytes
-        if remote_file is not None:
-            size_local = min(size_local, remote_file.size)
-        percent_local = transfer_state.percent_local
-        if remote_file is not None and remote_file.size > 0:
-            percent_local = int(round((size_local * 100) / remote_file.size))
-        return _TransferState(
-            size_local,
-            remote_file.size if remote_file is not None else transfer_state.size_remote,
-            percent_local,
-            transfer_state.speed,
-            transfer_state.eta,
-        )
+        return ModelBuilder.__transfer_with_root_bytes(transfer_state, remote_file, final_bytes + staged_bytes)
 
     def adopt_local_root_scan_sources(self, sources: object) -> None:
         """Adopt current root data and bind directory proofs to exact source objects."""
@@ -6483,6 +6505,11 @@ class ModelBuilder:
             # Invalidate the cache
             if next_remote_files != self.__remote_files_by_pair:
                 self.__remote_files_by_pair = next_remote_files
+                # Unchanged scanner roots retain their admitted object. A
+                # different source needs a new validated staging proof.
+                for file_id, progress in tuple(self.__startup_folder_progress.items()):
+                    if not progress.matches_source(self.__remote_file(file_id)):
+                        self.__startup_folder_progress.pop(file_id)
                 self.__refresh_source_name_counts()
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_REMOTE_FILES)
             if root_shape_trace_enabled:
@@ -6568,6 +6595,10 @@ class ModelBuilder:
         partial.__persisted_display_progress_floors = {
             file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
             if file_id in selected_file_ids
+        }
+        partial.__startup_folder_progress = {
+            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
+            if progress.matches_source(partial.__remote_file(file_id))
         }
         partial.__lifecycle_revoked_status_identities = {
             file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
@@ -6752,6 +6783,10 @@ class ModelBuilder:
         partial.__persisted_display_progress_floors = {
             file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
             if file_id in selected_root_ids
+        }
+        partial.__startup_folder_progress = {
+            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
+            if progress.matches_source(partial.__remote_file(file_id))
         }
         partial.__lifecycle_revoked_status_identities = {
             file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
@@ -7303,6 +7338,7 @@ class ModelBuilder:
                     source, remote, local, previous, status.id, status.type,
                     self.__fresh_checkpoint_bytes(file_id, remote, local),
                     self.__running_mirror_final_bytes(file_id, remote, status),
+                    self.__startup_mirror_stage_bytes(file_id, remote, status),
                 )
                 current = self.__coalesce_retained_stopped_transfer_state(
                     file_id, status.file_id, remote, local, current, source,
@@ -7511,6 +7547,7 @@ class ModelBuilder:
                     source, remote, local, previous, status.id, status.type,
                     self.__fresh_checkpoint_bytes(file_id, remote, local),
                     self.__running_mirror_final_bytes(file_id, remote, status),
+                    self.__startup_mirror_stage_bytes(file_id, remote, status),
                 )
                 current = self.__coalesce_retained_stopped_transfer_state(
                     file_id, status.file_id, remote, local, current, source,
@@ -7884,6 +7921,10 @@ class ModelBuilder:
             file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
             if file_id in root_file_ids
         }
+        partial.__startup_folder_progress = {
+            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
+            if progress.matches_source(partial.__remote_file(file_id))
+        }
         partial.__lifecycle_revoked_status_identities = {
             file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
             if file_id in root_file_ids
@@ -7915,6 +7956,67 @@ class ModelBuilder:
             retained_stopped_transfer_snapshots=dict(partial.__retained_stopped_transfer_snapshots),
         )
 
+    def set_startup_folder_progress(self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int) -> None:
+        """Retain display-only bytes from the verified saved-folder dispatch."""
+        if stage_bytes > 0 and self.__remote_file(file_id) is source and file_id not in self.__stopped_files:
+            self.__startup_folder_progress[file_id] = _StartupFolderProgress(source, fingerprint, stage_bytes)
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
+
+    def rebind_startup_folder_progress_sources(
+            self, accepted_root: Callable[[Optional[str], str], Optional[tuple[SystemFile, str]]],
+    ) -> None:
+        for file_id, progress in tuple(self.__startup_folder_progress.items()):
+            receipt = accepted_root(self.__file_id_path_pair_id(file_id), progress.source.name)
+            if receipt is None:
+                continue
+            source, fingerprint = receipt
+            if fingerprint != progress.fingerprint:
+                self.clear_startup_folder_progress(file_id)
+                continue
+            current = self.__remote_file(file_id)
+            if progress.matches_source(current):
+                self.__startup_folder_progress[file_id] = replace(
+                    progress, source=current, accepted_successor=source,
+                )
+
+    def __startup_mirror_stage_bytes(
+            self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
+    ) -> int:
+        progress = self.__startup_folder_progress.get(file_id)
+        if progress is None or status is None or status.type != LftpJobStatus.Type.MIRROR or \
+                status.file_id != file_id or not progress.matches_source(remote):
+            return 0
+        if status.state == LftpJobStatus.State.QUEUED and progress.job_id is None:
+            return progress.stage_bytes
+        return progress.stage_bytes if status.state == LftpJobStatus.State.RUNNING and progress.job_id == status.id else 0
+
+    def confirm_startup_folder_progress(self, file_id: str, status: LftpJobStatus) -> None:
+        progress = self.__startup_folder_progress.get(file_id)
+        if progress is not None and progress.job_id is None and status.file_id == file_id and \
+                status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING:
+            self.__startup_folder_progress[file_id] = replace(progress, job_id=status.id)
+
+    def clear_startup_folder_progress(self, file_id: str) -> None:
+        if self.__startup_folder_progress.pop(file_id, None) is not None:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
+
+    def __observe_startup_folder_jobs(self) -> None:
+        for file_id, progress in tuple(self.__startup_folder_progress.items()):
+            status = self.__lftp_statuses.get(file_id)
+            if file_id in self.__ambiguous_lftp_status_file_ids or (
+                    progress.job_id is not None and (status is None or status.state != LftpJobStatus.State.RUNNING)) or (
+                    status is not None and status.type != LftpJobStatus.Type.MIRROR):
+                self.clear_startup_folder_progress(file_id)
+                continue
+            if status is None or progress.job_id is None:
+                continue
+            raw = self.__transfer_state(status.total_transfer_state).size_local
+            if progress.job_id != status.id or (raw == 0 and progress.positive_counter_seen):
+                self.clear_startup_folder_progress(file_id)
+                self.__evict_recent_live_transfer_snapshots(file_id)
+            elif not progress.positive_counter_seen and raw is not None and raw > 0:
+                self.__startup_folder_progress[file_id] = replace(progress, positive_counter_seen=True)
+
     def set_lftp_statuses(self, lftp_statuses: List[LftpJobStatus]) -> None:
         started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_LFTP_STATUSES)
         try:
@@ -7936,6 +8038,7 @@ class ModelBuilder:
                 file.file_id: file for file in lftp_statuses
                 if status_counts[file.file_id] == 1
             }
+            self.__observe_startup_folder_jobs()
             # A Queue/Stop lifecycle can observe the previous RUNNING row for
             # one final poll.  Only a different (id, type) proves the new
             # lifecycle is current and may publish fresh snapshots again.
@@ -8092,6 +8195,8 @@ class ModelBuilder:
         }
         if not ambiguous_file_ids:
             return
+        for file_id in ambiguous_file_ids:
+            self.clear_startup_folder_progress(file_id)
         removed = False
         for snapshots in (
                 self.__recent_live_transfer_snapshots,
@@ -8274,6 +8379,7 @@ class ModelBuilder:
                     snapshots.pop(snapshot_id, None)
                     removed = True
         for file_id in file_ids:
+            self.clear_startup_folder_progress(file_id)
             if self.__persisted_display_progress_floors.pop(file_id, None) is not None:
                 removed = True
         if removed:
@@ -8441,6 +8547,7 @@ class ModelBuilder:
             self.__stopped_files = set(stopped_files)
             for file_id in self.__stopped_files:
                 self.__persisted_display_progress_floors.pop(file_id, None)
+                self.clear_startup_folder_progress(file_id)
             self.__sweep_recent_live_transfer_snapshots()
             # Invalidate the cache
             if self.__stopped_files != prev_stopped_files:
@@ -8497,6 +8604,7 @@ class ModelBuilder:
         self.__recent_live_transfer_snapshots.clear()
         self.__retained_stopped_transfer_snapshots.clear()
         self.__persisted_display_progress_floors.clear()
+        self.__startup_folder_progress.clear()
         self.__lifecycle_revoked_status_identities.clear()
         self.__downloaded_files = None
         if self.__downloaded_timestamps:
@@ -9586,6 +9694,7 @@ class ModelBuilder:
                 status.type if status is not None else None,
                 self.__fresh_checkpoint_bytes(file_id, remote, local),
                 self.__running_mirror_final_bytes(file_id, remote, status),
+                self.__startup_mirror_stage_bytes(file_id, remote, status),
             )
             raw_current_transfer_state = self.__apply_persisted_display_progress_floor(
                 file_id, raw_current_transfer_state, source_current_transfer_state,
@@ -9715,6 +9824,11 @@ class ModelBuilder:
                                else ModelFile.State.DOWNLOADING
             if status.state == LftpJobStatus.State.QUEUED:
                 self.__evict_recent_live_transfer_snapshots(status.file_id)
+                stage_bytes = self.__startup_mirror_stage_bytes(file_id, remote, status)
+                if stage_bytes:
+                    retained_transfer_state = self.__transfer_with_root_bytes(
+                        _TransferState(None, None, None, None, None), remote, stage_bytes,
+                    )
                 if arbitration_source == "scan_only":
                     arbitration_source = "live_status_queued"
         elif recent_transfer_state:

@@ -485,13 +485,13 @@ export class ViewFileService {
         const remoteHasTransferableContent: boolean =
             modelFile.remote_has_transferable_content === true;
         const rawTransferredSize: number = modelFile.transferred_size;
-        const hasUnknownDownloadingProgress: boolean = modelFile.state === ModelFile.State.DOWNLOADING
+        const hasUnknownActiveProgress: boolean = [ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING].includes(modelFile.state)
             && modelFile.display_size_total == null
             && modelFile.display_transferred_size == null
             && rawTransferredSize == null
             && modelFile.download_progress == null;
         let transferredSize: number | null = rawTransferredSize;
-        if (transferredSize == null && !hasUnknownDownloadingProgress) {
+        if (transferredSize == null && !hasUnknownActiveProgress) {
             transferredSize = localSize;
         }
         // A live transfer state is authoritative presentation evidence even
@@ -530,7 +530,7 @@ export class ViewFileService {
         );
         let percentDownloaded: number | null = 0;
         // Prefer the live transfer percentage for active downloads; fall back to size ratios otherwise.
-        if (hasUnknownDownloadingProgress) {
+        if (hasUnknownActiveProgress) {
             percentDownloaded = null;
         } else if (hasDisplayUnion && displaySizeTotal > 0) {
             percentDownloaded = Math.round(100.0 * transferredSize / displaySizeTotal);
