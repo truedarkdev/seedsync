@@ -121,6 +121,10 @@ from .pending_completion_floor import (
     completion_job_identity, merge_pending_completion_counters, pending_floor_entry,
     pending_floor_provenance, project_pending_completion_floor,
 )
+from .pending_completion_proof import (
+    ActiveCheckpoints, CompletionAuthority, CompletionScope, LocalScanCohort, RegularSourceProof,
+    describe_local_completion_proof, has_mirror_checkpoint, read_local_completion_root,
+)
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
 from .scan.intake import (
@@ -10020,290 +10024,44 @@ class ModelUpdater(_ControllerCoreAccess):
             ) and status.path_pair_id is None and isinstance(status.name, str)
         }
 
-        def pending_local_scan_authority_details(
-                file_id: str, pending_file: ModelFile,
-        ) -> dict[str, object]:
-            """Describe current scan/proof generations without changing wake authority."""
-            details: dict[str, object] = {
-                "process_generation": None,
-                "effective_work_floor": None,
-                "builder_proof_generation": None,
-                "accumulator_root_generation": None,
-                "accumulator_root_present": None,
-                "root_run_matches_process": None,
-                "builder_source_matches_accumulator": None,
-                "root_start_known": None,
-                "publication_retired_known": None,
-                "root_vs_work_floor": "unknown",
-                "root_start_vs_retired": "unknown",
-                "request_baseline_known": None,
-                "root_start_vs_request": "unknown",
-            }
-            process_session: Optional[str] = None
+        def pending_local_scan_cohort() -> Optional[LocalScanCohort]:
             process = getattr(controller, "_Controller__local_scan_process", None)
-            snapshotter = getattr(process, "root_scan_authority_snapshot", None)
-            if callable(snapshotter):
-                try:
-                    snapshot = snapshotter(pending_file.path_pair_id)
-                except Exception:
-                    snapshot = None
-                if isinstance(snapshot, tuple) and len(snapshot) == 3:
-                    session, generation, floor = snapshot
-                    if type(session) is str and session and \
-                            type(generation) is int and 0 <= generation <= 2**63 - 1 and \
-                            type(floor) is int and 0 <= floor <= 2**63 - 1:
-                        process_session = session
-                        details["process_generation"] = generation
-                        details["effective_work_floor"] = floor
+            return LocalScanCohort.bind(getattr(process, "session_token", None), getattr(process, "generation", None))
 
-            builder = getattr(controller, "_Controller__model_builder", None)
-            proof_generation_reader = getattr(builder, "local_root_scan_proof_generation", None)
-            if callable(proof_generation_reader):
-                try:
-                    proof_generation = proof_generation_reader(file_id)
-                except Exception:
-                    proof_generation = None
-                if type(proof_generation) is int and 0 <= proof_generation <= 2**63 - 1:
-                    details["builder_proof_generation"] = proof_generation
-
-            publications = getattr(
-                controller, "_Controller__pending_completion_publications", None,
-            )
-            retired_at = None
-            if isinstance(publications, dict):
-                publication = publications.get(file_id)
-                if isinstance(publication, _PendingCompletionPublication):
-                    retired_at = publication.retired_at
-                    details["publication_retired_known"] = isinstance(retired_at, datetime)
-
-            accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-            source_reader = getattr(accumulator, "current_root_scan_source_with_proof", None)
-            root_source: Optional[tuple[SystemFile, str, int]] = None
-            if callable(source_reader):
-                try:
-                    source = source_reader(pending_file.path_pair_id, pending_file.name)
-                except Exception:
-                    source = None
-                else:
-                    if source is None:
-                        details["accumulator_root_present"] = False
-                        details["root_start_known"] = False
-                    elif isinstance(source, tuple) and len(source) == 3:
-                        root, root_session, root_generation = source
-                        if isinstance(root, SystemFile) and root.is_dir and \
-                                root.name == pending_file.name and \
-                                root.path_pair_id == pending_file.path_pair_id and \
-                                type(root_session) is str and root_session and \
-                                type(root_generation) is int and 0 <= root_generation <= 2**63 - 1:
-                            root_source = (root, root_session, root_generation)
-                            details["accumulator_root_present"] = True
-                            details["accumulator_root_generation"] = root_generation
-                            if process_session is not None:
-                                details["root_run_matches_process"] = root_session == process_session
-                        else:
-                            details["accumulator_root_present"] = None
-
-            if root_source is not None:
-                root, root_session, root_generation = root_source
-                floor = details["effective_work_floor"]
-                if details["root_run_matches_process"] is True and type(floor) is int:
-                    details["root_vs_work_floor"] = \
-                        "at_or_above" if root_generation >= floor else "below"
-                comparison_reader = getattr(builder, "local_root_scan_proof_comparison_details", None)
-                if callable(comparison_reader):
-                    try:
-                        comparison = comparison_reader(
-                            file_id, root_session, root_generation, expected_source=root,
-                        )
-                    except Exception:
-                        comparison = None
-                    if isinstance(comparison, dict):
-                        builder_match = comparison.get("builder")
-                        expected_match = comparison.get("expected")
-                        if builder_match == "match" and expected_match == "match":
-                            details["builder_source_matches_accumulator"] = True
-                        elif builder_match == "mismatch" or expected_match == "mismatch":
-                            details["builder_source_matches_accumulator"] = False
-
-                started_at_reader = getattr(accumulator, "current_root_scan_source_started_at", None)
-                if callable(started_at_reader):
-                    try:
-                        started_at = started_at_reader(
-                            pending_file.path_pair_id, pending_file.name, root_session, root_generation,
-                        )
-                    except Exception:
-                        started_at = None
-                    else:
-                        details["root_start_known"] = isinstance(started_at, datetime)
-                else:
-                    started_at = None
-
-                if isinstance(started_at, datetime) and isinstance(retired_at, datetime):
-                    details["root_start_vs_retired"] = (
-                        "before" if started_at < retired_at else
-                        "equal" if started_at == retired_at else "after"
-                    )
-            return details
-
-        def pending_root_local_scope_available(file_id: str, pending_file: ModelFile) -> bool:
-            # The existing root proof covers local scan scope only. Remote,
-            # ownership and physical payload checks still run independently.
-            if pending_file.path_pair_id not in reconciled_remote_path_pair_ids:
-                return False
+        def pending_root_local_scope_available(
+                file: ModelFile, file_id: str, read_regular: Callable[[], RegularSourceProof],
+        ) -> bool:
             try:
-                if pending_file.full_path != pending_file.name or \
-                        ModelFile.build_file_id(pending_file.full_path, pending_file.path_pair_id) != file_id:
+                if file.full_path != file.name or ModelFile.build_file_id(file.full_path, file.path_pair_id) != file_id:
                     return False
-                process = getattr(controller, "_Controller__local_scan_process", None)
-                session = getattr(process, "session_token", None)
-                generation = getattr(process, "generation", None)
-                if type(session) is not str or not session or type(generation) is not int or generation < 0:
+                cohort = pending_local_scan_cohort()
+                if cohort is None:
                     return False
-                if pending_file.is_dir is not True:
-                    independent = _pending_regular_proof_current(controller, file_id)
-                    if independent is not None and model_builder.has_verified_pending_regular_source(
-                            file_id, independent["root"]) is True:
-                        return True
-                    def regular_gate(result: bool, reason: str, *, publication: object = None,
-                                     observed_at: object = None, builder_match: Optional[bool] = None) -> bool:
-                        try:
-                            selected = _private_terminal_target()
-                            if selected is not None and selected[0] == file_id:
-                                retired = publication.retired_at if isinstance(publication, _PendingCompletionPublication) else None
-                                _private_pending_join_emit(controller, file_id, "regular_gate", {
-                                    "poll": lftp_status_poll_correlation, "decision": "allowed" if result else "held",
-                                    "reason": reason, "session": trace_session_digest(session), "generation": generation,
-                                    "retirement_known": isinstance(retired, datetime),
-                                    "retired_wall_us": str(int(retired.timestamp() * 1_000_000))
-                                        if isinstance(retired, datetime) else None,
-                                    "observation_wall_us": str(int(observed_at.timestamp() * 1_000_000))
-                                        if isinstance(observed_at, datetime) else None,
-                                    "builder_object_match": builder_match,
-                                })
-                        except Exception:
-                            _private_status_join_incomplete(controller, file_id, "terminal_regular_gate")
-                        return result
-                    provenance = self._pending_completion_provenance(controller, file_id)
-                    publication, identity = provenance.publication, provenance.identity
-                    if publication is None or \
-                            not isinstance(publication.retired_at, datetime) or identity is None or \
-                            identity != publication.job_identity or identity[1] != "pget":
-                        return regular_gate(False, "retirement_identity_unavailable_or_mismatch", publication=publication)
-                    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-                    if not isinstance(accumulator, _ProgressiveScanAccumulator):
-                        return regular_gate(False, "accumulator_unavailable", publication=publication)
-                    observed = accumulator.current_regular_root_observation(
-                        pending_file.path_pair_id, pending_file.name, session, generation,
-                    )
-                    if observed is None:
-                        return regular_gate(False, "current_observation_unavailable", publication=publication)
-                    root, observed_at = observed
-                    if _datetime_strictly_after(observed_at, publication.retired_at) is not True:
-                        return regular_gate(False, "observation_not_after_retirement", publication=publication,
-                                            observed_at=observed_at)
-                    if root.status_sidecar_ready or root.has_staging_collision:
-                        return regular_gate(False, "sidecar_or_collision", publication=publication,
-                                            observed_at=observed_at)
-                    builder_match = model_builder.has_current_regular_local_root_source(file_id, root) is True
-                    return regular_gate(builder_match, "accepted" if builder_match else "builder_object_mismatch",
-                                        publication=publication, observed_at=observed_at, builder_match=builder_match)
-                checker = getattr(model_builder, "has_current_local_root_scan_proof", None)
-                return callable(checker) and checker(file_id, session, generation) is True
+                if file.is_dir is not True and read_regular().verified:
+                    return True
+                accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+                provenance = self._pending_completion_provenance(controller, file_id) if file.is_dir is not True else None
+                proof = read_local_completion_root(file, file_id, cohort, model_builder, accumulator, provenance)
             except Exception:
                 return False
-
-        def pending_local_root_proof_details(file_id: str, pending_file: ModelFile) -> dict[str, object]:
-            details: dict[str, object] = {
-                "local_root_proof_shape": "unknown",
-                "local_root_proof_inputs_known": "unknown",
-                "local_root_proof_checker_available": "unknown",
-                "local_root_proof_result": "unknown",
-                "local_root_scan_start_relation": "unknown",
-            }
-            try:
-                name = pending_file.name
-                full_path = pending_file.full_path
-                path_pair_id = pending_file.path_pair_id
-                is_dir = pending_file.is_dir
-                canonical = type(name) is str and bool(name) and type(full_path) is str and bool(full_path) and \
-                    (path_pair_id is None or type(path_pair_id) is str and bool(path_pair_id)) and \
-                    ModelFile.build_file_id(full_path, path_pair_id) == file_id
-                if canonical and is_dir is False:
-                    details["local_root_proof_shape"] = "non_directory"
-                elif canonical and is_dir is True and full_path == name:
-                    details["local_root_proof_shape"] = "directory_root"
-                    try:
-                        details["local_scan_alignment"] = \
-                            pending_local_scan_authority_details(file_id, pending_file)
-                    except Exception:
-                        details["local_scan_alignment"] = {
-                            "process_generation": None,
-                            "effective_work_floor": None,
-                            "builder_proof_generation": None,
-                            "accumulator_root_generation": None,
-                            "accumulator_root_present": None,
-                            "root_run_matches_process": None,
-                            "builder_source_matches_accumulator": None,
-                            "root_start_known": None,
-                            "publication_retired_known": None,
-                            "root_vs_work_floor": "unknown",
-                            "root_start_vs_retired": "unknown",
-                            "request_baseline_known": None,
-                            "root_start_vs_request": "unknown",
-                        }
-                else:
-                    return details
-
-                process = getattr(controller, "_Controller__local_scan_process", None)
-                session_token = getattr(process, "session_token", None)
-                generation = getattr(process, "generation", None)
-                inputs_known = type(session_token) is str and bool(session_token) and \
-                    type(generation) is int and generation >= 0
-                if inputs_known:
-                    details["local_root_proof_inputs_known"] = True
-
-                builder = getattr(controller, "_Controller__model_builder", None)
-                missing = object()
-                checker = getattr(builder, "has_current_local_root_scan_proof", missing)
-                if checker is missing:
-                    return details
-                if not callable(checker):
-                    details["local_root_proof_checker_available"] = False
-                    return details
-                details["local_root_proof_checker_available"] = True
-                comparisons = getattr(builder, "local_root_scan_proof_comparison_details", None)
-                if callable(comparisons):
-                    try:
-                        proof_checks = comparisons(file_id, session_token, generation)
-                        if isinstance(proof_checks, dict):
-                            details["local_root_proof_checks"] = proof_checks
-                    except Exception:
-                        # Comparison evidence is optional and cannot gate the checker.
-                        pass
-                if details["local_root_proof_shape"] == "directory_root" and inputs_known:
-                    result = checker(file_id, session_token, generation)
-                    if type(result) is bool:
-                        details["local_root_proof_result"] = result
-                    accumulator = getattr(
-                        controller, "_Controller__progressive_local_scan_state", None,
-                    )
-                    started_at = accumulator.current_root_scan_source_started_at(
-                        path_pair_id, name, session_token, generation,
-                    ) if isinstance(accumulator, _ProgressiveScanAccumulator) else None
-                    publications = getattr(
-                        controller, "_Controller__pending_completion_publications", None,
-                    )
-                    publication = publications.get(file_id) if isinstance(publications, dict) else None
-                    retired_at = publication.retired_at if isinstance(
-                        publication, _PendingCompletionPublication,
-                    ) else None
-                    if isinstance(started_at, datetime) and isinstance(retired_at, datetime):
-                        details["local_root_scan_start_relation"] = \
-                            "before" if started_at <= retired_at else "after"
-            except Exception:
-                # Diagnostic inspection must not change the existing wake path.
-                pass
-            return details
+            if proof.regular_reason is not None:
+                try:
+                    selected = _private_terminal_target()
+                    if selected is not None and selected[0] == file_id:
+                        retired, observed = proof.retired_at, proof.observed_at
+                        _private_pending_join_emit(controller, file_id, "regular_gate", {
+                            "poll": lftp_status_poll_correlation, "decision": "allowed" if proof.allowed else "held",
+                            "reason": proof.regular_reason, "session": trace_session_digest(cohort.session),
+                            "generation": cohort.generation, "retirement_known": isinstance(retired, datetime),
+                            "retired_wall_us": str(int(retired.timestamp() * 1_000_000))
+                                if isinstance(retired, datetime) else None,
+                            "observation_wall_us": str(int(observed.timestamp() * 1_000_000))
+                                if isinstance(observed, datetime) else None,
+                            "builder_object_match": proof.builder_match,
+                        })
+                except Exception:
+                    _private_status_join_incomplete(controller, file_id, "terminal_regular_gate")
+            return proof.allowed
 
         def record_pending_completion_authority_wake(
                 file_id: str, decision: str, reason: str, pending_file: Optional[ModelFile] = None,
@@ -10318,93 +10076,81 @@ class ModelUpdater(_ControllerCoreAccess):
                 "decision": decision,
                 "reason": reason,
             }
-            if reason == "authority_available" and pending_file is None:
-                try:
-                    selected = model.get_file(file_id)
-                    if selected.path_pair_id not in reconciled_local_path_pair_ids:
-                        pending_file = selected
-                except ModelError:
-                    pass
             if reason in ("local_scope_unreconciled", "authority_available") and pending_file is not None:
-                details.update(pending_local_root_proof_details(file_id, pending_file))
+                try:
+                    details.update(describe_local_completion_proof(
+                        pending_file, file_id, getattr(controller, "_Controller__local_scan_process", None),
+                        model_builder, getattr(controller, "_Controller__progressive_local_scan_state", None),
+                        self._pending_completion_provenance(controller, file_id).publication,
+                    ))
+                except Exception:
+                    # Optional proof observations cannot alter wake authority.
+                    pass
             self._record_completion_gate_breadcrumb(
                 file_id,
                 "pending_completion_authority_wake",
                 details,
             )
 
-        def pending_regular_peer_proof(file: ModelFile) -> Optional[dict[str, object]]:
-            if file.is_dir or file.path_pair_id is None:
-                return None
-            independent = _pending_regular_proof_current(controller, file.file_id)
-            if independent is None or model_builder.has_verified_pending_regular_source(
-                    file.file_id, independent["root"]) is not True:
-                return None
-            ownership_clear = getattr(controller, "_pending_regular_completion_ownership_clear", None)
-            return independent if callable(ownership_clear) and ownership_clear(file) is True else None
+        def read_pending_authority(
+                file: ModelFile, file_id: str, *, journal_recovery: bool = False,
+        ) -> tuple[CompletionAuthority, Optional[RegularSourceProof]]:
+            pair_id = file.path_pair_id
+            regular = None
 
-        def pending_completion_authority_available(file_id: str) -> bool:
-            try:
-                pending_file = model.get_file(file_id)
-            except ModelError:
-                record_pending_completion_authority_wake(file_id, "blocked", "model_missing")
-                return False
-            path_pair_id = pending_file.path_pair_id
-            if path_pair_id not in reconciled_local_path_pair_ids and \
-                    not pending_root_local_scope_available(file_id, pending_file):
-                record_pending_completion_authority_wake(
-                    file_id, "blocked", "local_scope_unreconciled", pending_file,
-                )
-                return False
-            if path_pair_id not in reconciled_remote_path_pair_ids:
-                record_pending_completion_authority_wake(
-                    file_id, "blocked", "remote_scope_unreconciled",
-                )
-                return False
-            if not lftp_status_poll_healthy:
-                record_pending_completion_authority_wake(
-                    file_id, "blocked", "lftp_status_poll_unhealthy",
-                )
-                return False
-            if not bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False)) and \
-                    pending_regular_peer_proof(pending_file) is None:
-                record_pending_completion_authority_wake(
-                    file_id, "blocked", "lftp_idle_status_unauthoritative",
-                )
-                return False
-            if file_id in active_lftp_status_file_ids:
-                record_pending_completion_authority_wake(
-                    file_id, "blocked", "exact_active_lftp_owner",
-                )
-                return False
-            if path_pair_id is not None and pending_file.name in active_unscoped_lftp_status_names:
-                record_pending_completion_authority_wake(
-                    file_id, "blocked", "unscoped_active_lftp_owner",
-                )
-                return False
-            if controller._Controller__is_explicitly_stopped(
-                    pending_file.full_path, path_pair_id
-            ):
-                record_pending_completion_authority_wake(file_id, "blocked", "explicit_stop")
-                return False
-            # Physical identity, complete coverage, and collision authority
-            # remain the final gate in the pending lifecycle pass below.  This
-            # wake only makes that existing gate run after its scan/status
-            # authority becomes available.
-            return True
+            def read_regular() -> RegularSourceProof:
+                # Share the witness within this gate. A later wake, candidate
+                # or native mutation rechecks its own authority.
+                nonlocal regular
+                if regular is None:
+                    receipt = _pending_regular_proof_current(controller, file_id)
+                    regular = RegularSourceProof(receipt, receipt is not None and
+                        model_builder.has_verified_pending_regular_source(file_id, receipt["root"]) is True)
+                return regular
+
+            def read_regular_peer() -> Optional[dict[str, object]]:
+                if file.is_dir or pair_id is None:
+                    return None
+                proof = read_regular()
+                ownership_clear = getattr(controller, "_pending_regular_completion_ownership_clear", None)
+                return proof.receipt if proof.verified and callable(ownership_clear) and ownership_clear(file) is True else None
+
+            scope = CompletionScope(
+                pair_id in reconciled_local_path_pair_ids, pair_id in reconciled_remote_path_pair_ids,
+                lftp_status_poll_healthy, bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False)),
+                file_id in active_lftp_status_file_ids, pair_id is not None and file.name in active_unscoped_lftp_status_names,
+            )
+            decision = scope.authorize(
+                lambda: pending_root_local_scope_available(file, file_id, read_regular),
+                read_regular_peer, journal_recovery=journal_recovery,
+            )
+            return decision, regular
 
         take_copy_ready = getattr(controller, "_take_root_copy_ready_signal", None)
         authority_wake_ids: set[str] = set()
         for file_id, path_pair_id in current_pending_completion_pairs.items():
-            if pending_completion_authority_available(file_id):
-                preparation_ready = callable(take_copy_ready) and take_copy_ready(path_pair_id, file_id) is True
-                if file_id not in pending_authority_rebuild_ids or preparation_ready:
-                    record_pending_completion_authority_wake(
-                        file_id, "wake_allowed", "authority_available",
-                    )
-                    authority_wake_ids.add(file_id)
-            else:
+            try:
+                pending_file = model.get_file(file_id)
+            except ModelError:
                 pending_authority_rebuild_ids.discard(file_id)
+                record_pending_completion_authority_wake(file_id, "blocked", "model_missing")
+                continue
+            decision, _ = read_pending_authority(pending_file, file_id)
+            if decision.blocker is not None:
+                pending_authority_rebuild_ids.discard(file_id)
+                record_pending_completion_authority_wake(file_id, "blocked", decision.blocker.value[0], pending_file)
+                continue
+            if controller._Controller__is_explicitly_stopped(pending_file.full_path, pending_file.path_pair_id):
+                pending_authority_rebuild_ids.discard(file_id)
+                record_pending_completion_authority_wake(file_id, "blocked", "explicit_stop")
+                continue
+            preparation_ready = callable(take_copy_ready) and take_copy_ready(path_pair_id, file_id) is True
+            if file_id not in pending_authority_rebuild_ids or preparation_ready:
+                record_pending_completion_authority_wake(
+                    file_id, "wake_allowed", "authority_available", pending_file
+                    if pending_file.path_pair_id not in reconciled_local_path_pair_ids else None,
+                )
+                authority_wake_ids.add(file_id)
         scoped_pending_completion_ids = {
             ModelFile.build_file_id(file_name, path_pair_id)
             for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
@@ -11926,6 +11672,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     file_id, **current_local_scan_authority_kwargs,
                 ) is True
 
+            active_checkpoints: Optional[ActiveCheckpoints] = None
+
             def candidate_has_resumable_checkpoint(file_id: str, provenance: PendingFloorProvenance) -> bool:
                 """Require this update's physical active-scan sidecar proof.
 
@@ -11933,6 +11681,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 snapshot after the sidecar has disappeared.  They are useful
                 diagnostics but cannot revoke the retired-job publication.
                 """
+                nonlocal active_checkpoints
                 publication = provenance.publication
                 retired_at = publication.retired_at if publication is not None else None
                 # A directory checkpoint belongs to the accepted FINAL/STAGING
@@ -11947,73 +11696,16 @@ class ModelUpdater(_ControllerCoreAccess):
                             pending_file.full_path != pending_file.name or \
                             pending_file.path_pair_id not in reconciled_remote_path_pair_ids:
                         return False
-                    process = getattr(controller, "_Controller__local_scan_process", None)
-                    session = getattr(process, "session_token", None)
-                    generation = getattr(process, "generation", None)
+                    cohort = pending_local_scan_cohort()
                     accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-                    if not isinstance(accumulator, _ProgressiveScanAccumulator):
-                        return False
-                    source = accumulator.current_root_scan_source_with_started_at(
-                        pending_file.path_pair_id, pending_file.name, session, generation,
+                    return cohort is not None and isinstance(accumulator, _ProgressiveScanAccumulator) and (
+                        has_mirror_checkpoint(pending_file, file_id, retired_at, cohort, model_builder, accumulator)
                     )
-                    if source is None:
-                        return False
-                    root, started_at = source
-                    try:
-                        fresh_bound_source = started_at > retired_at and root.is_dir and \
-                            model_builder.has_current_local_root_scan_proof(
-                                file_id, session, generation, expected_source=root,
-                            ) is True
-                    except (AttributeError, TypeError, ValueError):
-                        fresh_bound_source = False
-                    if not fresh_bound_source:
-                        return False
-
-                    def resumable_descendant(
-                            node: SystemFile, remote_view: ModelFile, relative: str,
-                    ) -> bool:
-                        if node.has_staging_collision:
-                            return False
-                        if node.is_dir:
-                            if not remote_view.is_dir:
-                                return False
-                            for child in node.iter_children():
-                                matches = [item for item in remote_view.iter_children()
-                                           if item.name == child.name and item.remote_present]
-                                if len(matches) == 1 and resumable_descendant(
-                                        child, matches[0],
-                                        child.name if not relative else relative + "/" + child.name,
-                                ):
-                                    return True
-                            return False
-                        return not remote_view.is_dir and remote_view.remote_present and \
-                            type(remote_view.remote_size) is int and \
-                            type(node.size) is int and 0 <= node.size < remote_view.remote_size and \
-                            node.is_staging and node.status_sidecar_ready and \
-                            model_builder.is_remote_leaf_path(file_id, relative)
-
-                    return resumable_descendant(root, pending_file, "")
-                scan_started_at = getattr(latest_active_scan, "timestamp", None)
-                if not isinstance(scan_started_at, datetime):
-                    return False
-                # An identity-paired published overlay needs a later scan so
-                # its browser floor cannot be revoked by an older result. A
-                # status-only retirement has no such published floor; the
-                # current healthy active scan is its physical sidecar proof.
-                if isinstance(retired_at, datetime) and scan_started_at <= retired_at:
-                    return False
-                if latest_active_scan is None or bool(getattr(latest_active_scan, "failed", False)):
-                    return False
-                for scanned_file in getattr(latest_active_scan, "files", ()):
-                    scanned_id = ModelFile.build_file_id(
-                        getattr(scanned_file, "name", ""),
-                        getattr(scanned_file, "path_pair_id", None),
-                    )
-                    if scanned_id == file_id and bool(
-                            getattr(scanned_file, "status_sidecar_ready", False)
-                    ):
-                        return True
-                return False
+                # Keep the accepted Active scan separate from the MIRROR
+                # reconciliation. Build its exact sidecar membership once.
+                if active_checkpoints is None:
+                    active_checkpoints = ActiveCheckpoints.from_scan(latest_active_scan)
+                return active_checkpoints.covers(file_id, retired_at)
 
             def candidate_terminalizable_collision_file_ids() -> set[str]:
                 cached = model_builder.get_terminalizable_staging_collision_file_ids()
@@ -12183,60 +11875,16 @@ class ModelUpdater(_ControllerCoreAccess):
                             "authority", "skipped", "model_missing", "model_lookup",
                         )
                     return False
-                path_pair_id = pending_file.path_pair_id
-                if path_pair_id not in reconciled_local_path_pair_ids and \
-                        not pending_root_local_scope_available(file_id, pending_file):
+                authority, regular = read_pending_authority(
+                    pending_file, file_id, journal_recovery=file_id in retirement_recovery_ids,
+                )
+                if authority.blocker is not None:
                     pending_authority_rebuild_ids.discard(file_id)
                     if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "local_scope_unreconciled",
-                            "local_scan_scope",
-                        )
+                        _, reason, proof = authority.blocker.value
+                        record_authority("authority", "skipped", reason, proof)
                     return False
-                if path_pair_id not in reconciled_remote_path_pair_ids:
-                    pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "remote_scope_unreconciled",
-                            "remote_scan_scope",
-                        )
-                    return False
-                if not lftp_status_poll_healthy:
-                    pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "poll_unhealthy", "lftp_status",
-                        )
-                    return False
-                globally_idle = bool(getattr(controller, "_Controller__lftp_idle_status_authoritative", False))
-                peer_proof = None
-                if not globally_idle and file_id not in retirement_recovery_ids:
-                    peer_proof = pending_regular_peer_proof(pending_file)
-                if not globally_idle and peer_proof is None:
-                    pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "idle_unauthoritative",
-                            "lftp_status",
-                        )
-                    return False
-                if file_id in active_lftp_status_file_ids:
-                    pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "active_exact_owner",
-                            "lftp_status",
-                        )
-                    return False
-                if path_pair_id is not None and \
-                        pending_file.name in active_unscoped_lftp_status_names:
-                    pending_authority_rebuild_ids.discard(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "active_unscoped_owner",
-                            "lftp_status",
-                        )
-                    return False
+                peer_proof = authority.peer_proof
                 # This is the sole acknowledgement point for the wake. It
                 # records that this candidate evaluated a stable completion
                 # authority snapshot; identity and coverage are deliberately
@@ -12252,10 +11900,12 @@ class ModelUpdater(_ControllerCoreAccess):
                     selected_completion_proof_path(file_id, "journal")
                     selected_pending_event(file_id, "authority", "allowed", "retirement_journal", "retirement_recovery")
                     return True
-                independent = peer_proof if peer_proof is not None else _pending_regular_proof_current(controller, file_id)
+                independent = regular.receipt if regular is not None else _pending_regular_proof_current(controller, file_id)
                 independent_complete = peer_proof is not None or (
-                    authoritative_pair_build is None and independent is not None and
-                    model_builder.has_verified_pending_regular_source(file_id, independent["root"]) is True
+                    authoritative_pair_build is None and (
+                        regular.verified if regular is not None else independent is not None and
+                        model_builder.has_verified_pending_regular_source(file_id, independent["root"]) is True
+                    )
                 )
                 if not independent_complete and not candidate_verified_staging_identity(file_id):
                     if trace_pending_decision or file_id == selected_pending_id:
@@ -12952,18 +12602,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     # This is a lifecycle release, not a normal completed
                     # handoff: block the old 100% record from being copied
                     # back during the candidate diff below.
-                    checkpoint_retired_at = None
-                    if self._completion_gate_trace_enabled():
-                        try:
-                            publications = getattr(
-                                controller, "_Controller__pending_completion_publications", None,
-                            )
-                            publication = publications.get(pending_file_id) \
-                                if isinstance(publications, dict) else None
-                            checkpoint_retired_at = publication.retired_at \
-                                if isinstance(publication, _PendingCompletionPublication) else None
-                        except Exception:
-                            checkpoint_retired_at = None
+                    checkpoint_retired_at = provenance.publication.retired_at if (
+                        self._completion_gate_trace_enabled() and provenance.publication is not None
+                    ) else None
                     floor_present_before_release = None
                     if completion_trace_enabled:
                         floors_before_release = getattr(
