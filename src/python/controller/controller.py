@@ -670,7 +670,8 @@ class _ChildPublicationBoundary:
         self.native_retirement = native_retirement
         self.defer_native_settlement = defer_native_settlement
         self.native_sync_invalidation: int | None = None
-        self.native_sync_pending = False
+        self.native_continuation: placement_publication.NativeChildMoveDeferred | None = None
+        self.native_placement: NativeChildPlacement | None = None
 
     def defer_completed_scan(self) -> bool:
         return self._defer_completed_scan is not None and self._defer_completed_scan()
@@ -5566,6 +5567,9 @@ class Controller:
             lock_monitor.stop()
         if self.__copy_ownership is not None:
             self.__copy_ownership.close()
+        for attempt in getattr(self, "_Controller__pending_native_child_renames", {}).values():
+            if attempt.placement is not None:
+                attempt.placement.close_anchors()
         retry_commands = self.__retry_moves.close(self.__manual_retry_moves())
         detached_render = getattr(self, "_Controller__detached_render", None)
         if isinstance(detached_render, DetachedRender):
@@ -8476,7 +8480,8 @@ class Controller:
             staging_path, final_path, src, dst = resolved
         else:
             staging_path, final_path, src, dst = anchored_paths
-        if self.__queue_collision_io_overlaps(src, dst) or self.__native_child_io_overlaps(src, dst):
+        native_owner = automatic_move_boundary.native_placement if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None
+        if self.__queue_collision_io_overlaps(src, dst) or self.__native_child_io_overlaps(src, dst, ignore=native_owner):
             return Controller.MoveFromStagingResult.DEFERRED
 
         if terminal_operation is not None:
@@ -8797,10 +8802,10 @@ class Controller:
                 else:
                     force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
             return Controller.MoveFromStagingResult.COMPLETED
-        except placement_publication.NativeChildSyncDeferred:
+        except placement_publication.NativeChildMoveDeferred as continuation:
             assert isinstance(automatic_move_boundary, _ChildPublicationBoundary)
-            automatic_move_boundary.native_sync_pending = True
-            if local_root_invalidation is not None:
+            automatic_move_boundary.native_continuation = continuation.with_traceback(None)
+            if continuation.step is placement_publication.NativeChildPublishStep.SETTLE and local_root_invalidation is not None:
                 automatic_move_boundary.native_sync_invalidation = local_root_invalidation[1]
                 local_root_invalidation = None
             return Controller.MoveFromStagingResult.DEFERRED
@@ -8939,12 +8944,12 @@ class Controller:
         path = os.path.join(os.path.dirname(legacy_path), name)
         return retirement_journal.NativeRenameBinding(path, context, source, destination, roots)
 
-    def __native_child_io_overlaps(self, source: str, final: str) -> bool:
+    def __native_child_io_overlaps(self, source: str, final: str, *, ignore: NativeChildPlacement | None = None) -> bool:
         pending = getattr(self, "_Controller__pending_native_child_renames", {})
         if not pending:
             return False
         source, final = os.path.realpath(source), os.path.realpath(final)
-        return any(attempt.placement is not None and self.__collision_paths_overlap(
+        return any(attempt.placement is not None and attempt.placement is not ignore and self.__collision_paths_overlap(
             attempt.placement.binding.source, attempt.placement.binding.final, source, final,
         ) for attempt in pending.values())
 
@@ -9045,9 +9050,11 @@ class Controller:
             return
         with self.__work_state_lock:
             for file_id, attempt in tuple(pending.items()):
-                if not getattr(self.__get_path_pair(attempt.pair_id), "enabled", False):
+                preparing = attempt.placement is not None and attempt.placement.owns_preparation()
+                if not preparing and not getattr(self.__get_path_pair(attempt.pair_id), "enabled", False):
                     continue
-                if attempt.scanner is not scanner or attempt.scanner_session != scanner.session_token:
+                if (not preparing
+                        and (attempt.scanner is not scanner or attempt.scanner_session != scanner.session_token)):
                     # The pending token covers later generations in the same
                     # session. A changed session needs a new exact token.
                     if attempt.invalidation is not None:
@@ -9095,16 +9102,26 @@ class Controller:
     def __advance_native_child_rename(self, file_id: str, attempt: _PendingNativeChildRename) -> NativeChildStep:
         move = attempt.placement
         step = move.poll() if move is not None else NativeChildStep.IDLE
-        if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED):
+        if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED, NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
             return step
+        if step is NativeChildStep.IDLE and move is not None and move.clear_rejection():
+            return NativeChildStep.WAITING
         paths = self.__resolve_safe_final_move_paths(attempt.child, attempt.pair_id)
         if paths is None:
+            if move is not None and move.has_rename_to_commit():
+                move.reject_rename()
+                return NativeChildStep.WAITING if move.clear_rejection() else NativeChildStep.UNTOUCHED
             return NativeChildStep.RETRY
         binding = self.__native_child_binding(attempt.child, attempt.pair_id, paths)
         if move is None:
             attempt.placement = move = NativeChildPlacement(binding)
         elif move.binding != binding:
+            if move.has_rename_to_commit():
+                move.reject_rename()
+                return NativeChildStep.WAITING if move.clear_rejection() else NativeChildStep.UNTOUCHED
             return NativeChildStep.RETRY
+        if step in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
+            return self.__commit_prepared_native_child(file_id, attempt, move)
         if attempt.reservation is None:
             attempt.reservation = self._reserve_move_attempt(file_id)
             if attempt.reservation is None:
@@ -9127,6 +9144,51 @@ class Controller:
             if attempt.child_resume is not None and self.__accepted_child_resumes.get(file_id) is attempt.child_resume:
                 self.__accepted_child_resumes.pop(file_id)
         move.handoff(lane)
+        return NativeChildStep.WAITING
+
+    def __commit_prepared_native_child(
+            self, file_id: str, attempt: _PendingNativeChildRename, move: NativeChildPlacement,
+    ) -> NativeChildStep:
+        boundary, paths = attempt.boundary, move.paths
+        assert boundary is not None and boundary.native_retirement is not None and paths is not None
+        _, _, source, final = paths
+        boundary.native_continuation = None
+        try:
+            if (not boundary._scope_epoch_current()
+                    or os.path.realpath(source) != move.binding.source
+                    or os.path.realpath(final) != move.binding.final
+                    or ((move.prepared is None or move.prepared.record is None)
+                        and self.__child_copy_source_identity(os.lstat(source)) != self.__child_copy_source_identity(
+                            boundary.native_retirement[1],
+                        ))):
+                move.reject_rename()
+                return NativeChildStep.WAITING if move.clear_rejection() else NativeChildStep.UNTOUCHED
+            result = self.__move_from_staging(
+                attempt.child, attempt.pair_id, anchored_paths=paths,
+                automatic_move_boundary=boundary, retirement_journal_enabled=False,
+            )
+        except OSError:
+            move.reject_rename()
+            return NativeChildStep.RETRY
+        continuation = boundary.native_continuation
+        if continuation is not None and continuation.step is placement_publication.NativeChildPublishStep.SETTLE:
+            move.finish_rename()
+            attempt.scanner = self.__local_scan_process
+            attempt.scanner_session = attempt.scanner.session_token
+            attempt.invalidation = boundary.native_sync_invalidation
+            return NativeChildStep.WAITING
+        if continuation is not None and continuation.step is placement_publication.NativeChildPublishStep.REJECTED:
+            move.reject_rename(continuation.unavailable)
+            return NativeChildStep.WAITING
+        if result is MoveFromStagingResult.DEFERRED:
+            move.reject_rename()
+            return NativeChildStep.WAITING if move.clear_rejection() else NativeChildStep.UNTOUCHED
+        move.finish_rename()
+        self.__record_staging_child_result(attempt.child, attempt.pair_id, result)
+        if result is MoveFromStagingResult.COMPLETED:
+            if attempt.child_resume is not None and self.__accepted_child_resumes.get(file_id) is attempt.child_resume:
+                self.__accepted_child_resumes.pop(file_id)
+            return NativeChildStep.COMPLETED
         return NativeChildStep.WAITING
 
     def _empty_retirement_journal_witness(self):
@@ -10127,6 +10189,10 @@ class Controller:
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
             defer_native_settlement=isinstance(automatic_move_boundary, _ChildPublicationBoundary)
             and automatic_move_boundary.defer_native_settlement,
+            prepared_native=automatic_move_boundary.native_placement.prepared
+            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
+            rejected_native=automatic_move_boundary.native_placement.fallback
+            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
         )
 
     @staticmethod
@@ -10276,6 +10342,9 @@ class Controller:
             if (self.__is_explicitly_stopped(root_name, path_pair_id) and not resume_authorized) or \
                     self.__is_explicitly_stopped(child_name, path_pair_id):
                 return Controller.MoveFromStagingResult.DEFERRED
+            if path_pair_id is not None and not getattr(self.__get_path_pair(path_pair_id), "enabled", True):
+                # A stale offered child may outlive the path pair it belonged to.
+                return Controller.MoveFromStagingResult.DEFERRED
             resolved = self.__resolve_safe_final_move_paths(child_name, path_pair_id)
             if resolved is None:
                 return Controller.MoveFromStagingResult.FAILED
@@ -10297,6 +10366,11 @@ class Controller:
                 source_stat = os.lstat(anchored_source)
             except FileNotFoundError:
                 if expected_stage_source is not None or resume_authorized:
+                    return Controller.MoveFromStagingResult.DEFERRED
+                scans = getattr(self, "_Controller__progressive_local_scan_state", None)
+                if scans is not None and scans.has_root_move_invalidation(path_pair_id, root_name):
+                    # The prior scan may still offer an already retired child.
+                    # Let fresh local authority acknowledge the actual result.
                     return Controller.MoveFromStagingResult.DEFERRED
                 return (Controller.MoveFromStagingResult.ALREADY_COMPLETED
                         if stat.S_ISREG(os.lstat(anchored_destination).st_mode)
@@ -10373,18 +10447,30 @@ class Controller:
                             child_name, path_pair_id, anchored_paths=anchored_paths,
                             automatic_move_boundary=boundary, retirement_journal_enabled=False,
                         )
-                        if boundary.native_sync_pending:
-                            attempt = _PendingNativeChildRename(path_pair_id, child_name)
-                            self.__native_child_renames()[child_file_id] = attempt
-                            attempt.scanner = self.__local_scan_process
-                            attempt.scanner_session = attempt.scanner.session_token
-                            attempt.invalidation = boundary.native_sync_invalidation
-                            attempt.placement = NativeChildPlacement(boundary.native_retirement[0])
-                            attempt.boundary = boundary
-                            attempt.child_resume = child_resume if resume_authorized else None
-                            attempt.reservation = move_token
-                            handed_off = True
-                            self.wake_process()
+                        continuation = boundary.native_continuation
+                        if continuation is not None and continuation.step is placement_publication.NativeChildPublishStep.PREPARE:
+                            binding, expected = boundary.native_retirement
+                            move = NativeChildPlacement(binding)
+                            native_children = self.__native_child_renames()
+                            # A fast worker may finish before this update pass
+                            # can harvest it. Bound its retained descriptors too.
+                            retained = sum(
+                                attempt.pair_id == path_pair_id and attempt.placement is not None
+                                and attempt.placement.has_rename_to_commit()
+                                for attempt in native_children.values()
+                            )
+                            lane = self.__copy_ownership.child_attempt(
+                                path_pair_id, root_name, child_file_id, native=True, retained_preparations=retained,
+                            )
+                            if lane is not None and move.prepare(lane, expected, anchored_paths, parents):
+                                boundary.native_placement = move
+                                native_children[child_file_id] = _PendingNativeChildRename(
+                                    path_pair_id, child_name, placement=move, boundary=boundary,
+                                    child_resume=child_resume if resume_authorized else None,
+                                    reservation=move_token,
+                                )
+                                handed_off = True
+                                self.wake_process()
                             return result
                         if (resume_authorized and result == Controller.MoveFromStagingResult.COMPLETED and
                                 child_resumes.get(child_file_id) is child_resume):

@@ -557,17 +557,26 @@ class NativeRenameBinding:
                 and descriptor_identity_matches(expected_source, opened)
                 and (opened.st_mode, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) ==
                 (expected_source.st_mode, expected_source.st_size, expected_source.st_mtime_ns, expected_source.st_ctime_ns)
-                and self._matches(self.source, record) and self._matches(source, record)
-                and self._anchored_parent_current(record, source, "staging")
-                and self._anchored_parent_current(record, final, "final")
-                and not path_exists(self.final) and not path_exists(final))
+                and self._matches(self.source, record)
+                and (source == self.source or (self._matches(source, record)
+                                               and self._anchored_parent_current(record, source, "staging")))
+                and not path_exists(self.final)
+                and (final == self.final or (self._anchored_parent_current(record, final, "final")
+                                             and not path_exists(final))))
 
-    def clear_rejected(self, record: RetirementRecord) -> bool:
+    def clear_rejected(self, record: RetirementRecord, *, already_missing: bool = False) -> bool:
         """Clear only the untouched source after an authoritative syscall rejection."""
         if (not self._binding_current(record) or not self._matches(self.source, record)
-                or path_exists(self.final) or read(self.path) != record):
+                or path_exists(self.final)):
             return False
-        os.unlink(self.path)
+        current = read(self.path)
+        if already_missing:
+            if current is not None:
+                return False
+        elif current != record:
+            return False
+        else:
+            os.unlink(self.path)
         sync_directory(os.path.dirname(self.path))
         return True
 

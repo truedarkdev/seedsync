@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 import errno
 from functools import partial
 import os
@@ -26,8 +27,30 @@ class MovePublicationDeferred(Exception):
     """A fresh lifecycle or command gate refused publication before settlement."""
 
 
-class NativeChildSyncDeferred(MovePublicationDeferred):
-    """The native rename committed and its exact durable intent still owns settlement."""
+class NativeChildPublishStep(Enum):
+    PREPARE = auto()
+    SETTLE = auto()
+    REJECTED = auto()
+
+
+class NativeChildMoveDeferred(MovePublicationDeferred):
+    def __init__(self, step: NativeChildPublishStep, unavailable: OSError | None = None):
+        super().__init__(step)
+        self.step = step
+        self.unavailable = unavailable
+
+
+@dataclass(frozen=True)
+class PreparedNativeRename:
+    record: retirement_journal.RetirementRecord | None
+    marker: os.stat_result | None = None
+
+    def marker_is_current(self, path: str) -> bool:
+        expected = self.marker
+        current = os.lstat(path)
+        return (expected is not None and os.path.samestat(expected, current)
+                and (expected.st_mode, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns) ==
+                (current.st_mode, current.st_size, current.st_mtime_ns, current.st_ctime_ns))
 
 
 @dataclass(frozen=True)
@@ -1012,65 +1035,83 @@ def _record_publication(
         )
 
 
+def prepare_native_child_rename(
+        binding: retirement_journal.NativeRenameBinding, expected_source: os.stat_result,
+) -> PreparedNativeRename:
+    # Capability errors must be known before an intent can survive a crash.
+    # Once admitted, every journal sync must succeed.
+    try:
+        for directory in dict.fromkeys(map(os.path.dirname, (binding.path, binding.source, binding.final))):
+            retirement_journal.sync_directory(directory)
+    except OSError as error:
+        if not is_no_replace_capability_error(error):
+            raise
+        existing = retirement_journal.read(binding.path)
+        if existing is not None and existing["version"] == 4 and existing["phase"] == "intent":
+            raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from error
+        return PreparedNativeRename(None)
+    intent = binding.prepare(binding.source, binding.final, expected_source)
+    return PreparedNativeRename(intent, os.lstat(binding.path))
+
+
 def _try_publish_native_stage(
         src: str, dst: str, parent: str, tracker: _MoveMutationTracker | None, boundary: PublicationFence | None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-        *, defer_native_settlement: bool = False,
+        *, defer_native_settlement: bool = False, prepared_native: PreparedNativeRename | None = None,
 ) -> OSError | None:
-    manifest = publication_tree_manifest(src)
     record = partial(_record_publication, tracker, src, dst, parent)
     try:
+        intent = None
         if native_retirement is not None:
-            binding, _ = native_retirement
-            # Capability errors must be known before an intent can survive
-            # a crash. Once admitted, every journal sync must succeed.
-            try:
-                for directory in dict.fromkeys(map(os.path.dirname, (binding.path, binding.source, binding.final))):
-                    retirement_journal.sync_directory(directory)
-            except OSError as error:
-                if not is_no_replace_capability_error(error):
-                    raise
-                existing = retirement_journal.read(binding.path)
-                if existing is not None and existing["version"] == 4 and existing["phase"] == "intent":
-                    raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from error
-                native_retirement = None
-        if native_retirement is None:
+            binding, expected_source = native_retirement
+            if prepared_native is None:
+                if defer_native_settlement:
+                    raise NativeChildMoveDeferred(NativeChildPublishStep.PREPARE)
+                prepared_native = prepare_native_child_rename(binding, expected_source)
+            intent = prepared_native.record
+        # A v4 regular-file receipt already binds mode, size and mtime plus
+        # the source inode. Use the independent manifest only on the legacy route.
+        manifest = publication_tree_manifest(src) if intent is None else None
+        if intent is None:
             unavailable = _attempt_no_replace(lambda: rename_staging_no_replace(src, dst, tracker), boundary)
         else:
-            binding, expected_source = native_retirement
-            intent = binding.prepare(src, dst, expected_source)
-
             def rename() -> OSError | None:
                 if retirement_journal.path_exists(dst):
                     raise FileExistsError(errno.EEXIST, "destination already exists", dst)
-                if not binding.source_current(intent, src, dst, expected_source):
+                if not prepared_native.marker_is_current(binding.path) or not binding.source_current(
+                        intent, src, dst, expected_source):
                     raise OSError(errno.EAGAIN, "native retirement source changed before rename", src)
                 return rename_staging_no_replace(src, dst, tracker)
 
             try:
                 unavailable = _attempt_no_replace(rename, boundary)
             except (MovePublicationDeferred, FileExistsError):
+                if defer_native_settlement:
+                    raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED)
                 binding.clear_rejected(intent)
                 raise
-            if unavailable is not None and not binding.clear_rejected(intent):
-                raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from unavailable
+            if unavailable is not None:
+                if defer_native_settlement:
+                    raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED, unavailable)
+                if not binding.clear_rejected(intent):
+                    raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from unavailable
         if unavailable is not None:
             return unavailable
         if tracker is not None:
             tracker.mutated()
         record("publish")
-        if native_retirement is not None and defer_native_settlement:
-            raise NativeChildSyncDeferred()
+        if intent is not None and defer_native_settlement:
+            raise NativeChildMoveDeferred(NativeChildPublishStep.SETTLE)
         try:
             if os.path.lexists(src) or not os.path.lexists(dst):
                 raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
             published_stat = os.lstat(dst)
-            if native_retirement is None:
+            if intent is None:
                 sync_directory_if_supported(parent)
                 sync_directory_if_supported(os.path.dirname(src))
             elif binding.recover(intent) is not True:
                 raise OSError(errno.EAGAIN, "native retirement publication is unverified", dst)
-            if not same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != manifest:
+            if not same_path_identity(dst, published_stat) or (manifest is not None and publication_tree_manifest(dst) != manifest):
                 raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
         except BaseException as error:
             record("verify", error)
@@ -1122,6 +1163,8 @@ def publish_staging_no_replace(
         final_verifier: FinalVerificationOwner | None = None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
         defer_native_settlement: bool = False,
+        prepared_native: PreparedNativeRename | None = None,
+        rejected_native: OSError | None = None,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1184,7 +1227,9 @@ def publish_staging_no_replace(
     except OSError as error:
         observe("publish", error)
         raise
-    if use_private_route:
+    if rejected_native is not None:
+        native_error = rejected_native
+    elif use_private_route:
         # Avoid a public reservation on a known cross-device copy route.
         native_error = OSError(errno.EXDEV, "staging source requires private copy")
     else:
@@ -1192,7 +1237,7 @@ def publish_staging_no_replace(
             native_retirement = None
         native_error = _try_publish_native_stage(
             src, dst, destination_parent, mutation_tracker, automatic_move_boundary, native_retirement,
-            defer_native_settlement=defer_native_settlement,
+            defer_native_settlement=defer_native_settlement, prepared_native=prepared_native,
         )
         if native_error is None:
             return

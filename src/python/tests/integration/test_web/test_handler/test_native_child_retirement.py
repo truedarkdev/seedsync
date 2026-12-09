@@ -51,9 +51,56 @@ def _inode_hash(path):
     return [info.st_dev, info.st_ino, hashlib.sha256(path.read_bytes()).hexdigest()]
 
 
+def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tmp_path):
+    controller, scans, roots, _, _, _, _, _ = _collision_controller(tmp_path, PAIR)
+    stage, remote, final = roots[PAIR]
+    folders = ("first-child-root", "second-child-root", "third-child-root")
+    child = "fixture.bin"
+    for folder in folders:
+        (stage / folder).mkdir()
+        (remote / folder).mkdir()
+        (final / folder).mkdir()
+        (remote / folder / child).write_bytes(folder.encode("ascii"))
+    try:
+        for scanner in scans:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.process()
+        assert controller.is_path_pair_reconciled(PAIR)
+        pending = controller._Controller__native_child_renames()
+        for folder in folders[:2]:
+            source = stage / folder / child
+            remote_leaf = remote / folder / child
+            source.write_bytes(remote_leaf.read_bytes())
+            os.utime(source, ns=(remote_leaf.stat().st_atime_ns, remote_leaf.stat().st_mtime_ns))
+            assert controller._finalize_staging_child(folder, child, PAIR) is Controller.MoveFromStagingResult.DEFERRED
+            file_id = ModelFile.build_file_id(folder + "/" + child, PAIR)
+            owner = pending[file_id].placement
+            deadline = time.monotonic() + 2
+            while not owner._preparation.done() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert owner._preparation.result(timeout=0).record["phase"] == "intent"
+            assert owner.has_rename_to_commit() and source.is_file() and not (final / folder / child).exists()
+
+        third = folders[2]
+        source = stage / third / child
+        source.write_bytes((remote / third / child).read_bytes())
+        assert controller._finalize_staging_child(third, child, PAIR) is Controller.MoveFromStagingResult.DEFERRED
+        third_id = ModelFile.build_file_id(third + "/" + child, PAIR)
+        assert len(pending) == 2 and third_id not in pending
+        assert source.is_file() and not (final / third / child).exists()
+        marker = retirement_journal.native_marker_name(ModelFile.build_file_id(third, PAIR), third_id)
+        assert not (tmp_path / marker).exists()
+    finally:
+        controller.exit()
+        for scanner in scans:
+            scanner.close_queues()
+
+
 @pytest.mark.parametrize(("peer_pair", "control"), [
     (PAIR, "normal"), ("pair-b", "normal"), (PAIR, "eio"),
     (PAIR, "submission"), (PAIR, "post-rename-stop"), (PAIR, "post-rename-refresh"), (PAIR, "replacement"),
+    (PAIR, "intent-file"), ("pair-b", "intent-config"), (PAIR, "stage-capability"), ("pair-b", "final-capability"),
 ])
 def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_placement_live(tmp_path, peer_pair, control):
     controller, scans, roots, collided, retained, _, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
@@ -115,7 +162,8 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
         return result
 
     def reject_first_worker(thread):
-        if control == "submission" and thread.name == "SeedSyncNativeChild" and not submission_rejected.is_set():
+        if (control == "submission" and thread.name == "SeedSyncNativeChild" and final_child.is_file()
+                and not submission_rejected.is_set()):
             assert _inode_hash(final_child) == expected and not staged_child.exists()
             assert CHILD_ID not in persist.downloaded_file_names
             assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
@@ -124,10 +172,26 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
         return native_thread_start(thread)
 
     def hold_exact_final_sync(descriptor):
-        if Path(os.readlink(f"/proc/self/fd/{descriptor}")) == final_child.parent and final_child.is_file() \
-                and not entered.is_set():
-            assert _inode_hash(final_child) == expected and not staged_child.exists()
-            assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        marker = _native_marker(tmp_path)
+        if control == "intent-file":
+            hold = (path.parent == tmp_path and path.name.startswith(".seedsync-retirement-write-")
+                    and staged_child.is_file() and not final_child.exists()
+                    and json.loads(path.read_text(encoding="utf-8"))["context"][0] == CHILD_ID)
+        elif control == "intent-config":
+            hold = path == tmp_path and marker.is_file() and staged_child.is_file() and not final_child.exists()
+        elif control == "stage-capability":
+            hold = path == staged_child.parent and staged_child.is_file() and not marker.exists()
+        elif control == "final-capability":
+            hold = path == final_child.parent and staged_child.is_file() and not marker.exists()
+        else:
+            hold = path == final_child.parent and final_child.is_file()
+        if hold and not entered.is_set():
+            if control in ("intent-file", "intent-config", "stage-capability", "final-capability"):
+                assert _inode_hash(staged_child) == expected and not final_child.exists()
+            else:
+                assert _inode_hash(final_child) == expected and not staged_child.exists()
+                assert retirement_journal.read(str(marker))["phase"] == "intent"
             timestamps["hold_start"] = time.monotonic()
             entered.set()
             assert release.wait(7), "native settlement hold expired"
@@ -219,7 +283,6 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                 deadline = time.monotonic() + 2.0
                 while other_id not in persist.final_move_succeeded_file_names and time.monotonic() < deadline:
                     controller.process()
-                    scans[1].run_loop()
                     time.sleep(0.005)
                 assert other_id in persist.final_move_succeeded_file_names
                 assert not other_stage.exists() and _inode_hash(other_final) == other_expected
@@ -267,7 +330,11 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                     assert scanner.generation >= previous_generation + 2
                     fences = controller._Controller__progressive_local_scan_state
                     assert fences.has_root_move_invalidation(PAIR, ROOT)
-                assert CHILD_ID not in persist.downloaded_file_names and _native_marker(tmp_path).exists()
+                assert CHILD_ID not in persist.downloaded_file_names
+                if control in ("intent-file", "intent-config", "stage-capability", "final-capability"):
+                    assert not final_child.exists() and _inode_hash(staged_child) == expected
+                else:
+                    assert _native_marker(tmp_path).exists()
             finally:
                 release.set()
                 work.result(timeout=2)
@@ -282,15 +349,20 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                     time.sleep(0.005)
                 assert attempt.retry_at and CHILD_ID not in persist.downloaded_file_names
                 assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
-        deadline = time.monotonic() + 3
-        while _native_marker(tmp_path).exists() and time.monotonic() < deadline:
-            controller.process()
-            scans[1].run_loop()
-            attempt = controller._Controller__native_child_renames().get(CHILD_ID)
-            if control == "replacement" and attempt is not None and attempt.retry_at:
-                break
-            time.sleep(0.005)
-        assert (CHILD_ID in persist.downloaded_file_names) is (control in ("normal", "eio", "submission"))
+        with patch.object(placement_publication, "rename_staging_no_replace", side_effect=count_native_rename):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                controller.process()
+                scans[1].run_loop()
+                attempt = controller._Controller__native_child_renames().get(CHILD_ID)
+                if control == "replacement" and attempt is not None and attempt.retry_at:
+                    break
+                if attempt is None and not _native_marker(tmp_path).exists() and final_child.exists():
+                    break
+                time.sleep(0.005)
+        assert (CHILD_ID in persist.downloaded_file_names) is (control not in (
+            "post-rename-stop", "post-rename-refresh", "replacement",
+        ))
         assert submission_rejected.is_set() is (control == "submission")
         assert target_id not in persist.downloaded_file_names and not staged_child.exists()
         assert _native_marker(tmp_path).exists() is (control == "replacement")
@@ -588,7 +660,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
             scanner.close_queues()
 
 
-@pytest.mark.parametrize("control", ["stop", "refresh", "unsupported", "foreign"])
+@pytest.mark.parametrize("control", ["stop", "stop-clear-eio", "refresh", "unsupported", "rename-fallback", "foreign", "source-replaced"])
 def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path, control):
     controller, scans, roots, _, _, _, target, _ = _collision_controller(tmp_path, PAIR)
     stage, remote, final = roots[PAIR]
@@ -600,22 +672,31 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
     controller._Controller__model_builder.set_move_failed_files({target})
     native_write = retirement_journal.write
     native_sync = retirement_journal.sync_directory
+    native_rename = placement_publication.strict_placement_rename
+    intent_ready, release_intent = Event(), Event()
+    cleanup_error = Event()
+    rename_rejections = []
 
     def after_intent(path, record):
         native_write(path, record)
-        if record["version"] != 4 or record["phase"] != "intent":
-            return
-        if control == "stop":
-            controller.queue_command(Controller.Command(Controller.Command.Action.STOP, ROOT_ID))
-        elif control == "refresh":
-            controller.refresh_path_pairs(wait=False)
-        elif control == "foreign":
-            final_child.write_bytes(b"foreign file retained by no-replace")
+        if record["version"] == 4 and record["phase"] == "intent" and not intent_ready.is_set():
+            intent_ready.set()
+            assert release_intent.wait(5), "native intent hold expired"
 
     def directory_sync(path, **kwargs):
         if control == "unsupported" and path == str(tmp_path):
             raise OSError(errno.ENOTSUP, "fixture filesystem cannot sync the journal directory")
+        if (control == "stop-clear-eio" and path == str(tmp_path) and intent_ready.is_set()
+                and not _native_marker(tmp_path).exists() and not cleanup_error.is_set()):
+            cleanup_error.set()
+            raise OSError(errno.EIO, "fixture sync failed after the untouched intent was unlinked")
         native_sync(path, **kwargs)
+
+    def reject_native_capability(source, destination):
+        if control == "rename-fallback" and os.path.realpath(source) == str(staged_child):
+            rename_rejections.append(errno.EXDEV)
+            return OSError(errno.EXDEV, "fixture native rename capability rejection")
+        return native_rename(source, destination)
 
     try:
         for scan in scans:
@@ -628,19 +709,89 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
         scans[1].force_scan(PAIR)
         scans[1].run_loop()
         with patch.object(retirement_journal, "write", side_effect=after_intent), \
-                patch.object(retirement_journal, "sync_directory", side_effect=directory_sync):
+                patch.object(retirement_journal, "sync_directory", side_effect=directory_sync), \
+                patch.object(placement_publication, "strict_placement_rename", side_effect=reject_native_capability):
             controller.process()
-        assert (CHILD_ID in persist.downloaded_file_names) is (control == "unsupported")
-        if control == "unsupported":
-            assert _inode_hash(final_child) == expected and not staged_child.exists()
+            try:
+                if control != "unsupported":
+                    assert intent_ready.wait(2)
+                    assert _inode_hash(staged_child) == expected and not final_child.exists()
+                if control in ("stop", "stop-clear-eio"):
+                    web_fixture = web_fixtures.TestControllerHandler()
+                    web_fixture.setUp()
+                    web = WebAppBuilder(web_fixture.context, controller, web_fixture.auto_queue_persist, web_fixture.auth_store)
+                    web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
+                    app = WebTestApp(web.build(), extra_environ={
+                        "HTTP_AUTHORIZATION": "Bearer " + web_fixture.integration_admin_secret,
+                    })
+                    controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                    controller._Controller__pending_completion_publications[ROOT_ID] = _PendingCompletionPublication(
+                        ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
+                    )
+                    with ThreadPoolExecutor(max_workers=1) as network:
+                        request = network.submit(app.post, f"/server/command/stop/{ROOT}?{urlencode({'file_id': ROOT_ID})}",
+                                                 expect_errors=True)
+                        assert _settle_request(request, controller.process).status_code == 200
+                    assert controller._Controller__is_explicitly_stopped(ROOT, PAIR)
+                elif control == "refresh":
+                    old_generation = controller._Controller__path_pair_refresh_generation
+                    controller.refresh_path_pairs(wait=False)
+                    replacement = tmp_path / "new-final"
+                    replacement.mkdir()
+
+                    def replace_fixture_root():
+                        controller._Controller__path_pairs_by_id[PAIR] = PathPair(
+                            str(remote), str(replacement), name=PAIR, id=PAIR, enabled=False,
+                        )
+
+                    with patch.object(controller, "_Controller__replace_path_pair_runtime", side_effect=replace_fixture_root):
+                        controller.process()
+                    assert controller._Controller__path_pair_refresh_generation > old_generation
+                elif control == "foreign":
+                    final_child.write_bytes(b"foreign file retained by no-replace")
+                elif control == "source-replaced":
+                    original = tmp_path / "retained-stage"
+                    staged_child.rename(original)
+                    staged_child.write_bytes(original.read_bytes())
+                    os.utime(staged_child, ns=(original.stat().st_atime_ns, original.stat().st_mtime_ns))
+                    assert _inode_hash(staged_child)[1] != expected[1]
+            finally:
+                release_intent.set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                controller.process()
+                attempt = controller._Controller__native_child_renames().get(CHILD_ID)
+                if control in ("foreign", "source-replaced") and attempt is not None and attempt.retry_at:
+                    break
+                if attempt is None and (control in ("stop", "stop-clear-eio", "refresh")
+                                        or CHILD_ID in persist.downloaded_file_names):
+                    break
+                time.sleep(0.005)
+        assert (CHILD_ID in persist.downloaded_file_names) is (control in ("unsupported", "rename-fallback"))
+        if control in ("unsupported", "rename-fallback"):
+            assert _inode_hash(final_child)[2] == expected[2] and not staged_child.exists()
+            if control == "unsupported":
+                assert _inode_hash(final_child) == expected
+            else:
+                assert rename_rejections == [errno.EXDEV]
         else:
-            assert _inode_hash(staged_child) == expected
+            assert _inode_hash(staged_child)[2] == expected[2]
+            if control == "source-replaced":
+                assert _inode_hash(original) == expected
+            else:
+                assert _inode_hash(staged_child) == expected
             if control == "foreign":
                 assert final_child.read_bytes() == b"foreign file retained by no-replace"
             else:
                 assert not final_child.exists()
-        assert _native_marker(tmp_path).exists() is (control == "foreign")
+        assert _native_marker(tmp_path).exists() is (control in ("foreign", "source-replaced"))
+        assert cleanup_error.is_set() is (control == "stop-clear-eio")
+        if control in ("stop", "stop-clear-eio", "refresh"):
+            assert CHILD_ID not in controller._Controller__move_attempt_reservations
+        if control == "refresh":
+            assert not (replacement / ROOT / CHILD).exists()
     finally:
+        release_intent.set()
         controller.exit()
         for scan in scans:
             scan.close_queues()

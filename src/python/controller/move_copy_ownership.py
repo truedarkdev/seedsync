@@ -82,6 +82,11 @@ class MoveCopyAttempt:
     def run_native_child(self, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
         return self._lane.run_native_child(self._target, operation) if self._current() else None
 
+    def clear_native_child_intent(self, clear: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
+        # A refreshed pair may no longer admit publication. Its existing lane
+        # can still dispose the exact intent it already produced.
+        return self._lane.run_native_child(self._target, clear)
+
     def discard(self) -> None:
         if self._current():
             self._lane.discard(self._target)
@@ -221,9 +226,9 @@ class MoveCopyOwnership:
         return MoveCopyAttempt(pair.primary, target, lambda: self._pairs.get(pair_id) is pair)
 
     def child_attempt(self, pair_id: Optional[str], folder: str, target: str, *,
-                      native: bool = False) -> Optional[MoveCopyAttempt]:
+                      native: bool = False, retained_preparations: int = 0) -> Optional[MoveCopyAttempt]:
         pair = self._configured_pair(pair_id)
-        if pair is None:
+        if pair is None or retained_preparations >= len(pair.lanes):
             return None
         return MoveCopyAttempt(pair.for_child(pair_id, folder, native=native), target,
                                lambda: self._pairs.get(pair_id) is pair)
