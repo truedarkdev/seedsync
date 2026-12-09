@@ -1424,6 +1424,36 @@ class TestModelApi(unittest.TestCase):
         self.assertEqual(["root-000", "root-001", "root-002"], [record["name"] for record in page["records"]])
         self.assertEqual(350, page["total"])
 
+    def test_scoped_root_page_keeps_escaped_ids_separate_from_legacy_lookalikes(self):
+        pair = 'pair"\\é'
+        peer = pair + "-peer"
+        names = ('z', '"quoted"', "éclair", "back\\slash")
+        for scope in (peer, pair):
+            for name in names:
+                self.model.add_file(self._file(name, scope))
+        lookalike = ModelFile.build_file_id("legacy-lookalike", pair)
+        self.model.add_file(self._file(lookalike, None))
+        self.model.add_file(self._file("legacy-peer", None))
+
+        for scope, expected in (
+                (pair, sorted(ModelFile.build_file_id(name, pair) for name in names)),
+                (peer, sorted(ModelFile.build_file_id(name, peer) for name in names)),
+                ("__legacy__", sorted((lookalike, "legacy-peer")))):
+            with self.subTest(scope=scope):
+                path = f"/server/model/v1/pairs/{quote(scope, safe='')}/roots?limit=1"
+                actual = []
+                cursor = None
+                while len(actual) <= len(expected):
+                    page = self.client.get(path + (f"&cursor={cursor}" if cursor else "")).json
+                    self.assertEqual(len(expected), page["total"])
+                    self.assertEqual(1, len(page["records"]))
+                    actual.append(page["records"][0]["file_id"])
+                    cursor = page["next_cursor"]
+                    if cursor is None:
+                        break
+                self.assertEqual(expected, actual)
+                self.assertIsNone(cursor)
+
     def test_identity_page_chain_remains_unique_through_continuous_progress_updates(self):
         for number in range(25):
             file = self._file("root-{:02d}".format(number), "pair-a")

@@ -5,8 +5,9 @@ import copy
 import os
 import secrets
 from abc import ABC, abstractmethod
-from bisect import insort
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass
+from itertools import islice
 from typing import AbstractSet, Callable, Dict, Iterable, Iterator, Optional, Set
 from threading import Lock
 
@@ -574,6 +575,35 @@ class Model:
     def iter_files_by_id(self) -> Iterator[ModelFile]:
         """Stable canonical root order without allocating/sorting a snapshot."""
         return (self.__files_by_id[file_id] for file_id in self.__ordered_file_ids)
+
+    def scoped_root_page(
+            self, path_pair_id: Optional[str], limit: int, after_id: Optional[str],
+    ) -> tuple[int, list[tuple[str, ModelFile]], bool]:
+        """Read a bounded identity page under the controller model lock."""
+        ids = self.__ordered_file_ids
+        files = self.__files_by_id
+        if path_pair_id is None:
+            lower, upper = 0, len(ids)
+            total = self.__pairless_root_count
+            all_match = total == upper
+        else:
+            # Scoped JSON IDs share the prefix ending in the path's opening quote.
+            prefix = ModelFile.build_file_id("", path_pair_id)[:-2]
+            lower = bisect_left(ids, prefix)
+            upper = bisect_left(ids, prefix[:-1] + chr(ord(prefix[-1]) + 1), lo=lower)
+            all_match = self.__pairless_root_count == 0
+            # Legacy IDs are plain filenames and may resemble a scoped JSON ID.
+            total = upper - lower if all_match else sum(
+                files[ids[index]].path_pair_id == path_pair_id for index in range(lower, upper)
+            )
+        if total == 0:
+            return 0, [], False
+        start = lower if after_id is None else bisect_right(ids, after_id, lower, upper)
+        limit = max(0, limit)
+        keys = (ids[index] for index in range(start, upper))
+        rows = ((key, files[key]) for key in keys)
+        page = list(islice((row for row in rows if all_match or row[1].path_pair_id == path_pair_id), limit + 1))
+        return total, page[:limit], len(page) > limit
 
     @classmethod
     def compose_candidate(

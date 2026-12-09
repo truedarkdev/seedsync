@@ -917,7 +917,7 @@ class ModelPageBusyError(ControllerError):
 
 class _ReverseModelSortKey:
     """heapq adapter that keeps the greatest selected key at heap[0]."""
-    def __init__(self, key: tuple[object, ...]):
+    def __init__(self, key: str):
         self.key = key
 
     def __lt__(self, other: "_ReverseModelSortKey") -> bool:
@@ -5777,7 +5777,7 @@ class Controller:
         return file.state.name.lower()
 
     @staticmethod
-    def _model_file_page_record(file: ModelFile) -> dict[str, object]:
+    def _model_file_page_record(file: ModelFile, file_id: Optional[str] = None) -> dict[str, object]:
         """Build one JSON-ready, shallow model record while the model is locked.
 
         Do not copy the ModelFile and, in particular, do not walk descendants
@@ -5810,7 +5810,7 @@ class Controller:
             "remote_modified_timestamp": str(file.remote_modified_timestamp.timestamp()) if file.remote_modified_timestamp else None,
             "downloaded_timestamp": str(file.downloaded_timestamp.timestamp()) if file.downloaded_timestamp else None,
             "full_path": file.full_path,
-            "file_id": file.file_id,
+            "file_id": file.file_id if file_id is None else file_id,
             "path_pair_id": file.path_pair_id,
             "path_pair_name": file.path_pair_name,
             "validation_progress": file.validation_progress,
@@ -5826,12 +5826,16 @@ class Controller:
             "has_children": child_count > 0,
         }
 
-    def _model_file_page_record_with_overlay(self, file: ModelFile) -> dict[str, object]:
+    def _model_file_page_record_with_overlay(
+            self, file: ModelFile, file_id: Optional[str] = None,
+    ) -> dict[str, object]:
         # Root publication is materialized by Model at the mutation/version
         # boundary.  Retain the live root's shallow structural fields while
         # applying only the already-committed effective counters.
-        record = self._model_file_page_record(file)
-        record.update(self._model_file_progress_presentation(file))
+        if file_id is None:
+            file_id = file.file_id
+        record = self._model_file_page_record(file, file_id)
+        record.update(self._model_file_progress_presentation(file, file_id))
         return record
 
     def _model_file_progress_presentation(
@@ -5954,47 +5958,13 @@ class Controller:
             raise ModelPageCursorError("File identity is not canonical")
         return current
 
-    def __scoped_model_file_candidates(
-        self, scope_id: str, parent_file_id: Optional[str]
-    ) -> Iterable[ModelFile]:
-        if parent_file_id is not None:
-            return self.__resolve_scoped_model_file(scope_id, parent_file_id).iter_children()
-        expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
-
-        def roots() -> Iterable[ModelFile]:
-            for candidate in self.__model.iter_files_by_id():
-                if candidate.path_pair_id == expected_path_pair_id:
-                    yield candidate
-        return roots()
-
-    def __bounded_model_page_files(
+    def __bounded_model_child_page(
         self,
         candidates: Iterable[ModelFile],
         limit: int,
-        cursor_file_id: Optional[str],
-        cursor_sort_key: Optional[tuple[object, ...]],
-        scope_id: str, parent_file_id: Optional[str],
-    ) -> tuple[int, list[ModelFile], bool]:
-        del scope_id
-        after_id = cursor_file_id
-        if cursor_sort_key is not None and len(cursor_sort_key) == 1 and isinstance(cursor_sort_key[0], str):
-            after_id = cursor_sort_key[0]
+        after_id: Optional[str],
+    ) -> tuple[int, list[tuple[str, ModelFile]], bool]:
         total = 0
-        if parent_file_id is None:
-            # Model.iter_files_by_id is a controller-lock-stable canonical
-            # identity index. Root cursors never depend on mutable view state.
-            selected: list[ModelFile] = []
-            has_successor = False
-            for candidate in candidates:
-                total += 1
-                if after_id is not None and candidate.file_id <= after_id:
-                    continue
-                if len(selected) < limit:
-                    selected.append(candidate)
-                else:
-                    has_successor = True
-            return total, selected, has_successor
-
         # Children are not part of the dashboard transport path, but retain a
         # bounded identity page for API symmetry without copying their list.
         selected_heap: list[tuple[_ReverseModelSortKey, int, ModelFile]] = []
@@ -6002,20 +5972,20 @@ class Controller:
         serial = 0
         for candidate in candidates:
             total += 1
-            key = (candidate.file_id,)
-            if after_id is not None and candidate.file_id <= after_id:
+            file_id = candidate.file_id
+            if after_id is not None and file_id <= after_id:
                 continue
-            entry = (_ReverseModelSortKey(key), serial, candidate)
+            entry = (_ReverseModelSortKey(file_id), serial, candidate)
             serial += 1
             if len(selected_heap) < limit:
                 heapq.heappush(selected_heap, entry)
-            elif key < selected_heap[0][0].key:
+            elif file_id < selected_heap[0][0].key:
                 heapq.heapreplace(selected_heap, entry)
                 has_successor = True
             else:
                 has_successor = True
-        selected = [entry[2] for entry in selected_heap]
-        selected.sort(key=lambda file: file.file_id)
+        selected = [(entry[0].key, entry[2]) for entry in selected_heap]
+        selected.sort(key=lambda entry: entry[0])
         return total, selected, has_successor
 
     def __get_model_page_locked(
@@ -6030,13 +6000,15 @@ class Controller:
     ) -> dict[str, object]:
         expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
         version = self.__model.scope_version(expected_path_pair_id)
-        total, page_files, has_successor = self.__bounded_model_page_files(
-            self.__scoped_model_file_candidates(scope_id, parent_file_id),
-            limit, cursor_file_id, cursor_sort_key, scope_id, parent_file_id,
-        )
-        next_cursor_file_id = None
-        if has_successor and page_files:
-            next_cursor_file_id = page_files[-1].file_id
+        after_id = cursor_file_id
+        if cursor_sort_key is not None and len(cursor_sort_key) == 1 and isinstance(cursor_sort_key[0], str):
+            after_id = cursor_sort_key[0]
+        if parent_file_id is None:
+            total, page_files, has_successor = self.__model.scoped_root_page(expected_path_pair_id, limit, after_id)
+        else:
+            parent = self.__resolve_scoped_model_file(scope_id, parent_file_id)
+            total, page_files, has_successor = self.__bounded_model_child_page(parent.iter_children(), limit, after_id)
+        next_cursor_file_id = page_files[-1][0] if has_successor and page_files else None
         page = {
             "model_version": version,
             # Private handler correlation captured by the same model-lock
@@ -6046,12 +6018,12 @@ class Controller:
             "parent_file_id": parent_file_id,
             "limit": limit,
             "total": total,
-            "records": [self._model_file_page_record_with_overlay(file) for file in page_files],
+            "records": [self._model_file_page_record_with_overlay(file, file_id) for file_id, file in page_files],
             # The handler turns this identity/version pair into an opaque
             # cursor; keeping it primitive here lets the controller stay HTTP
             # agnostic and makes atomic setup reusable by SSE.
             "next_cursor_file_id": next_cursor_file_id,
-            "next_cursor_sort_key": (page_files[-1].file_id,) if next_cursor_file_id else None,
+            "next_cursor_sort_key": (next_cursor_file_id,) if next_cursor_file_id else None,
         }
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
         if _breadcrumb_effectively_enabled(breadcrumb_trace, "model_stream", "debug"):

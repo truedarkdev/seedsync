@@ -57,6 +57,36 @@ def test_native_folder_state_replaces_saved_queue_without_reviving_it():
     assert model.published_file(pending.file_id).state is ModelFile.State.DEFAULT
 
 
+def test_scoped_root_page_totals_follow_model_root_lifecycle():
+    model = Model()
+    scoped = ModelFile("named", False)
+    scoped.path_pair_id = "pair-a"
+    model.add_file(scoped)
+
+    def totals(owner):
+        return tuple(owner.scoped_root_page(scope, 1, None)[0] for scope in (None, "pair-a"))
+
+    assert totals(model) == (0, 1)
+    legacy = ModelFile("legacy", False)
+    model.add_file(legacy)
+    assert totals(model) == (1, 1)
+    model.remove_file(legacy.file_id)
+    assert totals(model) == (0, 1)
+
+    # A legacy filename can occupy the same indexed key as a scoped root.
+    legacy_alias = ModelFile(scoped.file_id, False)
+    model.update_file(legacy_alias)
+    assert totals(model) == (1, 0)
+    model.update_file(scoped)
+    assert totals(model) == (0, 1)
+
+    replacement = Model.compose_candidate(model, {scoped.file_id}, (legacy_alias,), 1)
+    assert totals(model) == (0, 1)
+    assert totals(replacement) == (1, 0)
+    total, rows, successor = replacement.scoped_root_page(None, 1, None)
+    assert (total, rows, successor) == (1, [(legacy_alias.file_id, legacy_alias)], False)
+
+
 class TestStructuralMirrorPublication(unittest.TestCase):
     def fixture(self):
         file = ModelFile("root", True)
