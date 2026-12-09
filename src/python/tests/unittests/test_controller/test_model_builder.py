@@ -11652,6 +11652,26 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_lftp_statuses([])
         self.model_builder.set_stopped_files(set())
 
+    def test_setter_finishes_with_the_current_duration_recorder(self):
+        begun = MagicMock()
+        current = MagicMock()
+        token = object()
+
+        def begin(_metric):
+            self.model_builder.set_performance_diagnostics(current)
+            return token
+
+        begun.begin_duration.side_effect = begin
+        current.finish_duration.side_effect = RuntimeError("diagnostic finish failure")
+        self.model_builder.set_performance_diagnostics(begun)
+
+        self.model_builder.set_local_files([SystemFile("duration-fixture.bin", 22)])
+
+        begun.begin_duration.assert_called_once_with(DURATION_MODEL_BUILDER_SET_LOCAL_FILES)
+        begun.finish_duration.assert_not_called()
+        current.finish_duration.assert_called_once_with(DURATION_MODEL_BUILDER_SET_LOCAL_FILES, token)
+        self.assertEqual(22, self.model_builder.build_model().get_file("duration-fixture.bin").local_size)
+
     def test_rebuild_on_local_files(self):
         self.assertTrue(self.model_builder.has_changes())
 

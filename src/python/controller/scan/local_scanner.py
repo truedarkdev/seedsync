@@ -12,6 +12,8 @@ from .scanner_process import IScanner, ScannerError, ScanProgressCallback
 from common import overrides, Localization, Constants
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
+    begin_optional_duration,
+    finish_optional_duration,
     DURATION_LOCAL_SCAN_AGGREGATION,
     DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL,
     DURATION_LOCAL_SCAN_MANAGED_EXTRACT,
@@ -301,26 +303,6 @@ class LocalScanner(IScanner):
     def set_progress_callback(self, callback: Optional[ScanProgressCallback]) -> None:
         self.__progress_callback = callback
 
-    def __begin_stage(self, metric: str) -> object:
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return None
-        try:
-            return diagnostics.begin_duration(metric)
-        except Exception:
-            return None
-
-    def __finish_stage(self, metric: str, started_at: object) -> None:
-        if started_at is None:
-            return
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return
-        try:
-            diagnostics.finish_duration(metric, started_at)  # type: ignore[arg-type]
-        except Exception:
-            pass
-
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         self.__managed_extract_file_ids = set()
@@ -349,7 +331,7 @@ class LocalScanner(IScanner):
         if self.__progress_callback is not None:
             return self.__scan_progressively()
         try:
-            filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
+            filesystem_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
             try:
                 result = self.__scanner.scan()
                 if self.__scanner.scan_had_errors:
@@ -360,7 +342,7 @@ class LocalScanner(IScanner):
                         ),
                     )
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
         except SystemScannerError as error:
             self.logger.exception("Caught SystemScannerError")
             raise ScannerError(
@@ -379,22 +361,22 @@ class LocalScanner(IScanner):
             )
 
         if self.__managed_extract_folders_enabled:
-            managed_extract_started = self.__begin_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
+            managed_extract_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
             try:
                 result = self.__prune_managed_extract_entries(result, self.__local_path)
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
 
         exclude_name = self.__get_nested_staging_name()
         if exclude_name is not None:
-            aggregation_started = self.__begin_stage(DURATION_LOCAL_SCAN_AGGREGATION)
+            aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
             try:
                 result = [system_file for system_file in result if system_file.name != exclude_name]
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
 
         if self.__staging_scanner is not None:
-            filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
+            filesystem_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
             try:
                 staging_result = self.__staging_scanner.scan()
                 if self.__staging_scanner.scan_had_errors:
@@ -421,16 +403,17 @@ class LocalScanner(IScanner):
                     ),
                 )
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
 
             if self.__managed_extract_folders_enabled and self.__staging_path is not None:
-                managed_extract_started = self.__begin_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
+                managed_extract_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
                 try:
                     staging_result = self.__prune_managed_extract_entries(staging_result, self.__staging_path)
                 finally:
-                    self.__finish_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
+                    finish_optional_duration(self.__performance_diagnostics,
+                        DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
 
-            staging_started = self.__begin_stage(DURATION_LOCAL_SCAN_STAGING_MERGE)
+            staging_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_STAGING_MERGE)
             try:
                 local_names = {system_file.name: index for index, system_file in enumerate(result)}
                 for staging_file in staging_result:
@@ -445,12 +428,12 @@ class LocalScanner(IScanner):
                             staging_file
                         )
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_STAGING_MERGE, staging_started)
-        aggregation_started = self.__begin_stage(DURATION_LOCAL_SCAN_AGGREGATION)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_STAGING_MERGE, staging_started)
+        aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
         try:
             return result
         finally:
-            self.__finish_stage(DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
 
     def __scan_progressively(self) -> List[SystemFile]:
         """Publish a manifest and bounded top-level root batches.
@@ -495,33 +478,34 @@ class LocalScanner(IScanner):
             self.__scanner.reset_scan_errors()
             if self.__staging_scanner is not None:
                 self.__staging_scanner.reset_scan_errors()
-            filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
+            filesystem_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
             try:
                 root_names = set(manifest_names(self.__scanner, "final"))
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
             staging_names: set[str] = set()
             if self.__staging_scanner is not None:
-                filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
+                filesystem_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
                 try:
                     staging_names = set(manifest_names(self.__staging_scanner, "staging"))
                 finally:
-                    self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
+                    finish_optional_duration(self.__performance_diagnostics,
+                        DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
             exclude_name = self.__get_nested_staging_name()
             if exclude_name is not None:
                 root_names.discard(exclude_name)
                 staging_names.discard(exclude_name)
-            aggregation_started = self.__begin_stage(DURATION_LOCAL_SCAN_AGGREGATION)
+            aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
             try:
                 all_names = sorted(root_names.union(staging_names))
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
             aggregate_results: List[SystemFile] = []
-            progress_started = self.__begin_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
+            progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, set(all_names), False)
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
             def absent(path: str, field: str) -> bool:
                 try:
                     os.lstat(path)
@@ -580,11 +564,13 @@ class LocalScanner(IScanner):
                 final_root_complete = True
                 staging_root_complete = self.__staging_path is None or self.__staging_scanner is not None
                 if root_name in root_names:
-                    filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
+                    filesystem_started = begin_optional_duration(self.__performance_diagnostics,
+                        DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
                     try:
                         result = self.__scanner.scan_single_if_present(root_name)
                     finally:
-                        self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
+                        finish_optional_duration(self.__performance_diagnostics,
+                            DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
                     final_root_complete = not self.__scanner.scan_root_had_errors(root_name)
                     if result is None:
                         # The manifest established that this root was present;
@@ -606,18 +592,22 @@ class LocalScanner(IScanner):
                             ),
                         )
                     if result is not None and self.__managed_extract_folders_enabled:
-                        managed_extract_started = self.__begin_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
+                        managed_extract_started = begin_optional_duration(self.__performance_diagnostics,
+                            DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
                         try:
                             pruned = self.__prune_managed_extract_entries([result], self.__local_path)
                         finally:
-                            self.__finish_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
+                            finish_optional_duration(self.__performance_diagnostics,
+                                DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
                         result = pruned[0] if pruned else None
                 if root_name in staging_names and self.__staging_scanner is not None:
-                    filesystem_started = self.__begin_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
+                    filesystem_started = begin_optional_duration(self.__performance_diagnostics,
+                        DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL)
                     try:
                         staging_result = self.__staging_scanner.scan_single_if_present(root_name)
                     finally:
-                        self.__finish_stage(DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
+                        finish_optional_duration(self.__performance_diagnostics,
+                            DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
                     staging_root_complete = not self.__staging_scanner.scan_root_had_errors(root_name)
                     if staging_result is None:
                         # Staging roots share the same manifest authority as
@@ -638,21 +628,24 @@ class LocalScanner(IScanner):
                         )
                     if staging_result is not None:
                         if self.__managed_extract_folders_enabled and self.__staging_path is not None:
-                            managed_extract_started = self.__begin_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
+                            managed_extract_started = begin_optional_duration(self.__performance_diagnostics,
+                                DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
                             try:
                                 pruned = self.__prune_managed_extract_entries([staging_result], self.__staging_path)
                             finally:
-                                self.__finish_stage(DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
+                                finish_optional_duration(self.__performance_diagnostics,
+                                    DURATION_LOCAL_SCAN_MANAGED_EXTRACT, managed_extract_started)
                             staging_result = pruned[0] if pruned else None
                         if staging_result is not None:
-                            staging_started = self.__begin_stage(DURATION_LOCAL_SCAN_STAGING_MERGE)
+                            staging_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_STAGING_MERGE)
                             try:
                                 self.__mark_staging_file_tree(staging_result)
                                 result = staging_result if result is None else self.__merge_duplicate_local_entries(
                                     result, staging_result
                                 )
                             finally:
-                                self.__finish_stage(DURATION_LOCAL_SCAN_STAGING_MERGE, staging_started)
+                                finish_optional_duration(self.__performance_diagnostics,
+                                    DURATION_LOCAL_SCAN_STAGING_MERGE, staging_started)
                 if diagnostic_root_active:
                     try:
                         final_stat = self.__scanner.private_terminal_stat()
@@ -682,11 +675,11 @@ class LocalScanner(IScanner):
                         self.__private_terminal_merge = {"state": "observation_failed",
                             "builder_source_identity": "not_established"}
                 if result is not None:
-                    aggregation_started = self.__begin_stage(DURATION_LOCAL_SCAN_AGGREGATION)
+                    aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
                     try:
                         aggregate_results.append(result)
                     finally:
-                        self.__finish_stage(DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
+                        finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
                     regular_observation = None
                     if regular_witness is not None and not result.is_dir and result.is_staging and \
                             not result.status_sidecar_ready and not result.has_staging_collision:
@@ -720,7 +713,7 @@ class LocalScanner(IScanner):
                             )
                     except Exception:
                         pass
-                    progress_started = self.__begin_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
+                    progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
                     try:
                         self.__progress_callback(
                             [result], self.__path_pair_id, self.__path_pair_name, None, False, None,
@@ -728,7 +721,8 @@ class LocalScanner(IScanner):
                             regular_observation,
                         )
                     finally:
-                        self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
+                        finish_optional_duration(self.__performance_diagnostics,
+                            DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
             if self.__scanner.scan_had_errors or (
                     self.__staging_scanner is not None and self.__staging_scanner.scan_had_errors):
                 source_scanner = self.__scanner if self.__scanner.scan_had_errors else self.__staging_scanner
@@ -741,11 +735,11 @@ class LocalScanner(IScanner):
                     failed_local_namespace_by_pair={self.__path_pair_id: namespace}
                     if namespace is not None else None,
                 )
-            progress_started = self.__begin_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
+            progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, None, True)
             finally:
-                self.__finish_stage(DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
             return aggregate_results
         except SystemScannerError as error:
             finish_selected_failure("system_scanner_error")

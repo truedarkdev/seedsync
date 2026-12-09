@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from model import ModelFile
-from controller.scan import LocalScanner, ScannerError, ScannerProcess
+from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerError, ScannerProcess
 from common import Localization
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
@@ -287,6 +287,32 @@ class TestLocalScanner(unittest.TestCase):
         ):
             self.assertGreaterEqual(durations[metric]["count"], 1)
         self.assertNotIn(self.temp_dir, str(diagnostics.snapshot()))
+
+    def test_local_scan_and_aggregation_preserve_results_when_duration_recording_fails(self):
+        name = "duration-fixture.txt"
+        with open(os.path.join(self.temp_dir, name), "w") as handle:
+            handle.write("content")
+        for failing in ("begin_duration", "finish_duration"):
+            with self.subTest(failing=failing):
+                diagnostics = MagicMock()
+                diagnostics.begin_duration.side_effect = lambda metric: metric
+                getattr(diagnostics, failing).side_effect = RuntimeError("diagnostic failure")
+                local = LocalScanner(self.temp_dir, use_temp_file=False, path_pair_id="pair",
+                                     managed_extract_folders_enabled=False, performance_diagnostics=diagnostics)
+                scanner = MultiPathLocalScanner([local], performance_diagnostics=diagnostics)
+
+                files = scanner.scan()
+
+                self.assertEqual([(name, "pair", 7)], [(file.name, file.path_pair_id, file.size) for file in files])
+                expected = [DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, DURATION_LOCAL_SCAN_AGGREGATION,
+                            DURATION_LOCAL_SCAN_AGGREGATION]
+                self.assertEqual(expected,
+                                 [call.args[0] for call in diagnostics.begin_duration.call_args_list])
+                if failing == "begin_duration":
+                    diagnostics.finish_duration.assert_not_called()
+                else:
+                    self.assertEqual([(metric, metric) for metric in expected],
+                                     [call.args for call in diagnostics.finish_duration.call_args_list])
 
     def test_progressive_scan_returns_lossless_aggregate_for_bounded_queue_final(self):
         for index in range(140):

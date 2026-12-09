@@ -21,6 +21,8 @@ from model import ActiveProgressOverlay, ModelFile, Model, ModelError
 from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation, trace_session_digest
 from common.root_progress_trace import RootProgressTrace
 from common.performance_diagnostics import (
+    begin_optional_duration,
+    finish_optional_duration,
     COUNTER_PAIR_SAFETY_REJECT_CROSS_PAIR_TOUCH,
     COUNTER_PAIR_SAFETY_REJECT_DIRTY_INPUT,
     COUNTER_PAIR_SAFETY_REJECT_EXTRACTED_BARE_MARKER,
@@ -804,26 +806,6 @@ class ModelBuilder:
             return
         self.__active_only_file_names[file_id] = active_file.name
         self.__active_only_name_counts[active_file.name] = self.__active_only_name_counts.get(active_file.name, 0) + 1
-
-    def __begin_duration(self, metric: str) -> object:
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return None
-        try:
-            return diagnostics.begin_duration(metric)
-        except Exception:
-            return None
-
-    def __finish_duration(self, metric: str, started_at: object) -> None:
-        if started_at is None:
-            return
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return
-        try:
-            diagnostics.finish_duration(metric, started_at)
-        except Exception:
-            pass
 
     @staticmethod
     def __build_dummy_model_logger() -> logging.Logger:
@@ -4435,7 +4417,7 @@ class ModelBuilder:
         self.__retained_stopped_transfer_snapshots[file_id] = snapshot
 
     def set_active_files(self, active_files: List[SystemFile]) -> None:
-        started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
+        started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
         try:
             previous_active_files = self.__active_files
             active_event = None
@@ -4529,7 +4511,7 @@ class ModelBuilder:
             except Exception:
                 pass
         finally:
-            self.__finish_duration(DURATION_MODEL_BUILDER_SET_ACTIVE_FILES, started_at)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES, started_at)
 
     @staticmethod
     def __active_root_identity_matches_except_progress(
@@ -5529,7 +5511,7 @@ class ModelBuilder:
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=affected)
 
     def set_local_files(self, local_files: List[SystemFile]) -> None:
-        started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_LOCAL_FILES)
+        started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LOCAL_FILES)
         try:
             trace_enabled = _breadcrumb_effectively_enabled(
                 self.__stop_resume_trace_breadcrumb, "scan.root_shape", "info",
@@ -5559,7 +5541,7 @@ class ModelBuilder:
                     "local_files_set",
                 )
         finally:
-            self.__finish_duration(DURATION_MODEL_BUILDER_SET_LOCAL_FILES, started_at)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LOCAL_FILES, started_at)
 
     @staticmethod
     def __local_source_root_counts(
@@ -5674,7 +5656,7 @@ class ModelBuilder:
             return
 
     def set_remote_files(self, remote_files: List[SystemFile]) -> None:
-        started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_REMOTE_FILES)
+        started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_REMOTE_FILES)
         try:
             breadcrumb = self.__stop_resume_trace_breadcrumb
             root_shape_trace_enabled = _breadcrumb_effectively_enabled(
@@ -5716,7 +5698,7 @@ class ModelBuilder:
                     flow_id="model-builder:remote",
                 )
         finally:
-            self.__finish_duration(DURATION_MODEL_BUILDER_SET_REMOTE_FILES, started_at)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_REMOTE_FILES, started_at)
 
     def build_progressive_roots(
         self,
@@ -7123,7 +7105,7 @@ class ModelBuilder:
         )
 
     def set_lftp_statuses(self, lftp_statuses: List[LftpJobStatus]) -> None:
-        started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_LFTP_STATUSES)
+        started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LFTP_STATUSES)
         try:
             prev_lftp_statuses = self.__lftp_statuses
             prev_ambiguous_lftp_status_file_ids = self.__ambiguous_lftp_status_file_ids
@@ -7187,7 +7169,7 @@ class ModelBuilder:
                     touched_file_ids,
                 )
         finally:
-            self.__finish_duration(DURATION_MODEL_BUILDER_SET_LFTP_STATUSES, started_at)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LFTP_STATUSES, started_at)
 
     def set_persisted_display_progress_floors(
             self, floors: Mapping[str, tuple[int, int, int, int, int]],
@@ -7642,7 +7624,7 @@ class ModelBuilder:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXTRACTED_FILES)
 
     def set_stopped_files(self, stopped_files: Set[str]) -> None:
-        started_at = self.__begin_duration(DURATION_MODEL_BUILDER_SET_STOPPED_FILES)
+        started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_STOPPED_FILES)
         try:
             prev_stopped_files = self.__stopped_files
             self.__stopped_files = set(stopped_files)
@@ -7656,7 +7638,7 @@ class ModelBuilder:
                     affected_file_ids=self.__stopped_files.symmetric_difference(prev_stopped_files),
                 )
         finally:
-            self.__finish_duration(DURATION_MODEL_BUILDER_SET_STOPPED_FILES, started_at)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_STOPPED_FILES, started_at)
 
     def set_move_failed_files(self, move_failed_files: Set[str]) -> Optional[int]:
         previous = self.__move_failed_files

@@ -328,6 +328,24 @@ def _derived(value: object, digits: int) -> Optional[float]:
     return rounded if math.isfinite(rounded) and rounded <= _MAX_NUMERIC_VALUE else None
 
 
+def begin_optional_duration(recorder: Any, metric: str) -> object:
+    if recorder is None:
+        return None
+    try:
+        return recorder.begin_duration(metric)
+    except Exception:
+        return None
+
+
+def finish_optional_duration(recorder: Any, metric: str, started_at: object) -> None:
+    if recorder is None or started_at is None:
+        return
+    try:
+        recorder.finish_duration(metric, started_at)
+    except Exception:
+        pass
+
+
 class FixedDurationRecorder:
     """Child-only fixed-stage recorder with a pickle-safe aggregate snapshot."""
 

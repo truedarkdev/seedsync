@@ -10,6 +10,8 @@ from .local_scanner import LocalScanner
 from .remote_scanner import RemoteScanLease, RemoteScanner
 from common import overrides
 from common.performance_diagnostics import (
+    begin_optional_duration,
+    finish_optional_duration,
     DURATION_LOCAL_SCAN_AGGREGATION,
     DURATION_REMOTE_SCAN_AGGREGATION,
     PerformanceDiagnosticsCollector,
@@ -164,7 +166,7 @@ class MultiPathLocalScanner(IScanner):
                 return scanner, err.files or [], err
 
         scan_results = self.__run_priority_bounded_tasks(scanners, scan_one)
-        aggregation_started = self.__begin_stage(DURATION_LOCAL_SCAN_AGGREGATION)
+        aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
         try:
             for scanner, files, err in scan_results:
                 if err is not None:
@@ -193,7 +195,7 @@ class MultiPathLocalScanner(IScanner):
                     system_file.path_pair_name = scanner.path_pair_name
                 all_files.extend(files)
         finally:
-            self.__finish_stage(DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
         if recoverable_errors:
             raise ScannerError(
                 "Local scan completed with recoverable errors: {}".format("; ".join(recoverable_errors)),
@@ -268,26 +270,6 @@ class MultiPathLocalScanner(IScanner):
         if fatal_error is not None:
             raise fatal_error
         return [completed[index] for index in range(len(scanners))]
-
-    def __begin_stage(self, metric: str) -> object:
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return None
-        try:
-            return diagnostics.begin_duration(metric)
-        except Exception:
-            return None
-
-    def __finish_stage(self, metric: str, started_at: object) -> None:
-        if started_at is None:
-            return
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return
-        try:
-            diagnostics.finish_duration(metric, started_at)  # type: ignore[arg-type]
-        except Exception:
-            pass
 
     def pop_managed_extract_file_ids(self) -> List[str]:
         managed_extract_file_ids: List[str] = []
@@ -364,26 +346,6 @@ class MultiPathRemoteScanner(IScanner):
     def failed_path_pair_ids(self) -> set[str | None]:
         return set(self.__failed_path_pair_ids)
 
-    def __begin_stage(self) -> object:
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return None
-        try:
-            return diagnostics.begin_duration(DURATION_REMOTE_SCAN_AGGREGATION)
-        except Exception:
-            return None
-
-    def __finish_stage(self, started_at: object) -> None:
-        if started_at is None:
-            return
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return
-        try:
-            diagnostics.finish_duration(DURATION_REMOTE_SCAN_AGGREGATION, started_at)  # type: ignore[arg-type]
-        except Exception:
-            pass
-
     def export_recycled_state(self) -> tuple[object, ...]:
         return tuple(scanner.export_recycled_state() for scanner in self.__scanners)
 
@@ -455,7 +417,7 @@ class MultiPathRemoteScanner(IScanner):
                 scan_results = self.__run_scan_tasks(scanners, scan_one, first_run_states)
 
         for scanner, files, err in scan_results:
-            aggregation_started = self.__begin_stage()
+            aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_AGGREGATION)
             try:
                 if err is not None:
                     error_message = "Failed to scan remote path for pair '{}': {}".format(
@@ -471,7 +433,7 @@ class MultiPathRemoteScanner(IScanner):
                     system_file.path_pair_name = scanner.path_pair_name
                 all_files.extend(files)
             finally:
-                self.__finish_stage(aggregation_started)
+                finish_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_AGGREGATION, aggregation_started)
         if recoverable_errors:
             raise ScannerError(
                 "Remote scan completed with recoverable errors: {}".format("; ".join(recoverable_errors)),

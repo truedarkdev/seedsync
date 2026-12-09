@@ -27,6 +27,8 @@ from common import overrides, Localization, escape_remote_path_for_shell
 from ssh import Sshcp, SshcpError, TRANSIENT_ERROR_PATTERNS
 from ssh.sshcp import Sshcp as _SshcpTransport
 from common.performance_diagnostics import (
+    begin_optional_duration,
+    finish_optional_duration,
     DURATION_REMOTE_SCAN_PROGRESS_PUBLICATION,
     DURATION_REMOTE_SCAN_STREAM_PARSING,
     PerformanceDiagnosticsCollector,
@@ -434,35 +436,15 @@ class RemoteScanner(IScanner):
             ) from error
         return self.__scan()
 
-    def __begin_duration(self, metric: str) -> object:
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return None
-        try:
-            return diagnostics.begin_duration(metric)
-        except Exception:
-            return None
-
-    def __finish_duration(self, metric: str, started_at: object) -> None:
-        if started_at is None:
-            return
-        diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            return
-        try:
-            diagnostics.finish_duration(metric, started_at)
-        except Exception:
-            pass
-
     def __publish_progress(self, *args: object) -> None:
         callback = self.__progress_callback
         if callback is None:
             return
-        started_at = self.__begin_duration(DURATION_REMOTE_SCAN_PROGRESS_PUBLICATION)
+        started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_PROGRESS_PUBLICATION)
         try:
             callback(*args)
         finally:
-            self.__finish_duration(DURATION_REMOTE_SCAN_PROGRESS_PUBLICATION, started_at)
+            finish_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_PROGRESS_PUBLICATION, started_at)
 
     def __flush_pending_root_progress(self, state: dict[str, object]) -> None:
         """Publish completed framed roots in wire order and clear the batch."""
@@ -722,7 +704,7 @@ class RemoteScanner(IScanner):
                 nonlocal stream_buffer
                 if stream_error:
                     return
-                parsing_started = self.__begin_duration(DURATION_REMOTE_SCAN_STREAM_PARSING)
+                parsing_started = begin_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_STREAM_PARSING)
                 try:
                     raw_chunk = retain_legacy_chunk(chunk)
                     if stream_protocol_mode == "v2":
@@ -742,7 +724,7 @@ class RemoteScanner(IScanner):
                 except (json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError) as err:
                     stream_error.append(err)
                 finally:
-                    self.__finish_duration(DURATION_REMOTE_SCAN_STREAM_PARSING, parsing_started)
+                    finish_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_STREAM_PARSING, parsing_started)
 
             def invoke_stream(command_to_run: str, callback, retain_output: bool) -> bytes:
                 implementation = getattr(stream_shell, "side_effect", None)
@@ -873,11 +855,11 @@ class RemoteScanner(IScanner):
                 # record before the SSH process reached EOF.
                 pass
             elif self.__progress_callback is not None and b"SEEDSYNC_SCAN_V2\t" in out:
-                parsing_started = self.__begin_duration(DURATION_REMOTE_SCAN_STREAM_PARSING)
+                parsing_started = begin_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_STREAM_PARSING)
                 try:
                     remote_files = self.__decode_stream(out)
                 finally:
-                    self.__finish_duration(DURATION_REMOTE_SCAN_STREAM_PARSING, parsing_started)
+                    finish_optional_duration(self.__performance_diagnostics, DURATION_REMOTE_SCAN_STREAM_PARSING, parsing_started)
             else:
                 out_str = out.decode("utf-8")
                 decoded: object = json.loads(out_str)
