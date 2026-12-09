@@ -13418,10 +13418,18 @@ class ModelUpdater(_ControllerCoreAccess):
 
         def apply_progress_replacement(operation: Callable[[], object], statuses: dict[str, object]) -> object:
             protected, ordinary_peer_ids = protected_fallback_overlays()
+            fresh_status = (lftp_status_snapshot_completed and lftp_status_snapshot_fresh
+                            and lftp_status_poll_healthy and lftp_status_source == "fresh_healthy")
+
+            def pending_completion_matches(file_id: str, identity: tuple[int, str]) -> bool:
+                publication = controller._Controller__pending_completion_publications.get(file_id)
+                return isinstance(publication, _PendingCompletionPublication) and publication.job_identity == identity
+
             return model.apply_authoritative_root_replacement(
                 operation, statuses, overlay_lifecycle_epoch,
                 protected_overlays=protected, counterless_base_file_ids=ordinary_peer_ids,
                 cached_mirror_owners=cached_mirror_replacement_owners(),
+                pending_completion_matches=pending_completion_matches if fresh_status else None,
             )
 
         active_transfer_delta_applied = False

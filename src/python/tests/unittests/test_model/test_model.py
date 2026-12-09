@@ -442,6 +442,62 @@ class TestLftpModel(unittest.TestCase):
         published = self.model.published_file(file.file_id)
         self.assertEqual((100, 100), (published.download_progress, published.transferred_size))
 
+    def test_authoritative_replacement_carries_exact_pending_mirror_counters(self):
+        for case in ("pending", "new_epoch", "different_job", "stopped", "replaced"):
+            with self.subTest(case=case):
+                model = Model()
+                root = ModelFile("complete-stage", True)
+                root.path_pair_id = "retiring-pair"
+                root.state = ModelFile.State.DOWNLOADING
+                root.is_stoppable = True
+                root.remote_size = 100
+                root.transferred_size = root.download_progress = 28
+                model.add_file(root)
+                identity = (7, "mirror")
+                peer = ModelFile("still-active", True)
+                peer.path_pair_id = "peer-pair"
+                peer.state = ModelFile.State.DOWNLOADING
+                peer.is_stoppable = True
+                peer.remote_size = 100
+                peer.transferred_size = peer.download_progress = 43
+                model.add_file(peer)
+                model.publish_active_lftp_root_counters(
+                    {root.file_id: ActiveProgressOverlay(100, 100, 12, 4),
+                     peer.file_id: ActiveProgressOverlay(47, 47, 12, 4)},
+                    {root.file_id: identity, peer.file_id: (8, "mirror")}, lambda _: True, lambda _: 3,
+                )
+                peer_status = SimpleNamespace(
+                    id=8, type=SimpleNamespace(value="mirror"), state=SimpleNamespace(name="RUNNING"),
+                    total_transfer_state=SimpleNamespace(size_local=47, percent_local=47),
+                )
+                epoch = 4 if case == "new_epoch" else 3
+                receipt = (6, "mirror") if case == "different_job" else identity
+
+                def replace_root_or_peer():
+                    if case == "replaced":
+                        replacement = ModelFile(root.name, True)
+                        replacement.path_pair_id = root.path_pair_id
+                        replacement.remote_size = 100
+                        replacement.transferred_size = replacement.download_progress = 4
+                        model.update_file(replacement)
+                    else:
+                        if case == "stopped":
+                            root.explicitly_stopped = True
+                        model.update_file(peer)
+
+                model.apply_authoritative_root_replacement(
+                    replace_root_or_peer, {peer.file_id: peer_status},
+                    lambda file_id: epoch if file_id == root.file_id else 3,
+                    pending_completion_matches=lambda file_id, job: file_id == root.file_id and job == receipt,
+                )
+
+                self.assertIsNone(model.active_progress_overlay(root.file_id))
+                published = model.published_file(root.file_id)
+                expected = {"pending": 100, "replaced": 4}.get(case, 28)
+                self.assertEqual((expected, expected), (published.download_progress, published.transferred_size))
+                self.assertEqual((None, None), (published.downloading_speed, published.eta))
+                self.assertEqual(47, model.published_file(peer.file_id).transferred_size)
+
     def test_authoritative_replacement_retires_projection_for_invalid_active_candidate(self):
         for label, mutate in (
                 ("not-stoppable", lambda candidate: setattr(candidate, "is_stoppable", False)),

@@ -185,6 +185,7 @@ class Model:
             structural_job_identity: Optional[tuple[int, str]] = None,
             *, caller: str,
             publication_context: Optional[dict[str, object]] = None,
+            completion_progress: Optional[ActiveProgressOverlay] = None,
     ) -> ModelFile:
         """Materialize one immutable-effective root for asynchronous readers."""
         # Progress pulses can be frequent and roots may have very large trees.
@@ -246,11 +247,12 @@ class Model:
         published.path_pair_id = file.path_pair_id
         published.path_pair_name = file.path_pair_name
         overlay = self.__active_progress_overlays.get(file.file_id)
-        if overlay is not None:
-            published.download_progress = overlay.download_progress
-            published.transferred_size = overlay.transferred_size
-            published.downloading_speed = overlay.downloading_speed
-            published.eta = overlay.eta
+        progress = overlay or completion_progress
+        if progress is not None:
+            published.download_progress = progress.download_progress
+            published.transferred_size = progress.transferred_size
+            published.downloading_speed = progress.downloading_speed
+            published.eta = progress.eta
         if file.state != ModelFile.State.DEFAULT or file.explicitly_stopped:
             self.__remove_startup_folder_queue(file.file_id)
         self.__project_startup_folder_queue(published)
@@ -270,11 +272,14 @@ class Model:
                         type(identity[0]) is int and isinstance(identity[1], str):
                     job_ref = "lftp-job:" + opaque_trace_correlation(
                         "lftp.job.v1|{}|{}".format(identity[0], identity[1]))
+                publication_source = "overlay" if overlay is not None else "base"
+                if completion_progress is not None and overlay is None:
+                    publication_source = "pending_completion"
                 self.__private_selected_publication = (published, {
                     "model_ref": self.__private_publication_ref,
                     "materialization_ref": secrets.token_hex(12),
                     "process_ref": opaque_trace_correlation("model-api-completion-process"),
-                    "source": "overlay" if overlay is not None else "base",
+                    "source": publication_source,
                     "job": job_ref,
                     "job_source": identity_source if job_ref is not None else "unavailable",
                     "lifecycle_epoch": self.__active_progress_overlay_lifecycle_epochs.get(file.file_id),
@@ -853,6 +858,7 @@ class Model:
             self,
             operation: Callable[[], object],
             retire_file_ids: Optional[Set[str]] = None,
+            *, pending_completion_ids: AbstractSet[str] = frozenset(),
     ) -> object:
         """Apply a replacement mutation without publishing an interim base.
 
@@ -863,7 +869,8 @@ class Model:
         retirement decision immediately following the replacement.  Selected
         roots in ``retire_file_ids`` are removed before the operation so a
         replacement cannot publish their stale live projection while unrelated
-        roots remain retained.
+        roots remain retained. An unchanged root awaiting verified placement
+        keeps its admitted counters without a live transfer rate.
         """
         retired_file_ids = {
             file_id for file_id in (retire_file_ids or set())
@@ -873,6 +880,11 @@ class Model:
             file_id: self.__full_effective_file(file)
             for file_id, file in self.__files_by_id.items()
             if file_id in self.__active_progress_overlays
+        }
+        pending_before = {
+            file_id: (self.__files_by_id.get(file_id), overlay)
+            for file_id in pending_completion_ids
+            if (overlay := self.__active_progress_overlays.get(file_id)) is not None
         }
         for file_id in retired_file_ids:
             identity = self.__active_progress_overlay_job_identities.get(file_id)
@@ -893,8 +905,17 @@ class Model:
                 if file is None:
                     continue
                 previous_published = self.__published_files_by_id.get(file_id)
+                completion_progress = None
+                pending = pending_before.get(file_id)
+                if (pending is not None and pending[0] is file and not file.explicitly_stopped
+                        and file.state == ModelFile.State.DOWNLOADING):
+                    overlay = pending[1]
+                    completion_progress = ActiveProgressOverlay(
+                        overlay.download_progress, overlay.transferred_size, None, None,
+                    )
                 new_published = self.__refresh_published_file(
                     file, caller="apply_with_active_progress_retained",
+                    completion_progress=completion_progress,
                 )
                 if previous_published is not None and previous_published == new_published:
                     continue
@@ -916,6 +937,7 @@ class Model:
             protected_overlays: Optional[Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]] = None,
             counterless_base_file_ids: AbstractSet[str] = frozenset(),
             cached_mirror_owners: Optional[Dict[str, tuple[int, str]]] = None,
+            pending_completion_matches: Optional[Callable[[str, tuple[int, str]], bool]] = None,
     ) -> object:
         """Apply reconciliation without letting a same-job root regress.
 
@@ -929,6 +951,7 @@ class Model:
             protected_overlays or {}, lifecycle_epoch_for, counterless_base_file_ids=counterless_base_file_ids,
         )
         retire: Set[str] = set()
+        pending_retirements: Set[str] = set()
         continuing_mirrors: Dict[str, tuple[int, str]] = {}
         for file_id, identity in self.__active_progress_overlay_job_identities.items():
             status = statuses_by_file_id.get(file_id)
@@ -971,6 +994,10 @@ class Model:
                         type(epoch) is not int or stored_epoch != epoch
                     )):
                 retire.add(file_id)
+                if (status is None and identity[1] == "mirror" and type(stored_epoch) is int
+                        and epoch == stored_epoch and pending_completion_matches is not None
+                        and pending_completion_matches(file_id, identity)):
+                    pending_retirements.add(file_id)
             elif (status_type == "mirror" and type(stored_epoch) is int and epoch == stored_epoch
                   and type(byte_count) is int and byte_count > 0):
                 continuing_mirrors[file_id] = identity
@@ -991,7 +1018,9 @@ class Model:
         try:
             self.__authoritative_replacement_depth += 1
             try:
-                result = self.apply_with_active_progress_retained(operation, retire)
+                result = self.apply_with_active_progress_retained(
+                    operation, retire, pending_completion_ids=pending_retirements,
+                )
             finally:
                 self.__authoritative_replacement_depth -= 1
         finally:
