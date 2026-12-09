@@ -21,6 +21,11 @@ class TestModelFile(unittest.TestCase):
     def test_detached_snapshot_preserves_tree_links_and_runtime_in_isolation(self):
         root = ModelFile("folder", True)
         root.download_progress = 60
+        root.path_pair_id = "pair-a"
+        root.path_pair_name = "Pair A"
+        root.remote_present = True
+        root.remote_has_transferable_content = False
+        root.update_timestamp = datetime(2026, 1, 1, 10, 30, fold=1)
         nested = ModelFile("nested", True)
         leaf = ModelFile("leaf", False)
         leaf.corrupt_chunks = [2, 4]
@@ -34,6 +39,8 @@ class TestModelFile(unittest.TestCase):
         self.assertIs(snapshot, snapshot.parent.get_children()[0])
         self.assertIs(snapshot.parent, snapshot.parent.parent.get_children()[0])
         self.assertIsNot(root, snapshot.parent.parent)
+        self.assertEqual(copy.deepcopy(root).__getstate__(), snapshot.parent.parent.__getstate__())
+        self.assertEqual(1, snapshot.parent.parent.update_timestamp.fold)
         snapshot.corrupt_chunks = [8]
         snapshot.parent.parent.download_progress = 80
         self.assertEqual([2, 4], leaf.corrupt_chunks)

@@ -4,13 +4,13 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime
 from enum import Enum
 import json
-from typing import Optional, List, cast
+from typing import Optional, List, TypeVar, cast
 import copy
 import os
 import time
 
 
-_SNAPSHOT_ATOMIC_TYPES = frozenset((type(None), bool, int, float, str))
+_SnapshotTimestamp = TypeVar("_SnapshotTimestamp", bound=datetime | float | None)
 
 
 class ModelFile:
@@ -131,34 +131,48 @@ class ModelFile:
         return self.__copy_snapshot(self, {}, [])
 
     @staticmethod
+    def __copy_snapshot_timestamp(
+            value: _SnapshotTimestamp, memo: dict[int, object], retained_dates: list[datetime],
+    ) -> _SnapshotTimestamp:
+        if value is None or type(value) is float:
+            return value
+        if type(value) is datetime and value.tzinfo is None:
+            key = id(value)
+            if key not in memo:
+                memo[key] = value.replace()
+                # Keep originals alive for the lifetime of their memo keys.
+                retained_dates.append(value)
+            return cast(_SnapshotTimestamp, memo[key])
+        return copy.deepcopy(value, memo)
+
+    @staticmethod
     def __copy_snapshot(
             file: "ModelFile", memo: dict[int, object], retained_dates: list[datetime],
     ) -> "ModelFile":
-        previous = memo.get(id(file))
+        key = id(file)
+        previous = memo.get(key)
         if previous is not None:
             return cast(ModelFile, previous)
         if type(file) is not ModelFile:
             return copy.deepcopy(file, memo)
 
         snapshot = object.__new__(ModelFile)
-        memo[id(file)] = snapshot
-        _, state = file.__getstate__()
-        state.pop("_ModelFile__parent")
-        state.pop("_ModelFile__children")
-        for field, value in state.items():
-            if type(value) in _SNAPSHOT_ATOMIC_TYPES:
-                # These exact types need no generic deepcopy dispatch.
-                value = memo.get(id(value), value)
-            elif type(value) is datetime and value.tzinfo is None:
-                key = id(value)
-                if key not in memo:
-                    memo[key] = value.replace()
-                    # Keep originals alive for the lifetime of their memo keys.
-                    retained_dates.append(value)
-                value = memo[key]
-            else:
-                value = copy.deepcopy(value, memo)
-            setattr(snapshot, field, value)
+        memo[key] = snapshot
+        name = file.__name
+        snapshot.__name = name if type(name) is str else copy.deepcopy(name, memo)
+        snapshot.__flags = file.__flags
+        snapshot.__state = file.__state
+        snapshot.__remote_size = file.__remote_size
+        snapshot.__local_size = file.__local_size
+        copy_timestamp = ModelFile.__copy_snapshot_timestamp
+        snapshot.__local_created_timestamp = copy_timestamp(file.__local_created_timestamp, memo, retained_dates)
+        snapshot.__local_modified_timestamp = copy_timestamp(file.__local_modified_timestamp, memo, retained_dates)
+        snapshot.__remote_created_timestamp = copy_timestamp(file.__remote_created_timestamp, memo, retained_dates)
+        snapshot.__remote_modified_timestamp = copy_timestamp(file.__remote_modified_timestamp, memo, retained_dates)
+        snapshot.__runtime = copy.deepcopy(file.__runtime, memo) if file.__runtime is not None else None
+        snapshot.__update_timestamp = copy_timestamp(file.__update_timestamp, memo, retained_dates)
+        snapshot.__path_pair_id = file.__path_pair_id
+        snapshot.__path_pair_name = file.__path_pair_name
         parent = file.__parent
         snapshot.__parent = None if parent is None else ModelFile.__copy_snapshot(parent, memo, retained_dates)
         children = file.__children
