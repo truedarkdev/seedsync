@@ -632,6 +632,7 @@ class _ChildPublicationBoundary:
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
                  expected_stage_source: Optional[_ChildPlacementSource] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None,
+                 native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
                  command_scope: Optional[Callable[[str], bool]] = None) -> None:
         self._controller = controller
         self._root = root
@@ -655,6 +656,7 @@ class _ChildPublicationBoundary:
         self._defer_completed_scan = defer_completed_scan
         self._batch_authority_current = batch_authority_current
         self._command_scope = command_scope
+        self.native_retirement = native_retirement
 
     def defer_completed_scan(self) -> bool:
         return self._defer_completed_scan is not None and self._defer_completed_scan()
@@ -771,6 +773,19 @@ class _PendingFinalVerification:
     settle: Callable[[Future[bytes]], None]
     tracker: _MoveMutationTracker
     invalidation: tuple[str, int] | None = None
+
+
+@dataclass
+class _PendingNativeChildRename:
+    pair_id: str
+    child: str
+    scanner: ScannerProcess | None = None
+    invalidation: int | None = None
+    retry_at: float = 0.0
+
+    @property
+    def root(self) -> str:
+        return self.child.split("/", 1)[0]
 
 
 class _ManualRetryMove(_ChildPublicationBoundary):
@@ -5489,6 +5504,7 @@ class Controller:
                         self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
             self.__sync_private_move_copies()
+            self.__recover_native_child_renames()
             diagnostic_roots = self.__incoming_recovery_downloading_roots()
             status_snapshot_before = self.__last_lftp_statuses
             self.__updater.update()
@@ -8918,6 +8934,165 @@ class Controller:
         """Discover keyed journals independently of staging scan presence."""
         return self._retirement_recovery_from_names(model, self._retirement_journal_names())
 
+    def __native_child_binding(
+            self, child: str, pair_id: str, paths: tuple[str, str, str, str],
+    ) -> retirement_journal.NativeRenameBinding:
+        stage, final, source, destination = paths
+        roots = stage, final
+        legacy_path, context = self.__retirement_binding(child, pair_id, source, destination, roots)
+        root_id = ModelFile.build_file_id(child.split("/", 1)[0], pair_id)
+        name = retirement_journal.native_marker_name(root_id, context[0])
+        path = os.path.join(os.path.dirname(legacy_path), name)
+        return retirement_journal.NativeRenameBinding(path, context, source, destination, roots)
+
+    def __native_child_renames(self) -> dict[str, _PendingNativeChildRename]:
+        pending = getattr(self, "_Controller__pending_native_child_renames", None)
+        if pending is None:
+            self.__pending_native_child_renames = pending = {}
+        now = time.monotonic()
+        if now < getattr(self, "_Controller__native_child_inventory_due", 0.0):
+            return pending
+        config_path = self.__retirement_config_path()
+        if not isinstance(config_path, str) or not config_path:
+            return pending
+        names = retirement_journal.native_pending_names(config_path)
+        was_unavailable = getattr(self, "_Controller__native_child_inventory_unavailable", False)
+        self.__native_child_inventory_unavailable = names is None
+        self.__native_child_inventory_due = now + 1.0
+        if names is None:
+            if not was_unavailable:
+                self.logger.warning("Native child journal inventory is unavailable; local scans will wait")
+            return pending
+        damaged = set()
+        for name, root_key in names.items():
+            try:
+                path = os.path.join(os.path.dirname(os.path.abspath(config_path)), name)
+                record = retirement_journal.read(path)
+                if record is None:
+                    continue
+                if record["version"] != 4:
+                    raise ValueError("unexpected pending record version")
+                file_id = record["context"][0]
+                pair_id, child = json.loads(file_id)
+                if not isinstance(pair_id, str) or not isinstance(child, str):
+                    raise ValueError("invalid child identity")
+                parts = move_path_parts(child)
+                if (parts is None or len(parts) < 2 or child != "/".join(parts)
+                        or ModelFile.build_file_id(child, pair_id) != file_id
+                        or retirement_journal.native_marker_name(ModelFile.build_file_id(parts[0], pair_id), file_id) != name):
+                    raise ValueError("pending child name does not match its scope")
+                pending.setdefault(file_id, _PendingNativeChildRename(pair_id, child))
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                damaged.add(root_key)
+        previously_damaged = getattr(self, "_Controller__damaged_native_child_roots", set())
+        if damaged.difference(previously_damaged):
+            self.logger.warning("A native child receipt is unreadable; its root scan is withheld")
+        self.__damaged_native_child_roots = damaged
+        if not damaged:
+            self.__native_child_inventory_due = float("inf")
+        if was_unavailable or previously_damaged.difference(damaged):
+            self.__native_child_rescan_at = 0.0
+        return pending
+
+    def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list) -> list:
+        if getattr(self, "_Controller__native_child_inventory_unavailable", False):
+            return []
+        damaged = getattr(self, "_Controller__damaged_native_child_roots", set())
+        fences = getattr(self, "_Controller__damaged_native_child_fences", {})
+        if not damaged and not fences:
+            return events
+        self.__damaged_native_child_fences = fences
+        for key, (owner, pair_id, root, token) in tuple(fences.items()):
+            if key not in damaged or owner is not scanner:
+                fences.pop(key)
+                if owner is scanner:
+                    self.__updater.finish_final_move_local_root_invalidation(root, pair_id, token, False)
+        for event in events:
+            for file in event.files:
+                pair_id, root = file.path_pair_id, file.name
+                key = retirement_journal.native_root_key(ModelFile.build_file_id(root, pair_id))
+                if key in damaged and key not in fences:
+                    token = self.__updater.begin_final_move_local_root_invalidation(
+                        root, pair_id, scanner.generation,
+                    )
+                    if token is not None:
+                        fences[key] = (scanner, pair_id, root, token)
+        return events
+
+    def __recover_native_child_renames(self) -> None:
+        pending = self.__native_child_renames()
+        scanner = self.__local_scan_process
+        if not isinstance(scanner, ScannerProcess):
+            return
+        rescan_at = getattr(self, "_Controller__native_child_rescan_at", None)
+        if rescan_at is not None and time.monotonic() >= rescan_at:
+            try:
+                force_scan_with_caller(scanner, caller="final_move")
+            except Exception:
+                self.__native_child_rescan_at = time.monotonic() + 1.0
+            else:
+                self.__native_child_rescan_at = None
+        if not pending:
+            return
+        with self.__work_state_lock:
+            for file_id, attempt in tuple(pending.items()):
+                if not getattr(self.__get_path_pair(attempt.pair_id), "enabled", False):
+                    continue
+                if attempt.scanner is not scanner:
+                    attempt.scanner = scanner
+                    attempt.invalidation = self.__updater.begin_final_move_local_root_invalidation(
+                        attempt.root, attempt.pair_id, scanner.generation,
+                    )
+                    attempt.retry_at = 0.0
+                if time.monotonic() < attempt.retry_at:
+                    continue
+                try:
+                    result = self.__recover_native_child_rename(file_id, attempt)
+                except (OSError, ValueError, TypeError, KeyError):
+                    result = False
+                if result is False:
+                    if not attempt.retry_at:
+                        self.logger.warning("Automatic child retirement awaits verified custody")
+                    attempt.retry_at = time.monotonic() + 1.0
+                    continue
+                pending.pop(file_id)
+                if attempt.invalidation is not None:
+                    self.__updater.finish_final_move_local_root_invalidation(
+                        attempt.root, attempt.pair_id, attempt.invalidation, result is True, datetime.now(),
+                    )
+                if result is True:
+                    try:
+                        force_scan_with_caller(scanner, attempt.pair_id, caller="final_move")
+                    except Exception:
+                        self.logger.warning("Could not request the post-retirement child scan")
+                        self.__native_child_rescan_at = time.monotonic() + 1.0
+
+    def __recover_native_child_rename(self, file_id: str, attempt: _PendingNativeChildRename) -> bool | None:
+        paths = self.__resolve_safe_final_move_paths(attempt.child, attempt.pair_id)
+        if paths is None:
+            return False
+        binding = self.__native_child_binding(attempt.child, attempt.pair_id, paths)
+        record = retirement_journal.read(binding.path)
+        if record is None or record["version"] != 4:
+            return None
+        token = self._reserve_move_attempt(file_id)
+        if token is None:
+            return False
+        try:
+            boundary = _ChildPublicationBoundary(self, attempt.root, attempt.child, attempt.pair_id)
+            if not boundary.run_if_scope_current():
+                return False
+            result = binding.recover(record)
+            if result is True and file_id not in self.__persist.final_move_succeeded_file_names:
+                if not boundary.run_if_scope_current():
+                    return False
+                self.__record_staging_child_result(attempt.child, attempt.pair_id, MoveFromStagingResult.COMPLETED)
+            if result is True:
+                binding.handoff()
+            return result
+        finally:
+            self._release_move_attempt(file_id, token)
+
     def _empty_retirement_journal_witness(self):
         """Supply bounded absence evidence only from a completed current scan."""
         before = retirement_journal.directory_stamp(self.__retirement_config_path())
@@ -9911,6 +10086,8 @@ class Controller:
         placement_publication.publish_staging_no_replace(
             src, dst, mutation_tracker, automatic_move_boundary, retirement=retirement,
             final_verifier=automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
+            native_retirement=automatic_move_boundary.native_retirement
+            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
         )
 
     @staticmethod
@@ -10097,6 +10274,11 @@ class Controller:
             if not stat.S_ISREG(source_stat.st_mode):
                 return Controller.MoveFromStagingResult.FAILED
 
+            native_binding = None
+            if sys.platform.startswith("linux") and isinstance(path_pair_id, str) and self.__retirement_config_path() and \
+                    source_stat.st_dev == os.fstat(destination_parent_fd).st_dev:
+                native_binding = self.__native_child_binding(child_name, path_pair_id, resolved), source_stat
+
             def resume_still_authorized() -> bool:
                 if not resume_authorized or child_resume is None or resume_receipt is None:
                     return False
@@ -10129,6 +10311,7 @@ class Controller:
                     defer_completed_scan=defer_completed_scan,
                     expected_stage_source=expected_stage_source,
                     batch_authority_current=batch_authority_current,
+                    native_retirement=native_binding,
                 ),
             )
 
@@ -10136,6 +10319,7 @@ class Controller:
         if move_token is None:
             return Controller.MoveFromStagingResult.DEFERRED
         try:
+            preparation = None
             try:
                 with ExitStack() as parents:
                     preparation = prepare_child(parents)
@@ -10143,6 +10327,10 @@ class Controller:
                         result = preparation
                     else:
                         anchored_paths, boundary = preparation
+                        if boundary.native_retirement is not None:
+                            self.__native_child_renames().setdefault(
+                                child_file_id, _PendingNativeChildRename(path_pair_id, child_name),
+                            )
                         result = self.__move_from_staging(
                             child_name, path_pair_id, anchored_paths=anchored_paths,
                             automatic_move_boundary=boundary, retirement_journal_enabled=False,
@@ -10152,68 +10340,83 @@ class Controller:
                             child_resumes.pop(child_file_id, None)
             except Exception:
                 result = Controller.MoveFromStagingResult.FAILED
-            if result in (Controller.MoveFromStagingResult.COMPLETED,
-                          Controller.MoveFromStagingResult.ALREADY_COMPLETED):
-                self.__child_final_move_failure_counts.pop(child_file_id, None)
-                self.__child_final_move_retry_due.pop(child_file_id, None)
-                child_file = ModelFile(child_name, False)
-                child_file.path_pair_id = path_pair_id
-                self._record_download_completion(child_file)
-                self.__persist.downloaded_file_names.add(child_file_id)
-                self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
-                if result == Controller.MoveFromStagingResult.COMPLETED:
-                    self.__persist.final_move_succeeded_file_names.add(child_file_id)
-                    self._mark_successful_final_move_handoff(child_file_id)
-                    self._mark_current_process_final_publication(child_file_id)
-                self._sync_final_move_succeeded_files_to_model()
-                record_completion_arbitration = getattr(
-                    self.__model_builder, "record_lifecycle_completion_arbitration", None,
-                )
-                hook_callable = callable(record_completion_arbitration)
-                effective_gate = None
-                breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-                public_gate = getattr(breadcrumb_trace, "is_effectively_enabled", None)
-                if callable(public_gate):
-                    try:
-                        public_gate_result = public_gate("finalization.child", "info")
-                    except Exception:
-                        public_gate_result = None
-                    if type(public_gate_result) is bool:
-                        effective_gate = public_gate_result
-                self.__record_child_completion_hook_breadcrumb(
-                    child_file_id,
-                    "entered",
-                    hook_callable,
-                    effective_gate,
-                )
+            self.__record_staging_child_result(child_name, path_pair_id, result, max_failures=max_failures)
+            if result is MoveFromStagingResult.COMPLETED and isinstance(preparation, tuple) and boundary.native_retirement is not None:
+                binding, _ = boundary.native_retirement
                 try:
-                    if hook_callable:
-                        record_completion_arbitration(
-                            child_file_id,
-                            "completed" if result == Controller.MoveFromStagingResult.COMPLETED
-                            else "already_completed",
-                            self.has_current_process_final_publication(child_file),
-                        )
-                except Exception:
-                    self.__record_child_completion_hook_breadcrumb(
-                        child_file_id, "error", hook_callable, effective_gate, "hook_exception",
-                    )
-                else:
-                    self.__record_child_completion_hook_breadcrumb(
-                        child_file_id, "returned", hook_callable, effective_gate,
-                    )
-            elif result in (Controller.MoveFromStagingResult.FAILED,
-                            Controller.MoveFromStagingResult.CONFLICT):
-                count = min(max_failures,
-                            self.__child_final_move_failure_counts.get(child_file_id, 0) + 1)
-                self.__child_final_move_failure_counts[child_file_id] = count
-                if count < max_failures:
-                    self.__child_final_move_retry_due[child_file_id] = datetime.now() + timedelta(
-                        seconds=self.__MOVE_RETRY_DELAYS[count - 1]
-                    )
+                    if retirement_journal.path_exists(binding.path):
+                        binding.handoff()
+                    self.__native_child_renames().pop(child_file_id, None)
+                except OSError:
+                    self.logger.warning("Verified native child retirement handoff remains pending")
             return result
         finally:
             self._release_move_attempt(child_file_id, move_token)
+
+    def __record_staging_child_result(
+            self, child_name: str, path_pair_id: Optional[str], result: MoveFromStagingResult,
+            *, max_failures: int = 4,
+    ) -> None:
+        child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
+        if result in (Controller.MoveFromStagingResult.COMPLETED,
+                      Controller.MoveFromStagingResult.ALREADY_COMPLETED):
+            getattr(self, "_Controller__child_final_move_failure_counts", {}).pop(child_file_id, None)
+            getattr(self, "_Controller__child_final_move_retry_due", {}).pop(child_file_id, None)
+            child_file = ModelFile(child_name, False)
+            child_file.path_pair_id = path_pair_id
+            self._record_download_completion(child_file)
+            self.__persist.downloaded_file_names.add(child_file_id)
+            self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
+            if result == Controller.MoveFromStagingResult.COMPLETED:
+                self.__persist.final_move_succeeded_file_names.add(child_file_id)
+                self._mark_successful_final_move_handoff(child_file_id)
+                self._mark_current_process_final_publication(child_file_id)
+            self._sync_final_move_succeeded_files_to_model()
+            record_completion_arbitration = getattr(
+                self.__model_builder, "record_lifecycle_completion_arbitration", None,
+            )
+            hook_callable = callable(record_completion_arbitration)
+            effective_gate = None
+            breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
+            public_gate = getattr(breadcrumb_trace, "is_effectively_enabled", None)
+            if callable(public_gate):
+                try:
+                    public_gate_result = public_gate("finalization.child", "info")
+                except Exception:
+                    public_gate_result = None
+                if type(public_gate_result) is bool:
+                    effective_gate = public_gate_result
+            self.__record_child_completion_hook_breadcrumb(
+                child_file_id,
+                "entered",
+                hook_callable,
+                effective_gate,
+            )
+            try:
+                if hook_callable:
+                    record_completion_arbitration(
+                        child_file_id,
+                        "completed" if result == Controller.MoveFromStagingResult.COMPLETED
+                        else "already_completed",
+                        self.has_current_process_final_publication(child_file),
+                    )
+            except Exception:
+                self.__record_child_completion_hook_breadcrumb(
+                    child_file_id, "error", hook_callable, effective_gate, "hook_exception",
+                )
+            else:
+                self.__record_child_completion_hook_breadcrumb(
+                    child_file_id, "returned", hook_callable, effective_gate,
+                )
+        elif result in (Controller.MoveFromStagingResult.FAILED,
+                        Controller.MoveFromStagingResult.CONFLICT):
+            count = min(max_failures,
+                        self.__child_final_move_failure_counts.get(child_file_id, 0) + 1)
+            self.__child_final_move_failure_counts[child_file_id] = count
+            if count < max_failures:
+                self.__child_final_move_retry_due[child_file_id] = datetime.now() + timedelta(
+                    seconds=self.__MOVE_RETRY_DELAYS[count - 1]
+                )
 
     @staticmethod
     def __open_contained_finalization_parent(root: str, components: list[str], create: bool) -> Optional[int]:

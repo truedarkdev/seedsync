@@ -34,14 +34,15 @@ RootAuthority = dict[str, RetirementRoot]
 RetirementPhase = Literal["planned", "intent", "linked", "deleting", "settled"]
 DirectoryStamp = tuple[str, int, int, int, int]
 _MARKER_NAME = re.compile(r"\.seedsync-retirement-[0-9a-f]{64}\.json")
+_NATIVE_PENDING_NAME = re.compile(r"\.seedsync-retirement-native-([0-9a-f]{64})-[0-9a-f]{64}\.pending")
 _CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 
 
 class RetirementRecord(TypedDict):
-    version: Literal[2, 3]
+    version: Literal[2, 3, 4]
     source: str
     destination: str
-    claim: str
+    claim: str | None
     source_identity: list[int]
     source_snapshot: str | None
     final_snapshot: str
@@ -72,6 +73,23 @@ def _config_directory(config_path: str | None) -> str | None:
 
 def marker_name(file_id: str) -> str:
     return _keyed_name(file_id.encode("utf-8"))
+
+
+def native_root_key(root_id: str) -> str:
+    return hashlib.sha256(root_id.encode("utf-8")).hexdigest()
+
+
+def native_marker_name(root_id: str, child_id: str) -> str:
+    return f".seedsync-retirement-native-{native_root_key(root_id)}-{native_root_key(child_id)}.pending"
+
+
+def native_pending_names(config_path: str) -> dict[str, str] | None:
+    """List pending native records without opening historical retirement files."""
+    try:
+        with os.scandir(os.path.dirname(os.path.abspath(config_path))) as entries:
+            return {entry.name: match[1] for entry in entries if (match := _NATIVE_PENDING_NAME.fullmatch(entry.name))}
+    except OSError:
+        return None
 
 
 def _keyed_name(key: bytes) -> str:
@@ -314,13 +332,20 @@ def roots_proof(
     return proof
 
 
-def sync_directory(path: str) -> None:
+def sync_directory(path: str, *, identity: list[int] | None = None) -> None:
     """Require durable journal directory entries; unsupported is not success."""
     directory_flag = getattr(os, "O_DIRECTORY", None)
     if os.name != "posix" or type(directory_flag) is not int:
         raise OSError(errno.ENOTSUP, "durable retirement directory sync unavailable", path)
-    descriptor = os.open(path, os.O_RDONLY | directory_flag)
+    flags = os.O_RDONLY | directory_flag
+    if identity is not None:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
     try:
+        if identity is not None:
+            info = os.fstat(descriptor)
+            if [info.st_dev, info.st_ino, info.st_mode] != identity:
+                raise OSError(errno.ESTALE, "native retirement parent changed", path)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -357,16 +382,19 @@ def read(path: str) -> RetirementRecord | None:
         raise OSError(errno.EAGAIN, "invalid retirement record", path)
     valid_v2 = record.get("version") == 2 and record.get("phase") in ("planned", "deleting", "settled")
     valid_v3 = record.get("version") == 3 and record.get("phase") in ("intent", "linked", "deleting", "settled")
-    if record.keys() != RetirementRecord.__required_keys__ or not (valid_v2 or valid_v3):
+    valid_v4 = record.get("version") == 4 and record.get("phase") in ("intent", "settled")
+    if record.keys() != RetirementRecord.__required_keys__ or not (valid_v2 or valid_v3 or valid_v4):
         raise OSError(errno.EAGAIN, "invalid retirement record", path)
     return cast(RetirementRecord, record)
 
 
 def reset_settled(path: str, context: list | None, sync: Callable[[str], None]) -> None:
     record = read(path)
-    if record is not None and record["context"] == context and record["phase"] == "settled" and \
-            _owned_claim(record["source"], record["claim"]) and \
-            not path_exists(record["claim"]):
+    if record is None or record["context"] != context or record["phase"] != "settled":
+        return
+    claim = record["claim"]
+    if (record["version"] == 4 and claim is None) or \
+            (isinstance(claim, str) and _owned_claim(record["source"], claim) and not path_exists(claim)):
         os.unlink(path)
         sync(os.path.dirname(path))
 
@@ -488,6 +516,106 @@ def recover(
 
 def _regular_matches(path: str, identity: list[int], snapshot: str) -> bool:
     return path_identity(path) == identity and source_tree_snapshot(path, ignore_root_ctime=True).hex() == snapshot
+
+
+@dataclass(frozen=True)
+class NativeRenameBinding:
+    """The stable child paths behind one descriptor-anchored native rename."""
+
+    path: str
+    context: list
+    source: str
+    final: str
+    roots: tuple[str, str]
+
+    def prepare(self, source: str, final: str, expected_source: os.stat_result) -> RetirementRecord:
+        authority = roots_proof(self.source, self.final, self.roots)
+        identity = path_identity(self.source)
+        snapshot = source_tree_snapshot(self.source, ignore_root_ctime=True).hex()
+        record: RetirementRecord = {
+            "version": 4, "source": self.source, "destination": self.final, "claim": None,
+            "source_identity": identity, "source_snapshot": snapshot, "final_snapshot": snapshot,
+            "root_authority": authority, "directories": {}, "phase": "intent", "context": self.context,
+        }
+        if path_exists(final):
+            raise FileExistsError(errno.EEXIST, "destination already exists", final)
+        if path_exists(self.path) or not self.source_current(record, source, final, expected_source):
+            raise OSError(errno.EAGAIN, "native retirement source changed", source)
+        write(self.path, record)
+        return record
+
+    def _parent_identity(self, record: RetirementRecord, side: str) -> list[int]:
+        parents = record["root_authority"][side]["parents"]
+        path = self.source if side == "staging" else self.final
+        return parents[os.path.realpath(os.path.dirname(path))]
+
+    def source_current(
+            self, record: RetirementRecord, source: str, final: str, expected_source: os.stat_result,
+    ) -> bool:
+        opened = os.lstat(source)
+        return (self._binding_current(record)
+                and descriptor_identity_matches(expected_source, opened)
+                and (opened.st_mode, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) ==
+                (expected_source.st_mode, expected_source.st_size, expected_source.st_mtime_ns, expected_source.st_ctime_ns)
+                and self._matches(self.source, record) and self._matches(source, record)
+                and self._anchored_parent_current(record, source, "staging")
+                and self._anchored_parent_current(record, final, "final")
+                and not path_exists(self.final) and not path_exists(final))
+
+    def clear_rejected(self, record: RetirementRecord) -> bool:
+        """Clear only the untouched source after an authoritative syscall rejection."""
+        if (not self._binding_current(record) or not self._matches(self.source, record)
+                or path_exists(self.final) or read(self.path) != record):
+            return False
+        os.unlink(self.path)
+        sync_directory(os.path.dirname(self.path))
+        return True
+
+    def _binding_current(self, record: RetirementRecord) -> bool:
+        identity = record["source_identity"]
+        snapshot = record["source_snapshot"]
+        return (record["version"] == 4 and record["claim"] is None and not record["directories"]
+                and record["context"] == self.context and record["source"] == self.source and record["destination"] == self.final
+                and isinstance(identity, list) and len(identity) == 3 and all(type(value) is int for value in identity)
+                and stat.S_ISREG(identity[2]) and isinstance(snapshot, str) and record["final_snapshot"] == snapshot
+                and record["root_authority"] == roots_proof(self.source, self.final, self.roots))
+
+    @staticmethod
+    def _matches(path: str, record: RetirementRecord) -> bool:
+        snapshot = record["source_snapshot"]
+        try:
+            return snapshot is not None and _regular_matches(path, record["source_identity"], snapshot)
+        except FileNotFoundError:
+            return False
+
+    def _anchored_parent_current(self, record: RetirementRecord, path: str, side: str) -> bool:
+        info = os.stat(os.path.dirname(path))
+        return [info.st_dev, info.st_ino, info.st_mode] == self._parent_identity(record, side)
+
+    def recover(self, record: RetirementRecord) -> bool | None:
+        """Clear a proved no-op, confirm exact durable Final, or retain ambiguity."""
+        if not self._binding_current(record) or read(self.path) != record:
+            return False
+        if path_exists(self.source):
+            return None if record["phase"] == "intent" and self.clear_rejected(record) else False
+        if not self._matches(self.final, record):
+            return False
+        sync_directory(os.path.dirname(self.final), identity=self._parent_identity(record, "final"))
+        sync_directory(os.path.dirname(self.source), identity=self._parent_identity(record, "staging"))
+        if (not self._binding_current(record) or path_exists(self.source) or not self._matches(self.final, record)
+                or read(self.path) != record):
+            return False
+        _confirm_settled(self.path, record)
+        return True
+
+    def handoff(self) -> None:
+        """Hand off a durable native result without retaining per-child history."""
+        record = read(self.path)
+        if (record is None or record["phase"] != "settled" or not self._binding_current(record)
+                or path_exists(self.source) or not self._matches(self.final, record)):
+            raise OSError(errno.EAGAIN, "native retirement handoff is not proved", self.path)
+        os.unlink(self.path)
+        sync_directory(os.path.dirname(self.path))
 
 
 def _recover_regular_link(src: str, dst: str, path: str,

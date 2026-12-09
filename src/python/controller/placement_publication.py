@@ -1010,11 +1010,45 @@ def _record_publication(
 
 def _try_publish_native_stage(
         src: str, dst: str, parent: str, tracker: _MoveMutationTracker | None, boundary: PublicationFence | None,
+        native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
 ) -> OSError | None:
     manifest = publication_tree_manifest(src)
     record = partial(_record_publication, tracker, src, dst, parent)
     try:
-        unavailable = _attempt_no_replace(lambda: rename_staging_no_replace(src, dst, tracker), boundary)
+        if native_retirement is not None:
+            binding, _ = native_retirement
+            # Capability errors must be known before an intent can survive
+            # a crash. Once admitted, every journal sync must succeed.
+            try:
+                for directory in dict.fromkeys(map(os.path.dirname, (binding.path, binding.source, binding.final))):
+                    retirement_journal.sync_directory(directory)
+            except OSError as error:
+                if not is_no_replace_capability_error(error):
+                    raise
+                existing = retirement_journal.read(binding.path)
+                if existing is not None and existing["version"] == 4 and existing["phase"] == "intent":
+                    raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from error
+                native_retirement = None
+        if native_retirement is None:
+            unavailable = _attempt_no_replace(lambda: rename_staging_no_replace(src, dst, tracker), boundary)
+        else:
+            binding, expected_source = native_retirement
+            intent = binding.prepare(src, dst, expected_source)
+
+            def rename() -> OSError | None:
+                if retirement_journal.path_exists(dst):
+                    raise FileExistsError(errno.EEXIST, "destination already exists", dst)
+                if not binding.source_current(intent, src, dst, expected_source):
+                    raise OSError(errno.EAGAIN, "native retirement source changed before rename", src)
+                return rename_staging_no_replace(src, dst, tracker)
+
+            try:
+                unavailable = _attempt_no_replace(rename, boundary)
+            except (MovePublicationDeferred, FileExistsError):
+                binding.clear_rejected(intent)
+                raise
+            if unavailable is not None and not binding.clear_rejected(intent):
+                raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from unavailable
         if unavailable is not None:
             return unavailable
         if tracker is not None:
@@ -1024,8 +1058,11 @@ def _try_publish_native_stage(
             if os.path.lexists(src) or not os.path.lexists(dst):
                 raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
             published_stat = os.lstat(dst)
-            sync_directory_if_supported(parent)
-            sync_directory_if_supported(os.path.dirname(src))
+            if native_retirement is None:
+                sync_directory_if_supported(parent)
+                sync_directory_if_supported(os.path.dirname(src))
+            elif binding.recover(intent) is not True:
+                raise OSError(errno.EAGAIN, "native retirement publication is unverified", dst)
             if not same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != manifest:
                 raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
         except BaseException as error:
@@ -1076,6 +1113,7 @@ def publish_staging_no_replace(
         automatic_move_boundary: CopyPlacementBoundary | None = None,
         *, retirement: RetirementBinding | None = None,
         final_verifier: FinalVerificationOwner | None = None,
+        native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1142,7 +1180,11 @@ def publish_staging_no_replace(
         # Avoid a public reservation on a known cross-device copy route.
         native_error = OSError(errno.EXDEV, "staging source requires private copy")
     else:
-        native_error = _try_publish_native_stage(src, dst, destination_parent, mutation_tracker, automatic_move_boundary)
+        if native_retirement is not None and source_stat.st_dev != os.stat(destination_parent).st_dev:
+            native_retirement = None
+        native_error = _try_publish_native_stage(
+            src, dst, destination_parent, mutation_tracker, automatic_move_boundary, native_retirement,
+        )
         if native_error is None:
             return
 

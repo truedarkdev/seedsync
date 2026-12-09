@@ -4247,6 +4247,11 @@ def _drain_progressive_scan_updates(
         setattr(controller, "_Controller__progressive_scan_session_changed", True)
         setattr(controller, "_Controller__progressive_{}_scan_session_changed".format(side), True)
     accumulator.set_session_token(session_token)
+    guard_native_child_scan = getattr(controller, "_guard_native_child_local_scan", None)
+    if side == "local" and callable(guard_native_child_scan):
+        guarded_events = guard_native_child_scan(process, events)
+        if isinstance(guarded_events, list):
+            events = guarded_events
     path_pairs_by_id = getattr(controller, "_Controller__path_pairs_by_id", {})
     configured_path_pair_ids = (
         set(path_pairs_by_id) if isinstance(path_pairs_by_id, dict) else None
