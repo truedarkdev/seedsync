@@ -6105,7 +6105,7 @@ class Controller:
             detached_render.close()
             self.__detached_render = None
         with self.__model_lock:
-            self.__model.clear_active_progress_overlays()
+            # The web job can still serve the last published progress while Controller exits.
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
         self.__shutdown_collision_compare_worker()

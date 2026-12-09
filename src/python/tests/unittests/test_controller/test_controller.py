@@ -3611,6 +3611,42 @@ class TestController(unittest.TestCase):
         self.controller.logger.warning.assert_called_once()
         self._assert_exit_teardown()
 
+    def test_exit_keeps_the_last_progress_visible_until_streams_close(self):
+        controller = self.controller
+        controller._Controller__started = True
+        self._set_exit_worker_processes_not_alive()
+        model = controller._Controller__model = Model()
+        model.set_base_logger(controller.logger)
+        overlays, identities = {}, {}
+        for job, pair_id in enumerate(("pair-a", "pair-b"), 1):
+            root = ModelFile("same-name", True)
+            root.path_pair_id = pair_id
+            root.state = ModelFile.State.DOWNLOADING
+            root.is_stoppable = True
+            root.remote_size = 1000
+            root.transferred_size = 100
+            root.download_progress = 10
+            identity = (job, LftpJobStatus.Type.MIRROR.value)
+            model.add_file(root, structural_job_identity=identity)
+            overlays[root.file_id] = ActiveProgressOverlay(70, 700, None, None)
+            identities[root.file_id] = identity
+        self.assertEqual((set(overlays), "accepted"), model.publish_active_lftp_root_counters(
+            overlays, identities, lambda _: True, lambda _: 0,
+        ))
+        listener = MagicMock()
+        model.add_listener(listener)
+        status = Future()
+        controller._Controller__lftp_status_future = status
+        publication_epoch = 4
+        controller._Controller__progress_publication_epoch = publication_epoch
+
+        controller.exit()
+
+        self.assertTrue(status.cancelled())
+        self.assertEqual(publication_epoch + 1, controller._Controller__progress_publication_epoch)
+        self.assertEqual([700, 700], [model.published_file(file_id).transferred_size for file_id in overlays])
+        listener.model_version_published.assert_not_called()
+
     def test_exit_continues_shutdown_when_process_terminate_fails(self):
         self.controller._Controller__started = True
         self.controller._Controller__active_scan_process.terminate.side_effect = RuntimeError("terminate failed")
