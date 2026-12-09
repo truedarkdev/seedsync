@@ -27,6 +27,7 @@ from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
+from controller.scan import ScannerProcess
 from lftp import Lftp
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
@@ -1049,6 +1050,84 @@ class TestControllerMultiPath(unittest.TestCase):
 
         self.assertIsNotNone(self._get_model_file_by_pair(self.movies_pair_id))
         self.assertIsNotNone(self._get_model_file_by_pair(self.tv_pair_id))
+
+    def test_failed_path_pair_update_restores_running_scanners_and_keeps_peer_transfer(self):
+        name, size = "refresh-peer", 3 * 1024 * 1024
+        remote = os.path.join(self.remote_tv, name)
+        os.mkdir(remote)
+        self._write_file(remote, "part.bin", size)
+        self._allow_group_access(self.remote_tv)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (
+            self.movies_pair_id, self.tv_pair_id,
+        )), "Both pairs must reconcile before the peer is queued")
+
+        app = self._authenticated_delete_app()
+        file_id = ModelFile.build_file_id(name, self.tv_pair_id)
+        stage = os.path.join(controller._Controller__get_staging_path(self.tv_pair_id), name, "part.bin")
+        final = os.path.join(self.local_tv, name, "part.bin")
+
+        def staged_bytes():
+            return os.path.getsize(stage) if os.path.isfile(stage) else 0
+
+        def scanners():
+            return tuple(getattr(controller, f"_Controller__{role}_scan_process")
+                         for role in ("active", "local", "remote"))
+
+        original = scanners()
+        rejected = ()
+        restored = False
+        native_start = ScannerProcess.start
+        existing = self.context.path_pair_manager.get_pair_by_id(self.movies_pair_id)
+
+        def fail_replacement_local_start(process):
+            nonlocal rejected
+            replacement = scanners()
+            if process is replacement[1] and existing.id not in controller._Controller__path_pairs_by_id:
+                rejected = replacement
+                assert rejected[0].pid is not None and rejected[0].is_alive()
+                raise RuntimeError("fixture rejected the replacement local scanner")
+            return native_start(process)
+
+        def response_after_restore():
+            nonlocal restored
+            if rejected and not restored:
+                self.assertEqual(original, scanners())
+                self.assertTrue(all(process.is_alive() for process in original))
+                self.assertFalse(rejected[0].is_alive())
+                self.assertIsNone(rejected[1].pid)
+                self.assertIsNone(rejected[2].pid)
+                restored = True
+            return update.done()
+
+        with ThreadPoolExecutor(max_workers=1) as http:
+            query = urlencode({"file_id": file_id, "path_pair_id": self.tv_pair_id})
+            queue = http.submit(app.post, f"/server/command/queue/{name}?{query}")
+            self._process_until(queue.done, "Authenticated folder Queue did not return")
+            self.assertEqual(200, queue.result().status_int)
+            self._process_until(lambda: 0 < staged_bytes() < size, "Peer did not start writing to Stage")
+            stage_before = staged_bytes()
+            with patch.object(ScannerProcess, "start", fail_replacement_local_start):
+                update = http.submit(app.put_json, f"/server/path-pairs/{existing.id}", {"enabled": False},
+                                     expect_errors=True)
+                self._process_until(response_after_restore, "Authenticated update did not compensate")
+            response = update.result()
+            self.assertEqual(500, response.status_int)
+            self.assertFalse(response.json["success"])
+            self.assertTrue(restored)
+            self.assertEqual(existing, self.context.path_pair_manager.get_pair_by_id(existing.id))
+            self.assertTrue(all(process.is_alive() for process in scanners()))
+            self.assertEqual(2, controller._Controller__path_pair_refresh_completed_generation)
+            self._process_until(lambda: staged_bytes() > stage_before or os.path.isfile(final),
+                                "The unchanged peer stopped writing after refresh failed")
+            self._process_until(lambda: controller._Controller__model.get_file(file_id).state ==
+                                ModelFile.State.DOWNLOADED, "Peer did not publish Downloaded")
+        self.assertFalse(os.path.exists(stage))
+        with open(final, "rb") as file:
+            self.assertEqual(bytes([255]) * size, file.read())
 
 
 if __name__ == "__main__":

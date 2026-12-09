@@ -10,6 +10,9 @@ from common import PathPair
 from lftp import LftpJobStatus
 
 if TYPE_CHECKING:
+    from logging import LogRecord
+    from multiprocessing.queues import Queue
+
     from model import ActiveProgressOverlay, Model
     from .bounded_render import _PositiveStatusRows
     from .controller import ActiveScannerRuntime, LocalScannerRuntime, RemoteScannerRuntime
@@ -101,3 +104,17 @@ class PathPairRuntime:
     active_process: ScannerProcess | None
     local_process: ScannerProcess | None
     remote_process: ScannerProcess | None
+
+    def _processes(self) -> tuple[ScannerProcess, ScannerProcess, ScannerProcess]:
+        active, local, remote = self.active_process, self.local_process, self.remote_process
+        if active is None or local is None or remote is None:
+            raise RuntimeError("Path pair runtime does not have all scanner processes")
+        return active, local, remote
+
+    def set_mp_log_queue(self, queue: Queue[LogRecord], level: int) -> None:
+        for process in self._processes():
+            process.set_mp_log_queue(queue, level)
+
+    def start(self) -> None:
+        for process in self._processes():
+            process.start()

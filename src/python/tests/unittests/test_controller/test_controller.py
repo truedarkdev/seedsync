@@ -3357,7 +3357,7 @@ class TestController(unittest.TestCase):
         controller._Controller__positive_status_rows = evidence
         version_before = model.scope_version(pair_a.id)
 
-        def rebind_runtime():
+        def rebind_runtime(*, active_files):
             controller._Controller__path_pair_staging_paths = {
                 **previous.paths.staging_paths, pair_b.id: "/data/new-stage-b",
             }
@@ -27115,20 +27115,14 @@ class TestController(unittest.TestCase):
         new_process = MagicMock()
         new_process.set_mp_log_queue.side_effect = RuntimeError("late activation failure")
 
-        def apply_new_runtime():
-            previous_runtime = self.controller._Controller__capture_path_pair_runtime()
-            self.controller._Controller__path_pairs_by_id = {"new": MagicMock()}
-            self.controller._Controller__path_pair_staging_paths = {"new": "/new/incomplete"}
-            self.controller._Controller__active_scanner = MagicMock()
-            self.controller._Controller__local_scanner = MagicMock()
-            self.controller._Controller__remote_scanner = MagicMock()
-            self.controller._Controller__active_scan_process = new_process
-            self.controller._Controller__local_scan_process = MagicMock()
-            self.controller._Controller__remote_scan_process = MagicMock()
-            self.controller._Controller__staging_path = "/new/incomplete"
-            return previous_runtime
-
-        with patch.object(self.controller, "_Controller__refresh_path_pair_runtime_state", side_effect=apply_new_runtime), \
+        new_pair = PathPair(id="new", name="New", remote_path="/remote/new", local_path="/new")
+        new_paths = PathPairRuntimePaths(
+            {"new": new_pair}, {"new": "/new/incomplete"}, ("/new", "/remote/new", "/new/incomplete"),
+        )
+        new_runtime = PathPairRuntime(
+            new_paths, MagicMock(), MagicMock(), MagicMock(), new_process, MagicMock(), MagicMock(),
+        )
+        with patch.object(self.controller, "_Controller__prepare_path_pair_runtime", return_value=new_runtime), \
                 patch.object(self.controller, "_Controller__restore_path_pair_runtime_state", side_effect=RuntimeError("restore failure")):
             self.controller._Controller__apply_path_pair_refresh()
 
@@ -27169,19 +27163,15 @@ class TestController(unittest.TestCase):
         new_local_process = MagicMock()
         new_remote_process = MagicMock()
 
-        def apply_new_runtime():
-            previous_runtime = self.controller._Controller__capture_path_pair_runtime()
-            self.controller._Controller__path_pairs_by_id = {"new": MagicMock()}
-            self.controller._Controller__path_pair_staging_paths = {"new": "/new/incomplete"}
-            self.controller._Controller__active_scanner = MagicMock()
-            self.controller._Controller__local_scanner = MagicMock()
-            self.controller._Controller__remote_scanner = MagicMock()
-            self.controller._Controller__active_scan_process = new_active_process
-            self.controller._Controller__local_scan_process = new_local_process
-            self.controller._Controller__remote_scan_process = new_remote_process
-            return previous_runtime
-
-        with patch.object(self.controller, "_Controller__refresh_path_pair_runtime_state", side_effect=apply_new_runtime):
+        new_pair = PathPair(id="new", name="New", remote_path="/remote/new", local_path="/new")
+        new_paths = PathPairRuntimePaths(
+            {"new": new_pair}, {"new": "/new/incomplete"}, ("/new", "/remote/new", "/new/incomplete"),
+        )
+        new_runtime = PathPairRuntime(
+            new_paths, MagicMock(), MagicMock(), MagicMock(),
+            new_active_process, new_local_process, new_remote_process,
+        )
+        with patch.object(self.controller, "_Controller__prepare_path_pair_runtime", return_value=new_runtime):
             self.controller._Controller__apply_path_pair_refresh()
 
         new_active_process.terminate.assert_called_once()

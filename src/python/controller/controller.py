@@ -878,6 +878,10 @@ class ControllerError(AppError):
     pass
 
 
+class _PathPairRuntimeRestoreError(ControllerError):
+    """Activation failed and the previous collaborators could not be restored."""
+
+
 class _ControllerProcessStageTimer:
     """Attribute one controller tick to fixed, sequential child stages."""
 
@@ -2048,9 +2052,7 @@ class Controller:
 
         # Setup multiprocess logging
         self.__mp_logger = MultiprocessingLogger(self.logger)
-        self.__active_scan_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-        self.__local_scan_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-        self.__remote_scan_process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
+        self.__capture_path_pair_runtime().set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         self.__extract_worker = AuxiliaryProcess(
             "extract", self.__build_extract_process, self.__mp_logger, self.__teardown_process, self.logger,
             self.wake_process,
@@ -3825,11 +3827,6 @@ class Controller:
         self.__local_scan_process = runtime.local_process
         self.__remote_scan_process = runtime.remote_process
 
-    def __configure_path_pair_runtime_paths(self, paths: PathPairRuntimePaths) -> None:
-        self.__apply_runtime_fallback_paths(*paths.fallback_paths)
-        self.__set_transfer_path_pairs(paths.transfer_pairs())
-        self.__refresh_model_builder_local_paths(paths.path_pairs, paths.staging_paths)
-
     def __prepare_path_pair_runtime(self, enabled_path_pairs: list[PathPair], cleanup: ExitStack) -> PathPairRuntime:
         config = self.__context.config
         controller_cfg = config.controller
@@ -3851,41 +3848,32 @@ class Controller:
             enabled_path_pairs, path_pair_staging_paths, fallback_local_path, fallback_staging_path
         )
         remote_scanner = self.__build_remote_scanner(enabled_path_pairs, fallback_remote_path)
-        active_scan_process = ScannerProcess(
-            scanner=active_scanner,
-            interval_in_ms=Controller.__require_runtime_int(
-                controller_cfg.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan"
-            ),
-            verbose=False,
-            breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
-            recycle_scan_worker=False,
-            result_available_callback=self.wake_process,
+        def prepare_process(
+                role: str, scanner: ActiveScannerRuntime | LocalScannerRuntime | RemoteScannerRuntime,
+                interval_attr: str, *, recycle: bool, **options,
+        ) -> ScannerProcess:
+            process = ScannerProcess(
+                scanner=scanner,
+                interval_in_ms=Controller.__require_runtime_int(getattr(controller_cfg, interval_attr),
+                                                               f"Controller.{interval_attr}"),
+                breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
+                recycle_scan_worker=recycle,
+                result_available_callback=self.wake_process,
+                **options,
+            )
+            cleanup.callback(self.__best_effort_teardown, f"unstarted {role} scan queues", process.close_queues)
+            return process
+
+        active_scan_process = prepare_process(
+            "active", active_scanner, "interval_ms_downloading_scan", recycle=False, verbose=False,
         )
-        cleanup.callback(self.__best_effort_teardown, "unstarted active scan queues", active_scan_process.close_queues)
-        local_scan_process = ScannerProcess(
-            scanner=local_scanner,
-            interval_in_ms=Controller.__require_runtime_int(
-                controller_cfg.interval_ms_local_scan, "Controller.interval_ms_local_scan"
-            ),
-            breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
-            # Local scanning builds its retained SystemFile graph directly and
-            # has no large serialized scanfs response to discard.  Keeping it
-            # inline avoids spawning/importing Python every ten seconds.
-            recycle_scan_worker=False,
-            result_available_callback=self.wake_process,
-        )
-        cleanup.callback(self.__best_effort_teardown, "unstarted local scan queues", local_scan_process.close_queues)
-        remote_scan_process = ScannerProcess(
-            scanner=remote_scanner,
-            interval_in_ms=Controller.__require_runtime_int(
-                controller_cfg.interval_ms_remote_scan, "Controller.interval_ms_remote_scan"
-            ),
-            breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
-            recycle_scan_worker=True,
+        # Local scanning keeps its retained graph inline. Only the remote
+        # scanner benefits from recycling a serialized scanfs response.
+        local_scan_process = prepare_process("local", local_scanner, "interval_ms_local_scan", recycle=False)
+        remote_scan_process = prepare_process(
+            "remote", remote_scanner, "interval_ms_remote_scan", recycle=True,
             performance_diagnostics=getattr(self.__context, "performance_diagnostics", None),
-            result_available_callback=self.wake_process,
         )
-        cleanup.callback(self.__best_effort_teardown, "unstarted remote scan queues", remote_scan_process.close_queues)
         return PathPairRuntime(
             PathPairRuntimePaths(
                 path_pairs_by_id, path_pair_staging_paths,
@@ -3897,6 +3885,7 @@ class Controller:
 
     def __refresh_path_pair_runtime_state(
             self, enabled_path_pairs: Optional[List[PathPair]] = None,
+            *, active_files: list[tuple[str, Optional[str], Optional[str]]] | None = None,
     ) -> PathPairRuntime:
         if enabled_path_pairs is None:
             enabled_path_pairs = self.__get_enabled_path_pairs()
@@ -3907,6 +3896,7 @@ class Controller:
             # An alias can change after the HTTP reservation. Recheck immediately
             # before mutating any collaborator; a rejection needs no runtime rollback.
             self.__validate_reserved_relocation_identities(paths.path_pairs)
+            activating_scanners = False
             try:
                 self.__configure_path_pair_runtime_paths(paths)
                 self.__publish_path_pair_runtime_references(replacement)
@@ -3915,23 +3905,47 @@ class Controller:
                     previous.paths.path_pairs, previous.paths.staging_paths,
                     paths.path_pairs, paths.staging_paths,
                 )
+                if active_files is not None:
+                    activating_scanners = True
+                    # The exact prepared bundle owns these same queues after
+                    # start, but partially started processes now need joining.
+                    cleanup.pop_all()
+                    cleanup.callback(self.__teardown_path_pair_runtime_scanners, replacement, "new")
+                    self.__configure_path_pair_validation(paths)
+                    if self.__started:
+                        replacement.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
+                        replacement.start()
+                        self.__set_active_scanner_files(active_files)
+                        self.__active_scan_process.force_scan()
+                        force_scan_with_caller(self.__local_scan_process, caller="path_pair_refresh")
+                        self.__remote_scan_process.force_scan()
+                        self.__next_lftp_status_poll_at = None
+                        self.__lftp_status_poll_correlation = None
+                        self.__lftp_idle_status_authoritative = False
+                        self.__teardown_path_pair_runtime_scanners(previous, "old")
             except Exception:
+                if activating_scanners:
+                    cleanup.close()
                 # Marker replay reads Controller pair IDs, so republish the old
                 # references before restoring and synchronizing the old mapping.
                 self.__publish_path_pair_runtime_references(previous)
                 try:
-                    old_paths = previous.paths
-                    self.__set_transfer_path_pairs(old_paths.transfer_pairs())
-                    self.__apply_runtime_fallback_paths(*old_paths.fallback_paths)
-                    self.__refresh_model_builder_local_paths(old_paths.path_pairs, old_paths.staging_paths)
-                    self.__sync_persist_to_model_builder_if_ready()
+                    self.__restore_path_pair_runtime_state(previous, restore_validation=activating_scanners)
                 except Exception as restore_exc:
                     message = "Path pair runtime consistency restore failed: {}".format(restore_exc)
                     self.__record_path_pair_runtime_error(message)
-                    raise ControllerError(message) from restore_exc
+                    raise _PathPairRuntimeRestoreError(message) from restore_exc
                 raise
             cleanup.pop_all()
         return previous
+
+    def __configure_path_pair_runtime_paths(self, paths: PathPairRuntimePaths, *, transfer_first: bool = False) -> None:
+        if not transfer_first:
+            self.__apply_runtime_fallback_paths(*paths.fallback_paths)
+        self.__set_transfer_path_pairs(paths.transfer_pairs())
+        if transfer_first:
+            self.__apply_runtime_fallback_paths(*paths.fallback_paths)
+        self.__refresh_model_builder_local_paths(paths.path_pairs, paths.staging_paths)
 
     def __refresh_model_builder_local_paths(
             self,
@@ -5093,12 +5107,21 @@ class Controller:
             self.__path_pair_refresh_requested = False
             return self.__path_pair_refresh_generation
 
-    def __restore_path_pair_runtime_state(self, runtime: PathPairRuntime) -> None:
-        paths = runtime.paths
-        self.__configure_path_pair_runtime_paths(paths)
+    def __configure_path_pair_validation(self, paths: PathPairRuntimePaths) -> None:
         validation_path_pairs: dict[str, object] = dict(paths.path_pairs)
         self.__validate_worker.configure("pairs", lambda worker: worker.set_path_pairs_by_id(validation_path_pairs))
+
+    def __restore_path_pair_runtime_state(self, runtime: PathPairRuntime, *, restore_validation: bool) -> None:
+        paths = runtime.paths
+        # A failed mapping install restores transfer ownership before adjusting
+        # the fallback. After activation begins restore every collaborator in
+        # its normal mapping order, then replay markers against the old roots.
+        self.__configure_path_pair_runtime_paths(paths, transfer_first=not restore_validation)
+        if restore_validation:
+            self.__configure_path_pair_validation(paths)
         self.__sync_persist_to_model_builder_if_ready()
+        if not restore_validation:
+            return
         self.__record_breadcrumb(
             stage="path_pair_runtime",
             message="path_pair_runtime_refreshed",
@@ -5185,7 +5208,6 @@ class Controller:
             raise ControllerError("Path-pair refresh deferred until collision comparison claim is restored")
         self.__retire_deferred_queues_for_refresh()
         self.__collision_compare_epoch = getattr(self, "_Controller__collision_compare_epoch", 0) + 1
-        runtime_error_before_refresh = self.__path_pair_runtime_error
         # A path-pair refresh starts a new scan generation. Any prior scan
         # health evidence belongs to the old roots and must not authorize
         # marker pruning before both refreshed scanners report healthy.
@@ -5218,54 +5240,17 @@ class Controller:
         self.__active_scan_force_file_ids.clear()
         self.__active_scan_ready_file_ids.clear()
         self.__next_active_scan_force_at = None
-        was_started = self.__started
-        previous_runtime = None
-
         try:
-            previous_runtime = self.__refresh_path_pair_runtime_state()
-            refreshed_validation_pairs: dict[str, object] = dict(self.__path_pairs_by_id)
-            self.__validate_worker.configure("pairs", lambda worker: worker.set_path_pairs_by_id(refreshed_validation_pairs))
-            if was_started:
-                processes = (
-                    self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process,
-                )
-                for process in processes:
-                    process.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-                for process in processes:
-                    process.start()
-                self.__set_active_scanner_files(active_files)
-                self.__active_scan_process.force_scan()
-                force_scan_with_caller(self.__local_scan_process, caller="path_pair_refresh")
-                self.__remote_scan_process.force_scan()
-                self.__next_lftp_status_poll_at = None
-                self.__lftp_status_poll_correlation = None
-                self.__lftp_idle_status_authoritative = False
-                self.__teardown_path_pair_runtime_scanners(previous_runtime, "old")
-            self.__clear_path_pair_runtime_error()
-            return previous_runtime
+            previous_runtime = self.__refresh_path_pair_runtime_state(active_files=active_files)
+        except _PathPairRuntimeRestoreError:
+            self.logger.exception("Path pair runtime restoration failed")
+            return None
         except Exception as exc:
-            if (
-                    self.__path_pair_runtime_error is not None
-                    and self.__path_pair_runtime_error != runtime_error_before_refresh
-            ):
-                # The inner activation rollback recorded a more precise,
-                # fail-closed consistency failure.  Do not overwrite it.
-                return
-            if previous_runtime is not None:
-                self.__teardown_path_pair_runtime_scanners(self.__capture_path_pair_runtime(), "new")
-                self.__publish_path_pair_runtime_references(previous_runtime)
-                try:
-                    self.__restore_path_pair_runtime_state(previous_runtime)
-                except Exception as restore_exc:
-                    # Keep the old parent references even if a collaborator
-                    # cannot be restored. The runtime remains fail-closed.
-                    self.__record_path_pair_runtime_error(
-                        "Path pair runtime consistency restore failed: {}".format(restore_exc)
-                    )
-                    self.logger.exception("Path pair runtime restoration failed")
-                    return
             self.logger.exception("Path pair runtime activation failed")
             self.__record_path_pair_runtime_error("Path pair runtime activation failed: {}".format(exc))
+            return None
+        self.__clear_path_pair_runtime_error()
+        return previous_runtime
 
     def start(self):
         """
@@ -5297,9 +5282,7 @@ class Controller:
         # started workers without making process() look fully live.
         self.__startup_failed = False
         try:
-            self.__active_scan_process.start()
-            self.__local_scan_process.start()
-            self.__remote_scan_process.start()
+            self.__capture_path_pair_runtime().start()
             self.__mp_logger.start()
         except Exception:
             self.__startup_failed = True
