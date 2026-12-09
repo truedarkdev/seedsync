@@ -6404,24 +6404,62 @@ class ModelUpdater(_ControllerCoreAccess):
         return stale
 
     @classmethod
-    def _has_unmatched_canonical_marker(
+    def _rendered_lifecycle_marker_ids(
             cls,
+            model: Model,
             markers: set[str],
             active_model_ids: set[str],
             pending_ids: set[str],
             path_pair_ids: set[str],
-    ) -> bool:
-        """Whether lifecycle cleanup needs a descendant identity census."""
-        return any(
-            (normalized_marker := cls._normalize_scoped_persist_key(marker, path_pair_ids)) is not None and
-            normalized_marker not in active_model_ids and normalized_marker not in pending_ids
-            for marker in markers
-        )
+    ) -> set[str]:
+        present: set[str] = set()
+        unresolved: set[str] = set()
+        # Child iterators scan siblings linearly. Bound all probes in the
+        # batch before falling back to one walk for the remaining markers.
+        remaining_child_probes = 256
+        for marker in markers:
+            file_id = cls._normalize_scoped_persist_key(marker, path_pair_ids)
+            if file_id is None or file_id in active_model_ids or file_id in pending_ids:
+                continue
+            if type(model) is Model and remaining_child_probes:
+                found, remaining_child_probes = cls._find_indexed_rendered_marker(
+                    model, file_id, path_pair_ids, remaining_child_probes,
+                )
+                if found:
+                    present.add(file_id)
+                    continue
+            unresolved.add(file_id)
+        if unresolved:
+            present.update(cls._rendered_descendant_file_ids(model, unresolved))
+        return present
 
     @staticmethod
-    def _rendered_descendant_file_ids(model: Model) -> set[str]:
-        """Collect the current candidate's descendants in one bounded walk."""
-        descendant_ids: set[str] = set()
+    def _find_indexed_rendered_marker(
+            model: Model, file_id: str, path_pair_ids: set[str], remaining_child_probes: int,
+    ) -> tuple[bool, int]:
+        # A match proves presence. A miss cannot prove absence: rendered
+        # adapters can have names or identities outside the usual hierarchy.
+        pair_id, path = json.loads(file_id) if path_pair_ids else (None, file_id)
+        if not isinstance(path, str):
+            return False, remaining_child_probes
+        root_name, *descendants = path.split(os.sep)
+        root_id = ModelFile.build_file_id(root_name, pair_id)
+        if not descendants or not model.has_root_file(root_id):
+            return False, remaining_child_probes
+        file = model.get_file(root_id)
+        for name in descendants:
+            if type(file) is not ModelFile:
+                return False, remaining_child_probes
+            remaining_child_probes -= file.child_count
+            if remaining_child_probes < 0:
+                return False, 0
+            file = next((child for child in file.iter_children() if child.name == name), None)
+        return type(file) is ModelFile and file.file_id == file_id, remaining_child_probes
+
+    @staticmethod
+    def _rendered_descendant_file_ids(model: Model, unresolved: set[str]) -> set[str]:
+        """Check unresolved marker identities together in one tree walk."""
+        present: set[str] = set()
         frontier = [
             child
             for root_file_id in model.get_file_ids()
@@ -6429,9 +6467,13 @@ class ModelUpdater(_ControllerCoreAccess):
         ]
         while frontier:
             file = frontier.pop()
-            descendant_ids.add(file.file_id)
+            file_id = file.file_id
+            if file_id in unresolved:
+                present.add(file_id)
+                if len(present) == len(unresolved):
+                    break
             frontier.extend(file.get_children())
-        return descendant_ids
+        return present
 
     def _handle_lftp_completion_detection(
         self,
@@ -13786,16 +13828,11 @@ class ModelUpdater(_ControllerCoreAccess):
                     lifecycle_marker_ids = set(persist.downloaded_file_names)
                     lifecycle_marker_ids.update(getattr(persist, "downloaded_timestamps", {}))
                     lifecycle_marker_ids.update(persist.final_move_succeeded_file_names)
-                    lifecycle_active_model_ids = active_model_ids
-                    if self._has_unmatched_canonical_marker(
-                            lifecycle_marker_ids,
-                            active_model_ids,
-                            pending_ids,
-                            enabled_path_pair_ids,
-                    ):
-                        lifecycle_active_model_ids = active_model_ids.union(
-                            self._rendered_descendant_file_ids(new_model)
-                        )
+                    rendered_marker_ids = self._rendered_lifecycle_marker_ids(
+                        new_model, lifecycle_marker_ids, active_model_ids, pending_ids, enabled_path_pair_ids,
+                    )
+                    lifecycle_active_model_ids = active_model_ids.union(rendered_marker_ids) \
+                        if rendered_marker_ids else active_model_ids
                     with _ModelFinalizationBreadcrumbSpan(
                             controller, "marker_reconciliation", lftp_status_poll_correlation,
                     ), _ModelUpdateDurationSpan(

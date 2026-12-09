@@ -10499,7 +10499,9 @@ class TestModelUpdater(unittest.TestCase):
         fresh_controller._Controller__path_pairs_by_id = {path_pair_id: MagicMock()}
         fresh_controller._reserve_move_attempt = MagicMock(return_value=False)
 
-        ModelUpdater(fresh_controller).update()
+        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+                          side_effect=AssertionError("present nested marker requires no census")):
+            ModelUpdater(fresh_controller).update()
 
         self.assertEqual({child_id}, persist.downloaded_file_names)
         self.assertEqual({child_id: 1.0}, persist.downloaded_timestamps)
@@ -10530,8 +10532,11 @@ class TestModelUpdater(unittest.TestCase):
         persist.downloaded_timestamps = {absent_child_id: 1.0}
         persist.final_move_succeeded_file_names = {absent_child_id}
 
-        ModelUpdater(controller).update()
+        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
+            ModelUpdater(controller).update()
 
+        descendant_census.assert_called_once()
         self.assertEqual(set(), persist.downloaded_file_names)
         self.assertEqual({}, persist.downloaded_timestamps)
         self.assertEqual(set(), persist.final_move_succeeded_file_names)
@@ -20384,6 +20389,73 @@ class TestModelUpdater(unittest.TestCase):
                 {active, stale}, {active}, set(), set(),
             ),
         )
+
+    def test_rendered_lifecycle_marker_presence_keeps_pair_and_cleanup_bounds(self):
+        model = Model()
+        root = ModelFile("release", True)
+        root.path_pair_id = "pair-a"
+        child = ModelFile("complete.bin", False)
+        child.path_pair_id = "pair-a"
+        root.add_child(child)
+        model.add_file(root)
+        active = {root.file_id}
+        pairs = {"pair-a", "pair-b"}
+        other_pair = ModelFile.build_file_id(child.full_path, "pair-b")
+        disabled = ModelFile.build_file_id(child.full_path, "disabled")
+        pending = ModelFile.build_file_id(os.path.join(root.name, "pending.bin"), "pair-a")
+        malformed = json.dumps(["pair-a", child.full_path])
+        markers = {root.file_id, child.file_id, other_pair, disabled, pending, malformed, child.full_path}
+
+        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
+            found = ModelUpdater._rendered_lifecycle_marker_ids(model, markers, active, {pending}, pairs)
+
+        descendant_census.assert_called_once_with(model, {other_pair})
+        self.assertEqual({child.file_id}, found)
+        self.assertEqual(
+            {other_pair, malformed, child.full_path},
+            ModelUpdater._safe_stale_marker_ids(markers, active | found, {pending}, pairs),
+        )
+
+    def test_rendered_lifecycle_marker_presence_uses_census_for_unresolvable_rendered_paths(self):
+        model = Model()
+        root = ModelFile("release", True)
+        child = ModelFile("direct.bin", False)
+        joined_name = ModelFile(os.path.join("opaque", "leaf.bin"), False)
+        root.add_child(child)
+        root.add_child(joined_name)
+        model.add_file(root)
+        active = {root.file_id}
+        markers = {child.file_id, joined_name.file_id, os.path.join("release", "missing.bin")}
+        adapter = SimpleNamespace(get_file_ids=model.get_file_ids, get_file=model.get_file)
+
+        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
+            found = ModelUpdater._rendered_lifecycle_marker_ids(model, markers, active, set(), set())
+            self.assertEqual({child.file_id, joined_name.file_id}, found)
+            descendant_census.assert_called_once_with(model, markers - {child.file_id})
+            descendant_census.reset_mock()
+            self.assertEqual(
+                found,
+                ModelUpdater._rendered_lifecycle_marker_ids(adapter, markers, active, set(), set()),
+            )
+            descendant_census.assert_called_once_with(adapter, markers)
+
+    def test_rendered_lifecycle_marker_presence_bounds_repeated_sibling_probes(self):
+        model = Model()
+        root = ModelFile("release", True)
+        for i in range(129):
+            root.add_child(ModelFile(f"leaf-{i}.bin", False))
+        model.add_file(root)
+        markers = {os.path.join(root.name, f"leaf-{i}.bin") for i in range(4)}
+
+        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
+            found = ModelUpdater._rendered_lifecycle_marker_ids(model, markers, {root.file_id}, set(), set())
+
+        self.assertEqual(markers, found)
+        descendant_census.assert_called_once()
+        self.assertEqual(3, len(descendant_census.call_args.args[1]))
 
     def test_update_filters_remote_scan_files_before_publishing(self):
         remote_root = SystemFile("Series", 350, True)
