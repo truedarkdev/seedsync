@@ -67,15 +67,15 @@ from .placement_publication import MovePublicationDeferred as _MovePublicationDe
 from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
 )
-from .queue_admission import QueueRoute, plan_queue
+from .queue_admission import QueueRoute, QueueSubmission, plan_queue, submit_queue
 from .queue_retry import (
     DeferredQueueState, InitialScanHandoff, InitialScanWait, classify_rescan_ack, is_recoverable_initial_local_failure,
 )
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
-    dispatch_fields, queue_operation_flow_id, queue_trace_correlation, readiness_fields, record_queue_trace,
-    status_membership_fields,
+    dispatch_fields, queue_operation_flow_id, queue_submission_fields, queue_trace_correlation,
+    readiness_fields, record_queue_trace, status_membership_fields,
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
@@ -2775,6 +2775,11 @@ class Controller:
             getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file.file_id)
             self._sync_final_move_succeeded_files_to_model()
 
+    def __retire_failed_queue_dispatch(self, file_id: str, sequence: int | None, *, revoke_resume: bool) -> None:
+        dispatch = self.__pending_queues.retire_sequence(file_id, sequence)
+        if revoke_resume and dispatch is not None and dispatch.folder_resume_intent is not None:
+            self.__write_folder_resume_intent(file_id, None)
+
     def __restore_failed_queue_lifecycle(
             self,
             file_id: str,
@@ -3102,9 +3107,8 @@ class Controller:
                                   predecessor_failed: bool) -> None:
         file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
         if operation.action == "queue" and file_id is not None:
-            dispatch = self.__pending_queues.retire_sequence(file_id, operation.operation_sequence)
-            if dispatch is not None and completion.outcome == "rejected" and dispatch.folder_resume_intent is not None:
-                self.__write_folder_resume_intent(file_id, None)
+            Controller.__retire_failed_queue_dispatch(self, file_id, operation.operation_sequence,
+                                                       revoke_resume=completion.outcome == "rejected")
             self.__restore_failed_queue_lifecycle(file_id, getattr(operation, "download_start_lifecycle_before", None))
             if file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
                 self.__retire_startup_folder_presentation(file_id)
@@ -13494,6 +13498,23 @@ class Controller:
             acknowledgement, result, reason=reason,
         ))
 
+    def __record_queue_submission(
+            self, file_id: str, sequence: int | None, submission: QueueSubmission, *,
+            exclusions: bool, stopped_marked: bool,
+    ) -> None:
+        _record_fractional_queue_trace(
+            self, file_id, "queue_dispatch", lambda: queue_submission_fields(submission, exclusions),
+            flow_id=_fractional_queue_flow_id(self, file_id, sequence),
+        )
+        if submission in (QueueSubmission.ASYNC_SUBMITTED, QueueSubmission.EXECUTOR_UNAVAILABLE):
+            sent = submission is QueueSubmission.ASYNC_SUBMITTED
+            self.__record_transfer_stop_breadcrumb(
+                file_id, source="queue", marker_before=stopped_marked, marker_after=stopped_marked,
+                backend_outcome="pending" if sent else "rejected", marker_observed=stopped_marked,
+                operation_sequence=sequence, rejection_reason="none" if sent else "executor_unavailable",
+                message="transfer_stop_queue_backend_outcome",
+            )
+
     def __settle_idempotent_queue(
             self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
             *, stopped_marked: bool, already_active: bool, already_dispatched: bool, trace_origin: str,
@@ -14125,8 +14146,10 @@ class Controller:
                 if transport is not None:
                     operation_sequence = None
                     lifecycle_before_queue = None
-                    sync_backend_rejected = False
+                    backend_error = ""
+                    stopped_marked = False
                     exclusions_present = False
+                    asynchronous = self.__uses_async_lftp_owner()
                     try:
                         path_pair = self.__get_path_pair(file.path_pair_id)
                         local_base_dir_path = self.__get_staging_path(file.path_pair_id if path_pair else None)
@@ -14199,7 +14222,7 @@ class Controller:
                         staged_remote_root = None
                         staged_refresh_generation = None
                         if file.is_dir and command.origin == "manual" and not stopped_marked and \
-                                path_pair is not None and isinstance(self.__lftp, Lftp) and self.__uses_async_lftp_owner():
+                                path_pair is not None and isinstance(self.__lftp, Lftp) and asynchronous:
                             staging_plan = self.__queue_staging_plan(file)
                             if staging_plan is None:
                                 self.__retire_deferred_queue_intent(file.file_id, "staging_plan_unavailable")
@@ -14224,15 +14247,14 @@ class Controller:
                             source_identity = None
                         permission = self.__file_resume_permission(file.file_id, file.is_dir, source_identity)
                         allow_resume = permission is FileResumePermission.SOURCE_BOUND
-                        if self.__uses_async_lftp_owner() and not file.is_dir:
+                        if asynchronous and not file.is_dir:
                             queue_kwargs.update(file_resume_queue_options(source_identity, permission))
-                        if self.__uses_async_lftp_owner() and queue_trace_flow_id is not None and \
+                        if asynchronous and queue_trace_flow_id is not None and \
                                 self.__lftp_queue_flow_trace_is_enabled():
                             queue_kwargs["trace_flow_id"] = queue_trace_flow_id
-                        queue_diagnostic_enabled = self.__uses_async_lftp_owner()
                         queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(
                             file.file_id, operation_sequence, require_admission=True,
-                        ) if queue_diagnostic_enabled else None
+                        ) if asynchronous else None
                         lifecycle_before_queue = self.__download_start_lifecycle_snapshot(file.file_id)
                         dispatch = PendingQueueDispatch(
                             time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, operation_sequence,
@@ -14261,7 +14283,7 @@ class Controller:
                                 ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING,
                             )
                         )
-                        if (isinstance(self.__lftp, Lftp) and self.__uses_async_lftp_owner() and allow_resume
+                        if (isinstance(self.__lftp, Lftp) and asynchronous and allow_resume
                                 and dispatch.child_resume_parent is not None):
                             dispatch.guarded_child = _GuardedChildQueue(
                                 command, file,
@@ -14344,7 +14366,7 @@ class Controller:
                                 else "manual"
                             ),
                             "dispatch_attempted": True,
-                            "dispatch_mode": "async" if self.__uses_async_lftp_owner() else "sync",
+                            "dispatch_mode": "async" if asynchronous else "sync",
                             "operation_sequence_present": type(operation_sequence) is int,
                             "explicit_stop": stopped_marked,
                             "collision_observation": transport.collision_observation,
@@ -14397,103 +14419,59 @@ class Controller:
                                 **queue_kwargs,
                                 **diagnostic_kwargs,
                             )
-                        if self.__uses_async_lftp_owner():
-                            if not self.__submit_lftp_operation(
-                                    "queue", queue_lftp, file.file_id, operation_sequence,
-                                    pending_dispatch=dispatch,
-                                    download_start_lifecycle_before=lifecycle_before_queue,
-                                    diagnostic_recorder=queue_diagnostic_recorder,
-                                    diagnostic_admission_attempted=queue_diagnostic_enabled):
-                                pending_queue_dispatches.retire(file.file_id, dispatch)
-                                if dispatch.folder_resume_intent is not None and dispatch.guarded_staging is None:
-                                    self.__write_folder_resume_intent(file.file_id, None)
-                                self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
-                                _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
-                                    "async_future", "backend_rejection", "not_applicable", "rejected",
-                                    outcome="backend_rejection", exclusions=exclusions_present, reason="backend_shutting_down",
-                                ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
-                                self.__record_transfer_stop_breadcrumb(
-                                    file.file_id,
-                                    source="queue",
-                                    marker_before=stopped_marked,
-                                    marker_after=stopped_marked,
-                                    backend_outcome="rejected",
-                                    marker_observed=stopped_marked,
-                                    operation_sequence=operation_sequence,
-                                    rejection_reason="executor_unavailable",
-                                    message="transfer_stop_queue_backend_outcome",
-                                )
-                                _notify_failure(command, "Transfer backend is shutting down", 503, file)
+                        submit = partial(
+                            self.__submit_lftp_operation, "queue", queue_lftp, file.file_id, operation_sequence,
+                            pending_dispatch=dispatch,
+                            download_start_lifecycle_before=lifecycle_before_queue,
+                            diagnostic_recorder=queue_diagnostic_recorder, diagnostic_admission_attempted=True,
+                        ) if asynchronous else None
+                        submission = submit_queue(queue_lftp, submit)
+                        if submission.submitted:
+                            self.__record_queue_submission(file.file_id, operation_sequence, submission,
+                                                           exclusions=exclusions_present, stopped_marked=stopped_marked)
+                            if dispatch.guarded_child is not None or dispatch.guarded_staging is not None:
+                                self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
                                 continue
-                            _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
-                                "async_future", "pending", "pending", "submitted", exclusions=exclusions_present,
-                            ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
-                            self.__record_transfer_stop_breadcrumb(
-                                file.file_id,
-                                source="queue",
-                                marker_before=stopped_marked,
-                                marker_after=stopped_marked,
-                                backend_outcome="pending",
-                                marker_observed=stopped_marked,
-                                operation_sequence=operation_sequence,
-                                rejection_reason="none",
-                                message="transfer_stop_queue_backend_outcome",
+                            stopped_queue_lifecycle_ids.discard(file.file_id)
+                            if (resume := transport.folder_resume_progress) is not None:
+                                self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
+                                glob_exclusions, exact_exclusions = partition_transfer_exclusions(exclude_patterns)
+                                if not glob_exclusions:
+                                    excluded = {entry.relative_path for entry in exact_exclusions}
+                                    self.__model_builder.set_startup_folder_progress(
+                                        file.file_id, resume.source, resume.fingerprint,
+                                        sum(size for path, size in resume.stage_bytes.items() if path not in excluded),
+                                    )
+                            self.__publish_accepted_queue(
+                                file, command, operation_sequence, stopped_marked, is_new_transfer_lifecycle,
                             )
-                        else:
-                            if queue_lftp() is False:
-                                sync_backend_rejected = True
-                                raise LftpError("Transfer backend rejected queue request")
-                            _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
-                                "sync_backend", "not_applicable", "pending", "submitted", exclusions=exclusions_present,
-                            ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
-                        if dispatch.guarded_child is not None or dispatch.guarded_staging is not None:
                             self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
-                            continue
-                        stopped_queue_lifecycle_ids.discard(file.file_id)
-                        if (resume := transport.folder_resume_progress) is not None:
-                            self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
-                            glob_exclusions, exact_exclusions = partition_transfer_exclusions(exclude_patterns)
-                            if not glob_exclusions:
-                                excluded = {entry.relative_path for entry in exact_exclusions}
-                                self.__model_builder.set_startup_folder_progress(
-                                    file.file_id, resume.source, resume.fingerprint,
-                                    sum(size for path, size in resume.stage_bytes.items() if path not in excluded),
-                                )
-                        self.__publish_accepted_queue(
-                            file, command, operation_sequence, stopped_marked, is_new_transfer_lifecycle,
-                        )
-                        self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
-                        self.__trace_queue_admission(
-                            file, "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                            "dispatched", "preflight_clear", dispatch_attempted=True,
-                        )
-                        self.__record_command_breadcrumb(
-                            command=command,
-                            message="command_dispatched",
-                            details={
-                                "command": "QUEUE",
-                                "mode": "lftp_queue",
-                                "stopped_marked": stopped_marked,
-                            },
-                            file=file,
-                        )
-                    except (LftpError, RcloneTransferError) as e:
-                        self.__retire_deferred_queue_intent(file.file_id, "backend_error")
-                        dispatch = pending_queue_dispatches.retire_sequence(file.file_id, operation_sequence)
-                        if dispatch is not None and sync_backend_rejected and dispatch.folder_resume_intent is not None:
-                            self.__write_folder_resume_intent(file.file_id, None)
-                        self.__restore_failed_queue_lifecycle(
-                            file.file_id,
-                            lifecycle_before_queue,
-                        )
-                        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
-                            "async_future" if self.__uses_async_lftp_owner() else "sync_backend",
-                            "backend_rejection" if sync_backend_rejected else "error", "not_applicable", "rejected",
-                            outcome="backend_rejection" if sync_backend_rejected else "exception",
-                            exclusions=exclusions_present,
-                            reason="backend_rejected" if sync_backend_rejected else "backend_error",
-                        ), flow_id=_fractional_queue_flow_id(self, file.file_id, operation_sequence))
-                        _notify_failure(command, "Transfer backend error: {}".format(str(e)), 500, file)
+                            self.__trace_queue_admission(
+                                file, "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
+                                "dispatched", "preflight_clear", dispatch_attempted=True,
+                            )
+                            self.__record_command_breadcrumb(
+                                command=command, message="command_dispatched", file=file,
+                                details={"command": "QUEUE", "mode": "lftp_queue", "stopped_marked": stopped_marked},
+                            )
+                    except (LftpError, RcloneTransferError) as error:
+                        submission = QueueSubmission.ASYNC_ERROR if asynchronous else QueueSubmission.INLINE_ERROR
+                        backend_error = str(error)
+                    if not submission.submitted:
+                        if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+                            self.__retire_failed_queue_dispatch(
+                                file.file_id, operation_sequence, revoke_resume=dispatch.guarded_staging is None,
+                            )
+                            self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
+                        else:
+                            self.__retire_deferred_queue_intent(file.file_id, "backend_error")
+                            self.__retire_failed_queue_dispatch(file.file_id, operation_sequence,
+                                                                revoke_resume=submission is QueueSubmission.INLINE_REJECTED)
+                            self.__restore_failed_queue_lifecycle(file.file_id, lifecycle_before_queue)
+                        self.__record_queue_submission(file.file_id, operation_sequence, submission,
+                                                       exclusions=exclusions_present, stopped_marked=stopped_marked)
+                        message, status = submission.failure_response(backend_error)
+                        _notify_failure(command, message, status, file)
                         continue
 
             elif command.action == Controller.Command.Action.STOP:

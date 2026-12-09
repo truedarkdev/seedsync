@@ -18087,6 +18087,54 @@ class TestController(unittest.TestCase):
         self.assertIn(root.file_id, self.controller._Controller__persist.stopped_file_names)
         self.assertIn(child_marker, self.controller._Controller__persist.stopped_file_names)
 
+    def test_queue_submission_failure_releases_only_its_durable_folder(self):
+        for outcome in ("inline_rejected", "inline_error", "executor_unavailable"):
+            with self.subTest(outcome=outcome):
+                fixture = TestController()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                controller = fixture.controller
+                root = fixture._seed_manual_directory_scan_readiness_fixture()
+                controller._Controller__reconciled_local_path_pair_ids.add(root.path_pair_id)
+                controller._Controller__reconciled_remote_path_pair_ids.add(root.path_pair_id)
+                same_name_peer = ModelFile.build_file_id(root.name, "pair-b")
+                peer_identity, identity = ("a" * 64, "b" * 64), ("b" * 64, "a" * 64)
+                persist = ControllerPersist()
+                persist.folder_resume_intents[same_name_peer] = peer_identity
+                controller._Controller__persist = persist
+                controller._Controller__persist_controller_state = MagicMock()
+                controller._Controller__folder_resume_identity = MagicMock(return_value=identity)
+                backend = controller._Controller__lftp
+                backend.queue.return_value = False
+                if outcome == "executor_unavailable":
+                    backend.backend_name = "lftp"
+                    controller._Controller__lftp_owner.begin_closing()
+                elif outcome == "inline_error":
+                    backend.queue.side_effect = LftpError("native Queue error")
+                command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id)
+                callback = MagicMock()
+                command.add_callback(callback)
+
+                controller.queue_command(command)
+                controller._Controller__process_commands()
+
+                expected = {same_name_peer: peer_identity}
+                if outcome == "executor_unavailable":
+                    callback.on_failure.assert_called_once_with("Transfer backend is shutting down", 503)
+                    backend.queue.assert_not_called()
+                else:
+                    backend.queue.assert_called_once()
+                    if outcome == "inline_error":
+                        expected[root.file_id] = identity
+                        callback.on_failure.assert_called_once_with("Transfer backend error: native Queue error", 500)
+                    else:
+                        callback.on_failure.assert_called_once_with(
+                            "Transfer backend error: Transfer backend rejected queue request", 500,
+                        )
+                callback.on_success.assert_not_called()
+                self.assertEqual(expected, persist.folder_resume_intents)
+                self.assertNotIn(root.file_id, controller._pending_queue_attempts())
+
     def test_auto_queue_does_not_clear_explicit_descendant_stop(self):
         root = self._seed_manual_directory_scan_readiness_fixture()
         child_marker = ModelFile.build_file_id("sample-directory/child.bin", "pair-a")

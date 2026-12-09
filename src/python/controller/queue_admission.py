@@ -17,6 +17,39 @@ class QueueRoute(Enum):
     COLLISION_PREFLIGHT = auto()
 
 
+class QueueSubmission(Enum):
+    ASYNC_SUBMITTED = auto()
+    EXECUTOR_UNAVAILABLE = auto()
+    ASYNC_ERROR = auto()
+    INLINE_SUBMITTED = auto()
+    INLINE_REJECTED = auto()
+    INLINE_ERROR = auto()
+
+    @property
+    def asynchronous(self) -> bool:
+        return self in (self.ASYNC_SUBMITTED, self.EXECUTOR_UNAVAILABLE, self.ASYNC_ERROR)
+
+    @property
+    def submitted(self) -> bool:
+        return self in (self.ASYNC_SUBMITTED, self.INLINE_SUBMITTED)
+
+    def failure_response(self, backend_error: str) -> tuple[str, int]:
+        if self is self.EXECUTOR_UNAVAILABLE:
+            return "Transfer backend is shutting down", 503
+        if self is self.INLINE_REJECTED:
+            backend_error = "Transfer backend rejected queue request"
+        return f"Transfer backend error: {backend_error}", 500
+
+
+def submit_queue(
+        run: Callable[[], object], submit: Callable[[], bool] | None,
+) -> QueueSubmission:
+    """Classify one immediate submission without predicting its later transport outcome."""
+    if submit is not None:
+        return QueueSubmission.ASYNC_SUBMITTED if submit() else QueueSubmission.EXECUTOR_UNAVAILABLE
+    return QueueSubmission.INLINE_REJECTED if run() is False else QueueSubmission.INLINE_SUBMITTED
+
+
 def plan_queue(
         file: ModelFile, *, already_active: bool, already_dispatched: bool,
         stop_boundary: bool, retry_after_ambiguity: bool, auto_queue: bool,

@@ -3,7 +3,10 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from controller.queue_trace import dispatch_fields, queue_trace_correlation, readiness_fields, record_queue_trace
+from controller.queue_admission import QueueSubmission, submit_queue
+from controller.queue_trace import (
+    dispatch_fields, queue_submission_fields, queue_trace_correlation, readiness_fields, record_queue_trace,
+)
 
 
 def test_queue_dispatch_shapes_keep_field_order_and_false_exclusion():
@@ -21,6 +24,39 @@ def test_queue_dispatch_shapes_keep_field_order_and_false_exclusion():
     )
     noop = dispatch_fields("idempotent_noop", "not_applicable", "already_active", "accepted")
     assert tuple(noop) == ("schema", "dispatch_mode", "future_outcome", "status_acknowledgement", "result")
+
+
+@pytest.mark.parametrize(('submission', 'mode', 'future', 'ack', 'result', 'outcome', 'reason'), [
+    (QueueSubmission.ASYNC_SUBMITTED, 'async_future', 'pending', 'pending', 'submitted', None, None),
+    (QueueSubmission.INLINE_SUBMITTED, 'sync_backend', 'not_applicable', 'pending', 'submitted', None, None),
+    (QueueSubmission.EXECUTOR_UNAVAILABLE, 'async_future', 'backend_rejection', 'not_applicable', 'rejected',
+     'backend_rejection', 'backend_shutting_down'),
+    (QueueSubmission.INLINE_REJECTED, 'sync_backend', 'backend_rejection', 'not_applicable', 'rejected',
+     'backend_rejection', 'backend_rejected'),
+    (QueueSubmission.INLINE_ERROR, 'sync_backend', 'error', 'not_applicable', 'rejected', 'exception', 'backend_error'),
+    (QueueSubmission.ASYNC_ERROR, 'async_future', 'error', 'not_applicable', 'rejected', 'exception', 'backend_error'),
+])
+def test_submission_dispatch_fields_preserve_order(submission, mode, future, ack, result, outcome, reason):
+    expected = dispatch_fields(mode, future, ack, result, outcome=outcome, exclusions=False, reason=reason)
+    assert tuple(queue_submission_fields(submission, False).items()) == tuple(expected.items())
+
+
+def test_submission_touches_only_one_backend_boundary():
+    run = Mock(return_value=False)
+    submit = Mock(side_effect=[False, True])
+    assert submit_queue(run, submit) is QueueSubmission.EXECUTOR_UNAVAILABLE
+    assert submit_queue(run, submit) is QueueSubmission.ASYNC_SUBMITTED
+    run.assert_not_called()
+    assert submit.call_args_list == [call(), call()]
+
+    assert submit_queue(run, None) is QueueSubmission.INLINE_REJECTED
+    run.return_value = 0
+    assert submit_queue(run, None) is QueueSubmission.INLINE_SUBMITTED
+    error = OSError('backend raised')
+    run.side_effect = error
+    with pytest.raises(OSError) as exc:
+        submit_queue(run, None)
+    assert exc.value is error
 
 
 def test_queue_producer_preserves_stage_category_and_failure_classification():

@@ -7,6 +7,8 @@ from logging import Logger
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from lftp import LftpJobStatus
 
+from .queue_admission import QueueSubmission
+
 
 def queue_trace_correlation(file_id: str) -> str:
     return "fractional-mtime:{}".format(opaque_trace_correlation(file_id))
@@ -34,6 +36,19 @@ def dispatch_fields(
     if reason is not None:
         fields["reason"] = reason
     return fields
+
+
+def queue_submission_fields(submission: QueueSubmission, exclusions: bool) -> dict[str, object]:
+    mode = "async_future" if submission.asynchronous else "sync_backend"
+    if submission.submitted:
+        return dispatch_fields(mode, "pending" if submission.asynchronous else "not_applicable", "pending", "submitted",
+                               exclusions=exclusions)
+    error = submission in (QueueSubmission.ASYNC_ERROR, QueueSubmission.INLINE_ERROR)
+    reason = "backend_error" if error else (
+        "backend_shutting_down" if submission is QueueSubmission.EXECUTOR_UNAVAILABLE else "backend_rejected"
+    )
+    return dispatch_fields(mode, "error" if error else "backend_rejection", "not_applicable", "rejected",
+                           outcome="exception" if error else "backend_rejection", exclusions=exclusions, reason=reason)
 
 
 def status_membership_fields(

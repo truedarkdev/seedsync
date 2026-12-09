@@ -728,6 +728,61 @@ class TestControllerMultiPath(unittest.TestCase):
         with open(peer_final, "rb") as payload:
             self.assertEqual(bytes([255]) * size, payload.read())
 
+    def test_authenticated_folder_queues_are_admitted_before_held_native_prompt(self):
+        name, leaf = "held-queue-folder", "part.bin"
+        targets = (
+            (self.movies_pair_id, self.remote_movies, self.local_movies, 1024 * 1024),
+            (self.tv_pair_id, self.remote_tv, self.local_tv, 1536 * 1024),
+        )
+        for _, remote, _, size in targets:
+            folder = os.path.join(remote, name)
+            os.mkdir(folder)
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(remote)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair, *_ in targets),
+                            "Both Queue scopes must have current source and local scans")
+        app = self._authenticated_delete_app()
+        entered, release = Event(), Event()
+        native_queue = Lftp.queue
+        dispatched = []
+
+        def held_queue(backend, target, is_dir, **kwargs):
+            if target == name:
+                remote = kwargs["remote_base_dir_path"]
+                dispatched.append(remote)
+                self.assertTrue(is_dir)
+                if remote == self.remote_movies:
+                    entered.set()
+                    self.assertTrue(release.wait(10))
+            return native_queue(backend, target, is_dir, **kwargs)
+
+        with ThreadPoolExecutor(max_workers=1) as http, patch.object(Lftp, "queue", held_queue):
+            try:
+                for pair, *_ in targets:
+                    file_id = ModelFile.build_file_id(name, pair)
+                    query = urlencode({"file_id": file_id, "path_pair_id": pair})
+                    request = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+                    self._process_until(lambda: entered.is_set() and request.done(),
+                                        "Authenticated folder Queue did not acknowledge during the held native call")
+                    self.assertEqual(200, request.result().status_int)
+                    dispatch = controller._pending_queue_attempts()[file_id]
+                    self.assertEqual((1, pair), (dispatch.operation_sequence, dispatch.path_pair_id))
+                self.assertEqual([self.remote_movies], dispatched)
+            finally:
+                release.set()
+
+            for pair, _, local, size in targets:
+                file_id = ModelFile.build_file_id(name, pair)
+                self._process_until(lambda: controller._Controller__model.get_file(file_id).state ==
+                                    ModelFile.State.DOWNLOADED, "Admitted folder did not settle to Final")
+                with open(os.path.join(local, name, leaf), "rb") as payload:
+                    self.assertEqual(bytes([255]) * size, payload.read())
+        self.assertEqual([self.remote_movies, self.remote_tv], dispatched)
+
     def test_queue_and_delete_commands_use_matching_path_pair_roots(self):
         self._start_controller()
         self._wait_for_duplicate_roots()
