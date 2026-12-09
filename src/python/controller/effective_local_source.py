@@ -31,6 +31,7 @@ class RetainedSourceEvidence(NamedTuple):
     remote_indicates_newer: bool | None = None
     retired_final_over_empty_stage: bool = False
     selected_final_over_empty_stage: bool = False
+    counterless_mirror_final_over_empty_stage: bool = False
 
 
 class EffectiveLocalSelection(NamedTuple):
@@ -49,6 +50,8 @@ def select_effective_local_source(
         return EffectiveLocalSelection("local", "selected_final_retained_over_empty_staging")
     if retained.retired_final_over_empty_stage:
         return EffectiveLocalSelection("local", "local_retained_over_empty_active_staging")
+    if retained.counterless_mirror_final_over_empty_stage:
+        return EffectiveLocalSelection("local", "local_retained_during_counterless_mirror")
     if retained.remote_indicates_newer is False:
         return EffectiveLocalSelection("local", "local_retained_over_active_staging")
     return EffectiveLocalSelection("active", "active_selected")

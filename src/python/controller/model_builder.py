@@ -5408,22 +5408,29 @@ class ModelBuilder:
         if not remote_newer or split.staging_descendant is not False or split.collision_descendant is not False:
             return evidence
 
-        # An empty Active Stage root cannot revoke an admitted Final after the
-        # transfer retires. While the pair is unknown, the selected-root proof
-        # separately establishes whether this exact Local source can be shown.
-        retired_final = retain_final_for_model and (
+        # An empty Active Stage root cannot revoke current Final custody.
+        # The model can retain the admitted Local source while MIRROR has no
+        # counters, just as it can after the job retires.
+        keep_admitted_final = retain_final_for_model and (
             existing.is_dir and existing.size > 0 and active.is_dir and active.size == 0
             and next(active.iter_children(), None) is None
             and existing.path_pair_id is not None
             and existing.path_pair_id not in self.__unknown_local_path_pair_ids
-            and file_id not in self.__lftp_statuses
             and not self.__is_stopped_file(file_id, remote, existing)
+        )
+        status = self.__lftp_statuses.get(file_id)
+        retired_final = keep_admitted_final and status is None
+        counterless_mirror = keep_admitted_final and status is not None and (
+            status.file_id == file_id and status.path_pair_id == existing.path_pair_id
+            and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
+            and status.total_transfer_state.size_local is None and status.total_transfer_state.percent_local is None
         )
         selected_final = remote is not None and self.__selected_final_over_empty_stage(
             file_id, existing, remote, active, authority,
         )
         return evidence._replace(
             retired_final_over_empty_stage=retired_final, selected_final_over_empty_stage=selected_final,
+            counterless_mirror_final_over_empty_stage=counterless_mirror,
         )
 
     def __build_effective_local_files(
