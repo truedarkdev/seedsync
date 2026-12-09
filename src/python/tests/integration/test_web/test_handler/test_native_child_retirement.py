@@ -20,6 +20,7 @@ from common.path_pair import PathPair
 from controller import Controller, placement_publication, retirement_journal
 from controller.controller_persist import ControllerPersist
 from controller.model_updater import _PendingCompletionPublication
+from controller.native_child_placement import NativeChildScope
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
 from model import ActiveProgressOverlay, ModelFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
@@ -67,7 +68,7 @@ def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tm
             scanner.run_loop()
         controller.process()
         assert controller.is_path_pair_reconciled(PAIR)
-        pending = controller._Controller__native_child_renames()
+        recovery = controller._Controller__native_children
         for folder in folders[:2]:
             source = stage / folder / child
             remote_leaf = remote / folder / child
@@ -75,7 +76,7 @@ def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tm
             os.utime(source, ns=(remote_leaf.stat().st_atime_ns, remote_leaf.stat().st_mtime_ns))
             assert controller._finalize_staging_child(folder, child, PAIR) is Controller.MoveFromStagingResult.DEFERRED
             file_id = ModelFile.build_file_id(folder + "/" + child, PAIR)
-            owner = pending[file_id].placement
+            owner = recovery.find(file_id).placement
             deadline = time.monotonic() + 2
             while not owner._preparation.done() and time.monotonic() < deadline:
                 time.sleep(0.005)
@@ -87,7 +88,7 @@ def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tm
         source.write_bytes((remote / third / child).read_bytes())
         assert controller._finalize_staging_child(third, child, PAIR) is Controller.MoveFromStagingResult.DEFERRED
         third_id = ModelFile.build_file_id(third + "/" + child, PAIR)
-        assert len(pending) == 2 and third_id not in pending
+        assert len(recovery.snapshot()) == 2 and recovery.find(third_id) is None
         assert source.is_file() and not (final / third / child).exists()
         marker = retirement_journal.native_marker_name(ModelFile.build_file_id(third, PAIR), third_id)
         assert not (tmp_path / marker).exists()
@@ -343,7 +344,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
             if control == "eio":
                 assert sync_failed.wait(2)
                 deadline = time.monotonic() + 1
-                attempt = controller._Controller__native_child_renames()[CHILD_ID]
+                attempt = controller._Controller__native_children.find(CHILD_ID)
                 while not attempt.retry_at and time.monotonic() < deadline:
                     controller.process()
                     time.sleep(0.005)
@@ -354,7 +355,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
             while time.monotonic() < deadline:
                 controller.process()
                 scans[1].run_loop()
-                attempt = controller._Controller__native_child_renames().get(CHILD_ID)
+                attempt = controller._Controller__native_children.find(CHILD_ID)
                 if control == "replacement" and attempt is not None and attempt.retry_at:
                     break
                 if attempt is None and not _native_marker(tmp_path).exists() and final_child.exists():
@@ -505,7 +506,7 @@ def _fresh_controller(sandbox):
     ("before_rename", None), ("after_rename", None), ("after_settled", None),
     ("after_handoff", None), ("after_rename", "final"), ("after_rename", "parent"),
     ("after_rename", "damage"), ("after_rename", "siblings"),
-    ("after_rename", "inventory"), ("after_rename", "held-restart"),
+    ("after_rename", "inventory"), ("after_rename", "held-restart"), ("after_rename", "repaired-damage"),
 ])
 def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, change):
     spawned = multiprocessing.get_context("spawn").Process(target=_spawn_at_rename_boundary, args=(tmp_path, phase))
@@ -540,8 +541,10 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         for entry in old_parent.iterdir():
             entry.rename(final / entry.name)
         assert _inode_hash(final_child) == crash["final"]
-    elif change == "damage":
-        _native_marker(tmp_path).write_text("invalid receipt")
+    elif change in ("damage", "repaired-damage"):
+        marker = _native_marker(tmp_path)
+        receipt_bytes = marker.read_bytes()
+        marker.write_text("invalid receipt")
     before_restart = _inode_hash(final_child if final_child.exists() else staged_child)
     controller, scans = _fresh_controller(tmp_path)
     persist = controller._Controller__persist
@@ -555,7 +558,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         staged_sibling.write_bytes(remote_sibling.read_bytes())
         os.utime(staged_sibling, ns=(remote_sibling.stat().st_atime_ns, remote_sibling.stat().st_mtime_ns))
         paths = controller._Controller__resolve_safe_final_move_paths(sibling, PAIR)
-        binding = controller._Controller__native_child_binding(sibling, PAIR, paths)
+        binding = controller._Controller__native_child_binding(NativeChildScope(PAIR, sibling), paths)
         binding.prepare(str(staged_sibling), str(final_sibling), staged_sibling.stat())
         placement_publication.rename_no_replace(str(staged_sibling), str(final_sibling))
         replacement = final_sibling.with_suffix(".fixture")
@@ -589,7 +592,24 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                     assert not controller.is_path_pair_reconciled(PAIR)
                     assert CHILD_ID not in persist.downloaded_file_names
                     assert _native_marker(tmp_path).is_file() and not relevant_parent_syncs
-                controller._Controller__native_child_inventory_due = 0.0
+            if change == "repaired-damage":
+                controller.process()
+                accumulator = controller._Controller__progressive_local_scan_state
+                assert accumulator.has_root_move_invalidation(PAIR, ROOT)
+                previous = scans[1]
+                replacement = ScannerProcess(MultiPathLocalScanner([
+                    LocalScanner(str(final.parent), False, staging_path=str(stage.parent), path_pair_id=PAIR),
+                ]), 0, False)
+                scans[1] = controller._Controller__local_scan_process = replacement
+                previous.close_queues()
+                assert replacement.session_token != previous.session_token
+                replacement.run_init()
+                replacement.run_loop()
+                controller.process()
+                assert accumulator.session_token == replacement.session_token
+                assert accumulator.has_root_move_invalidation(PAIR, ROOT)
+                assert CHILD_ID not in persist.downloaded_file_names and not relevant_parent_syncs
+                marker.write_bytes(receipt_bytes)
             if change == "held-restart":
                 controller.process()
                 assert replay_entered.wait(2)
@@ -614,7 +634,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
             while time.monotonic() < deadline:
                 controller.process()
                 scans[1].run_loop()
-                pending = controller._Controller__native_child_renames().get(CHILD_ID)
+                pending = controller._Controller__native_children.find(CHILD_ID)
                 ready = controller.is_path_pair_reconciled(PAIR) and controller._Controller__startup_recovery_done
                 if (ready
                         and final_child.is_file()
@@ -623,7 +643,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                     current_root = controller._Controller__model.get_file(ROOT_ID)
                     current_child = next((entry for entry in current_root.iter_children() if entry.name == CHILD), None)
                     downloaded = current_child is not None and current_child.state is ModelFile.State.DOWNLOADED
-                    if downloaded is (change in (None, "inventory", "held-restart")):
+                    if downloaded is (change in (None, "inventory", "held-restart", "repaired-damage")):
                         break
                 time.sleep(0.005)
         assert controller.is_path_pair_reconciled(PAIR)
@@ -631,7 +651,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         assert not staged_child.exists() and _inode_hash(final_child) == before_restart
         assert all(_inode_hash(tmp_path / path) == identity for path, identity in crash["untouched"].items())
         assert [stage.joinpath("untouched-dir").stat().st_ino, final.joinpath("untouched-dir").stat().st_ino] == crash["siblings"]
-        recovered = change in (None, "inventory", "siblings", "held-restart") and phase != "after_handoff"
+        recovered = change in (None, "inventory", "siblings", "held-restart", "repaired-damage") and phase != "after_handoff"
         assert (CHILD_ID in persist.downloaded_file_names) is recovered
         assert ROOT_ID not in persist.downloaded_file_names
         assert (CHILD_ID in persist.final_move_succeeded_file_names) is recovered
@@ -639,7 +659,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         assert _native_marker(tmp_path).exists() is (change in ("damage", "final", "parent"))
         published = controller._Controller__model.get_file(ROOT_ID)
         child = next(entry for entry in published.iter_children() if entry.name == CHILD)
-        assert (child.state is ModelFile.State.DOWNLOADED) is (change in (None, "inventory", "held-restart"))
+        assert (child.state is ModelFile.State.DOWNLOADED) is (change in (None, "inventory", "held-restart", "repaired-damage"))
         if change == "siblings":
             assert sibling_id not in persist.downloaded_file_names
             assert _inode_hash(final_sibling) == sibling_final and not staged_sibling.exists()
@@ -760,7 +780,7 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 controller.process()
-                attempt = controller._Controller__native_child_renames().get(CHILD_ID)
+                attempt = controller._Controller__native_children.find(CHILD_ID)
                 if control in ("foreign", "source-replaced") and attempt is not None and attempt.retry_at:
                     break
                 if attempt is None and (control in ("stop", "stop-clear-eio", "refresh")

@@ -92,6 +92,11 @@ def path_is_within(path: str, root: str) -> bool:
         return False
 
 
+def local_path_pairs_overlap(left: tuple[str, str], right: tuple[str, str]) -> bool:
+    return any(path_is_within(first, second) or path_is_within(second, first)
+               for first in left for second in right)
+
+
 def backing_directory(path: str, mounts: MountRoots) -> tuple[str, str, str]:
     """Resolve a directory only when its longest mount has a unique backing root."""
     canonical = os.path.realpath(path, strict=True)
