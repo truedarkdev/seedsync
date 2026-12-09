@@ -246,7 +246,7 @@ class TestControllerHandler(BaseTestWebApp):
             self.assertTrue(command_enqueued.wait(timeout=1.0))
             controller._Controller__process_commands()
             success_intent = controller._Controller__deferred_queue_intents[success_file.file_id]
-            self.assertEqual(120.0, success_intent.rescan_deadline_monotonic)
+            self.assertEqual(120.0, success_intent.initial_scan_deadline.at)
             clock[0] = 96.0
             publish_targeted_scan_intake(success_intent)
             controller._Controller__process_commands()
@@ -283,7 +283,7 @@ class TestControllerHandler(BaseTestWebApp):
             )
             expiry_callback = expiry_command.callbacks[0]
             expiry_callback.on_failure = MagicMock(wraps=expiry_callback.on_failure)
-            expiry_intent.rescan_deadline_grace_consumed = True
+            expiry_intent.initial_scan_deadline.grace_consumed = True
             clock[0] = 120.0
             controller._Controller__process_commands()
             expiry_thread.join(timeout=1.0)

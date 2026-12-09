@@ -58,7 +58,7 @@ from .placement_observation import (
 )
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
-from .queue_retry import InitialScanHandoff, InitialScanWait, initial_scan_wait
+from .queue_retry import InitialScanDeadline, InitialScanHandoff, InitialScanWait, is_recoverable_initial_local_failure
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
@@ -1014,14 +1014,7 @@ class DeferredQueueIntent:
     # the fixed failure reason on the intent so the next controller turn can
     # retire it instead of waiting indefinitely.
     rescan_failure_reason: Optional[str] = None
-    # Runtime-only deadline for the initial authority fence.  This is never
-    # persisted as transfer intent; it only bounds how long Queue callbacks
-    # can wait for a scan result that may never arrive.
-    rescan_deadline_monotonic: Optional[float] = None
-    # Controller processes commands before it publishes newly available scan
-    # results. Consume one short grace tick before terminalizing so a result
-    # that arrived by the deadline can become authoritative in that phase.
-    rescan_deadline_grace_consumed: bool = False
+    initial_scan_deadline: InitialScanDeadline = field(default_factory=InitialScanDeadline)
     # Diagnostic-only rate limit for retained Queue wait snapshots. It never
     # participates in retry/admission decisions and is not persisted.
     diagnostic_last_wait_monotonic: Optional[float] = field(default=None, repr=False, compare=False)
@@ -5138,14 +5131,11 @@ class Controller:
             for intent in intents.values():
                 if not isinstance(intent, DeferredQueueIntent) or intent.phase != "initial_rescan":
                     continue
-                deadline = getattr(intent, "rescan_deadline_monotonic", None)
-                if type(deadline) is int or type(deadline) is float:
-                    if math.isfinite(float(deadline)):
-                        delays.append(max(0.0, float(deadline) - now_monotonic))
-                elif intent.rescan_requested:
-                    # Compatibility for an intent assembled by an older
-                    # runtime/test before the field was introduced.
-                    delays.append(self._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS)
+                wait = intent.initial_scan_deadline.wake_delay(
+                    now_monotonic, self._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS, intent.rescan_requested,
+                )
+                if wait is not None:
+                    delays.append(wait)
         return min(delays)
 
     def __consume_lftp_reconfigure_request(self) -> bool:
@@ -12050,22 +12040,6 @@ class Controller:
             return self.__deferred_queue_intents
         return cast(dict[str, DeferredQueueIntent], intents)
 
-    def __ensure_initial_rescan_deadline(
-            self, intent: DeferredQueueIntent,
-            now_monotonic: Optional[float] = None,
-    ) -> Optional[float]:
-        """Return a finite initial-rescan deadline, creating legacy state."""
-        deadline = getattr(intent, "rescan_deadline_monotonic", None)
-        if (type(deadline) is int or type(deadline) is float) and math.isfinite(float(deadline)):
-            return float(deadline)
-        if now_monotonic is None:
-            now_monotonic = time.monotonic()
-        if type(now_monotonic) not in (int, float) or not math.isfinite(float(now_monotonic)):
-            return None
-        deadline = float(now_monotonic) + self._initial_rescan_timeout_seconds()
-        intent.rescan_deadline_monotonic = deadline
-        return deadline
-
     def __queue_scoped_rescan(
             self, intent: DeferredQueueIntent, phase: str = "rescan", *, join_active: bool = True,
     ) -> bool:
@@ -12147,7 +12121,7 @@ class Controller:
             intent.rescan_generations = None
             intent.joined_rescan_tokens.clear()
             intent.rescan_requested = False
-            intent.rescan_deadline_monotonic = None
+            intent.initial_scan_deadline.at = None
             intent.phase = "collision"
             self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
                 "schema": "queue_readiness.v1",
@@ -12161,8 +12135,7 @@ class Controller:
         intent.phase = phase
         intent.rescan_requested = True
         if phase == "initial_rescan":
-            self.__ensure_initial_rescan_deadline(intent)
-            intent.rescan_deadline_grace_consumed = False
+            intent.initial_scan_deadline.start(self._initial_rescan_timeout_seconds())
         if phase == "rescan":
             # Initial scan-authority readiness is not collision retry work.
             intent.scoped_rescan_attempts += 1
@@ -12540,8 +12513,8 @@ class Controller:
                 else None,
                 "failure": failure_reason,
                 "stop_requested": intent.stop_requested if type(intent.stop_requested) is bool else None,
-                "grace_consumed": intent.rescan_deadline_grace_consumed
-                if type(intent.rescan_deadline_grace_consumed) is bool else None,
+                "grace_consumed": intent.initial_scan_deadline.grace_consumed
+                if type(intent.initial_scan_deadline.grace_consumed) is bool else None,
             }
             details = {
                 "schema": "queue_readiness.v2", "phase": "retained_intent_wait",
@@ -12596,11 +12569,7 @@ class Controller:
             self, intent: DeferredQueueIntent,
     ) -> Optional[str]:
         failure_reason = intent.rescan_failure_reason
-        recoverable_local_reasons = (
-            "initial_local_scan_recoverable_failed",
-            "initial_local_scan_recoverable_unknown",
-        )
-        if failure_reason is not None and failure_reason not in recoverable_local_reasons:
+        if failure_reason is not None and not is_recoverable_initial_local_failure(failure_reason):
             return failure_reason
         generations = intent.rescan_generations
         if not isinstance(generations, tuple) or len(generations) != 2:
@@ -12718,8 +12687,7 @@ class Controller:
         if grace:
             # Scanner results publish after command processing. Give an
             # arrived result one turn to become authoritative.
-            intent.rescan_deadline_grace_consumed = True
-            intent.rescan_deadline_monotonic = time.monotonic() + self._ACTIVE_PROCESS_INTERVAL_SECONDS
+            intent.initial_scan_deadline.grant_grace(self._ACTIVE_PROCESS_INTERVAL_SECONDS)
         self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
             "schema": "queue_readiness.v1",
             "phase": "rescan_deadline_grace" if grace else "rescan_deadline",
@@ -12734,7 +12702,7 @@ class Controller:
         # enqueue a new attempt. A retained claim still has to be restored.
         waiters = self.__take_queued_deferred_queue_waiters(intent.file_id)
         self.__retire_deferred_queue_intent(intent.file_id, reason)
-        intent.rescan_deadline_monotonic = None
+        intent.initial_scan_deadline.at = None
         self.__notify_deferred_queue_failure(intent, reason)
         for waiter in waiters:
             self.__notify_queue_failure_callbacks(waiter, reason)
@@ -12747,10 +12715,7 @@ class Controller:
         allow_local_root_proof = False
         proof_diagnostic: dict[str, object] | None = None
         diagnostics = self.__queue_retry_diagnostics_enabled()
-        if failure_reason in (
-                "initial_local_scan_recoverable_failed",
-                "initial_local_scan_recoverable_unknown",
-        ) and getattr(intent.command, "origin", "manual") == "manual":
+        if is_recoverable_initial_local_failure(failure_reason) and getattr(intent.command, "origin", "manual") == "manual":
             if diagnostics:
                 proof_diagnostic = {}
             allow_local_root_proof = self.__has_fresh_local_root_scan_proof(
@@ -12776,16 +12741,14 @@ class Controller:
             if allow_local_root_proof:
                 failure_reason = None
         if failure_reason is not None:
-            if any(failure_reason.startswith(f"initial_{side}_scan_")
-                   for side in intent.joined_rescan_tokens):
-                deadline = self.__ensure_initial_rescan_deadline(intent)
-                if deadline is not None and time.monotonic() < deadline:
-                    # A joined scan was already underway. Fall back
-                    # once to a new scan within this caller's deadline.
-                    intent.rescan_requested = False
-                    if self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
-                        intent.rescan_failure_reason = None
-                        return None
+            if intent.initial_scan_deadline.can_retry_joined_failure(
+                    failure_reason, intent.joined_rescan_tokens, self._initial_rescan_timeout_seconds(),
+            ):
+                # Retry a failed joined scan once within this caller's deadline.
+                intent.rescan_requested = False
+                if self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
+                    intent.rescan_failure_reason = None
+                    return None
             external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
             if self.__retire_deferred_queue_intent(intent.file_id, external_reason):
                 if diagnostics:
@@ -12804,12 +12767,10 @@ class Controller:
                 diagnostic=observation,
         ):
             return InitialScanHandoff(allow_local_root_proof)
-        deadline = self.__ensure_initial_rescan_deadline(intent)
-        if deadline is not None:
-            wait = initial_scan_wait(deadline, time.monotonic(), intent.rescan_deadline_grace_consumed)
-            if wait is not InitialScanWait.PENDING:
-                self.__settle_initial_rescan_deadline(intent, wait)
-                return None
+        wait = intent.initial_scan_deadline.wait(self._initial_rescan_timeout_seconds())
+        if wait is not InitialScanWait.PENDING:
+            self.__settle_initial_rescan_deadline(intent, wait)
+            return None
 
         if not joined and allow_local_root_proof:
             # A selected-root inspection can fail a stronger process fence
@@ -12916,7 +12877,7 @@ class Controller:
                     intent.rescan_requested = False
                     intent.rescan_generations = None
                     if not handoff.pair_fallback:
-                        intent.rescan_deadline_monotonic = None
+                        intent.initial_scan_deadline.at = None
                 announce_existing_handoff = not handoff.pair_fallback
             elif phase == "collision":
                 future = getattr(self, "_Controller__collision_compare_future", None)

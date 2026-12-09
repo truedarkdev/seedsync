@@ -18141,7 +18141,7 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
             intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-            self.assertEqual(120.0, intent.rescan_deadline_monotonic)
+            self.assertEqual(120.0, intent.initial_scan_deadline.at)
 
             clock[0] = 96.0
             self.controller._Controller__scan_authority_tokens = {
@@ -18172,7 +18172,7 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
             intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-            intent.rescan_deadline_grace_consumed = True
+            intent.initial_scan_deadline.grace_consumed = True
             clock[0] = 120.0
             self.controller._Controller__process_commands()
 
@@ -18319,8 +18319,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-            intent.rescan_deadline_monotonic = 0.0
-            intent.rescan_deadline_grace_consumed = True
+            intent.initial_scan_deadline.at = 0.0
+            intent.initial_scan_deadline.grace_consumed = True
 
             # No scan authority arrives.  The next controller turn reaches
             # the deadline and owns the retained callback failures, including
@@ -18389,8 +18389,8 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
             intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-            intent.rescan_deadline_monotonic = 0.0
-            intent.rescan_deadline_grace_consumed = True
+            intent.initial_scan_deadline.at = 0.0
+            intent.initial_scan_deadline.grace_consumed = True
             self.controller._Controller__process_commands()
 
         callback.on_success.assert_not_called()
@@ -18410,10 +18410,10 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
         self.controller._Controller__deferred_queue_intents[
             file.file_id
-        ].rescan_deadline_monotonic = 0.0
+        ].initial_scan_deadline.at = 0.0
         self.controller._Controller__deferred_queue_intents[
             file.file_id
-        ].rescan_deadline_grace_consumed = True
+        ].initial_scan_deadline.grace_consumed = True
         self.controller._Controller__process_commands()
 
         # The retry is consumed in the same drain, but it becomes a distinct
@@ -18431,9 +18431,9 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(command)
         self.controller._Controller__process_commands()
         intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-        intent.rescan_deadline_monotonic = 0.0
+        intent.initial_scan_deadline.at = 0.0
         self.controller._Controller__process_commands()
-        self.assertTrue(intent.rescan_deadline_grace_consumed)
+        self.assertTrue(intent.initial_scan_deadline.grace_consumed)
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
         self.controller._Controller__scan_authority_tokens = {
@@ -19086,7 +19086,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual("queued" if start_remote_late else "active", remote.priority_state(pair_id))
                 self.assertIsNone(local.current_targeted_scan_token("another-pair"))
                 original_intent = controller._Controller__deferred_queue_intents[file.file_id]
-                original_deadline = original_intent.rescan_deadline_monotonic
+                original_deadline = original_intent.initial_scan_deadline.at
             finally:
                 release.set()
             for scan in scans:
@@ -19100,7 +19100,7 @@ class TestController(unittest.TestCase):
             def assert_original_pending():
                 controller._Controller__lftp.queue.assert_not_called()
                 self.assertIs(original_intent, controller._Controller__deferred_queue_intents[file.file_id])
-                self.assertEqual(original_deadline, original_intent.rescan_deadline_monotonic)
+                self.assertEqual(original_deadline, original_intent.initial_scan_deadline.at)
                 callback.on_success.assert_not_called()
                 callback.on_failure.assert_not_called()
 
@@ -19201,7 +19201,7 @@ class TestController(unittest.TestCase):
                 retained = controller._Controller__deferred_queue_intents[file.file_id]
                 self.assertIs(original_intent, retained)
                 self.assertFalse(retained.joined_rescan_tokens)
-                self.assertEqual(original_deadline, retained.rescan_deadline_monotonic)
+                self.assertEqual(original_deadline, retained.initial_scan_deadline.at)
                 self.assertEqual("queued", local.priority_state(pair_id))
                 self.assertEqual("queued", remote.priority_state(pair_id))
                 local.run_loop()
