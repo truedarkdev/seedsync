@@ -409,15 +409,17 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 fsync = os.fsync
                 payload = (stage / "volume/one.bin").stat() if held_payload else None
                 witness_reads = []
+                witness_code = (retirement_journal.source_tree_witness.__code__,
+                                retirement_journal.source_tree_snapshot.__code__)
+                publication_code = placement_publication.publish_staging_no_replace.__code__
 
                 def admission_witness_walk():
+                    # Direct reads by the publisher establish the copy admission witness.
                     frame = sys._getframe(1)
-                    inside_journal = False
                     while frame is not None:
-                        if frame.f_code.co_filename == retirement_journal.__file__:
-                            inside_journal = True
-                        if frame.f_code.co_filename == controller_module.__file__:
-                            return inside_journal and frame.f_code.co_name == "__publish_staging_no_replace"
+                        if frame.f_code in witness_code:
+                            caller = frame.f_back
+                            return caller is not None and caller.f_code is publication_code
                         frame = frame.f_back
                     return False
 

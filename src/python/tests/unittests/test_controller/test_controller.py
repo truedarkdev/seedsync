@@ -25885,17 +25885,22 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.queue.side_effect = blocking_queue
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
-        with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
-            started_at = time.monotonic()
-            self.controller._Controller__recover_interrupted_downloads([remote_file])
-
-        self.assertLess(time.monotonic() - started_at, 0.2)
-        self.assertTrue(queued.wait(1))
-        file_id = ModelFile.build_file_id("movie.mkv", None)
-        self.assertIn(file_id, self.controller._Controller__pending_queues._pending)
-        release.set()
-        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
+        try:
+            with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
+                    patch.object(Controller, "_Controller__safe_recovery_staging_entry",
+                                 side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
+                started_at = time.monotonic()
+                self.controller._Controller__recover_interrupted_downloads([remote_file])
+                self.assertLess(time.monotonic() - started_at, 0.2)
+                # The executor revalidates the staging artifact before entering Queue.
+                self.assertTrue(queued.wait(1))
+                file_id = ModelFile.build_file_id("movie.mkv", None)
+                self.assertIn(file_id, self.controller._Controller__pending_queues._pending)
+        finally:
+            release.set()
+            executor = self.controller._Controller__lftp_owner._executor
+            if executor is not None:
+                executor.shutdown(wait=True)
 
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()

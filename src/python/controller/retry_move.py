@@ -22,7 +22,8 @@ from .storage_geometry import MountRoots, retry_root_layout_is_disjoint
 if TYPE_CHECKING:
     from logging import Logger
     from .collision_claim import CollisionClaim, CollisionSettlement
-    from .controller import Controller, _ManualRetryMove
+    from .controller import Controller
+    from .placement_boundary import ManualRetryMove
     from .placement_publication import EmptyDirectoryMerge, MergedDirectorySync
     from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths
 
@@ -203,12 +204,13 @@ class RetryMoveOperations:
     mounts: Callable[[], MountRoots]
     root_scope_current: Callable[[ModelFile, tuple[int, int]], bool]
     reserve_selected_scan: Callable[[ModelFile, tuple[str, int] | None], tuple[bool, object | None]]
-    bind_copy: Callable[[Controller.Command, RootProofAuthority, str, str], _ManualRetryMove | None]
-    reserve: Callable[[str, RootProofAuthority | _ManualRetryMove | None], object | None]
+    bind_copy: Callable[[Controller.Command, RootProofAuthority, str, str], ManualRetryMove[Controller.Command] | None]
+    reserve: Callable[[str, RootProofAuthority | ManualRetryMove[Controller.Command] | None], object | None]
     release: Callable[[str, object], None]
     settle_collision: Callable[[Controller.Command, ModelFile, RetryMoveCollision], bool | RetryMoveFailure]
     place: Callable[
-        [ModelFile, bool, _ManualRetryMove | None, RetiredRetryCollision | None, Controller.Command | None],
+        [ModelFile, bool, ManualRetryMove[Controller.Command] | None,
+         RetiredRetryCollision | None, Controller.Command | None],
         MoveFromStagingResult,
     ]
     publish_completion: Callable[[ModelFile, MoveFromStagingResult, bool], None]
@@ -269,7 +271,7 @@ class RetryMoveCoordinator:
         return state in ("pending", "equal")
 
     def continuations(
-            self, attempts: Iterable[_ManualRetryMove], census_current: Callable[[str], bool],
+            self, attempts: Iterable[ManualRetryMove[Controller.Command]], census_current: Callable[[str], bool],
             take_copy_ready: Callable[[str, str], bool],
     ) -> Iterable[Controller.Command]:
         for command, authority, proof in self._proofs.ready():
@@ -313,7 +315,7 @@ class RetryMoveCoordinator:
             attempt.finish_prepared_copy()
             self._operations.release(attempt.authority.target.file_id, attempt)
 
-    def close(self, attempts: Iterable[_ManualRetryMove]) -> list[Controller.Command]:
+    def close(self, attempts: Iterable[ManualRetryMove[Controller.Command]]) -> list[Controller.Command]:
         interrupted = []
         for command, authority in self._proofs.close():
             self._operations.release(authority.target.file_id, authority)
@@ -486,7 +488,7 @@ class RetryMoveCoordinator:
 
     @staticmethod
     def _remote_source_current(
-            authority: RootProofTarget, evidence: RootProofTarget, copy: _ManualRetryMove | None,
+            authority: RootProofTarget, evidence: RootProofTarget, copy: ManualRetryMove[Controller.Command] | None,
     ) -> bool:
         source, token = evidence.remote, evidence.remote_token
         if source is authority.remote and token == authority.remote_token:
@@ -633,7 +635,7 @@ class RetryMoveCoordinator:
                 elif command.retry_move_copy is manual:
                     self.finish(command)
 
-    def _prepare_copy(self, command: Controller.Command) -> _ManualRetryMove | None:
+    def _prepare_copy(self, command: Controller.Command) -> ManualRetryMove[Controller.Command] | None:
         if command.retry_root_result is None:
             return None
         authority, proof = command.retry_root_result

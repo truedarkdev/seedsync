@@ -1,0 +1,259 @@
+"""Publication and copy ownership for a selected child or manual Retry Move."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future
+from dataclasses import dataclass
+import os
+import stat
+import time
+from typing import Callable, ContextManager, Generic, Iterable, Optional, Protocol, TypeVar
+
+from . import retirement_journal
+from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
+from .native_child_placement import NativeChildPlacement
+from .placement_commands import PlacementCommand, PlacementCommandScope
+from .placement_observation import _MoveMutationTracker
+from .placement_publication import MovePublicationDeferred, NativeChildMoveDeferred
+from .private_move_copy import PreparedMoveCopy
+from .retry_root_proof import RootProof, RootProofAuthority
+
+
+@dataclass(frozen=True)
+class PlacementControls:
+    queued: Iterable[object]
+    active: Iterable[object]
+    deferred: Iterable[object]
+    stopped: Callable[[str, Optional[str]], bool]
+
+    def overlaps(self, scope: PlacementCommandScope) -> bool:
+        return (any(scope.overlaps(PlacementCommand.observe(command)) for command in self.queued)
+                or any(scope.overlaps(PlacementCommand.observe(getattr(owner, "command", None)))
+                       for owner in self.active)
+                or any(scope.overlaps(PlacementCommand.observe(command)) for command in self.deferred))
+
+
+@dataclass(frozen=True)
+class PlacementFence:
+    scope: PlacementCommandScope
+    child_id: str
+    refresh_generation: Optional[int]
+    lifecycle_epochs: tuple[int, int]
+    is_current: Callable[[], bool]
+    controls: Callable[[], ContextManager[PlacementControls]]
+
+
+class ChildPublicationBoundary:
+    """Fence a child publish against controls admitted while private copy runs."""
+
+    def __init__(self, fence: PlacementFence,
+                 stopped_parent_authorized: Optional[Callable[[], bool]] = None,
+                 expected_child_stop: bool = False, *,
+                 copy_preparation: Optional[MoveCopyAttempt] = None,
+                 copy_paths: Optional[tuple[str, str]] = None,
+                 copy_parents: Optional[tuple[int, int]] = None,
+                 defer_completed_scan: Optional[Callable[[], bool]] = None,
+                 batch_authority_current: Optional[Callable[[], bool]] = None,
+                 native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
+                 defer_native_settlement: bool = False) -> None:
+        self._fence = fence
+        self._stopped_parent_authorized = stopped_parent_authorized
+        self._expected_child_stop = expected_child_stop
+        self.requires_atomic_publication = stopped_parent_authorized is not None
+        self._copy = copy_preparation
+        self._copy_paths = copy_paths
+        self._copy_parents = copy_parents
+        self._copy_key = (fence.child_id, fence.refresh_generation, fence.lifecycle_epochs, self._copy_paths)
+        self._prepared_source_current: Optional[Callable[[], bool]] = None
+        self._defer_completed_scan = defer_completed_scan
+        self._batch_authority_current = batch_authority_current
+        self.native_retirement = native_retirement
+        self.defer_native_settlement = defer_native_settlement
+        self.native_sync_invalidation: int | None = None
+        self.native_continuation: NativeChildMoveDeferred | None = None
+        self.native_placement: NativeChildPlacement | None = None
+
+    def defer_completed_scan(self) -> bool:
+        return self._defer_completed_scan is not None and self._defer_completed_scan()
+
+    def copy_private(self, operation: Callable[[], object]) -> object:
+        return operation()
+
+    def _matching_copy_paths(self, source: str, dest: str) -> Optional[tuple[str, str]]:
+        paths = self._copy_paths
+        if paths is not None and os.path.realpath(source) == paths[0] and os.path.realpath(dest) == paths[1]:
+            return paths
+        return None
+
+    def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
+        if self._copy is None or not stat.S_ISREG(source_kind):
+            return None
+        # The synchronous call still owns the no-follow parent descriptors.
+        # The worker must receive a stable scratch pathname, never a parent
+        # descriptor path that expires when this attempt returns.
+        paths = self._matching_copy_paths(source, dest)
+        return os.path.dirname(paths[1]) if paths is not None else None
+
+    def owns_prepared_copy(self, source: str, dest: str) -> bool:
+        return self.owns_copy()
+
+    def owns_copy(self) -> bool:
+        return self._copy is not None and self._copy.owns(self._copy_key)
+
+    def prepare_copy(self, admission: MoveCopyAdmission,
+                     copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:
+        assert self._copy is not None
+        # Lend both anchored parents to the worker. Validate the leaf again
+        # with fresh anchors. A root also checks its stable Stage path.
+        def current() -> bool:
+            return self._scope_epoch_current() and (self._copy_parents is not None or admission.stage_is_current())
+
+        return self._copy.prepare(self._copy_key, admission, copy_file, current, child_parents=self._copy_parents)
+
+    def _scope_epoch_current(self) -> bool:
+        return self._fence.is_current()
+
+    def active_scratch_directory(self) -> Optional[str]:
+        return self._copy.scratch_directory() if self._copy is not None else None
+
+    def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
+        self._prepared_source_current = is_current
+
+    def verify_prepared_copy(self) -> bool:
+        return self._copy is not None and self._copy.verify_ready()
+
+    def finish_prepared_copy(self) -> None:
+        if self._copy is not None:
+            self._copy.discard()
+
+    def publish_no_replace(self, operation: Callable[[], object]) -> bool:
+        return self.run_if_scope_current(operation)
+
+    def run_if_scope_current(self, operation: Optional[Callable[[], object]] = None, *,
+                             native_already_renamed: bool = False) -> bool:
+        scope = self._fence.scope
+        with self._fence.controls() as controls:
+            if (not self._scope_epoch_current()
+                    or (not native_already_renamed and self._batch_authority_current is not None
+                        and not self._batch_authority_current())
+                    or (controls.stopped(scope.root, scope.pair_id) and
+                        (self._stopped_parent_authorized is None or
+                         (not native_already_renamed and not self._stopped_parent_authorized())))
+                    or controls.stopped(scope.child, scope.pair_id) != self._expected_child_stop
+                    or controls.overlaps(scope)
+                    or (self._prepared_source_current is not None and not self._prepared_source_current())):
+                return False
+            if operation is not None:
+                operation()
+            return True
+
+
+@dataclass
+class _PendingFinalVerification:
+    future: Future[bytes]
+    settle: Callable[[Future[bytes]], None]
+    tracker: _MoveMutationTracker
+    invalidation: tuple[str, int] | None = None
+
+
+class _RetryPlacementCommand(Protocol):
+    retry_move_census_deadline: float
+    retry_root_result: tuple[RootProofAuthority, Optional[RootProof]] | None
+
+
+_RetryCommand = TypeVar("_RetryCommand", bound=_RetryPlacementCommand)
+
+
+class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
+    """Use the native publisher's private-copy path for one fully staged root."""
+
+    def __init__(self, fence: PlacementFence, command: _RetryCommand, authority: RootProofAuthority,
+                 attempt: MoveCopyAttempt, copy_paths: tuple[str, str],
+                 finish_invalidation: Callable[[str, int], None]) -> None:
+        self.command = command
+        self.authority = authority
+        self.waiting_for_copy = False
+        self.copy_ready = False
+        self.copy_started = False
+        self.pending_final_verification: _PendingFinalVerification | None = None
+        self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
+        self._finish_invalidation = finish_invalidation
+        super().__init__(
+            fence, self._scope_epoch_current, authority.target.explicitly_stopped,
+            copy_preparation=attempt, copy_paths=copy_paths,
+        )
+
+    def _scope_epoch_current(self) -> bool:
+        return not self.authority.invalidated.is_set() and super()._scope_epoch_current()
+
+    def admission_is_current(self) -> bool:
+        # This deadline bounds admission. An admitted native copy and its
+        # custody transaction outlive the waiting HTTP request if necessary.
+        return self.copy_started or time.monotonic() < self.command.retry_move_census_deadline
+
+    def continuation_is_current(self) -> bool:
+        return self._scope_epoch_current() and self.admission_is_current()
+
+    def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
+        if self._copy is None or not self._copy.available() or not stat.S_ISDIR(source_kind):
+            return None
+        return os.path.dirname(dest) if self._matching_copy_paths(source, dest) is not None else None
+
+    def copy_lane_idle(self) -> bool:
+        return self._copy is not None and self._copy.idle()
+
+    def prepare_copy(self, admission: MoveCopyAdmission,
+                     copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:
+        if not self.admission_is_current():
+            raise MovePublicationDeferred()
+        identity = admission.identity
+        if self._copy_identity is None:
+            self._copy_identity = identity
+        elif self._copy_identity != identity:
+            raise MovePublicationDeferred()
+        result = super().prepare_copy(admission, copy_file)
+        self.copy_started |= result is not None or self.owns_copy()
+        self.waiting_for_copy = result is None
+        self.copy_ready = False
+        return result
+
+    def copy_private(self, operation: Callable[[], object]) -> object:
+        # A stale or unavailable lane must not fall through to a synchronous
+        # payload copy inside the manual command drain.
+        raise MovePublicationDeferred()
+
+    def defer_final_verification(
+            self, destination: str, identity: os.stat_result, tracker: _MoveMutationTracker,
+            verify: Callable[[int], bytes], settle: Callable[[Future[bytes]], None],
+    ) -> bool:
+        receipt = self.command.retry_root_result
+        if self._copy is None or receipt is None or receipt[0] is not self.authority or receipt[1] is None:
+            return False
+        published = receipt[1].with_published_final(destination, identity)
+        if published is None:
+            return False
+        future = self._copy.verify_publication(verify)
+        if future is None:
+            return False
+        self.command.retry_root_result = (receipt[0], published)
+        self.pending_final_verification = _PendingFinalVerification(future, settle, tracker)
+        # The private payload name has been consumed by the atomic rename.
+        self.bind_prepared_source(published.is_current)
+        self.waiting_for_copy = True
+        return True
+
+    def settle_final_verification(self, source: str, destination: str) -> None:
+        pending = self.pending_final_verification
+        if (pending is None or self._copy_paths != (source, destination) or not pending.future.done() or
+                not self.run_if_scope_current()):
+            raise MovePublicationDeferred()
+        pending.settle(pending.future)
+
+    def finish_prepared_copy(self) -> None:
+        pending = self.pending_final_verification
+        self.pending_final_verification = None
+        super().finish_prepared_copy()
+        if pending is not None and pending.invalidation is not None:
+            # On cancellation Final may already exist, but Stage is still
+            # recoverable. Fence scans that started before the rename.
+            self._finish_invalidation(*pending.invalidation)
