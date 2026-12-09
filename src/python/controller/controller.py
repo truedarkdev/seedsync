@@ -5250,8 +5250,7 @@ class Controller:
     def __replace_path_pair_runtime(self) -> PathPairRuntime | None:
         if not self.__cancel_and_settle_collision_claim_for_refresh():
             raise ControllerError("Path-pair refresh deferred until collision comparison claim is restored")
-        for intent in tuple(self.__deferred_queue_intents_map().values()):
-            self.__fail_deferred_queue_intent(intent, "path_pair_refresh")
+        self.__retire_deferred_queues_for_refresh()
         self.__collision_compare_epoch = getattr(self, "_Controller__collision_compare_epoch", 0) + 1
         runtime_error_before_refresh = self.__path_pair_runtime_error
         # A path-pair refresh starts a new scan generation. Any prior scan
@@ -12357,8 +12356,14 @@ class Controller:
         intent = intents.get(file_id)
         if expected is not None and intent is not expected:
             return False
-        if intent is None:
-            return True
+        return intent is None or self.__retire_owned_deferred_queue_intent(intents, file_id, intent, reason, error_code)
+
+    def __retire_owned_deferred_queue_intent(
+            self, intents: dict[str, DeferredQueueIntent], file_id: str,
+            intent: DeferredQueueIntent, reason: str, error_code: int = 409,
+    ) -> bool:
+        if intents.get(file_id) is not intent:
+            return False
         intent.begin_retirement(reason)
         claim_settled = self.__cancel_matching_deferred_collision_claim(intent)
         if intents.get(file_id) is not intent:
@@ -12386,8 +12391,8 @@ class Controller:
         })
         return True
 
-    def __take_queued_deferred_queue_waiters(
-            self, intent: DeferredQueueIntent, *, include_waiters: bool = False,
+    def __detach_queued_deferred_commands(
+            self, owned_command_ids: set[int], *, waiter_file_id: str | None = None,
     ) -> tuple[Command, ...]:
         """Detach the owned command and, at its deadline, its queued waiters."""
         waiters: dict[int, Controller.Command] = {}
@@ -12395,10 +12400,12 @@ class Controller:
             queued = self.__command_queue.queue
             remaining = []
             for command in queued:
-                if command is intent.command:
+                command_id = id(command)
+                if command_id in owned_command_ids:
                     continue
-                if include_waiters and command.action == Controller.Command.Action.QUEUE and command.filename == intent.file_id:
-                    waiters[id(command)] = command
+                if waiter_file_id is not None and command.action == Controller.Command.Action.QUEUE and \
+                        command.filename == waiter_file_id:
+                    waiters[command_id] = command
                 else:
                     remaining.append(command)
             if len(remaining) != len(queued):
@@ -12428,7 +12435,7 @@ class Controller:
         if not intent.reserve_failure_delivery():
             return
         if waiters is None:
-            waiters = self.__take_queued_deferred_queue_waiters(intent)
+            waiters = self.__detach_queued_deferred_commands({id(intent.command)})
         self.__notify_queue_failure_callbacks(intent.command, reason, error_code)
         for waiter in waiters:
             self.__notify_queue_failure_callbacks(waiter, reason, error_code)
@@ -12438,6 +12445,28 @@ class Controller:
             return False
         self.__notify_deferred_queue_failure(intent, reason, error_code)
         return True
+
+    def __retire_deferred_queues_for_refresh(self) -> None:
+        intents = self.__deferred_queue_intents_map()
+        owned = tuple(intents.values())
+        reason = "path_pair_refresh"
+        if any(intent.stop_settlement is not None for intent in owned):
+            # Keep each superseded Stop callback ahead of its Queue failure.
+            for intent in owned:
+                self.__fail_deferred_queue_intent(intent, reason)
+            return
+        retired = []
+        try:
+            for intent in owned:
+                if self.__retire_owned_deferred_queue_intent(intents, intent.file_id, intent, reason) and \
+                        not intent.failure_notified:
+                    retired.append(intent)
+        finally:
+            if retired:
+                # Settle accounted owners even if another retirement fails.
+                self.__detach_queued_deferred_commands({id(intent.command) for intent in retired})
+                for intent in retired:
+                    self.__notify_deferred_queue_failure(intent, reason, waiters=())
 
     def __queue_scoped_rescan_ready(
             self, intent: DeferredQueueIntent, file: Optional[ModelFile] = None,
@@ -12801,7 +12830,7 @@ class Controller:
             return
         # Snapshot old waiters before callbacks, which can synchronously
         # enqueue a new attempt. A retained claim still has to be restored.
-        waiters = self.__take_queued_deferred_queue_waiters(intent, include_waiters=True)
+        waiters = self.__detach_queued_deferred_commands({id(intent.command)}, waiter_file_id=intent.file_id)
         self.__retire_deferred_queue_intent(intent.file_id, reason, expected=intent)
         intent.initial_scan_deadline.at = None
         self.__notify_deferred_queue_failure(intent, reason, waiters=waiters)

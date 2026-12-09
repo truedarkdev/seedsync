@@ -18511,6 +18511,75 @@ class TestController(unittest.TestCase):
         self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
         self.controller._Controller__lftp.queue.assert_not_called()
 
+    def test_refresh_detaches_only_settled_queue_owners_before_reentrant_callbacks(self):
+        queue_action = Controller.Command.Action.QUEUE
+        settled = Controller.Command(queue_action, "settled")
+        retained = Controller.Command(queue_action, "retained")
+        waiting = Controller.Command(queue_action, settled.filename)
+        peer_stop = Controller.Command(Controller.Command.Action.STOP, retained.filename)
+        replacement = Controller.Command(queue_action, settled.filename)
+        settled_callback, retained_callback = MagicMock(), MagicMock()
+        settled_callback.on_failure.side_effect = lambda *_: self.controller.queue_command(replacement)
+        settled.add_callback(settled_callback)
+        retained.add_callback(retained_callback)
+        intents = self.controller._Controller__deferred_queue_intents_map()
+        for command in (settled, retained):
+            intents[command.filename] = DeferredQueueIntent(command, command.filename, None)
+        queued = self.controller._Controller__command_queue
+        for command in (settled, waiting, retained, peer_stop, settled):
+            queued.put(command)
+
+        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
+                          side_effect=lambda intent: intent.command is settled):
+            self.controller._Controller__retire_deferred_queues_for_refresh()
+
+        self.assertEqual([waiting, retained, peer_stop, replacement], list(queued.queue))
+        self.assertEqual({retained.filename}, set(intents))
+        self.assertTrue(intents[retained.filename].stop_requested)
+        settled_callback.on_failure.assert_called_once_with("Queue preflight cancelled: path_pair_refresh", 409)
+        retained_callback.on_failure.assert_not_called()
+
+    def test_refresh_preserves_each_superseded_stop_before_its_queue_failure(self):
+        delivered = []
+        intents = self.controller._Controller__deferred_queue_intents_map()
+        for name in ("first", "second"):
+            queue_command = Controller.Command(Controller.Command.Action.QUEUE, name)
+            queue_callback, stop_callback = MagicMock(), MagicMock()
+            queue_callback.on_failure.side_effect = lambda *_, name=name: delivered.append((name, "queue"))
+            stop_callback.on_failure.side_effect = lambda *_, name=name: delivered.append((name, "stop"))
+            queue_command.add_callback(queue_callback)
+            intent = DeferredQueueIntent(queue_command, name, None, stop_settlement=StopSettlement([stop_callback]))
+            intents[name] = intent
+            self.controller._Controller__command_queue.put(queue_command)
+
+        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim", return_value=True):
+            self.controller._Controller__retire_deferred_queues_for_refresh()
+
+        self.assertFalse(intents)
+        self.assertEqual([("first", "stop"), ("first", "queue"), ("second", "stop"), ("second", "queue")], delivered)
+        self.assertTrue(self.controller._Controller__command_queue.empty())
+
+    def test_refresh_settles_accounted_queue_owner_when_later_retirement_raises(self):
+        intents = self.controller._Controller__deferred_queue_intents_map()
+        queued = self.controller._Controller__command_queue
+        first = Controller.Command(Controller.Command.Action.QUEUE, "first")
+        second = Controller.Command(Controller.Command.Action.QUEUE, "second")
+        first_callback, second_callback = MagicMock(), MagicMock()
+        for command, callback in ((first, first_callback), (second, second_callback)):
+            command.add_callback(callback)
+            intents[command.filename] = DeferredQueueIntent(command, command.filename, None)
+            queued.put(command)
+
+        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
+                          side_effect=[True, OSError("restoration unavailable")]):
+            with self.assertRaisesRegex(OSError, "restoration unavailable"):
+                self.controller._Controller__retire_deferred_queues_for_refresh()
+
+        first_callback.on_failure.assert_called_once_with("Queue preflight cancelled: path_pair_refresh", 409)
+        second_callback.on_failure.assert_not_called()
+        self.assertEqual({second.filename}, set(intents))
+        self.assertEqual([second], list(queued.queue))
+
     def test_manual_directory_queue_deadline_grace_allows_scan_publication(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         callback = MagicMock()
