@@ -5267,10 +5267,8 @@ class Controller:
     def __replace_path_pair_runtime(self) -> PathPairRuntime | None:
         if not self.__cancel_and_settle_collision_claim_for_refresh():
             raise ControllerError("Path-pair refresh deferred until collision comparison claim is restored")
-        for file_id in list(self.__deferred_queue_intents_map()):
-            intent = self.__deferred_queue_intents_map().get(file_id)
-            if self.__retire_deferred_queue_intent(file_id, "path_pair_refresh") and intent is not None:
-                self.__notify_deferred_queue_failure(intent, "path_pair_refresh")
+        for intent in tuple(self.__deferred_queue_intents_map().values()):
+            self.__fail_deferred_queue_intent(intent, "path_pair_refresh")
         self.__collision_compare_epoch = getattr(self, "_Controller__collision_compare_epoch", 0) + 1
         runtime_error_before_refresh = self.__path_pair_runtime_error
         # A path-pair refresh starts a new scan generation. Any prior scan
@@ -9894,9 +9892,10 @@ class Controller:
                 if not settlement.cancelled.is_set():
                     if isinstance(scope, _QueueCollisionTerminal):
                         intent = scope.intent
-                        intent.collision_terminal_reason = "collision_conflict"
-                        self.__retire_deferred_queue_intent(intent.file_id, "collision_conflict")
-                        self.__notify_deferred_queue_failure(intent, "collision_conflict")
+                        if self.__deferred_queue_intents_map().get(intent.file_id) is intent:
+                            intent.collision_terminal_reason = "collision_conflict"
+                            self.__retire_deferred_queue_intent(intent.file_id, "collision_conflict", expected=intent)
+                            self.__notify_deferred_queue_failure(intent, "collision_conflict")
                     elif isinstance(scope, RetryCollisionSettlement) and \
                             (command := scope.take_command(scope.IO_FAILURE)) is not None:
                         self.__command_queue.put(command)
@@ -12291,32 +12290,65 @@ class Controller:
         return receipt.done() if receipt is not None else self.__deferred_collision_claim_match(intent) is False
 
     def __retire_deferred_queue_intent(
-            self, file_id: str, reason: str, error_code: int = 409,
+            self, file_id: str, reason: str, error_code: int = 409, *,
+            expected: DeferredQueueIntent | None = None,
     ) -> bool:
         """Retire an intent only after its exact active claim is settled."""
         intents = self.__deferred_queue_intents_map()
-        if file_id not in intents:
+        intent = intents.get(file_id)
+        if expected is not None and intent is not expected:
+            return False
+        if intent is None:
             return True
-        retired = self.__cancel_deferred_queue_intent(file_id, reason, error_code) is not None
-        if not retired:
+        if reason in ("stopped", "file_missing", "stop_state_unknown"):
+            intent.stop_requested = True
+        claim_settled = self.__cancel_matching_deferred_collision_claim(intent)
+        if intents.get(file_id) is not intent:
+            return False
+        if not claim_settled:
             # Keep the entry bounded but terminal: later turns may finish
             # restoring the claim, never re-admit it to Queue/LFTP.
-            intent = intents.get(file_id)
-            if intent is not None:
-                intent.stop_requested = True
-                if intent.terminal_failure is None:
-                    intent.terminal_failure = reason, error_code
-        return retired
+            intent.stop_requested = True
+            if intent.terminal_failure is None:
+                intent.terminal_failure = reason, error_code
+            return False
+        del intents[file_id]
+        if reason != "stopped" and intent.stop_settlement is not None:
+            self.__notify_stop_callbacks(
+                intent.stop_settlement.take_callbacks() or [], False, "Stop was superseded", 409,
+            )
+        self._record_authority_handoff_breadcrumb(
+            file_id, event="intent_terminal", side="none", outcome="terminal",
+        )
+        self.__record_queue_readiness_trace(file_id, "queue_final_decision", {
+            "schema": "queue_readiness.v1",
+            "phase": "final_decision",
+            "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
+            "outcome": "rejected",
+            "reason": reason,
+            "dispatch_attempted": False,
+        })
+        return True
 
-    def __take_queued_deferred_queue_waiters(self, file_id: str) -> list["Controller.Command"]:
-        """Remove exact Queue waiters so a terminal intent cannot be retried."""
-        waiters: list[Controller.Command] = []
+    def __take_queued_deferred_queue_waiters(
+            self, intent: DeferredQueueIntent, *, include_waiters: bool = False,
+    ) -> tuple[Command, ...]:
+        """Detach the owned command and, at its deadline, its queued waiters."""
+        waiters: dict[int, Controller.Command] = {}
         with self.__command_queue.mutex:
-            for command in list(self.__command_queue.queue):
-                if command.action == Controller.Command.Action.QUEUE and command.filename == file_id:
-                    self.__command_queue.queue.remove(command)
-                    waiters.append(command)
-        return waiters
+            queued = self.__command_queue.queue
+            remaining = []
+            for command in queued:
+                if command is intent.command:
+                    continue
+                if include_waiters and command.action == Controller.Command.Action.QUEUE and command.filename == intent.file_id:
+                    waiters[id(command)] = command
+                else:
+                    remaining.append(command)
+            if len(remaining) != len(queued):
+                queued.clear()
+                queued.extend(remaining)
+        return tuple(waiters.values())
 
     def __notify_queue_failure_callbacks(
             self, command: "Controller.Command", reason: str, error_code: int = 409,
@@ -12334,12 +12366,23 @@ class Controller:
 
     def __notify_deferred_queue_failure(
             self, intent: DeferredQueueIntent, reason: str, error_code: int = 409,
+            *, waiters: tuple[Command, ...] | None = None,
     ) -> None:
         """Notify a retired Queue intent exactly once at its caller boundary."""
         if intent.failure_notified:
             return
         intent.failure_notified = True
+        if waiters is None:
+            waiters = self.__take_queued_deferred_queue_waiters(intent)
         self.__notify_queue_failure_callbacks(intent.command, reason, error_code)
+        for waiter in waiters:
+            self.__notify_queue_failure_callbacks(waiter, reason, error_code)
+
+    def __fail_deferred_queue_intent(self, intent: DeferredQueueIntent, reason: str, error_code: int = 409) -> bool:
+        if not self.__retire_deferred_queue_intent(intent.file_id, reason, error_code, expected=intent):
+            return False
+        self.__notify_deferred_queue_failure(intent, reason, error_code)
+        return True
 
     def __queue_scoped_rescan_ready(
             self, intent: DeferredQueueIntent, file: Optional[ModelFile] = None,
@@ -12566,41 +12609,6 @@ class Controller:
             # Snapshot preparation and emission are strictly diagnostic-only.
             pass
 
-    def __cancel_deferred_queue_intent(
-            self, file_id: str, reason: str, error_code: int = 409,
-    ) -> Optional[DeferredQueueIntent]:
-        intents = self.__deferred_queue_intents_map()
-        intent = intents.get(file_id)
-        if intent is None:
-            return None
-        if reason in ("stopped", "file_missing", "stop_state_unknown"):
-            intent.stop_requested = True
-        if not self.__cancel_matching_deferred_collision_claim(intent):
-            # Keep the intent while its matching claim remains private; the
-            # next Controller turn can retry settlement without releasing a
-            # source/sidecar belonging to another Queue file.
-            return None
-        intents.pop(file_id, None)
-        if reason != "stopped" and intent.stop_settlement is not None:
-            self.__notify_stop_callbacks(
-                intent.stop_settlement.take_callbacks() or [], False, "Stop was superseded", 409,
-            )
-        self._record_authority_handoff_breadcrumb(
-            intent.file_id,
-            event="intent_terminal",
-            side="none",
-            outcome="terminal",
-        )
-        self.__record_queue_readiness_trace(file_id, "queue_final_decision", {
-            "schema": "queue_readiness.v1",
-            "phase": "final_decision",
-            "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-            "outcome": "rejected",
-            "reason": reason,
-            "dispatch_attempted": False,
-        })
-        return intent
-
     def __initial_rescan_failure_reason(
             self, intent: DeferredQueueIntent,
     ) -> Optional[str]:
@@ -12718,6 +12726,9 @@ class Controller:
             pass
 
     def __settle_initial_rescan_deadline(self, intent: DeferredQueueIntent, wait: InitialScanWait) -> None:
+        if intent.stop_requested or intent.failure_notified or \
+                self.__deferred_queue_intents_map().get(intent.file_id) is not intent:
+            return
         grace = wait is InitialScanWait.GRACE
         reason = "awaiting_scan_publication" if grace else "initial_scan_authority_deadline"
         if grace:
@@ -12736,12 +12747,10 @@ class Controller:
             return
         # Snapshot old waiters before callbacks, which can synchronously
         # enqueue a new attempt. A retained claim still has to be restored.
-        waiters = self.__take_queued_deferred_queue_waiters(intent.file_id)
-        self.__retire_deferred_queue_intent(intent.file_id, reason)
+        waiters = self.__take_queued_deferred_queue_waiters(intent, include_waiters=True)
+        self.__retire_deferred_queue_intent(intent.file_id, reason, expected=intent)
         intent.initial_scan_deadline.at = None
-        self.__notify_deferred_queue_failure(intent, reason)
-        for waiter in waiters:
-            self.__notify_queue_failure_callbacks(waiter, reason)
+        self.__notify_deferred_queue_failure(intent, reason, waiters=waiters)
 
     def __advance_initial_queue_rescan(
             self, intent: DeferredQueueIntent, deferred_file: ModelFile,
@@ -12786,7 +12795,7 @@ class Controller:
                     intent.rescan_failure_reason = None
                     return None
             external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
-            if self.__retire_deferred_queue_intent(intent.file_id, external_reason):
+            if self.__retire_deferred_queue_intent(intent.file_id, external_reason, expected=intent):
                 if diagnostics:
                     self.__trace_initial_rescan_rejection(intent, failure_reason, proof_diagnostic or {})
                 self.__notify_deferred_queue_failure(intent, external_reason)
@@ -12867,6 +12876,8 @@ class Controller:
             }
             queued_commands = {id(command) for command in self.__command_queue.queue}
         for file_id, intent in list(intents.items()):
+            if intents.get(file_id) is not intent:
+                continue
             if intent.stop_requested:
                 # Restoration may complete on a later turn, but this intent
                 # is terminal for Queue admission and must never re-enqueue.
@@ -12876,26 +12887,25 @@ class Controller:
                         stop.take_callbacks() or [], False, "Queue stop is waiting for collision cleanup", 409,
                     )
                 reason, error_code = intent.terminal_failure or ("stopped", 409)
-                if self.__retire_deferred_queue_intent(file_id, "stopped" if stop is not None else reason, error_code):
+                if self.__retire_deferred_queue_intent(
+                        file_id, "stopped" if stop is not None else reason, error_code, expected=intent,
+                ):
                     self.__finish_deferred_stop(intent)
                 continue
             try:
                 deferred_file = self.__model.get_file(intent.command.filename)
             except ModelError:
-                if self.__retire_deferred_queue_intent(file_id, "file_missing", 404):
-                    self.__notify_deferred_queue_failure(intent, "file_missing", 404)
+                self.__fail_deferred_queue_intent(intent, "file_missing", 404)
                 continue
             if file_id in queued_stops or intent.command.filename in queued_stops:
                 continue
             try:
                 if self.__is_explicitly_stopped(deferred_file.full_path, intent.path_pair_id) and \
                         not intent.stop_marker_at_defer:
-                    if self.__retire_deferred_queue_intent(file_id, "stopped"):
-                        self.__notify_deferred_queue_failure(intent, "stopped")
+                    self.__fail_deferred_queue_intent(intent, "stopped")
                     continue
             except Exception:
-                if self.__retire_deferred_queue_intent(file_id, "stop_state_unknown"):
-                    self.__notify_deferred_queue_failure(intent, "stop_state_unknown")
+                self.__fail_deferred_queue_intent(intent, "stop_state_unknown")
                 continue
             phase = intent.phase
             announce_existing_handoff = False
@@ -13420,7 +13430,7 @@ class Controller:
                 refresh_generation=getattr(self, "_Controller__path_pair_refresh_generation", None),
                 lifecycle_epoch=getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
             )
-            cancelled = self.__retire_deferred_queue_intent(file_id, "stopped")
+            cancelled = self.__retire_deferred_queue_intent(file_id, "stopped", expected=deferred)
             if not cancelled and deferred.stop_restore is None:
                 deferred.stop_settlement.take_callbacks()
                 fail(command, "Queue stop is waiting for collision cleanup", 409, file)
@@ -13950,9 +13960,7 @@ class Controller:
             deferred_queue_intent.command.callbacks.extend(command.callbacks)
             command = deferred_queue_intent.command
         deferred_queue_intent.stop_requested = True
-        if self.__retire_deferred_queue_intent(file.file_id, "stop_state_unknown"):
-            self.__notify_deferred_queue_failure(deferred_queue_intent, "stop_state_unknown")
-        else:
+        if not self.__fail_deferred_queue_intent(deferred_queue_intent, "stop_state_unknown"):
             fail(command, "Queue stop state is unavailable; Queue was rejected", 409, file)
         return None
 
@@ -14128,9 +14136,7 @@ class Controller:
         if not deferred_queue_intent.rescan_requested and not self.__queue_scoped_rescan(
                 deferred_queue_intent, phase="initial_rescan",
         ):
-            reason = "scoped_rescan_request_failed"
-            if self.__retire_deferred_queue_intent(file.file_id, reason):
-                self.__notify_deferred_queue_failure(deferred_queue_intent, reason)
+            self.__fail_deferred_queue_intent(deferred_queue_intent, "scoped_rescan_request_failed")
             return
         self.__trace_queue_without_transport(file, "deferred", "pending", reason="initial_scan_authority_pending")
 

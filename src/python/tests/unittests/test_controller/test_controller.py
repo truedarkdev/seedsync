@@ -38,6 +38,7 @@ from controller.model_updater import (
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import QueueStatusRows
+from controller.queue_retry import InitialScanWait
 from controller.stop_settlement import StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
@@ -18442,6 +18443,75 @@ class TestController(unittest.TestCase):
         self.assertIs(retry, retry_intent.command)
         callback.on_failure.assert_called_once()
 
+    def test_old_queue_deadline_cannot_retire_reentrant_retry_or_take_its_waiters(self):
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        retry = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        waiter = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        original_callback, retry_callback, waiter_callback = MagicMock(), MagicMock(), MagicMock()
+        original_callback.on_failure.side_effect = lambda *_: self.controller.queue_command(retry)
+        command.add_callback(original_callback)
+        retry.add_callback(retry_callback)
+        waiter.add_callback(waiter_callback)
+        self.controller.queue_command(command)
+        self.controller._Controller__process_commands()
+        intents = self.controller._Controller__deferred_queue_intents_map()
+        original = intents[file.file_id]
+        original.initial_scan_deadline.at = 0.0
+        original.initial_scan_deadline.grace_consumed = True
+        self.controller._Controller__process_commands()
+        current = intents[file.file_id]
+        self.assertIs(retry, current.command)
+        self.controller.queue_command(waiter)
+
+        self.controller._Controller__settle_initial_rescan_deadline(original, InitialScanWait.EXPIRED)
+
+        self.assertIs(current, intents.get(file.file_id))
+        self.assertIn(waiter, self.controller._Controller__command_queue.queue)
+        original_callback.on_failure.assert_called_once()
+        retry_callback.on_failure.assert_not_called()
+        waiter_callback.on_failure.assert_not_called()
+
+    def test_initial_queue_deadline_delivers_repeated_waiters_once_even_if_owner_callback_raises(self):
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        waiter = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        original_callback, waiter_callback = MagicMock(), MagicMock()
+        original_callback.on_failure.side_effect = RuntimeError("Waiter disconnected")
+        command.add_callback(original_callback)
+        waiter.add_callback(waiter_callback)
+        self.controller.queue_command(command)
+        self.controller._Controller__process_commands()
+        intent = self.controller._Controller__deferred_queue_intents[file.file_id]
+        intent.initial_scan_deadline.at = 0.0
+        intent.initial_scan_deadline.grace_consumed = True
+        for repeated in (command, waiter, command, waiter):
+            self.controller.queue_command(repeated)
+
+        self.controller._Controller__process_commands()
+
+        error = ("Queue preflight cancelled: initial_scan_authority_deadline", 409)
+        original_callback.on_failure.assert_called_once_with(*error)
+        waiter_callback.on_failure.assert_called_once_with(*error)
+        self.controller._Controller__lftp.queue.assert_not_called()
+        self.assertTrue(self.controller._Controller__command_queue.empty())
+
+    def test_deferred_queue_missing_file_delivers_the_requeued_owner_once(self):
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        self.controller.queue_command(command)
+        self.controller._Controller__process_commands()
+        self.controller._Controller__model.get_file.side_effect = ModelError("File was removed")
+        self.controller.queue_command(command)
+
+        self.controller._Controller__process_commands()
+
+        callback.on_failure.assert_called_once_with("Queue preflight cancelled: file_missing", 404)
+        self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
+        self.controller._Controller__lftp.queue.assert_not_called()
+
     def test_manual_directory_queue_deadline_grace_allows_scan_publication(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         callback = MagicMock()
@@ -23473,7 +23543,7 @@ class TestController(unittest.TestCase):
             return False
 
         self.controller._Controller__has_fresh_local_root_scan_proof = reject_proof
-        self.controller._Controller__retire_deferred_queue_intent = lambda *_args: True
+        self.controller._Controller__retire_deferred_queue_intent = lambda *_args, **_kwargs: True
         self.controller._Controller__notify_deferred_queue_failure = lambda *_args: None
 
         self.controller._Controller__prepare_deferred_queue_retries()
