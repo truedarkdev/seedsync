@@ -20457,6 +20457,28 @@ class TestModelUpdater(unittest.TestCase):
         descendant_census.assert_called_once()
         self.assertEqual(3, len(descendant_census.call_args.args[1]))
 
+    def test_rendered_lifecycle_marker_census_retains_exact_duplicate_after_wrong_pair_hint(self):
+        model = Model()
+        root = ModelFile("release", True)
+        root.path_pair_id = "pair-a"
+        wrong_pair = ModelFile("leaf.bin", False)
+        wrong_pair.path_pair_id = "pair-b"
+        exact = ModelFile("different.bin", False)
+        exact.path_pair_id = "pair-a"
+        root.add_child(wrong_pair)
+        root.add_child(exact)
+        exact._ModelFile__name = wrong_pair.name
+        model.add_file(root)
+
+        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
+            found = ModelUpdater._rendered_lifecycle_marker_ids(
+                model, {exact.file_id}, {root.file_id}, set(), {"pair-a", "pair-b"},
+            )
+
+        self.assertEqual({exact.file_id}, found)
+        descendant_census.assert_called_once_with(model, {exact.file_id})
+
     def test_update_filters_remote_scan_files_before_publishing(self):
         remote_root = SystemFile("Series", 350, True)
         season = SystemFile("Season 1", 300, True)

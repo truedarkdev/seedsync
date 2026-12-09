@@ -134,6 +134,7 @@ from common.breadcrumb_trace import (
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
+from model.file import rendered_descendant_matches
 from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
@@ -11898,44 +11899,32 @@ class Controller:
         for file_id, dispatch in tuple(pending.items()):
             try:
                 self.__model.get_file(file_id)
-            except ModelError:
-                # Model indexes roots only. Resolve a nested dispatch inside
-                # its exact pair/root, rather than scanning unrelated trees.
-                parts = dispatch.name.split("/")
-                current = None
-                if len(parts) > 1 and all(part not in ("", ".", "..") for part in parts) and \
-                        "\\" not in dispatch.name and \
-                        ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) == file_id:
-                    try:
-                        current = self.__model.get_file(ModelFile.build_file_id(parts[0], dispatch.path_pair_id))
-                        for part in parts[1:]:
-                            if not current.is_dir:
-                                current = None
-                                break
-                            matches = [child for child in current.iter_children() if child.name == part]
-                            if len(matches) != 1:
-                                current = None
-                                break
-                            current = matches[0]
-                    except ModelError:
-                        current = None
-                if current is not None and current.file_id == file_id:
-                    continue
-                if not pending.retire(file_id, dispatch):
-                    continue
-                _record_fractional_queue_trace(
-                    self, file_id, "queue_pending_dispatch_retired", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_pending.v1",
-                        "phase": "pending_dispatch_retired",
-                        "retirement_reason": "model_missing",
-                        "operation_sequence_present": type(
-                            dispatch.operation_sequence
-                        ) is int and dispatch.operation_sequence > 0,
-                    }, flow_id=_fractional_queue_flow_id(
-                        self, file_id, dispatch.operation_sequence,
-                    ),
-                )
                 continue
+            except ModelError:
+                pass
+            # The model indexes roots only. Check a nested dispatch inside
+            # its selected pair and require exactly one path to its identity.
+            parts = dispatch.name.split("/")
+            if len(parts) > 1 and all(part not in ("", ".", "..") for part in parts) and \
+                    "\\" not in dispatch.name and ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) == file_id:
+                try:
+                    root = self.__model.get_file(ModelFile.build_file_id(parts[0], dispatch.path_pair_id))
+                    found, _ = rendered_descendant_matches(root, parts[1:], file_id, require_unique=True)
+                    if found:
+                        continue
+                except ModelError:
+                    pass
+            if not pending.retire(file_id, dispatch):
+                continue
+            operation_sequence = dispatch.operation_sequence
+            _record_fractional_queue_trace(
+                self, file_id, "queue_pending_dispatch_retired", lambda: {
+                    "schema": "fractional_mtime_redownload.queue_pending.v1",
+                    "phase": "pending_dispatch_retired",
+                    "retirement_reason": "model_missing",
+                    "operation_sequence_present": type(operation_sequence) is int and operation_sequence > 0,
+                }, flow_id=_fractional_queue_flow_id(self, file_id, operation_sequence),
+            )
 
     def _reconcile_pending_queue_dispatches_from_fresh_status(
             self, statuses: Sequence[LftpJobStatus] | Set[str],

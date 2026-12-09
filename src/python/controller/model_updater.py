@@ -86,6 +86,7 @@ from lftp import (
     LFTP_STATUS_POLL_FAILURE_REASONS,
 )
 from model import ActiveProgressOverlay, Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
+from model.file import rendered_descendant_matches
 from system import SystemFile
 from transfer import RcloneTransferBackend
 
@@ -6427,39 +6428,22 @@ class ModelUpdater(_ControllerCoreAccess):
             if file_id is None or file_id in active_model_ids or file_id in pending_ids:
                 continue
             if type(model) is Model and remaining_child_probes:
-                found, remaining_child_probes = cls._find_indexed_rendered_marker(
-                    model, file_id, path_pair_ids, remaining_child_probes,
-                )
-                if found:
-                    present.add(file_id)
-                    continue
+                pair_id, path = json.loads(file_id) if path_pair_ids else (None, file_id)
+                root_name, sep, tail = path.partition(os.sep) if isinstance(path, str) else ("", "", "")
+                root_id = ModelFile.build_file_id(root_name, pair_id)
+                if sep and model.has_root_file(root_id):
+                    found, remaining_child_probes = rendered_descendant_matches(
+                        model.get_file(root_id), tail.split(os.sep), file_id, require_unique=False,
+                        child_probes=remaining_child_probes,
+                    )
+                    if found:
+                        present.add(file_id)
+                        continue
+            # An indexed miss does not prove absence for irregular rendered paths.
             unresolved.add(file_id)
         if unresolved:
             present.update(cls._rendered_descendant_file_ids(model, unresolved))
         return present
-
-    @staticmethod
-    def _find_indexed_rendered_marker(
-            model: Model, file_id: str, path_pair_ids: set[str], remaining_child_probes: int,
-    ) -> tuple[bool, int]:
-        # A match proves presence. A miss cannot prove absence: rendered
-        # adapters can have names or identities outside the usual hierarchy.
-        pair_id, path = json.loads(file_id) if path_pair_ids else (None, file_id)
-        if not isinstance(path, str):
-            return False, remaining_child_probes
-        root_name, *descendants = path.split(os.sep)
-        root_id = ModelFile.build_file_id(root_name, pair_id)
-        if not descendants or not model.has_root_file(root_id):
-            return False, remaining_child_probes
-        file = model.get_file(root_id)
-        for name in descendants:
-            if type(file) is not ModelFile:
-                return False, remaining_child_probes
-            remaining_child_probes -= file.child_count
-            if remaining_child_probes < 0:
-                return False, 0
-            file = next((child for child in file.iter_children() if child.name == name), None)
-        return type(file) is ModelFile and file.file_id == file_id, remaining_child_probes
 
     @staticmethod
     def _rendered_descendant_file_ids(model: Model, unresolved: set[str]) -> set[str]:

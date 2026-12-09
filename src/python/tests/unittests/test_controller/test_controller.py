@@ -9228,6 +9228,22 @@ class TestController(unittest.TestCase):
         self.assertEqual({sibling.file_id, other_child.file_id}, set(pending))
         self.assertEqual({child.file_id: identity}, self.controller._Controller__persist.resume_source_identities)
 
+        # A noncanonical rendered branch and an ambiguous literal child do
+        # not keep a pending Queue, even when their apparent IDs are exact.
+        dot = ModelFile(".", True)
+        malformed = ModelFile("leaf.bin", False)
+        malformed.path_pair_id = "pair-a"
+        root.add_child(dot)
+        dot.add_child(malformed)
+        pending[malformed.file_id] = PendingQueueDispatch(0.0, malformed.full_path, "pair-a")
+        duplicate = ModelFile("different.bin", False)
+        duplicate.path_pair_id = "pair-a"
+        root.add_child(duplicate)
+        duplicate._ModelFile__name = sibling.name
+        self.controller._Controller__reconcile_queue_dispatch_pending()
+        self.assertEqual({other_child.file_id}, set(pending))
+        self.assertEqual({child.file_id: identity}, self.controller._Controller__persist.resume_source_identities)
+
     def test_resume_source_binding_waits_for_running_get_or_pget_status(self):
         file = ModelFile("resume.bin", False)
         self.controller._Controller__persist.resume_source_identities = {}

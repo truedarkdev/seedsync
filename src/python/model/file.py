@@ -1,6 +1,6 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from enum import Enum
 import json
@@ -649,3 +649,29 @@ class ModelFile:
         if path_pair_name is not None and type(path_pair_name) != str:
             raise TypeError
         self.__path_pair_name = path_pair_name
+
+
+def rendered_descendant_matches(
+        root: ModelFile, descendants: Iterable[str], file_id: str, *,
+        require_unique: bool, child_probes: int | None = None,
+) -> tuple[bool, int | None]:
+    """Check a rendered path from its selected root without changing the model.
+
+    Queue requires unique children at each level. The marker census uses a
+    bounded first-match hint over concrete ModelFiles and handles misses itself.
+    The budget charges every sibling in each visited directory.
+    """
+    file: ModelFile | None = root
+    for name in descendants:
+        if file is None or (require_unique and not file.is_dir) or (not require_unique and type(file) is not ModelFile):
+            return False, child_probes
+        if child_probes is not None:
+            child_probes -= file.child_count
+            if child_probes < 0:
+                return False, 0
+        matches = (child for child in file.iter_children() if child.name == name)
+        file = next(matches, None)
+        if require_unique and next(matches, None) is not None:
+            return False, child_probes
+    found = file is not None and (require_unique or type(file) is ModelFile) and file.file_id == file_id
+    return found, child_probes
