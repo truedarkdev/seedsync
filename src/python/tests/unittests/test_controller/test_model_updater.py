@@ -11487,8 +11487,8 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(live_id, candidate.file_id)
         self.assertEqual(99, live_model.get_file(live_id).remote_size)
 
-    def test_progressive_delta_snapshots_ids_once_for_multi_root_wave(self):
-        """A multi-root delta must not copy the live IDs once per root."""
+    def test_progressive_delta_uses_exact_index_without_root_id_snapshots(self):
+        """A multi-root delta checks only the selected canonical identities."""
         pair_id = "pair-a"
         first = ModelFile("identity-root", False)
         first.path_pair_id = pair_id
@@ -11520,16 +11520,17 @@ class TestModelUpdater(unittest.TestCase):
             datetime.now(), [scan_root("identity-root"), scan_root("second-root")], **scan_kwargs,
         )
         partial_model.get_file_ids = MagicMock(wraps=partial_model.get_file_ids)
-        live_file_ids = live_model.get_file_ids()
-        live_model.get_file_ids = MagicMock(return_value=live_file_ids)
+        live_model.get_file_ids = MagicMock(wraps=live_model.get_file_ids)
+        live_model.has_root_file = MagicMock(wraps=live_model.has_root_file)
 
         ModelUpdater(controller).update()
 
-        self.assertEqual(1, partial_model.get_file_ids.call_count)
-        self.assertEqual(1, live_model.get_file_ids.call_count)
+        partial_model.get_file_ids.assert_not_called()
+        live_model.get_file_ids.assert_not_called()
+        self.assertEqual({first.file_id, second.file_id}, {args[0] for args, _ in live_model.has_root_file.call_args_list})
         self.assertEqual(99, live_model.get_file(first.file_id).remote_size)
         self.assertEqual(88, live_model.get_file(second.file_id).remote_size)
-        self.assertIn(second.file_id, live_file_ids)
+        self.assertTrue(live_model.has_root_file(second.file_id))
 
     def test_progressive_delta_adds_exact_pair_root_beside_same_name_other_pair(self):
         candidate = ModelFile("identity-root", False)

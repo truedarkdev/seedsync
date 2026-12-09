@@ -100,6 +100,9 @@ from .active_progress_publication import (
     other_roots_need_reconciliation, replacement_status_evidence, status_rows_by_file_id,
     unique_status_rows,
 )
+from .root_publication import (
+    StructuralRootInstall, current_tree_file_count, rendered_node_count, selected_root_membership,
+)
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
 from .bounded_render import DetachedRender, OrdinaryLocalAdditionRender, PreparedRenderReturn
@@ -10679,6 +10682,15 @@ class ModelUpdater(_ControllerCoreAccess):
                     remote_file_ids,
                     protected_file_ids,
                 )
+
+        def finish_partial_install(publication: StructuralRootInstall) -> bool:
+            if not publication.finish():
+                return False
+            refresh = getattr(controller, "_refresh_model_file_command_identities_locked", None)
+            if callable(refresh):
+                refresh()
+            return True
+
         progressive_delta_applied = False
         active_only_change = getattr(model_builder, "has_only_pending_active_transfer_delta", None)
         unknown_overlay_only = False
@@ -10731,20 +10743,13 @@ class ModelUpdater(_ControllerCoreAccess):
                 **partial_diagnostic_kwargs,
             )
 
-            def tree_file_count(file: ModelFile) -> int:
-                return 1 + sum(tree_file_count(child) for child in file.get_children())
-
             with controller._Controller__model_lock:
-                current_tree_count = getattr(model, "tree_file_count", 0)
-                next_tree_count = current_tree_count if type(current_tree_count) is int else 0
-                # A progressive wave may carry several roots.  Both lookups
-                # return defensive sets, so take one authoritative snapshot
-                # per wave instead of rebuilding the complete live-ID set
-                # under this lock for every root.
-                partial_file_ids = partial_model.get_file_ids()
-                model_file_ids = model.get_file_ids()
+                publication = StructuralRootInstall(model)
+                partial_file_ids = selected_root_membership(partial_model, delta_file_ids)
+                model_file_ids = selected_root_membership(model, delta_file_ids)
+
                 def apply_progressive_delta() -> None:
-                    nonlocal progressive_delta_applied, next_tree_count, progressive_delta_eligible
+                    nonlocal progressive_delta_eligible
                     for file_id in delta_file_ids:
                         # ``Model.get_file`` retains unique bare-name lookup
                         # compatibility for legacy callers.  A progressive
@@ -10769,25 +10774,19 @@ class ModelUpdater(_ControllerCoreAccess):
                             continue
                         annotate_folder_move(new_file)
                         if file_id not in model_file_ids:
-                            model.add_file(new_file, structural_job_identity=structural_identity_for(new_file))
-                            model_file_ids.add(file_id)
-                            next_tree_count += tree_file_count(new_file)
-                            progressive_delta_applied = True
+                            publication.add(new_file, structural_identity_for(new_file))
                         else:
                             old_file = model.get_file(file_id)
                             floor_disposition, _ = apply_candidate_completion_floor(new_file)
                             if old_file != new_file:
                                 structural_identity = structural_identity_for(new_file)
-                                model.update_file(
-                                    new_file,
-                                    structural_job_identity=structural_identity,
-                                    publication_context=publication_route_floor_context(
+                                publication.update(
+                                    old_file, new_file, structural_identity,
+                                    publication_route_floor_context(
                                         new_file, "progressive_root", structural_identity,
                                         floor_disposition,
                                     ),
                                 )
-                                next_tree_count += tree_file_count(new_file) - tree_file_count(old_file)
-                                progressive_delta_applied = True
                 model.apply_authoritative_root_replacement(
                     apply_progressive_delta, replacement_statuses,
                     lambda file_id: getattr(
@@ -10795,13 +10794,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ).get(file_id, 0),
                     cached_mirror_owners=cached_mirror_replacement_owners(),
                 )
-                if progressive_delta_applied:
-                    model.set_tree_file_count(max(0, next_tree_count))
-                    refresh_identities = getattr(
-                        controller, "_refresh_model_file_command_identities_locked", None
-                    )
-                    if callable(refresh_identities):
-                        refresh_identities()
+                progressive_delta_applied = finish_partial_install(publication)
             if diagnostics is not None:
                 try:
                     diagnostics.increment("progressive_delta_root_visits", len(delta_file_ids))
@@ -10891,9 +10884,6 @@ class ModelUpdater(_ControllerCoreAccess):
                  bool(getattr(controller, "_Controller__pending_completion_file_names", set()))) and \
                 callable(pair_authorizer) and callable(pair_adopter)
 
-            def tree_file_count(file: ModelFile) -> int:
-                return 1 + sum(tree_file_count(child) for child in file.get_children())
-
             if pair_safe:
                 try:
                     if defer_pair_render:
@@ -10920,11 +10910,10 @@ class ModelUpdater(_ControllerCoreAccess):
                                 pair_build.previous_remote_files
                             )
                             selected_roots = tuple(pair_build.model.iter_files())
-                            next_tree_count = getattr(model, "tree_file_count", 0)
-                            next_tree_count = next_tree_count if type(next_tree_count) is int else 0
+                            next_tree_count = current_tree_file_count(model)
                             for file_id in previous_root_ids:
-                                next_tree_count -= tree_file_count(model.get_file(file_id))
-                            next_tree_count += sum(tree_file_count(file) for file in selected_roots)
+                                next_tree_count -= rendered_node_count(model.get_file(file_id))
+                            next_tree_count += sum(rendered_node_count(file) for file in selected_roots)
                             with _ModelFinalizationBreadcrumbSpan(
                                     controller, "candidate_composition", lftp_status_poll_correlation,
                             ), _ModelUpdateDurationSpan(
@@ -11417,9 +11406,6 @@ class ModelUpdater(_ControllerCoreAccess):
                     controller, lftp_status_poll_correlation, "active_delta_builder", active_delta_timing,
                 )
 
-            def tree_file_count(file: ModelFile) -> int:
-                return 1 + sum(tree_file_count(child) for child in file.get_children())
-
             with controller._Controller__model_lock:
                 authorization_rejection_diagnostics: object = {}
                 authorization_called = partial_build is not None and partial_model is not None
@@ -11458,8 +11444,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 if partial_model is None:
                     replacement_roots = []
                 else:
-                    current_tree_count = getattr(model, "tree_file_count", 0)
-                    next_tree_count = current_tree_count if type(current_tree_count) is int else 0
+                    publication = StructuralRootInstall(model)
                     replacement_roots: list[tuple[ModelFile, ModelFile]] = []
                     for file_id in active_delta_file_ids:
                         try:
@@ -11471,32 +11456,22 @@ class ModelUpdater(_ControllerCoreAccess):
                         replacement_roots.append((old_file, new_file))
                 if replacement_roots:
                     def apply_replacement_roots() -> None:
-                        nonlocal active_transfer_delta_applied, next_tree_count
                         for old_file, new_file in replacement_roots:
                             annotate_folder_move(new_file)
                             if old_file != new_file:
                                 structural_identity = structural_identity_for(new_file)
-                                model.update_file(
-                                    new_file,
-                                    structural_job_identity=structural_identity,
-                                    publication_context=publication_route_floor_context(
+                                publication.update(
+                                    old_file, new_file, structural_identity,
+                                    publication_route_floor_context(
                                         new_file, "active_delta", structural_identity,
                                     ),
                                 )
-                                next_tree_count += tree_file_count(new_file) - tree_file_count(old_file)
-                                active_transfer_delta_applied = True
 
                     _record_progress_lineage(
                         controller, lftp_status_poll_correlation, "active_delta_adoption",
                     )
                     apply_progress_replacement(apply_replacement_roots)
-                    if active_transfer_delta_applied:
-                        model.set_tree_file_count(max(0, next_tree_count))
-                        refresh_identities = getattr(
-                            controller, "_refresh_model_file_command_identities_locked", None
-                        )
-                        if callable(refresh_identities):
-                            refresh_identities()
+                    active_transfer_delta_applied = finish_partial_install(publication)
                     # Even when the rendered root happens to be equal, the
                     # builder can safely cache the live authoritative model;
                     # otherwise the unchanged status would force a needless
