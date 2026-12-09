@@ -128,7 +128,7 @@ from .pending_completion_proof import (
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
 from .scan.intake import (
-    completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
+    current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.authority_trace import (
@@ -140,6 +140,10 @@ from .scan.publication import (
     scan_side_publication, stamp_scan_authority_snapshot,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
+from .scan.source_settlement import (
+    OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
+    collect_local_root_sources, completed_pair_sources,
+)
 from .startup_resume import StartupStageListing, start_startup_stage_listing
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
@@ -4729,11 +4733,7 @@ class ModelUpdater(_ControllerCoreAccess):
         self.__local_addition_render = OrdinaryLocalAdditionRender()
         self.__child_reconcile_batches: dict[str, _ChildReconcileBatch] = {}
         self.__child_reconcile_requested_this_cycle: set[str] = set()
-        self.__remote_refresh_overlay_local_tokens: dict[str, tuple[str, int]] = {}
-        self.__remote_refresh_overlay_rechecks: dict[
-            str, tuple[tuple[str, int], tuple[str, int], float]
-        ] = {}
-        self.__remote_refresh_overlay_expired_remote_tokens: dict[str, tuple[str, int]] = {}
+        self.__remote_refresh_overlay = RemoteRefreshOverlay()
         self.__startup_local_refresh_remote_tokens: dict[str, tuple[str, int]] = {}
         self.__startup_stage_work: dict[Optional[str], _StartupStageWork] = {}
         self.__malformed_status_rechecks: dict[str, _MalformedStatusRecheck] = {}
@@ -9166,8 +9166,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 render_status.publication_epoch if render_status is not None else None,
             )
         # Update model builder state.
-        local_pair_sources_committed_for_event: dict[Optional[str], tuple[str, int]] = {}
-        remote_pair_sources_committed_for_event: dict[Optional[str], tuple[str, int]] = {}
+        pair_source_adoptions: dict[Optional[str], PairSourceAdoption] = {}
 
         def fallback_source_kwargs(
                 pair_id: Optional[str], *, local_supplied: bool, remote_supplied: bool,
@@ -9419,52 +9418,30 @@ class ModelUpdater(_ControllerCoreAccess):
                     model_builder, "unknown_local_path_pair_ids_snapshot", None,
                 )
                 if local_pair_replacer_capable and callable(local_pair_replacer):
-                    local_authority_tokens = {}
-                    local_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
-                    remote_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
-                    unknown_after_local_completion: Optional[set[Optional[str]]] = None
-                    if callable(unknown_snapshotter):
-                        local_authority_tokens = completed_source_tokens(
-                            latest_local_scan, local_accumulator,
-                            _current_scan_session_token(controller, "local"),
-                        )
-                        if local_authority_tokens:
-                            local_snapshot = local_accumulator.snapshot_for_pairs(set(local_authority_tokens))
-                            for (path_pair_id, _), source in local_snapshot.items():
-                                local_files_by_pair.setdefault(path_pair_id, []).append(source)
-                            locally_resolved_pair_ids = set(local_authority_tokens).difference(
-                                joint_unknown_local_ids,
-                            )
-                            unknown_after_local_completion = set(unknown_snapshotter()) \
-                                .difference(locally_resolved_pair_ids)
-
-                    remote_accumulator = getattr(
-                        controller, "_Controller__progressive_remote_scan_state", None,
-                    )
-                    remote_authority_tokens = completed_source_tokens(
-                        latest_remote_scan, remote_accumulator,
+                    local_sources = completed_pair_sources(
+                        latest_local_scan, local_accumulator, _current_scan_session_token(controller, "local"),
+                    ) if callable(unknown_snapshotter) else {}
+                    unknown_after_local = set(unknown_snapshotter()) - (local_sources.keys() - joint_unknown_local_ids) \
+                        if local_sources else None
+                    remote_sources = completed_pair_sources(
+                        latest_remote_scan,
+                        getattr(controller, "_Controller__progressive_remote_scan_state", None),
                         _current_scan_session_token(controller, "remote"),
                     )
-                    if remote_authority_tokens:
-                        remote_snapshot = remote_accumulator.snapshot_for_pairs(set(remote_authority_tokens))
-                        for (path_pair_id, _), source in remote_snapshot.items():
-                            remote_files_by_pair.setdefault(path_pair_id, []).append(source)
-
-                    for path_pair_id in local_authority_tokens.keys() | remote_authority_tokens.keys():
-                        local_completed = path_pair_id in local_authority_tokens
-                        remote_completed = path_pair_id in remote_authority_tokens
+                    for pair_id in local_sources.keys() | remote_sources.keys():
+                        local_source, remote_source = local_sources.get(pair_id), remote_sources.get(pair_id)
                         local_pair_replacer(
-                            path_pair_id,
-                            local_files_by_pair.get(path_pair_id, []) if local_completed else None,
-                            remote_files_by_pair.get(path_pair_id, []) if remote_completed else None,
-                            unknown_after_local_completion if local_completed else None,
-                            **fallback_source_kwargs(path_pair_id, local_supplied=local_completed,
-                                                     remote_supplied=remote_completed),
+                            pair_id, local_source.roots if local_source is not None else None,
+                            remote_source.roots if remote_source is not None else None,
+                            unknown_after_local if local_source is not None else None,
+                            **fallback_source_kwargs(
+                                pair_id, local_supplied=local_source is not None, remote_supplied=remote_source is not None,
+                            ),
                         )
-                        if local_completed:
-                            local_pair_sources_committed_for_event[path_pair_id] = local_authority_tokens[path_pair_id]
-                        if remote_completed:
-                            remote_pair_sources_committed_for_event[path_pair_id] = remote_authority_tokens[path_pair_id]
+                        pair_source_adoptions[pair_id] = PairSourceAdoption(
+                            local_source.token if local_source is not None else None,
+                            remote_source.token if remote_source is not None else None,
+                        )
             if progressive_joint_publication_allowed and not local_source_render_waiting:
                 if joint_reconciliation_final:
                     # A later completed progressive scan can replace exactly
@@ -10692,7 +10669,7 @@ class ModelUpdater(_ControllerCoreAccess):
         render_state = "ordinary"
         source_phase_due = progressive_scan_event_arrived
         if lane is not None and source_phase_due and not lane.in_use:
-            committed_pairs = set(local_pair_sources_committed_for_event) | set(remote_pair_sources_committed_for_event)
+            committed_pairs = set(pair_source_adoptions)
             for result in (latest_local_scan, latest_remote_scan):
                 if result is not None and not result.failed and result.is_scan_final:
                     committed_pairs.update(result.completed_path_pair_ids)
@@ -10710,8 +10687,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     and result.completed_path_pair_ids == {selected_pair}
                 )
             if (same_final_source(latest_local_scan) and same_final_source(latest_remote_scan)
-                    and set(local_pair_sources_committed_for_event).issubset({selected_pair})
-                    and set(remote_pair_sources_committed_for_event).issubset({selected_pair})):
+                    and pair_source_adoptions.keys() <= {selected_pair}):
                 # Compare existing proof identities on the accepted source
                 # event only. Ordinary progress polls do not enumerate them.
                 detached_source_inputs = local_accumulator.current_root_scan_sources()
@@ -14017,126 +13993,27 @@ class ModelUpdater(_ControllerCoreAccess):
         source_settlement_waiting = (
             lane is not None and lane.in_use and lane.defer_source_phase and not full_build_triggered
         )
-        remote_refresh_rechecks = self.__remote_refresh_overlay_rechecks
-        expired_remote_tokens = self.__remote_refresh_overlay_expired_remote_tokens
+        remote_refresh = self.__remote_refresh_overlay
         if (not source_settlement_waiting and progressive_mode and joint_reconciler is not None
-                and callable(setter_unknown_local) and (progressive_scan_event_arrived or remote_refresh_rechecks)):
+                and callable(setter_unknown_local) and (progressive_scan_event_arrived or remote_refresh.has_rechecks())):
             with controller._Controller__model_lock, ExitStack() as scan_admission:
-                overlay = set(progressive_unknown_before_event)
-                if progressive_scan_event_arrived:
-                    overlay = set(joint_unknown_local_ids) if progressive_source_buckets_adopted else \
-                        progressive_unknown_before_event.union(joint_unknown_local_ids)
-                    overlay.difference_update(local_noop_inventory_completion_ids)
-                    overlay.difference_update(local_pair_sources_committed_for_event.keys() - joint_unknown_local_ids)
-
-                remote_refresh_tokens = self.__remote_refresh_overlay_local_tokens
-                standing_local_remote_additions: set[str] = set()
-                configured_pairs = set(controller._Controller__path_pairs_by_id)
-                remote_refresh_pairs = set(remote_refresh_tokens).union(
-                    (joint_unknown_local_ids - progressive_unknown_before_event)
-                    .intersection(local_reconciled_before_ids)
-                    if progressive_scan_event_arrived else set()
-                ).intersection(configured_pairs)
-                local_process = controller._Controller__local_scan_process
-                remote_process = controller._Controller__remote_scan_process
-                remote_accumulator = getattr(controller, "_Controller__progressive_remote_scan_state", None)
-                if remote_refresh_pairs and isinstance(local_process, ScannerProcess) and \
-                        isinstance(remote_process, ScannerProcess) and \
-                        isinstance(local_accumulator, _ProgressiveScanAccumulator) and \
-                        isinstance(remote_accumulator, _ProgressiveScanAccumulator) and \
-                        local_accumulator.session_token == local_process.session_token and \
-                        remote_accumulator.session_token == remote_process.session_token:
-                    scan_tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
-                    local_scan_tokens = scan_tokens.get("local", {})
-                    remote_scan_tokens = scan_tokens.get("remote", {})
-                    complete_local_ids = local_accumulator.completed_pairs() - local_accumulator.incomplete_pairs()
-                    complete_remote_ids = remote_accumulator.completed_pairs() - remote_accumulator.incomplete_pairs()
-                    local_failure_tokens = getattr(latest_local_scan, "_scan_failure_tokens_by_pair", {})
-                    now = time.monotonic()
-                    for pair_id in remote_refresh_pairs:
-                        local_token = local_scan_tokens.get(pair_id)
-                        if pair_id not in overlay or not isinstance(local_failure_tokens, dict) or \
-                                pair_id in local_failure_tokens or \
-                                    local_accumulator.has_pair_move_invalidations(pair_id) or \
-                                not isinstance(local_token, tuple) or len(local_token) != 2 or \
-                                local_token[0] != local_process.session_token or \
-                                type(local_token[1]) is not int or local_token[1] < 0:
-                            remote_refresh_tokens.pop(pair_id, None)
-                            remote_refresh_rechecks.pop(pair_id, None)
-                            continue
-                        if pair_id not in complete_local_ids:
-                            # Do not publish through a local work-in-progress.
-                            # Keep only an existing origin, so a later exact
-                            # local adoption can re-anchor it.
-                            remote_refresh_rechecks.pop(pair_id, None)
-                            continue
-                        previous_local = remote_refresh_tokens.get(pair_id)
-                        if previous_local is None and pair_id not in progressive_unknown_before_event and \
-                                pair_id not in complete_remote_ids:
-                            # The overlay was introduced solely by remote uncertainty.
-                            remote_refresh_tokens[pair_id] = local_token
-                            if latest_remote_scan is not None and not latest_remote_scan.failed and \
-                                    not latest_remote_scan.is_scan_final and \
-                                    self._current_pair_scan_token(local_process, pair_id, local_token):
-                                standing_local_remote_additions.add(pair_id)
-                        elif previous_local != local_token:
-                            remote_refresh_rechecks.pop(pair_id, None)
-                            if previous_local is not None and previous_local[0] == local_token[0] and \
-                                    previous_local[1] < local_token[1] and \
-                                    local_pair_sources_committed_for_event.get(pair_id) == local_token:
-                                # A new local token must come from this update's actual bucket adoption.
-                                remote_refresh_tokens[pair_id] = local_token
-                            else:
-                                remote_refresh_tokens.pop(pair_id, None)
-                                continue
-                        remote_token = remote_scan_tokens.get(pair_id)
-                        if pair_id not in complete_remote_ids or pair_id in joint_unknown_local_ids:
-                            remote_refresh_rechecks.pop(pair_id, None)
-                            continue
-                        pending = remote_refresh_rechecks.get(pair_id)
-                        if pending is not None and pending[:2] != (local_token, remote_token):
-                            remote_refresh_rechecks.pop(pair_id, None)
-                            pending = None
-                        if pending is not None and pending[2] <= now:
-                            # Expiry revokes this completion's proof, not the
-                            # independent evidence that the overlay began
-                            # during remote uncertainty.
-                            remote_refresh_rechecks.pop(pair_id, None)
-                            expired_remote_tokens[pair_id] = pending[1]
-                            continue
-                        if pending is None and remote_token is not None and \
-                                remote_pair_sources_committed_for_event.get(pair_id) == remote_token:
-                            expired_token = expired_remote_tokens.get(pair_id)
-                            if expired_token is not None and expired_token[0] == remote_token[0] and \
-                                    remote_token[1] <= expired_token[1]:
-                                continue
-                            remote_refresh_rechecks[pair_id] = (
-                                local_token, remote_token, now + self._REMOTE_OVERLAY_RECHECK_SECONDS,
-                            )
-                    resolved_remote_pairs = remote_refresh_rechecks.keys() & remote_refresh_pairs
-                    if resolved_remote_pairs and local_process.root_scan_admission_lock.acquire(blocking=False):
-                        scan_admission.callback(local_process.root_scan_admission_lock.release)
-                        if remote_process.root_scan_admission_lock.acquire(blocking=False):
-                            scan_admission.callback(remote_process.root_scan_admission_lock.release)
-                            for pair_id in resolved_remote_pairs:
-                                local_token, remote_token, _ = remote_refresh_rechecks.pop(pair_id)
-                                if not self._current_pair_scan_token(local_process, pair_id, local_token):
-                                    del remote_refresh_tokens[pair_id]
-                                elif self._current_pair_scan_token(remote_process, pair_id, remote_token):
-                                    overlay.discard(pair_id)
-                                    del remote_refresh_tokens[pair_id]
-                else:
-                    remote_refresh_tokens.clear()
-                    remote_refresh_rechecks.clear()
-                for pair_id in remote_refresh_tokens.keys() - configured_pairs:
-                    del remote_refresh_tokens[pair_id]
-                    remote_refresh_rechecks.pop(pair_id, None)
-                for pair_id in expired_remote_tokens.keys() - remote_refresh_tokens.keys():
-                    del expired_remote_tokens[pair_id]
+                wave = SourceSettlementWave(
+                    progressive_scan_event_arrived, joint_unknown_local_ids, local_reconciled_before_ids,
+                    local_noop_inventory_completion_ids, pair_source_adoptions, progressive_source_buckets_adopted,
+                )
+                scans = OverlayScans(
+                    controller._Controller__local_scan_process, controller._Controller__remote_scan_process,
+                    local_accumulator, getattr(controller, "_Controller__progressive_remote_scan_state", None),
+                    getattr(controller, "_Controller__scan_authority_tokens", {}), latest_local_scan, latest_remote_scan,
+                )
+                publication = remote_refresh.settle(
+                    progressive_unknown_before_event, wave, controller._Controller__path_pairs_by_id.keys(),
+                    scans, scan_admission, recheck_seconds=self._REMOTE_OVERLAY_RECHECK_SECONDS,
+                )
+                overlay = publication.unknown
                 unknown_overlay_changed = overlay != progressive_unknown_before_event
                 progressive_unknown_after_event = set(overlay)
-                added = overlay - progressive_unknown_before_event
-                if added and added <= standing_local_remote_additions and isinstance(model_builder, ModelBuilder):
+                if publication.retain_standing_local_progress and isinstance(model_builder, ModelBuilder):
                     model_builder.set_unknown_local_path_pair_ids(overlay, standing_local_progress_model=model)
                 else:
                     setter_unknown_local(overlay)
@@ -14147,49 +14024,33 @@ class ModelUpdater(_ControllerCoreAccess):
         # an unreadable sibling keeps that pair overlaid as unknown.
         local_root_source_adopter = getattr(model_builder, "adopt_local_root_scan_sources", None)
         if callable(local_root_source_adopter) and not source_settlement_waiting:
-            local_root_sources: dict[str, tuple[SystemFile, str, int]] = {}
-            local_root_source_adoption_succeeded = False
-            local_root_source_route = "nonprogressive_empty"
-            local_root_source_input_known = False
-            local_accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-            if progressive_mode and isinstance(local_accumulator, _ProgressiveScanAccumulator):
-                try:
-                    local_root_sources = (
-                        detached_source_inputs if detached_source_inputs is not None
-                        else local_accumulator.current_root_scan_sources()
-                    )
-                    pending_local_addition = local_source_render.pending
-                    if pending_local_addition is not None:
-                        # The directory proof writer also adopts regular source
-                        # objects. Keep this reserved source under the same cut.
-                        local_root_sources.pop(pending_local_addition.file_id, None)
-                    local_root_source_route = "progressive_root_sources" if local_root_sources else \
-                        "progressive_root_sources_empty"
-                    local_root_source_input_known = True
-                except Exception:
-                    local_root_sources = {}
-                    local_root_source_route = "source_collection_failed"
-            elif progressive_mode:
-                local_root_source_route = "accumulator_missing"
-            def adopt_local_root_sources():
+            pending_local_addition = local_source_render.pending
+            # The root proof writer may also adopt regular sources. Exclude
+            # the exact source already reserved by detached Local addition.
+            proof_inputs = collect_local_root_sources(
+                progressive_mode, getattr(controller, "_Controller__progressive_local_scan_state", None),
+                detached_source_inputs, pending_local_addition.file_id if pending_local_addition is not None else None,
+            )
+            local_root_sources = proof_inputs.sources
+            try:
                 with controller._Controller__model_lock:
-                    return _run_local_root_proof_writer(
-                        controller, model_builder, "adopt_local_root_scan_sources", local_root_source_route,
+                    _run_local_root_proof_writer(
+                        controller, model_builder, "adopt_local_root_scan_sources", proof_inputs.route,
                         lambda: local_root_source_adopter(local_root_sources),
                         target_ids=lambda: diagnostic_target_root_ids(
                             local_root_sources.keys(), root_proof=True,
                             current_active_ids=active_lftp_status_file_ids,
                         ),
-                        input_sources=local_root_sources if local_root_source_input_known else None,
-                        input_presence="unknown" if not local_root_source_input_known else "absent",
+                        input_sources=local_root_sources if proof_inputs.input_known else None,
+                        input_presence="absent" if proof_inputs.input_known else "unknown",
                     )
-            try:
-                adopt_local_root_sources()
-                local_root_source_adoption_succeeded = True
             except Exception:
                 # Failed source adoption must not publish Queue proof or fail
                 # the ordinary model-update cycle.
+                local_root_source_adoption_succeeded = False
                 controller.logger.debug("Ignoring local root source adoption failure", exc_info=True)
+            else:
+                local_root_source_adoption_succeeded = True
             if progressive_mode and local_root_source_adoption_succeeded:
                 selected = _private_terminal_target()
                 if selected is not None:
