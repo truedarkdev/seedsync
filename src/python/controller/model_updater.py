@@ -116,8 +116,10 @@ from .lftp_status_intake import (
 )
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
 from .pending_completion_floor import (
-    PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence,
-    merge_pending_completion_counters, project_pending_completion_floor,
+    PendingCompletionPublication as _PendingCompletionPublication,
+    PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence, PendingFloorProvenance,
+    completion_job_identity, merge_pending_completion_counters, pending_floor_entry,
+    pending_floor_provenance, project_pending_completion_floor,
 )
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
@@ -1310,13 +1312,9 @@ def _completion_entry_sort_key(
     return tuple(_completion_optional_sort_key(value) for value in entry)
 
 
-@dataclass(frozen=True)
-class _PendingCompletionPublication:
-    """One accepted presentation retained while physical completion is pending."""
-
-    overlay: ActiveProgressOverlay
-    job_identity: Optional[tuple[int, str]]
-    retired_at: Optional[datetime] = field(default=None, compare=False)
+def _completion_job_correlation(value: object) -> Optional[str]:
+    identity = completion_job_identity(value)
+    return opaque_trace_correlation("{}:{}".format(identity[0], identity[1])) if identity else None
 
 
 def _pending_regular_retirement_current(controller: object, file_id: str, record: object) -> bool:
@@ -5596,19 +5594,9 @@ class ModelUpdater(_ControllerCoreAccess):
                         observed = identities.get(file_id)
                         if observed is None:
                             return "not_reported"
-                        if not (
-                                isinstance(expected, tuple) and len(expected) == 2 and
-                                type(expected[0]) is int and expected[0] >= 0 and
-                                isinstance(expected[1], str) and bool(expected[1])):
+                        if completion_job_identity(expected) is None:
                             return "retired_identity_unavailable"
                         return "matching" if observed == expected else "different"
-
-                    def job_correlation(identity: object) -> Optional[str]:
-                        if isinstance(identity, tuple) and len(identity) == 2 and \
-                                type(identity[0]) is int and identity[0] >= 0 and \
-                                isinstance(identity[1], str) and identity[1]:
-                            return opaque_trace_correlation("{}:{}".format(identity[0], identity[1]))
-                        return None
 
                     for file_id in sorted(completed_file_ids):
                         expected = retired_identities.get(file_id) \
@@ -5669,7 +5657,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 "retired_identity_source": identity_source,
                                 "root_checkpoint_state": checkpoint_state,
                                 "root_checkpoint_freshness": checkpoint_freshness,
-                                "retired_job_correlation": job_correlation(expected),
+                                "retired_job_correlation": _completion_job_correlation(expected),
                             },
                             poll_correlation=poll_correlation,
                         )
@@ -5926,60 +5914,38 @@ class ModelUpdater(_ControllerCoreAccess):
         return decision
 
     @staticmethod
-    def _pending_completion_provenance_identity(
+    def _pending_completion_provenance(
         controller: _ControllerCoreAccess, file_id: str,
-    ) -> Optional[tuple[int, str]]:
-        """Read the stale identity before pending-completion cleanup mutates it."""
-        identities = getattr(
-            controller, "_Controller__pending_completion_progress_floor_identities", None,
+    ) -> PendingFloorProvenance:
+        publications = getattr(controller, "_Controller__pending_completion_publications", None)
+        identities = getattr(controller, "_Controller__pending_completion_progress_floor_identities", None)
+        return pending_floor_provenance(
+            pending_floor_entry(identities, file_id),
+            publications.get(file_id) if isinstance(publications, dict) else None,
         )
-        if isinstance(identities, dict) and file_id in identities:
-            identity = identities[file_id]
-        else:
-            publication = getattr(
-                controller, "_Controller__pending_completion_publications", {},
-            ).get(file_id)
-            identity = publication.job_identity \
-                if isinstance(publication, _PendingCompletionPublication) else None
-        if isinstance(identity, tuple) and len(identity) == 2 and \
-                type(identity[0]) is int and identity[0] >= 0 and \
-                isinstance(identity[1], str) and identity[1]:
-            return identity
-        return None
 
     @staticmethod
     def _clear_pending_completion_progress_floor(
-        controller: _ControllerCoreAccess, file_id: str,
+        controller: _ControllerCoreAccess, file_id: str, *, invalidate: bool = False,
     ) -> None:
-        """Clear the floor and its retirement identity at a lifecycle boundary."""
-        expected_identity = ModelUpdater._pending_completion_provenance_identity(
-            controller, file_id,
-        )
+        """Consume the exact floor, optionally fencing later old-model counter seeding."""
+        expected_identity = ModelUpdater._pending_completion_provenance(controller, file_id).identity
         getattr(
             controller, "_Controller__pending_completion_progress_floors", {},
         ).pop(file_id, None)
-        getattr(
-            controller, "_Controller__pending_completion_progress_floor_identities", {},
-        ).pop(file_id, None)
+        identities = getattr(controller, "_Controller__pending_completion_progress_floor_identities", None)
+        if isinstance(identities, dict):
+            if invalidate:
+                identities[file_id] = None
+            else:
+                identities.pop(file_id, None)
         getattr(
             controller, "_Controller__pending_completion_progress_floor_overlay_ids", set(),
         ).discard(file_id)
         getattr(
             controller, "_Controller__pending_completion_publications", {},
         ).pop(file_id, None)
-        ModelUpdater._clear_published_file_job_identity(
-            controller, file_id, expected_identity,
-        )
-
-    @staticmethod
-    def _clear_published_file_job_identity(
-        controller: _ControllerCoreAccess, file_id: str,
-        expected_job_identity: Optional[tuple[int, str]],
-    ) -> None:
-        """Clear one consumed Model identity only if it still matches."""
-        if not isinstance(expected_job_identity, tuple) or len(expected_job_identity) != 2 or \
-                type(expected_job_identity[0]) is not int or expected_job_identity[0] < 0 or \
-                not isinstance(expected_job_identity[1], str) or not expected_job_identity[1]:
+        if expected_identity is None:
             return
         model = getattr(controller, "_Controller__model", None)
         clear_provenance = getattr(model, "clear_published_file_job_identity_if_matches", None)
@@ -5988,9 +5954,9 @@ class ModelUpdater(_ControllerCoreAccess):
             try:
                 if model_lock is not None and callable(getattr(model_lock, "__enter__", None)):
                     with model_lock:
-                        clear_provenance(file_id, expected_job_identity)
+                        clear_provenance(file_id, expected_identity)
                 else:
-                    clear_provenance(file_id, expected_job_identity)
+                    clear_provenance(file_id, expected_identity)
             except (AttributeError, TypeError):
                 pass
 
@@ -5998,50 +5964,7 @@ class ModelUpdater(_ControllerCoreAccess):
     def _invalidate_pending_completion_progress_floor(
         controller: _ControllerCoreAccess, file_id: str,
     ) -> None:
-        """Retire a floor while blocking old-model counters from re-seeding it."""
-        expected_identity = ModelUpdater._pending_completion_provenance_identity(
-            controller, file_id,
-        )
-        getattr(
-            controller, "_Controller__pending_completion_progress_floors", {},
-        ).pop(file_id, None)
-        identities = getattr(
-            controller, "_Controller__pending_completion_progress_floor_identities", None,
-        )
-        if isinstance(identities, dict):
-            identities[file_id] = None
-        getattr(
-            controller, "_Controller__pending_completion_progress_floor_overlay_ids", set(),
-        ).discard(file_id)
-        getattr(
-            controller, "_Controller__pending_completion_publications", {},
-        ).pop(file_id, None)
-        ModelUpdater._clear_published_file_job_identity(
-            controller, file_id, expected_identity,
-        )
-
-    @staticmethod
-    def _pending_completion_progress_floor_invalidated(
-        controller: _ControllerCoreAccess, file_id: str,
-    ) -> bool:
-        """Whether a replacement boundary has blocked old candidate counters."""
-        identities = getattr(
-            controller, "_Controller__pending_completion_progress_floor_identities", None,
-        )
-        return isinstance(identities, dict) and file_id in identities and identities[file_id] is None
-
-    @staticmethod
-    def _has_pending_completion_publication(controller: _ControllerCoreAccess, file_id: str) -> bool:
-        """Check the controller-owned handoff independently of the live overlay."""
-        publications = getattr(controller, "_Controller__pending_completion_publications", None)
-        publication = publications.get(file_id) if isinstance(publications, dict) else None
-        if not isinstance(publication, _PendingCompletionPublication):
-            return False
-        identity = publication.job_identity
-        return isinstance(identity, tuple) and len(identity) == 2 and \
-            type(identity[0]) is int and identity[0] >= 0 and \
-            isinstance(identity[1], str) and bool(identity[1]) and \
-            not ModelUpdater._pending_completion_progress_floor_invalidated(controller, file_id)
+        ModelUpdater._clear_pending_completion_progress_floor(controller, file_id, invalidate=True)
 
     def _capture_pending_completion_progress_floor(
         self,
@@ -6057,11 +5980,7 @@ class ModelUpdater(_ControllerCoreAccess):
         latest_active_scan: object = None,
     ) -> tuple[Optional[tuple[Optional[int], Optional[int]]], bool, Optional[tuple[int, str]]]:
         """Capture accepted live counters before retirement evicts their source."""
-        retired_identity_valid = (
-            isinstance(retired_job_identity, tuple) and len(retired_job_identity) == 2 and
-            type(retired_job_identity[0]) is int and retired_job_identity[0] >= 0 and
-            isinstance(retired_job_identity[1], str) and bool(retired_job_identity[1])
-        )
+        retired_identity_valid = completion_job_identity(retired_job_identity) is not None
         retired_identity_state = (
             "available" if retired_identity_valid else
             "absent" if retired_job_identity is None else "invalid"
@@ -6105,13 +6024,6 @@ class ModelUpdater(_ControllerCoreAccess):
             checkpoint_state, checkpoint_freshness = self._completion_root_checkpoint(
                 file_id, latest_active_scan, retired_at,
             )
-            def job_correlation(identity: object) -> Optional[str]:
-                if isinstance(identity, tuple) and len(identity) == 2 and \
-                        type(identity[0]) is int and identity[0] >= 0 and \
-                        isinstance(identity[1], str) and identity[1]:
-                    return opaque_trace_correlation("{}:{}".format(identity[0], identity[1]))
-                return None
-
             self._record_completion_gate_breadcrumb(
                 file_id,
                 "completion_progress_floor_capture",
@@ -6141,8 +6053,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     "published_eligibility": published_eligibility,
                     "published_display_union": published_display_union,
                     "published_coverage": published_coverage,
-                    "retired_job_correlation": job_correlation(retired_job_identity),
-                    "published_job_correlation": job_correlation(published_identity),
+                    "retired_job_correlation": _completion_job_correlation(retired_job_identity),
+                    "published_job_correlation": _completion_job_correlation(published_identity),
                     "capture_source": capture_source,
                     "outcome": outcome,
                 },
@@ -6152,11 +6064,7 @@ class ModelUpdater(_ControllerCoreAccess):
         overlay = overlays.get(file_id)
         overlay_identity = overlay_identities.get(file_id)
         if isinstance(overlay, ActiveProgressOverlay):
-            if not (
-                    isinstance(overlay_identity, tuple) and len(overlay_identity) == 2 and
-                    type(overlay_identity[0]) is int and overlay_identity[0] >= 0 and
-                    isinstance(overlay_identity[1], str) and overlay_identity[1]
-            ):
+            if completion_job_identity(overlay_identity) is None:
                 overlay_state = "identity_invalid"
                 record_capture("overlay_identity_invalid")
                 return None, False, None
@@ -8817,13 +8725,13 @@ class ModelUpdater(_ControllerCoreAccess):
         ) -> tuple[str, bool]:
             file_id = file.file_id
             floor = controller._Controller__pending_completion_progress_floors.get(file_id)
-            if floor is None:
-                if prior is None:
-                    return ("none" if adding else "not_called"), False
-                if self._pending_completion_progress_floor_invalidated(controller, file_id):
-                    return "invalidated", False
+            if floor is None and prior is None:
+                return ("none" if adding else "not_called"), False
+            provenance = self._pending_completion_provenance(controller, file_id)
+            if floor is None and provenance.invalidated:
+                return "invalidated", False
             pending = file_id in pending_completion_file_ids()
-            committed = pending and self._has_pending_completion_publication(controller, file_id)
+            committed = pending and provenance.committed
             presentation = pending and (committed or file_id in getattr(
                 controller, "_Controller__pending_completion_progress_floor_overlay_ids", set(),
             ))
@@ -10275,10 +10183,9 @@ class ModelUpdater(_ControllerCoreAccess):
                         except Exception:
                             _private_status_join_incomplete(controller, file_id, "terminal_regular_gate")
                         return result
-                    publications = getattr(controller, "_Controller__pending_completion_publications", {})
-                    publication = publications.get(file_id) if isinstance(publications, dict) else None
-                    identity = self._pending_completion_provenance_identity(controller, file_id)
-                    if not isinstance(publication, _PendingCompletionPublication) or \
+                    provenance = self._pending_completion_provenance(controller, file_id)
+                    publication, identity = provenance.publication, provenance.identity
+                    if publication is None or \
                             not isinstance(publication.retired_at, datetime) or identity is None or \
                             identity != publication.job_identity or identity[1] != "pget":
                         return regular_gate(False, "retirement_identity_unavailable_or_mismatch", publication=publication)
@@ -12019,19 +11926,15 @@ class ModelUpdater(_ControllerCoreAccess):
                     file_id, **current_local_scan_authority_kwargs,
                 ) is True
 
-            def candidate_has_resumable_checkpoint(file_id: str) -> bool:
+            def candidate_has_resumable_checkpoint(file_id: str, provenance: PendingFloorProvenance) -> bool:
                 """Require this update's physical active-scan sidecar proof.
 
                 Candidate fields can be reconstructed from a retained Builder
                 snapshot after the sidecar has disappeared.  They are useful
                 diagnostics but cannot revoke the retired-job publication.
                 """
-                publications = getattr(
-                    controller, "_Controller__pending_completion_publications", {},
-                )
-                publication = publications.get(file_id) if isinstance(publications, dict) else None
-                retired_at = publication.retired_at \
-                    if isinstance(publication, _PendingCompletionPublication) else None
+                publication = provenance.publication
+                retired_at = publication.retired_at if publication is not None else None
                 # A directory checkpoint belongs to the accepted FINAL/STAGING
                 # source, not the active overlay or its reconstructed counters.
                 try:
@@ -12039,9 +11942,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 except ModelError:
                     return False
                 if pending_file.is_dir:
-                    pending_identity = self._pending_completion_provenance_identity(controller, file_id)
-                    if not isinstance(publication, _PendingCompletionPublication) or \
-                            pending_identity is None or pending_identity[1] != "mirror" or \
+                    if provenance.identity is None or provenance.identity[1] != "mirror" or \
                             not isinstance(retired_at, datetime) or \
                             pending_file.full_path != pending_file.name or \
                             pending_file.path_pair_id not in reconciled_remote_path_pair_ids:
@@ -12518,10 +12419,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ):
                         overlay = overlays.get(file.file_id)
                         identity = identities.get(file.file_id)
-                        if not isinstance(overlay, ActiveProgressOverlay) or \
-                                not isinstance(identity, tuple) or len(identity) != 2 or \
-                                type(identity[0]) is not int or identity[0] < 0 or \
-                                not isinstance(identity[1], str) or not identity[1]:
+                        if not isinstance(overlay, ActiveProgressOverlay) or completion_job_identity(identity) is None:
                             continue
                         return overlay
                     overlay_reader = getattr(model, "active_progress_overlay", None)
@@ -12536,19 +12434,18 @@ class ModelUpdater(_ControllerCoreAccess):
                                 if isinstance(identities, dict) else None
                         except (AttributeError, TypeError):
                             return None
-                        if isinstance(overlay, ActiveProgressOverlay) and \
-                                isinstance(identity, tuple) and len(identity) == 2 and \
-                                type(identity[0]) is int and identity[0] >= 0 and \
-                                isinstance(identity[1], str) and identity[1]:
+                        if isinstance(overlay, ActiveProgressOverlay) and completion_job_identity(identity) is not None:
                             return overlay
                     return None
 
                 def remember_pending_completion_floor(file: ModelFile) -> None:
                     if file.file_id not in pending_completion_file_ids():
                         return
-                    if self._pending_completion_progress_floor_invalidated(
-                            controller, file.file_id,
-                    ):
+                    floor_identities = getattr(
+                        controller, "_Controller__pending_completion_progress_floor_identities", None,
+                    )
+                    floor_identity = floor_identities.get(file.file_id) if isinstance(floor_identities, dict) else None
+                    if floor_identity is None and pending_floor_entry(floor_identities, file.file_id) is None:
                         return
                     previous = controller._Controller__pending_completion_progress_floors.get(file.file_id)
                     overlay = accepted_active_progress_overlay(file)
@@ -12567,11 +12464,6 @@ class ModelUpdater(_ControllerCoreAccess):
                     publications = getattr(
                         controller, "_Controller__pending_completion_publications", None,
                     )
-                    floor_identity = getattr(
-                        controller,
-                        "_Controller__pending_completion_progress_floor_identities",
-                        {},
-                    ).get(file.file_id)
                     if isinstance(publications, dict) and overlay is not None and floor_identity is not None:
                         previous_publication = publications.get(file.file_id)
                         publications[file.file_id] = _PendingCompletionPublication(
@@ -13030,11 +12922,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 # before diffing, so a retained Builder PGET snapshot cannot
                 # repaint it as live progress after the release decision.
                 for pending_file_id in pending_completion_file_ids():
-                    if not candidate_has_resumable_checkpoint(pending_file_id):
+                    provenance = self._pending_completion_provenance(controller, pending_file_id)
+                    if not candidate_has_resumable_checkpoint(pending_file_id, provenance):
                         continue
-                    release_identity = self._pending_completion_provenance_identity(
-                        controller, pending_file_id,
-                    ) or retired_job_identities.get(pending_file_id)
+                    release_identity = provenance.identity or retired_job_identities.get(pending_file_id)
                     # A current Builder snapshot can belong to a newer job
                     # with the same file id. Passive sidecar release is only
                     # safe when this pending transaction retained its own
@@ -13480,53 +13371,30 @@ class ModelUpdater(_ControllerCoreAccess):
                                 controller, "_Controller__pending_completion_progress_floors", {},
                             )
                             floor = floors.get(file_id) if isinstance(floors, dict) else None
-                            floor_identities = getattr(
-                                controller,
-                                "_Controller__pending_completion_progress_floor_identities", {},
-                            )
-                            floor_identity = floor_identities.get(file_id) \
-                                if isinstance(floor_identities, dict) else None
-                            floor_identity_valid = isinstance(floor_identity, tuple) and \
-                                len(floor_identity) == 2 and type(floor_identity[0]) is int and \
-                                floor_identity[0] >= 0 and isinstance(floor_identity[1], str) and \
-                                bool(floor_identity[1])
+                            provenance = self._pending_completion_provenance(controller, file_id)
                             publications = getattr(
                                 controller, "_Controller__pending_completion_publications", {},
                             )
                             publication = publications.get(file_id) \
                                 if isinstance(publications, dict) else None
                             publication_identity = getattr(publication, "job_identity", None)
-                            publication_valid = isinstance(publication, _PendingCompletionPublication) and \
-                                isinstance(publication_identity, tuple) and \
-                                len(publication_identity) == 2 and \
-                                type(publication_identity[0]) is int and publication_identity[0] >= 0 and \
-                                isinstance(publication_identity[1], str) and bool(publication_identity[1]) and \
-                                not self._pending_completion_progress_floor_invalidated(
-                                    controller, file_id,
-                                )
                             floor_overlay_ids = getattr(
                                 controller,
                                 "_Controller__pending_completion_progress_floor_overlay_ids", set(),
                             )
                             presentation_eligible = pending and (
-                                file_id in floor_overlay_ids or publication_valid
+                                file_id in floor_overlay_ids or provenance.committed
                             )
 
                             overlay = direct_published_overlays.get(file_id) or \
                                 direct_prior_overlays.get(file_id) or getattr(publication, "overlay", None)
                             overlay_identity = direct_published_job_identities.get(file_id) or \
                                 direct_prior_job_identities.get(file_id) or publication_identity
-                            overlay_identity_valid = isinstance(overlay_identity, tuple) and \
-                                len(overlay_identity) == 2 and type(overlay_identity[0]) is int and \
-                                overlay_identity[0] >= 0 and isinstance(overlay_identity[1], str) and \
-                                bool(overlay_identity[1])
+                            overlay_identity_valid = completion_job_identity(overlay_identity) is not None
                             local_scan_failed = getattr(latest_local_scan, "failed", None) \
                                 if latest_local_scan is not None else None
                             remote_scan_failed = getattr(latest_remote_scan, "failed", None) \
                                 if latest_remote_scan is not None else None
-                            invalidated = self._pending_completion_progress_floor_invalidated(
-                                controller, file_id,
-                            )
                             publication_decision = {
                                 "schema": "completion_gate_publication_decision.v1",
                                 "raw_old_state": raw_old_state,
@@ -13538,7 +13406,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 "published_after_version": published_after_version
                                 if type(published_after_version) is int and published_after_version >= 0 else None,
                                 "floor_disposition": floor_disposition,
-                                "invalidated": invalidated,
+                                "invalidated": provenance.invalidated,
                                 "floor_reset": floor_reset,
                                 "local_size_known": type(new_file.local_size) is int and new_file.local_size >= 0,
                             }
@@ -13551,8 +13419,8 @@ class ModelUpdater(_ControllerCoreAccess):
                                 {
                                     "pending_member": pending,
                                     "floor_present": floor is not None,
-                                    "floor_identity_present": floor_identity_valid,
-                                    "publication_valid": publication_valid,
+                                    "floor_identity_present": provenance.floor_identity is not None,
+                                    "publication_valid": provenance.committed,
                                     "presentation_eligible": presentation_eligible,
                                     "overlay_present": isinstance(overlay, ActiveProgressOverlay),
                                     "overlay_job_identity_present": overlay_identity_valid,

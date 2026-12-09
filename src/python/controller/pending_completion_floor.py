@@ -1,12 +1,57 @@
-"""Project a pending completion from evidence already admitted by the updater."""
+"""Bind pending completion provenance and project its admitted progress floor."""
 
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal, NamedTuple
 
-from model import ModelFile
+from model import ActiveProgressOverlay, ModelFile
 
 
 _Counters = tuple[int | None, int | None]
+_JobIdentity = tuple[int, str]
 _Reason = Literal["pending", "not_pending", "missing_local", "explicit_stop", "zero_local"]
+_MISSING = object()
+
+
+def completion_job_identity(value: object) -> _JobIdentity | None:
+    if isinstance(value, tuple) and len(value) == 2 and \
+            type(value[0]) is int and value[0] >= 0 and isinstance(value[1], str) and value[1]:
+        return value
+    return None
+
+
+@dataclass(frozen=True)
+class PendingCompletionPublication:
+    """One accepted presentation retained while physical completion is pending."""
+
+    overlay: ActiveProgressOverlay
+    job_identity: _JobIdentity | None
+    retired_at: datetime | None = field(default=None, compare=False)
+
+
+class PendingFloorProvenance(NamedTuple):
+    identity: _JobIdentity | None
+    floor_identity: _JobIdentity | None
+    publication: PendingCompletionPublication | None
+    invalidated: bool
+    committed: bool
+
+
+def pending_floor_provenance(floor_entry: object, publication: object) -> PendingFloorProvenance:
+    receipt = publication if isinstance(publication, PendingCompletionPublication) else None
+    publication_identity = completion_job_identity(receipt.job_identity) if receipt else None
+    floor_identity = completion_job_identity(floor_entry)
+    # A stored floor entry owns retirement provenance, including a tombstone
+    # or an invalid legacy entry. Only an absent entry falls back to the receipt.
+    identity = publication_identity if floor_entry is _MISSING else floor_identity
+    invalidated = floor_entry is None
+    return PendingFloorProvenance(
+        identity, floor_identity, receipt, invalidated, publication_identity is not None and not invalidated,
+    )
+
+
+def pending_floor_entry(identities: object, file_id: str) -> object:
+    return identities.get(file_id, _MISSING) if isinstance(identities, dict) else _MISSING
 
 
 class PendingFloorEvidence(NamedTuple):

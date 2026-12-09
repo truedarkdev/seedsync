@@ -23181,7 +23181,7 @@ class TestModelUpdater(unittest.TestCase):
         incomplete.transferred_size = 1000
         incomplete.download_progress = 95
         incomplete.state = ModelFile.State.DEFAULT
-        publication_current = ModelUpdater._has_pending_completion_publication(controller, file_id)
+        publication_current = ModelUpdater._pending_completion_provenance(controller, file_id).committed
         self.assertTrue(publication_current)
         ModelUpdater._apply_pending_completion_progress_floor(
             incomplete, PendingFloorEvidence((100, 1000), pending=True, presentation=True, committed=publication_current),
@@ -24073,6 +24073,54 @@ class TestModelUpdater(unittest.TestCase):
             ),
             controller._Controller__pending_completion_publications[file_id],
         )
+
+    def test_floor_entry_controls_retirement_while_tombstone_alone_fences_publication(self):
+        file_id = ModelFile.build_file_id("release", None)
+        identity = (8, "pget")
+        overlay = ActiveProgressOverlay(91, 910, None, None)
+        for entries, expected, invalidated in (
+                ({}, identity, False),
+                ({file_id: (7, "pget")}, (7, "pget"), False),
+                ({file_id: (True, "pget")}, None, False),
+                ({file_id: None}, None, True),
+        ):
+            with self.subTest(entries=entries):
+                current = ModelFile("release", False)
+                current.state = ModelFile.State.DOWNLOADING
+                current.is_stoppable = True
+                model = Model()
+                model.add_file(current)
+                self.assertEqual(({file_id}, "accepted"), model.publish_active_lftp_root_counters(
+                    {file_id: overlay}, {file_id: identity}, lambda _: True,
+                ))
+                model.apply_with_active_progress_retained(
+                    lambda: model.update_file(ModelFile("release", False)), retire_file_ids={file_id},
+                )
+                self.assertEqual(identity, model.published_file_job_identity(file_id))
+                controller = self._make_lftp_completion_controller({("release", None, None)})
+                controller._Controller__model = model
+                controller._Controller__model_lock = RLock()
+                controller._Controller__pending_completion_progress_floors = {file_id: (91, 910)}
+                controller._Controller__pending_completion_progress_floor_identities = entries.copy()
+                controller._Controller__pending_completion_progress_floor_overlay_ids = {file_id}
+                controller._Controller__pending_completion_publications = {
+                    file_id: _PendingCompletionPublication(overlay, identity),
+                }
+
+                provenance = ModelUpdater._pending_completion_provenance(controller, file_id)
+                self.assertEqual(expected, provenance.identity)
+                self.assertEqual(invalidated, provenance.invalidated)
+                self.assertEqual(not invalidated, provenance.committed)
+                if entries:
+                    ModelUpdater._invalidate_pending_completion_progress_floor(controller, file_id)
+                    self.assertEqual({file_id: None}, controller._Controller__pending_completion_progress_floor_identities)
+                else:
+                    ModelUpdater._clear_pending_completion_progress_floor(controller, file_id)
+                    self.assertEqual({}, controller._Controller__pending_completion_progress_floor_identities)
+                self.assertEqual(None if expected == identity else identity, model.published_file_job_identity(file_id))
+                self.assertEqual({}, controller._Controller__pending_completion_progress_floors)
+                self.assertEqual(set(), controller._Controller__pending_completion_progress_floor_overlay_ids)
+                self.assertEqual({}, controller._Controller__pending_completion_publications)
 
     def test_pending_completion_floor_does_not_resurrect_after_zero_reset_or_stop(self):
         for stopped in (False, True):
