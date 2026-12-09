@@ -6847,6 +6847,8 @@ class TestController(unittest.TestCase):
         terminal_file.download_progress = 99
         terminal_file.complete_local_coverage = True
         terminal_file.state = ModelFile.State.DOWNLOADED
+        # A complete staged candidate is presented as Moving until placement.
+        terminal_file.final_move_pending = True
         terminal_model = Model()
         terminal_model.set_base_logger(self.controller.logger)
         terminal_model.add_file(terminal_file)
@@ -6905,22 +6907,19 @@ class TestController(unittest.TestCase):
         self.controller._Controller__update_model()
 
         updates = [call.args[1] for call in listener.file_updated.call_args_list]
-        self.assertEqual(4, len(updates))
         self.assertEqual(
             [
-                ModelFile.State.DOWNLOADED,
-                ModelFile.State.DOWNLOADED,
                 ModelFile.State.DOWNLOADED,
                 ModelFile.State.MOVE_FAILED,
             ],
             [update.state for update in updates],
         )
-        self.assertEqual([False, True, False, False], [update.final_move_pending for update in updates])
+        self.assertEqual([True, False], [update.final_move_pending for update in updates])
         self.assertEqual(
-            ["downloaded", "moving", "downloaded", "move_failed"],
+            ["moving", "move_failed"],
             [Controller._model_record_visible_state(update) for update in updates],
         )
-        moving_page_record = Controller._model_file_page_record(updates[1])
+        moving_page_record = Controller._model_file_page_record(updates[0])
         self.assertEqual("downloaded", moving_page_record["state"])
         self.assertTrue(moving_page_record["complete_local_coverage"])
         self.assertTrue(moving_page_record["final_move_pending"])
