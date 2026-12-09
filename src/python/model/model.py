@@ -567,6 +567,10 @@ class Model:
         """Read-only live root iterator; callers hold the controller model lock."""
         return iter(self.__files_by_id.values())
 
+    def iter_file_items(self) -> Iterator[tuple[str, ModelFile]]:
+        """Read live roots and their indexed IDs in insertion order under the model lock."""
+        return iter(self.__files_by_id.items())
+
     def iter_files_by_id(self) -> Iterator[ModelFile]:
         """Stable canonical root order without allocating/sorting a snapshot."""
         return (self.__files_by_id[file_id] for file_id in self.__ordered_file_ids)

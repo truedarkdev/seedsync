@@ -5834,13 +5834,15 @@ class Controller:
         record.update(self._model_file_progress_presentation(file))
         return record
 
-    def _model_file_progress_presentation(self, file: ModelFile) -> ModelProgressPresentation:
+    def _model_file_progress_presentation(
+            self, file: ModelFile, file_id: Optional[str] = None,
+    ) -> ModelProgressPresentation:
         """Return the one live-progress projection shared by pages and summaries.
 
         LFTP counters do not grant command authority. A saved folder Queue can
         report its own waiting state while the restart scanner revalidates it.
         """
-        published = self.__model.published_file(file.file_id)
+        published = self.__model.published_file(file.file_id if file_id is None else file_id)
         if published is None:
             return {
                 "download_progress": file.download_progress,
@@ -6294,8 +6296,8 @@ class Controller:
             summary = self.__model_summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
 
         def rows() -> Iterator[ModelSummaryRow]:
-            for file in self.__model.iter_files():
-                progress = self._model_file_progress_presentation(file)
+            for file_id, file in self.__model.iter_file_items():
+                progress = self._model_file_progress_presentation(file, file_id)
                 published_state = progress.get("state")
                 remote_size = file.remote_size
                 total = file.display_size_total

@@ -1803,7 +1803,7 @@ class TestModelApi(unittest.TestCase):
     def test_summary_cache_bounds_burst_recomputation(self):
         self.model.add_file(self._file("one", "pair-a"))
         initial = self.controller.get_model_summary()
-        with patch.object(Model, "iter_files", side_effect=AssertionError("summary rescan")):
+        with patch.object(Model, "iter_file_items", side_effect=AssertionError("summary rescan")):
             for _ in range(10):
                 snapshot = self.controller.get_model_summary(max_age_seconds=0.5)
                 self.assertEqual(initial, snapshot)
@@ -1817,17 +1817,18 @@ class TestModelApi(unittest.TestCase):
         capture_entered, release_capture = threading.Event(), threading.Event()
         render_entered, release_render = threading.Event(), threading.Event()
         publisher_blocked = threading.Event()
-        iter_files = self.model.iter_files
+        iter_file_items = self.model.iter_file_items
         payload = ModelSummarySnapshot.payload
 
         def held_capture():
             capture_entered.set()
             self.assertTrue(release_capture.wait(5))
-            return iter_files()
+            return iter_file_items()
 
         def held_payload(snapshot):
-            render_entered.set()
-            self.assertTrue(release_render.wait(5))
+            if snapshot.model_version == version:
+                render_entered.set()
+                self.assertTrue(release_render.wait(5))
             return payload(snapshot)
 
         def publish():
@@ -1841,7 +1842,7 @@ class TestModelApi(unittest.TestCase):
                 updated.state = ModelFile.State.DOWNLOADING
                 self.model.update_file(updated)
 
-        with patch.object(self.model, "iter_files", side_effect=held_capture), \
+        with patch.object(self.model, "iter_file_items", side_effect=held_capture), \
                 patch.object(ModelSummarySnapshot, "payload", held_payload), ThreadPoolExecutor(max_workers=2) as pool:
             snapshot = pool.submit(self.controller.get_model_summary_and_add_listener, listener)
             try:
@@ -1852,14 +1853,37 @@ class TestModelApi(unittest.TestCase):
                 self.assertTrue(render_entered.wait(2))
                 publication.result(timeout=2)
                 self.assertEqual("model-summary-update", listener.take_next_event()["event"])
+                newer = pool.submit(self.controller.get_model_summary, max_age_seconds=60).result(timeout=2)
+                self.assertGreater(newer["model_version"], version)
+                self.assertEqual(1, newer["path_pairs"][0]["active_count"])
             finally:
                 release_capture.set()
                 release_render.set()
             initial = snapshot.result(timeout=2)
         self.assertEqual(version, initial["model_version"])
         self.assertEqual(0, initial["path_pairs"][0]["active_count"])
-        self.assertGreater(self.controller.get_model_summary()["model_version"], version)
+        self.assertEqual(newer, self.controller.get_model_summary(max_age_seconds=60))
         self.model.remove_listener(listener)
+
+    def test_summary_reuses_indexed_identity_and_reads_live_unpublished_move(self):
+        root = self._file("moving", "pair-a")
+        root.state = ModelFile.State.DOWNLOADED
+        root.complete_local_coverage = True
+        self.model.add_file(root)
+        file_id, version = root.file_id, self.model.version
+        published = self.model.published_file(file_id)
+        self.assertIsNotNone(published)
+        self.assertFalse(published.final_move_pending)
+        initial = self.controller.get_model_summary()
+
+        self.model.retain_unpublished_move_pending(file_id, True)
+        self.assertIs(published, self.model.published_file(file_id))
+        with patch.object(ModelFile, "build_file_id", wraps=ModelFile.build_file_id) as build_id:
+            moving = self.controller.get_model_summary()
+        build_id.assert_not_called()
+        self.assertEqual(version, moving["model_version"])
+        self.assertEqual({"downloaded": 1}, initial["path_pairs"][0]["visible_state_counts"])
+        self.assertEqual({"moving": 1}, moving["path_pairs"][0]["visible_state_counts"])
 
     def test_summary_stream_update_rebuilds_version_keyed_cache_after_one_mutation(self):
         initial_file = self._file("one", "pair-a")

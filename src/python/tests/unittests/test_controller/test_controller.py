@@ -5102,7 +5102,7 @@ class TestController(unittest.TestCase):
     def test_path_pair_reconciliation_authority_includes_unknown_builder_overlay_and_summary(self):
         file = ModelFile("release", True)
         file.path_pair_id = "pair-a"
-        self.controller._Controller__model.iter_files.return_value = [file]
+        self.controller._Controller__model.iter_file_items.return_value = [(file.file_id, file)]
         self.controller._Controller__model.version = 1
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
@@ -5123,7 +5123,7 @@ class TestController(unittest.TestCase):
     def test_model_summary_cache_invalidates_when_unknown_local_overlay_changes(self):
         file = ModelFile("release", True)
         file.path_pair_id = "pair-a"
-        self.controller._Controller__model.iter_files.return_value = [file]
+        self.controller._Controller__model.iter_file_items.return_value = [(file.file_id, file)]
         self.controller._Controller__model.version = 1
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
@@ -5139,11 +5139,11 @@ class TestController(unittest.TestCase):
 
         unchanged = self.controller.get_model_summary(max_age_seconds=60)
         self.assertEqual(changed, unchanged)
-        self.assertEqual(2, self.controller._Controller__model.iter_files.call_count)
+        self.assertEqual(2, self.controller._Controller__model.iter_file_items.call_count)
 
     def test_model_summary_exposes_current_scan_authority_and_invalidates_cache(self):
         self.controller._Controller__model.version = 1
-        self.controller._Controller__model.iter_files.return_value = []
+        self.controller._Controller__model.iter_file_items.return_value = []
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
         self.controller._Controller__scan_authority_snapshot = {
@@ -5173,11 +5173,11 @@ class TestController(unittest.TestCase):
         self.assertEqual("adopt", changed["scan_authority"]["outcome"])
         self.assertEqual(1, changed["scan_authority"]["effective_local_reconciliation_after_count"])
         self.assertEqual(changed, self.controller.get_model_summary(max_age_seconds=60))
-        self.assertEqual(2, self.controller._Controller__model.iter_files.call_count)
+        self.assertEqual(2, self.controller._Controller__model.iter_file_items.call_count)
 
     def test_scan_authority_publication_id_is_monotonic_and_summary_aligned(self):
         self.controller._Controller__model.version = 4
-        self.controller._Controller__model.iter_files.return_value = []
+        self.controller._Controller__model.iter_file_items.return_value = []
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
 
@@ -5207,7 +5207,7 @@ class TestController(unittest.TestCase):
 
     def test_model_summary_cache_refreshes_identity_without_semantic_invalidation(self):
         self.controller._Controller__model.version = 4
-        self.controller._Controller__model.iter_files.return_value = []
+        self.controller._Controller__model.iter_file_items.return_value = []
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
 
@@ -5228,7 +5228,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(initial["path_pairs"], refreshed["path_pairs"])
         self.assertEqual(first_publication_id, initial["scan_authority"]["publication_id"])
-        self.assertEqual(1, self.controller._Controller__model.iter_files.call_count)
+        self.assertEqual(1, self.controller._Controller__model.iter_file_items.call_count)
         self.assertGreater(refreshed["scan_authority"]["publication_id"], first_publication_id)
         self.assertEqual("joint_not_final", refreshed["scan_authority"]["reason"])
 
