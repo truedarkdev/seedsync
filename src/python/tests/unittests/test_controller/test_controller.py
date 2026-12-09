@@ -36,6 +36,7 @@ from controller.model_updater import (
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
 )
 from controller.extract import ExtractRequest, ExtractStatus
+from controller.lftp_operation_owner import lftp_executor_exception_family
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import QueueStatusRows
 from controller.queue_retry import InitialScanWait
@@ -53,7 +54,7 @@ from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
     _CollisionSettlement, _LftpOperation, _LftpQueueResult,
     _MoveMutationOutcome, _MoveMutationTracker,
-    _lftp_executor_exception_family, _lftp_executor_trace_enabled,
+    _lftp_executor_trace_enabled,
 )
 from controller.persist_keys import KEY_SEP, persist_key
 from common import AppError, Config, Constants, MultiprocessingLogger, PathPairError, PathPairManager
@@ -1680,6 +1681,66 @@ class TestController(unittest.TestCase):
             if entry.get("message") == "queue_executor_edge"
         ])
 
+    def test_queue_lifecycle_recorder_failure_preserves_submission_and_backend_result(self):
+        owner = self.controller._Controller__lftp_owner
+        self.controller._Controller__lftp.backend_name = "lftp"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            owner._executor = executor
+            for sequence, failing_event in enumerate((
+                    "queue_admitted", "executor_start", "executor_return", "executor_error", "operation_scheduled",
+            ), 1):
+                with self.subTest(event=failing_event):
+                    attempts = []
+
+                    def recorder(event, _fields):
+                        if event == failing_event:
+                            attempts.append(event)
+                            raise RuntimeError("optional recorder unavailable")
+
+                    failure = ValueError("exact backend error")
+                    backend = MagicMock(return_value=True,
+                                        side_effect=failure if failing_event == "executor_error" else None)
+                    self.assertTrue(self.controller._Controller__submit_lftp_operation(
+                        "queue", backend, "sample", sequence, diagnostic_recorder=recorder,
+                    ))
+                    operation = tuple(owner.operations())[-1]
+                    self.assertEqual(sequence, operation.operation_sequence)
+                    if failing_event == "executor_error":
+                        self.assertIs(failure, operation.future.exception(timeout=2))
+                    else:
+                        result = operation.future.result(timeout=2)
+                        self.assertIs(result.result, True)
+                    backend.assert_called_once_with()
+                    self.assertEqual([failing_event], attempts)
+
+    def test_queue_lifecycle_recorder_failure_preserves_closed_owner_rejection_and_cancellation(self):
+        owner = self.controller._Controller__lftp_owner
+        self.controller._Controller__lftp.backend_name = "lftp"
+        submitted = Future()
+        owner._executor = executor = MagicMock()
+        executor.submit.return_value = submitted
+        failures = []
+
+        def recorder(event, fields):
+            if event == "executor_error":
+                failures.append(fields)
+                raise RuntimeError("optional recorder unavailable")
+
+        backend = MagicMock()
+        self.assertTrue(self.controller._Controller__submit_lftp_operation(
+            "queue", backend, "sample", 1, diagnostic_recorder=recorder,
+        ))
+        self.assertTrue(submitted.cancel())
+        self.assertTrue(next(owner.operations()).future.cancelled())
+        self.assertEqual([{"classification": "command_error"}], failures)
+        owner.begin_closing()
+        self.assertFalse(self.controller._Controller__submit_lftp_operation(
+            "queue", backend, "sample", 2, diagnostic_recorder=recorder,
+        ))
+        self.assertEqual([{"classification": "command_error"}] * 2, failures)
+        executor.submit.assert_called_once()
+        backend.assert_not_called()
+
     def test_queue_executor_info_admission_does_not_wait_for_collector_retention_lock(self):
         with tempfile.TemporaryDirectory() as spool_dir:
             trace = BreadcrumbTraceCollector(
@@ -1831,7 +1892,7 @@ class TestController(unittest.TestCase):
             (ValueError("unclassified"), "unknown"),
         )
         self.assertTrue(all(
-            _lftp_executor_exception_family(error) == expected
+            lftp_executor_exception_family(error) == expected
             for error, expected in errors
         ))
 

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from logging import Logger
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Callable, Iterator, Literal
+
+import pexpect
+
+from lftp import LftpError, LftpJobStatusParserError
 
 from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
 
@@ -44,6 +48,65 @@ def _emit(callback: Callable[..., None], *args: object, **kwargs: object) -> Non
         callback(*args, **kwargs)
     except Exception:
         pass
+
+
+def lftp_executor_exception_family(error: object) -> str:
+    if isinstance(error, pexpect.exceptions.TIMEOUT):
+        return "timeout"
+    if isinstance(error, pexpect.exceptions.EOF):
+        return "eof"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "os_error"
+    if isinstance(error, LftpJobStatusParserError):
+        return "parser"
+    if isinstance(error, CancelledError):
+        return "cancelled"
+    if isinstance(error, (RuntimeError, LftpError)):
+        return "runtime"
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class LftpQueueEvents:
+    """Optional observations of one Queue operation through the executor."""
+
+    edge: Callable[..., None] | None
+    recovery: Callable[[str, dict[str, object]], None] | None
+
+    def lifecycle(self, event: str) -> None:
+        if self.recovery is not None:
+            fields = {"classification": "command_error"} if event == "executor_error" else {}
+            _emit(self.recovery, event, fields)
+
+    def submitted(self, before: int | None, error: RuntimeError | None, *, unavailable: bool = False) -> None:
+        rejected = unavailable or error is not None
+        if self.edge is not None and unavailable:
+            before = monotonic_ns()
+        if self.edge is not None and before is not None:
+            _emit(
+                self.edge, "submit", "rejected" if rejected else "accepted", monotonic_ns=before,
+                submit_return_monotonic_ns=before if unavailable else monotonic_ns(),
+                exception_family=lftp_executor_exception_family(error) if error is not None else None,
+            )
+        self.lifecycle("executor_error" if rejected else "operation_scheduled")
+
+    def worker_started(self) -> None:
+        if self.edge is not None:
+            _emit(self.edge, "worker_start", "started")
+        self.lifecycle("executor_start")
+
+    def worker_terminal(self, outcome: Literal["returned", "error", "cancelled"], error: BaseException | None = None) -> None:
+        if self.edge is not None:
+            family = "cancelled" if outcome == "cancelled" else None
+            if outcome == "error":
+                try:
+                    family = lftp_executor_exception_family(error)
+                except BaseException:
+                    family = "unknown"
+            _emit(self.edge, "worker_terminal", outcome, exception_family=family)
+        self.lifecycle("executor_return" if outcome == "returned" else "executor_error")
 
 
 class LftpOperationOwner:

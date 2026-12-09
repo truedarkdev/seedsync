@@ -28,8 +28,6 @@ import re
 import sys
 from dataclasses import dataclass, field, replace
 
-import pexpect
-
 # my libs
 from .scan.scanner_process import force_scan_with_caller
 from .scan.authority import (
@@ -95,7 +93,9 @@ from .startup_resume import (
     file_resume_queue_options,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
-from .lftp_operation_owner import LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner
+from .lftp_operation_owner import (
+    LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents, lftp_executor_exception_family,
+)
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpQueueResult as _LftpQueueResult,
     LftpSettlementActions, QueueStagingAuthority as _QueueStagingAuthority,
@@ -1155,26 +1155,6 @@ def _lftp_executor_action(value: object) -> str:
 
 def _lftp_executor_outcome(value: object) -> str:
     return value if isinstance(value, str) and value in _LFTP_EXECUTOR_OUTCOMES else "unknown"
-
-
-def _lftp_executor_exception_family(error: object) -> str:
-    if error is None:
-        return "unknown"
-    if isinstance(error, pexpect.exceptions.TIMEOUT):
-        return "timeout"
-    if isinstance(error, pexpect.exceptions.EOF):
-        return "eof"
-    if isinstance(error, TimeoutError):
-        return "timeout"
-    if isinstance(error, OSError):
-        return "os_error"
-    if isinstance(error, LftpJobStatusParserError):
-        return "parser"
-    if isinstance(error, CancelledError):
-        return "cancelled"
-    if isinstance(error, (RuntimeError, LftpError)):
-        return "runtime"
-    return "unknown"
 
 
 def _lftp_executor_correlation(value: object) -> Optional[str]:
@@ -2271,7 +2251,7 @@ class Controller:
             return
         try:
             if error is not None or exception_family is not None:
-                exception_family = exception_family or _lftp_executor_exception_family(error)
+                exception_family = exception_family or lftp_executor_exception_family(error)
                 if exception_family not in _LFTP_EXECUTOR_EXCEPTION_FAMILIES:
                     exception_family = "unknown"
             recorder = getattr(breadcrumb_trace, "record", None)
@@ -2371,19 +2351,17 @@ class Controller:
         queue_flow_id = _fractional_queue_flow_id(
             self, file_id, operation_sequence,
         ) if action == "queue" and isinstance(file_id, str) else None
+        events = LftpQueueEvents(
+            partial(self.__record_queue_executor_info, queue_flow_id) if queue_flow_id is not None else None,
+            diagnostic_recorder,
+        ) if queue_flow_id is not None or diagnostic_recorder is not None else None
         owner = self.__lftp_owner
         if not self.__uses_async_lftp_owner() or owner.closing:
-            if queue_flow_id is not None:
-                rejected_at = time.monotonic_ns()
-                self.__record_queue_executor_info(
-                    queue_flow_id, "submit", "rejected",
-                    monotonic_ns=rejected_at, submit_return_monotonic_ns=rejected_at,
-                )
-            if diagnostic_recorder is not None:
-                diagnostic_recorder("executor_error", {"classification": "command_error"})
+            if events is not None:
+                events.submitted(None, None, unavailable=True)
             return False
-        if diagnostic_recorder is not None:
-            diagnostic_recorder("queue_admitted", {})
+        if events is not None:
+            events.lifecycle("queue_admitted")
 
         submitted_operation = operation
         guarded_child = pending_dispatch.guarded_child if pending_dispatch is not None else None
@@ -2397,9 +2375,8 @@ class Controller:
                 pass
         if action == "queue":
             def queue_operation() -> _LftpQueueResult:
-                self.__record_queue_executor_info(queue_flow_id, "worker_start", "started")
-                if diagnostic_recorder is not None:
-                    diagnostic_recorder("executor_start", {})
+                if events is not None:
+                    events.worker_started()
                 if isinstance(file_id, str):
                     _record_fractional_queue_trace(
                         self, file_id, "queue_worker_start", lambda: {
@@ -2432,20 +2409,11 @@ class Controller:
                 try:
                     result = operation()
                 except BaseException as exc:
-                    try:
-                        exception_family = _lftp_executor_exception_family(exc)
-                    except BaseException:
-                        exception_family = "unknown"
-                    self.__record_queue_executor_info(
-                        queue_flow_id, "worker_terminal", "error",
-                        exception_family=exception_family,
-                    )
-                    if diagnostic_recorder is not None:
-                        diagnostic_recorder("executor_error", {"classification": "command_error"})
+                    if events is not None:
+                        events.worker_terminal("error", exc)
                     raise
-                self.__record_queue_executor_info(queue_flow_id, "worker_terminal", "returned")
-                if diagnostic_recorder is not None:
-                    diagnostic_recorder("executor_return", {})
+                if events is not None:
+                    events.worker_terminal("returned")
                 if isinstance(result, _LftpQueueResult):
                     return result
                 # Capture before this worker future completes. A later PTY
@@ -2471,26 +2439,6 @@ class Controller:
                     flow_id=stop_poll_correlation if action == "stop" else queue_flow_id,
                 )
 
-        def submitted(before: int | None, error: RuntimeError | None) -> None:
-            if queue_flow_id is not None and before is not None:
-                self.__record_queue_executor_info(
-                    queue_flow_id, "submit", "rejected" if error is not None else "accepted",
-                    monotonic_ns=before, submit_return_monotonic_ns=time.monotonic_ns(),
-                    exception_family=_lftp_executor_exception_family(error) if error is not None else None,
-                )
-            if diagnostic_recorder is not None:
-                if error is None:
-                    diagnostic_recorder("operation_scheduled", {})
-                else:
-                    diagnostic_recorder("executor_error", {"classification": "command_error"})
-
-        def cancelled_queue() -> None:
-            self.__record_queue_executor_info(
-                queue_flow_id, "worker_terminal", "cancelled", exception_family="cancelled",
-            )
-            if diagnostic_recorder is not None:
-                diagnostic_recorder("executor_error", {"classification": "command_error"})
-
         accepted = owner.submit(
             LftpCommand(
                 action, submitted_operation, file_id=file_id, sequence=operation_sequence,
@@ -2498,8 +2446,8 @@ class Controller:
                 can_retry=pending_dispatch is not None and pending_dispatch.guarded_staging is not None,
             ),
             LftpExecutionTrace(
-                correlation, observer, submitted if queue_flow_id is not None or diagnostic_recorder else None,
-                cancelled_queue if action == "queue" else None,
+                correlation, observer, events.submitted if events is not None else None,
+                partial(events.worker_terminal, "cancelled") if events is not None and action == "queue" else None,
             ),
         )
         if accepted and action == "queue":
