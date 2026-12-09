@@ -4,9 +4,11 @@ import pytest
 
 from controller.retained_transfer_progress import _RecentLiveTransferSnapshot, _TransferState
 from controller.split_root_progress import (
-    SplitRootCounters, add_split_root_scan_credit, project_split_root_counters,
+    SplitRootCounters, add_split_root_scan_credit, apply_local_only_union_progress, project_split_root_counters,
     retain_split_root_live_floor, split_root_stage_checkpoint_limit,
 )
+from model import ModelFile
+from system import SystemFile
 
 
 @pytest.mark.parametrize(
@@ -64,3 +66,57 @@ def test_zero_byte_root_keeps_reported_percent_when_applying_scan_evidence():
     assert add_split_root_scan_credit(
         raw, 0, final_bytes=0, checkpoint_bytes=0, verified_mirror_subset=True,
     ) == _TransferState(0, 0, 25, 7, 2)
+
+
+def test_display_union_preserves_scanner_occurrences_and_uses_last_visible_source():
+    remote = SystemFile("release", 10, True)
+    remote.add_child(SystemFile("nested", 10, True))
+    local = SystemFile("release", 14, True)
+    for size in (4, 7):
+        nested = SystemFile("nested", size, True)
+        nested.add_child(SystemFile("final-only.bin", size, False))
+        local.add_child(nested)
+    local.add_child(SystemFile("not-rendered.bin", 3, False))
+
+    rendered = ModelFile("release", True)
+    nested = ModelFile("nested", True)
+    rendered.add_child(nested)
+    for directory in (rendered, nested):
+        directory.remote_size = 10
+        directory.transferred_size = 2
+    apply_local_only_union_progress(rendered, remote, local)
+
+    assert (rendered.display_size_total, rendered.display_transferred_size) == (24, 16)
+    assert (nested.display_size_total, nested.display_transferred_size) == (17, 9)
+    assert (rendered.transferred_size, nested.transferred_size) == (2, 2)
+
+
+@pytest.mark.parametrize("blocked", ["is_staging", "has_staging_collision"])
+def test_display_union_excludes_blocked_ancestor_but_projects_eligible_nested_directory(blocked):
+    remote = SystemFile("release", 40, True)
+    remote_parent = SystemFile("parent", 40, True)
+    remote_parent.add_child(SystemFile("nested", 40, True))
+    remote.add_child(remote_parent)
+    local = SystemFile("release", 28, True)
+    local_parent = SystemFile("parent", 28, True)
+    setattr(local_parent, blocked, True)
+    local.add_child(local_parent)
+    local_nested = SystemFile("nested", 28, True)
+    local_parent.add_child(local_nested)
+    local_nested.add_child(SystemFile("final-only.bin", 12, False))
+    local_nested.add_child(SystemFile("temporary.bin", 9, False, is_staging=True))
+    local_nested.add_child(SystemFile(".seedsync-publish-z324abcd", 7, False))
+
+    rendered = ModelFile("release", True)
+    parent = ModelFile("parent", True)
+    nested = ModelFile("nested", True)
+    rendered.add_child(parent)
+    parent.add_child(nested)
+    for directory in (rendered, parent, nested):
+        directory.remote_size = 40
+        directory.transferred_size = 0
+    apply_local_only_union_progress(rendered, remote, local)
+
+    assert (rendered.display_size_total, parent.display_size_total) == (None, None)
+    assert (nested.display_size_total, nested.display_transferred_size) == (52, 12)
+    assert (rendered.transferred_size, parent.transferred_size, nested.transferred_size) == (0, 0, 0)

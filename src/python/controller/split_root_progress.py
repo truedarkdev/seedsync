@@ -1,8 +1,15 @@
 """Root-relative transfer counters and disjoint, scanner-proven byte credit."""
 
+import re
 from typing import NamedTuple
 
+from model import ModelFile
+from system import SystemFile
+
 from .retained_transfer_progress import _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress
+
+
+_LEGACY_PUBLICATION_TEMPORARY_NAME = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}")
 
 
 class SplitRootCounters(NamedTuple):
@@ -114,3 +121,51 @@ def add_split_root_scan_credit(
     return transfer_with_root_bytes(
         transfer, root_size, final_bytes + staged_bytes, keep_percent=root_size == 0,
     )
+
+
+def apply_local_only_union_progress(
+        rendered: ModelFile, remote: SystemFile | None, scanned_local: SystemFile | None,
+) -> None:
+    """Project disjoint Final bytes onto remote-present rendered directories."""
+    if rendered.is_dir and remote is not None and scanned_local is not None:
+        _project_local_only_union(scanned_local, remote, rendered)
+
+
+def _project_local_only_union(
+        local: SystemFile, remote: SystemFile | None, rendered: ModelFile | None,
+) -> int:
+    eligible = not (local.is_staging or getattr(local, "has_staging_collision", False))
+    if not local.is_dir:
+        if not eligible or remote is not None or _LEGACY_PUBLICATION_TEMPORARY_NAME.fullmatch(local.name):
+            return 0
+        return local.size
+    if (not eligible and rendered is None) or (remote is not None and not remote.is_dir):
+        return 0
+
+    remote_children = {child.name: child for child in remote.iter_children()} if remote is not None else {}
+    visible: dict[int, ModelFile] = {}
+    local_children = local.iter_children()
+    if rendered is not None:
+        children = tuple(local_children)
+        local_children = iter(children)
+        # Visible directories resolve against the last scanner occurrence.
+        # The ancestor sum still accounts for every eligible scanner entry.
+        local_positions = {child.name: position for position, child in enumerate(children)}
+        visible = {
+            local_positions[child.name]: child for child in rendered.iter_children()
+            if child.is_dir and child.name in remote_children and child.name in local_positions
+        }
+
+    total = 0
+    for position, local_child in enumerate(local_children):
+        rendered_child = visible.get(position)
+        if eligible or rendered_child is not None:
+            size = _project_local_only_union(local_child, remote_children.get(local_child.name), rendered_child)
+            if eligible:
+                total += size
+    if total and rendered is not None and rendered.remote_has_transferable_content:
+        rendered.display_size_total = (rendered.remote_size or 0) + total
+        rendered.display_transferred_size = min(
+            (rendered.transferred_size or 0) + total, rendered.display_size_total,
+        )
+    return total
