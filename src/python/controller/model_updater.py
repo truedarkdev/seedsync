@@ -15026,9 +15026,12 @@ class ModelUpdater(_ControllerCoreAccess):
                         file: ModelFile, move_result: "Controller.MoveFromStagingResult",
                 ) -> None:
                     try:
-                        if move_result == controller.MoveFromStagingResult.DEFERRED:
-                            # The attempt ended, but staging still owns completion.
-                            # Keeping the existing phase prevents a false Downloaded edge.
+                        deferred = move_result == controller.MoveFromStagingResult.DEFERRED
+                        failed = move_result in (
+                            controller.MoveFromStagingResult.FAILED,
+                            controller.MoveFromStagingResult.CONFLICT,
+                        )
+                        if deferred or failed:
                             try:
                                 current = model.get_file(file.file_id)
                             except ModelError:
@@ -15036,7 +15039,18 @@ class ModelUpdater(_ControllerCoreAccess):
                             if not current.explicitly_stopped and not controller._Controller__is_explicitly_stopped(
                                     current.full_path, current.path_pair_id,
                             ):
-                                return
+                                # An unsuccessful attempt keeps its staged completion pending.
+                                # Retain the current phase until a retry or the Move Failed rebuild
+                                # publishes the outcome, without affecting the reservation.
+                                if deferred or (
+                                    current.file_id == file.file_id and current.parent is None
+                                    and current.final_move_pending and not current.final_move_succeeded
+                                    and current.complete_local_coverage
+                                    and current.state in (
+                                        ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.DOWNLOADED,
+                                    )
+                                ):
+                                    return
                         publish_final_move_pending(file, False)
                     finally:
                         release_move_token(file.file_id)

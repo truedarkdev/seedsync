@@ -18008,7 +18008,9 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
         self.assertEqual(1, controller._Controller__persist.move_failure_counts[file_id])
         self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
-        self.assertFalse(controller._Controller__model.get_file(file_id).final_move_pending)
+        current = controller._Controller__model.get_file(file_id)
+        self.assertEqual("moving", Controller._model_record_visible_state(current))
+        self.assertTrue(current.final_move_pending)
 
         with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
@@ -18059,6 +18061,63 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
         self.assertIn(file_id, controller._Controller__persist.final_move_succeeded_file_names)
         self.assertFalse(model.get_file(file_id).final_move_pending)
+
+    def test_failed_pending_folder_placement_never_publishes_downloaded_before_retry_limit(self):
+        pair_id, name = "pair-a", "pending.bin"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        outcome = Controller.MoveFromStagingResult
+        for result in (outcome.FAILED, outcome.CONFLICT):
+            with self.subTest(result=result):
+                controller = self._make_v092_pending_completion_controller(
+                    path_pair_id=pair_id, directory_root=True,
+                )
+                builder = controller._Controller__model_builder
+                model = controller._Controller__model
+                persist = controller._Controller__persist
+                controller._Controller__move_from_staging.return_value = result
+
+                def split_root(*, local):
+                    root = SystemFile(name, 10, True, mtime_ns=1)
+                    root.path_pair_id = pair_id
+                    root.add_child(SystemFile("final.bin", 4, False, mtime_ns=1))
+                    root.add_child(SystemFile("staged.bin", 6, False, is_staging=local, mtime_ns=1))
+                    return root
+
+                builder.set_remote_files([split_root(local=False)])
+                builder.adopt_local_root_scan_sources({
+                    file_id: (split_root(local=True), "pending-local-session", 4),
+                })
+                model.get_file(file_id).complete_local_coverage = False
+                visible_phases = []
+                listener = MagicMock()
+                listener.file_updated.side_effect = lambda _, file: visible_phases.append(
+                    Controller._model_record_visible_state(file),
+                )
+                model.add_listener(listener)
+                updater = ModelUpdater(controller)
+                limit = controller._Controller__MAX_MOVE_FAILURES
+
+                for failure in range(1, limit + 1):
+                    if failure > 1:
+                        controller._Controller__move_retry_due[file_id] = datetime.now() - timedelta(seconds=1)
+                    builder.request_rebuild()
+                    updater.update()
+                    self.assertEqual(failure, persist.move_failure_counts[file_id])
+                    self.assertNotIn(file_id, persist.downloaded_file_names)
+                    self.assertNotIn(file_id, persist.final_move_succeeded_file_names)
+                    self.assertIn((name, pair_id, None), controller._Controller__pending_completion_file_names)
+                    self.assertNotIn("downloaded", visible_phases)
+                    if failure < limit:
+                        self.assertEqual("moving", Controller._model_record_visible_state(model.get_file(file_id)))
+
+                builder.request_rebuild()
+                updater.update()
+                current = model.get_file(file_id)
+                self.assertEqual(ModelFile.State.MOVE_FAILED, current.state)
+                self.assertFalse(current.final_move_pending)
+                self.assertNotIn("downloaded", visible_phases)
+                self.assertEqual(limit, controller._Controller__move_from_staging.call_count)
+                self.assertEqual(limit, controller._release_move_attempt.call_count)
 
     def test_cold_scanned_final_regular_file_never_enters_moving(self):
         self._check_cold_scanned_final_regular_file()
