@@ -3,7 +3,7 @@ import multiprocessing
 import os
 import struct
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing.process import BaseProcess
 from threading import Event, RLock
 from unittest.mock import Mock, patch
@@ -12,6 +12,7 @@ import pytest
 
 from controller import Controller
 from controller.command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
+from controller.delete_ingress import AutoPurgeRequest, DeleteAdmissionKind
 from controller.delete.delete_process import DeleteLocalProcess
 from ssh import RemoteRemovePermissionError
 
@@ -75,6 +76,44 @@ def _until(cleanup, processes, done):
         cleanup.run(processes)
         time.sleep(0.01)
     assert done()
+
+
+def test_superseded_delete_proof_still_preserves_one_native_worker_slot():
+    lock = RLock()
+    owner = CommandProcesses(lambda: None, 2)
+    action = Controller.Command.Action.DELETE_LOCAL
+    stale = Controller.Command(action, "target", origin="auto_purge")
+    stale.auto_purge = AutoPurgeRequest(None, Mock())
+    selected = Controller.Command(action, "target")
+    peer = Controller.Command(action, "peer")
+    receipt = Future()
+    assert receipt.set_running_or_notify_cancel()
+
+    def admit(command):
+        result = owner.admissions.admit(command, command.filename, remote=False, waiter_limit=2, backlog_limit=4)
+        assert result.kind is DeleteAdmissionKind.ENQUEUE
+
+    try:
+        with lock:
+            admit(stale)
+            assert owner.admissions.claim(stale)
+            admit(selected)
+            admit(peer)
+        with patch.object(owner, "submit", return_value=receipt):
+            assert owner.prepare_local_delete(stale, "target", Mock(), 4, lock) is None
+        deferred = []
+        with lock:
+            assert not owner.admissions.owns(stale)
+            assert owner.admissions.owns(selected)
+            assert owner.admissions.parked_commands() == ()
+            assert owner.defer_delete_worker(selected, deferred, physical_file_id="target") == (False, None)
+            assert owner.defer_delete_worker(peer, deferred, preparing=True) == (True, 1)
+            assert deferred == [peer]
+            owner.admissions.release(peer)
+            receipt.set_result(None)
+            assert owner.defer_delete_worker(selected, deferred, preparing=True) == (False, None)
+    finally:
+        owner.close(_teardown, lock)
 
 
 @pytest.fixture(params=("forkserver", "spawn"))

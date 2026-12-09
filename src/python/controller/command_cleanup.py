@@ -23,10 +23,12 @@ from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
 from .delete.delete_process import DeleteProcess
-from .delete_ingress import DeleteAdmissions
+from .delete_ingress import DeleteAdmissions, LocalDeletePreparation
 
 if TYPE_CHECKING:
+    from common import MultiprocessingLogger
     from .controller import Controller
+    from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
 
 
 _RESULT_TIMEOUT_SECONDS = 0.5
@@ -80,6 +82,15 @@ class CommandProcess:
     def __post_init__(self) -> None:
         if self.started_at_monotonic is None:
             self.started_at_monotonic = monotonic()
+
+    @classmethod
+    def for_delete(
+            cls, command: Controller.Command, file: ModelFile, process: AppOneShotProcess,
+            post_callback: Callable[[], None], logger: MultiprocessingLogger, *, await_completion: bool,
+    ) -> CommandProcess:
+        process.set_mp_log_queue(logger.queue, logger.log_level)
+        return cls(command, file.file_id, file.name, process, post_callback, await_completion,
+                   event_file=file.detached_snapshot())
 
     @property
     def next_result_poll_deadline(self) -> float | None:
@@ -147,6 +158,7 @@ class CommandProcesses:
     def __init__(self, wake: Callable[[], None], limit: int) -> None:
         self.admissions = DeleteAdmissions()
         self._closing = False
+        self._limit = limit
         self._wake = wake
         self._executor = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="seedsync-delete-cleanup")
 
@@ -158,6 +170,36 @@ class CommandProcesses:
 
     def register(self, owner: CommandProcess) -> None:
         self.admissions.bind_process(owner)
+
+    def defer_delete_worker(
+            self, command: Controller.Command, deferred_commands: list[Controller.Command], *,
+            preparing: bool = False, physical_file_id: str | None = None,
+    ) -> tuple[bool, int | None]:
+        """Park a blocked attempt under the command lock and return any capacity count for logging."""
+        preparations = self.admissions.proof_count()
+        active = len(self) + preparations
+        # Leave one executor thread available to collect or dispose a native Delete.
+        at_capacity = active >= self._limit or (preparing and preparations >= self._limit - 1)
+        if not at_capacity and (physical_file_id is None or
+                                not self.admissions.native_for(physical_file_id, command.action)):
+            return False, None
+        if self.admissions.park(command):
+            deferred_commands.append(command)
+        return True, active if at_capacity else None
+
+    def prepare_local_delete(
+            self, command: Controller.Command, file_id: str, scope: LocalDeleteScope, lifecycle: int,
+            command_lock: ContextManager[object],
+    ) -> LocalDeletePlan | None:
+        prepare = scope.prepare if command.auto_purge is None else lambda: scope.prepare(auto_purge=True)
+        receipt = self.submit(prepare)
+        preparation = command.local_delete_preparation = LocalDeletePreparation(file_id, scope, lifecycle, receipt)
+        if receipt.done():
+            return receipt.result()
+        with command_lock:
+            if not self.admissions.park(command):
+                self.admissions.cancel_proof(preparation)
+        return None
 
     def start(self, owner: CommandProcess) -> bool:
         if (self._closing or self.admissions.native_for(owner.file_id, owner.command.action)
