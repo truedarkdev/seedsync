@@ -331,7 +331,6 @@ RemoteScannerRuntime = RemoteScanner | MultiPathRemoteScanner
 _MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY = "model_page_snapshot"
 _MODEL_PAGE_SNAPSHOT_TRACE_LEVEL = "debug"
 _MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS = 2_147_483_647
-_MODEL_PAGE_SNAPSHOT_OUTCOMES = frozenset({"success", "error"})
 _MODEL_PAGE_SNAPSHOT_ERROR_CLASSES = frozenset({
     "cancelled", "model_error", "runtime_error", "unknown",
 })
@@ -373,21 +372,29 @@ def _model_page_snapshot_duration_ms(started_ns: Optional[int], ended_ns: Option
     )
 
 
+def _model_page_snapshot_time() -> Optional[int]:
+    try:
+        return time.monotonic_ns()
+    except Exception:
+        return None
+
+
 def _record_model_page_snapshot(
         controller: object,
         scope_id: object,
-        scope_version: object,
-        global_version: object,
-        lock_wait_ms: Optional[int],
-        lock_hold_ms: Optional[int],
-        snapshot_elapsed_ms: Optional[int],
-        outcome: str,
-        error_class: str,
+        page: Optional[dict[str, object]],
+        wait_started_ns: Optional[int],
+        acquired_ns: Optional[int],
+        finished_ns: Optional[int],
+        error_class: Optional[str],
 ) -> None:
     """Emit one fixed-schema page snapshot record after model-lock release."""
-    context = getattr(controller, "_Controller__context", None)
-    trace = getattr(context, "breadcrumb_trace", None)
     try:
+        context = getattr(controller, "_Controller__context", None)
+        trace = getattr(context, "breadcrumb_trace", None)
+        scope_version = page.get("model_version") if isinstance(page, dict) else None
+        global_version = page.get("_global_model_version") if isinstance(page, dict) else None
+        capture_ms = _model_page_snapshot_duration_ms(acquired_ns, finished_ns)
         details: dict[str, object] = {
             "scope_version": scope_version
             if type(scope_version) is int and 0 <= scope_version <= _MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS
@@ -395,12 +402,12 @@ def _record_model_page_snapshot(
             "global_version": global_version
             if type(global_version) is int and 0 <= global_version <= _MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS
             else None,
-            "lock_wait_ms": lock_wait_ms,
-            "lock_hold_ms": lock_hold_ms,
-            "snapshot_elapsed_ms": snapshot_elapsed_ms,
-            "outcome": outcome if outcome in _MODEL_PAGE_SNAPSHOT_OUTCOMES else "error",
+            "lock_wait_ms": _model_page_snapshot_duration_ms(wait_started_ns, acquired_ns),
+            "lock_hold_ms": capture_ms,
+            "snapshot_elapsed_ms": capture_ms,
+            "outcome": "success" if error_class is None else "error",
         }
-        if details["outcome"] == "error":
+        if error_class is not None:
             details["error_class"] = error_class if error_class in _MODEL_PAGE_SNAPSHOT_ERROR_CLASSES else "unknown"
         trace.record(
             "controller", "model_page_snapshot", details,
@@ -6046,80 +6053,48 @@ class Controller:
         parent_file_id: Optional[str] = None, sort_mode: int = 1, status_filter: Optional[str] = None,
         name_filter: Optional[str] = None, *, lock_timeout: Optional[float] = None,
     ) -> dict[str, object]:
-        if not _model_page_snapshot_trace_enabled(self):
-            acquired = self.__model_lock.acquire() if lock_timeout is None else self.__model_lock.acquire(timeout=lock_timeout)
-            if not acquired:
-                raise ModelPageBusyError("model lock acquisition timed out")
-            try:
-                return self.__get_model_page_locked(
-                    scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key,
-                    parent_file_id, sort_mode, status_filter, name_filter,
-                )
-            finally:
-                self.__model_lock.release()
-
-        wait_started_ns = time.monotonic_ns()
-        lock_acquired_ns: Optional[int] = None
-        snapshot_started_ns: Optional[int] = None
-        snapshot_finished_ns: Optional[int] = None
-        lock_hold_finished_ns: Optional[int] = None
-        page: Optional[dict[str, object]] = None
-        scope_version: object = None
-        global_version: object = None
-        outcome = "success"
-        error_class = "unknown"
-        acquired = False
+        traced = _model_page_snapshot_trace_enabled(self)
+        wait_started_ns = _model_page_snapshot_time() if traced else None
+        acquired_ns = finished_ns = None
+        page = None
+        error_class = None
+        lock = self.__model_lock
         try:
-            try:
-                acquired = bool(self.__model_lock.acquire() if lock_timeout is None else
-                                self.__model_lock.acquire(timeout=lock_timeout))
-            except BaseException as error:
-                outcome = "error"
-                error_class = _model_page_snapshot_error_class(error)
-                raise
+            acquired = lock.acquire() if lock_timeout is None else lock.acquire(timeout=lock_timeout)
             if not acquired:
-                outcome = "error"
                 error_class = "unknown"
-                if lock_timeout is not None:
-                    raise ModelPageBusyError("model lock acquisition timed out")
-                raise RuntimeError("model lock acquisition failed")
-            lock_acquired_ns = time.monotonic_ns()
-            snapshot_started_ns = lock_acquired_ns
+                if traced and lock_timeout is None:
+                    raise RuntimeError("model lock acquisition failed")
+                raise ModelPageBusyError("model lock acquisition timed out")
+            snapshot_failed = False
             try:
+                if traced:
+                    acquired_ns = _model_page_snapshot_time()
                 page = self.__get_model_page_locked(
                     scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key,
                     parent_file_id, sort_mode, status_filter, name_filter,
                 )
-                if isinstance(page, dict):
-                    scope_version = page.get("model_version")
-                    global_version = page.get("_global_model_version")
                 return page
-            except BaseException as error:
-                outcome = "error"
-                error_class = _model_page_snapshot_error_class(error)
+            except BaseException:
+                snapshot_failed = True
                 raise
             finally:
-                snapshot_finished_ns = time.monotonic_ns()
-                lock_hold_finished_ns = snapshot_finished_ns
-                self.__model_lock.release()
-                acquired = False
-        finally:
-            if acquired:
-                # A production RLock acquire is always successful. Keep this
-                # fallback balanced for narrow test doubles without masking a
-                # page failure with diagnostic cleanup.
                 try:
-                    lock_hold_finished_ns = time.monotonic_ns()
-                    self.__model_lock.release()
-                except Exception:
-                    pass
-            _record_model_page_snapshot(
-                self, scope_id, scope_version, global_version,
-                _model_page_snapshot_duration_ms(wait_started_ns, lock_acquired_ns),
-                _model_page_snapshot_duration_ms(lock_acquired_ns, lock_hold_finished_ns),
-                _model_page_snapshot_duration_ms(snapshot_started_ns, snapshot_finished_ns),
-                outcome, error_class,
-            )
+                    if traced:
+                        finished_ns = _model_page_snapshot_time()
+                finally:
+                    try:
+                        lock.release()
+                    except Exception:
+                        if not snapshot_failed:
+                            raise
+        except BaseException as error:
+            if traced and error_class is None:
+                error_class = _model_page_snapshot_error_class(error)
+            raise
+        finally:
+            if traced:
+                _record_model_page_snapshot(self, scope_id, page, wait_started_ns, acquired_ns, finished_ns, error_class)
 
     def get_model_page_and_add_listener(
         self,

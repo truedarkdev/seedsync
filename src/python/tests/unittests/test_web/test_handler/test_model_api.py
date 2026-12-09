@@ -19,7 +19,7 @@ from common import BreadcrumbTraceCollector, Config, Status
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller
-from controller.controller import MODEL_LEGACY_SCOPE_ID
+from controller.controller import MODEL_LEGACY_SCOPE_ID, ModelPageBusyError
 from controller.model_builder import ModelBuilder
 from controller.model_summary import ModelSummarySnapshot
 from controller.scan import LocalScanner, MultiPathLocalScanner
@@ -324,7 +324,8 @@ class TestModelApi(unittest.TestCase):
         file = self._file("sample", "pair-a")
         self.model.add_file(file)
 
-        page = self.controller.get_model_page("pair-a", 50)
+        with patch("controller.controller.time.monotonic_ns", side_effect=AssertionError("disabled trace clock")):
+            page = self.controller.get_model_page("pair-a", 50)
 
         self.assertEqual([file.file_id], [record["file_id"] for record in page["records"]])
         self.assertIn("_global_model_version", page)
@@ -454,6 +455,82 @@ class TestModelApi(unittest.TestCase):
         self.assertEqual(1, len(entries))
         self.assertEqual("error", entries[0]["details"]["outcome"])
         self.assertEqual("runtime_error", entries[0]["details"]["error_class"])
+
+    def test_model_page_snapshot_traces_once_after_release(self):
+        trace = BreadcrumbTraceCollector(
+            lambda: True, policy={"default": "off", "rules": {"model_page_snapshot": "debug"}},
+        )
+        self.controller._Controller__context.breadcrumb_trace = trace
+        lock = self.controller._Controller__model_lock = MagicMock()
+        lock.acquire.return_value = True
+        emitted_after_releases = []
+
+        def fail_emission(*_args, **_kwargs):
+            emitted_after_releases.append(lock.release.call_count)
+            raise RuntimeError("trace sink failed")
+
+        trace.record = MagicMock(side_effect=fail_emission)
+        with patch("controller.controller.time.monotonic_ns", side_effect=[10_000_000, 13_000_000, 19_000_000]):
+            page = self.controller.get_model_page("pair-a", 50, lock_timeout=0.25)
+        self.assertEqual([], page["records"])
+        lock.acquire.assert_called_once_with(timeout=0.25)
+        lock.release.assert_called_once_with()
+        self.assertEqual([1], emitted_after_releases)
+        self.assertEqual({
+            "scope_version": 0, "global_version": 0, "lock_wait_ms": 3,
+            "lock_hold_ms": 6, "snapshot_elapsed_ms": 6, "outcome": "success",
+        }, trace.record.call_args.args[2])
+
+    def test_model_page_snapshot_retains_the_acquire_adapter_contract(self):
+        for traced in (False, True):
+            for timeout in (None, 0.25):
+                with self.subTest(traced=traced, timeout=timeout):
+                    rules = {"model_page_snapshot": "debug"} if traced else {}
+                    trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "off", "rules": rules})
+                    self.controller._Controller__context.breadcrumb_trace = trace
+                    lock = self.controller._Controller__model_lock = MagicMock()
+                    lock.acquire.return_value = False
+                    expected = RuntimeError if traced and timeout is None else ModelPageBusyError
+                    with self.assertRaises(expected):
+                        self.controller.get_model_page("pair-a", 50, lock_timeout=timeout)
+                    if timeout is None:
+                        lock.acquire.assert_called_once_with()
+                    else:
+                        lock.acquire.assert_called_once_with(timeout=timeout)
+                    lock.release.assert_not_called()
+                    entries = trace.snapshot(category="model_page_snapshot")["entries"]
+                    self.assertEqual(int(traced), len(entries))
+                    if traced:
+                        self.assertEqual({
+                            "scope_version": None, "global_version": None, "lock_wait_ms": None,
+                            "lock_hold_ms": None, "snapshot_elapsed_ms": None,
+                            "outcome": "error", "error_class": "unknown",
+                        }, entries[0]["details"])
+
+    def test_model_page_snapshot_preserves_the_primary_error_with_one_release(self):
+        for traced in (False, True):
+            with self.subTest(traced=traced):
+                rules = {"model_page_snapshot": "debug"} if traced else {}
+                trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "off", "rules": rules})
+                self.controller._Controller__context.breadcrumb_trace = trace
+                lock = self.controller._Controller__model_lock = MagicMock()
+                lock.acquire.return_value = True
+                release_error = RuntimeError("release failed")
+                lock.release.side_effect = release_error
+                primary = ModelError("capture failed")
+                with patch.object(self.controller, "_Controller__get_model_page_locked", side_effect=primary):
+                    with self.assertRaises(ModelError) as failed:
+                        self.controller.get_model_page("pair-a", 50)
+                self.assertIs(primary, failed.exception)
+                lock.release.assert_called_once_with()
+                lock.reset_mock()
+                with self.assertRaises(RuntimeError) as failed:
+                    self.controller.get_model_page("pair-a", 50)
+                self.assertIs(release_error, failed.exception)
+                lock.release.assert_called_once_with()
+                entries = trace.snapshot(category="model_page_snapshot")["entries"]
+                self.assertEqual(["model_error", "runtime_error"] if traced else [],
+                                 [entry["details"].get("error_class") for entry in entries])
 
     def test_summary_lock_timeout_is_off_without_an_explicit_policy_rule(self):
         trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "off"})
