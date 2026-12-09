@@ -38,6 +38,7 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "final-merge-nested-deep"), ("pair-a", "final-merge-nested-error"),
     ("pair-a", "final-merge-nested-replaced"), ("pair-a", "final-merge-nested-stop"),
     ("pair-a", "final-merge-nested-late-stage"),
+    ("pair-a", "final-merge-nested-empty-sibling"),
     ("pair-a", "final-merge-nested-executor-rejected"), ("pair-a", "final-merge-nested-rejected-shutdown"),
     ("pair-a", "final-merge-nested-mount-scan"), ("pair-b", "final-merge-nested-mount-scan"),
     ("pair-a", "final-merge-nested-mount-scan-stage-arrived"), ("pair-a", "final-merge-nested-mount-scan-final-replaced"),
@@ -49,13 +50,22 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "final-merge-nested-mount-scan-stop-before-commit"),
     ("pair-a", "final-merge-nested-mount-scan-stop-after-permit"),
     ("pair-a", "final-merge-nested-mount-scan-new-floor"),
+    ("pair-a", "final-merge-nested-mount-scan-ancestor"),
+    ("pair-b", "final-merge-nested-mount-scan-ancestor"),
+    ("pair-a", "final-merge-nested-mount-scan-ancestor-new-stage"),
+    ("pair-a", "final-merge-nested-mount-scan-ancestor-stop"),
+    ("pair-a", "final-merge-nested-mount-scan-ancestor-late-mount"),
+    ("pair-a", "final-merge-nested-mount-scan-ancestor-root"),
 ))
 def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp_path, peer_pair, case):
     controller, scans, roots, source, destination, contents, target, peer = _collision_controller(tmp_path, peer_pair)
     stage, remote, final = roots["pair-a"]
     nested = case.startswith("final-merge-nested")
     nested_error = case == "final-merge-nested-error"
+    empty_sibling = case == "final-merge-nested-empty-sibling"
     mount_scan = case.startswith("final-merge-nested-mount-scan")
+    ancestor_scan = case.startswith("final-merge-nested-mount-scan-ancestor")
+    root_scan = case == "final-merge-nested-mount-scan-ancestor-root"
     empty_submit_rejection = case == "final-merge-nested-mount-scan-submit-rejected"
     stop_before_commit = case == "final-merge-nested-mount-scan-stop-before-commit"
     stop_after_permit = case == "final-merge-nested-mount-scan-stop-after-permit"
@@ -71,7 +81,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
 
         source, destination = nest(source), nest(destination)
         nest(remote / "collision" / source.name)
-    if nested_error or case in ("final-merge-nested-executor-rejected", "final-merge-nested-rejected-shutdown"):
+    if nested_error or empty_sibling or case in (
+            "final-merge-nested-executor-rejected", "final-merge-nested-rejected-shutdown"):
         later_stage = stage / "collision" / "z-later"
         later_remote = remote / "collision" / later_stage.name
         later_final = final_tree / later_stage.name
@@ -193,7 +204,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
             def hold():
                 if final_merge:
                     assert not source.exists() and not Path(prior.private).exists()
-                    assert source.parent.exists() is mount_scan
+                    assert source.parent.exists() is (mount_scan and not ancestor_scan)
                     if nested:
                         assert (stage / "collision").is_dir()
                     assert destination.stat().st_ino == final_ino
@@ -233,7 +244,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 return rename(original, private)
 
             def held_final_mount_scan(path):
-                if path == str(destination.parent) and not held.is_set():
+                previous_removal = source.parent.parent if root_scan else source.parent
+                if path == str(destination.parent) and not held.is_set() and (
+                        not ancestor_scan or not previous_removal.exists()):
                     frames = [frame.function for frame in inspect.stack(context=0)]
                     if "reject_nested_mounts_or_reparse_points" in frames:
                         assert {"__merge_staging_directory_no_replace", "remove_and_sync"} & set(frames)
@@ -399,7 +412,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert source.parent.exists() is stop_before_commit
                         _settle_request(stop_request, controller_turn)
                     if case in ("stop", "rename-stop", "final-merge-stop", "final-merge-nested-stop",
-                                "final-merge-nested-mount-scan-stop"):
+                                "final-merge-nested-mount-scan-stop", "final-merge-nested-mount-scan-ancestor-stop"):
                         stop = _settle_request(requests.submit(post, "stop", "collision", target), controller_turn)
                         assert stop.status_code == 409 and not retry.done()
                     elif case == "refresh":
@@ -443,7 +456,11 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     elif case == "final-merge-nested-mount-scan-stage-arrived":
                         late_stage = source.parent / "new.bin"
                         late_stage.write_bytes(b"synthetic Stage data during Final traversal")
-                    elif case == "final-merge-nested-mount-scan-late-mount":
+                    elif case == "final-merge-nested-mount-scan-ancestor-new-stage":
+                        late_stage = source.parent.parent / "new.bin"
+                        late_stage.write_bytes(b"synthetic Stage data during ancestor verification")
+                    elif case in ("final-merge-nested-mount-scan-late-mount",
+                                  "final-merge-nested-mount-scan-ancestor-late-mount"):
                         publication = collision_claim.placement_publication
                         initial_mountpoints = publication.linux_mountinfo_mountpoints()
                         barriers.enter_context(patch.object(
@@ -521,6 +538,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         "final-merge-nested-replaced": 409,
                         "final-merge-nested-stop": 409,
                         "final-merge-nested-late-stage": 500,
+                        "final-merge-nested-empty-sibling": 200,
                         "final-merge-nested-executor-rejected": 409,
                         "final-merge-nested-mount-scan": 200,
                         "final-merge-nested-mount-scan-stage-arrived": 409,
@@ -533,13 +551,20 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         "final-merge-nested-mount-scan-stop-before-commit": 409,
                         "final-merge-nested-mount-scan-stop-after-permit": 409,
                         "final-merge-nested-mount-scan-new-floor": 409,
+                        "final-merge-nested-mount-scan-ancestor": 200,
+                        "final-merge-nested-mount-scan-ancestor-new-stage": 409,
+                        "final-merge-nested-mount-scan-ancestor-stop": 409,
+                        "final-merge-nested-mount-scan-ancestor-late-mount": 500,
+                        "final-merge-nested-mount-scan-ancestor-root": 200,
                     }
                     if case == "final-merge-nested-late-stage":
                         print(f"late-stage custody: Stage={late_stage.is_file()} Final={late_final.is_file()}")
                         assert late_stage.read_bytes() == b"synthetic Stage data arriving during sync"
                         assert not late_final.exists()
                     assert response.status_code == expected_status[case]
-                    assert source.parent.exists() is (mount_scan and response.status_code != 200 and not stop_after_permit)
+                    assert source.parent.exists() is (
+                        mount_scan and response.status_code != 200 and not (stop_after_permit or ancestor_scan)
+                    )
                     assert (target in persist.downloaded_file_names) is (response.status_code == 200)
                     assert [cb.on_success.call_count + cb.on_failure.call_count for cb in retry_callbacks] == [1, 1]
                     assert target not in controller._Controller__move_attempt_reservations
@@ -551,6 +576,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     if case == "final-merge-nested-mount-scan-stage-arrived":
                         assert late_stage.read_bytes() == b"synthetic Stage data during Final traversal"
                         assert not (destination.parent / late_stage.name).exists()
+                    if case == "final-merge-nested-mount-scan-ancestor-new-stage":
+                        assert late_stage.read_bytes() == b"synthetic Stage data during ancestor verification"
+                        assert not (destination.parent.parent / late_stage.name).exists()
                     if case == "final-merge-nested-mount-scan-stage-replaced":
                         assert (saved_stage.stat().st_ino, source.parent.stat().st_ino) == stage_identities
                     if case == "final-merge-scan-failure":
@@ -563,7 +591,12 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     if nested:
                         assert (stage / "collision").exists() is (response.status_code != 200)
                         if response.status_code == 200 and not mount_scan:
-                            assert nested_syncs == [p for p in destination.parents if p == final_tree or final_tree in p.parents]
+                            expected_syncs = [p for p in destination.parents if p == final_tree or final_tree in p.parents]
+                            if empty_sibling:
+                                expected_syncs.insert(-1, later_final)
+                            assert nested_syncs == expected_syncs
+                    if empty_sibling:
+                        assert later_final.stat().st_ino == later_identity[1] and not later_stage.exists()
                     if nested_error:
                         assert (later_stage.stat().st_ino, later_final.stat().st_ino) == later_identity
                         assert later_final not in nested_syncs

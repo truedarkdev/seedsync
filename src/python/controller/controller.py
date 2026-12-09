@@ -8724,16 +8724,20 @@ class Controller:
                 scanner = self.__local_scan_process
                 empty_merge = None
                 scan_floor = None
-                if retired_collision is not None and receipt is None and not retired_collision.required_sources and \
+                if retired_collision is not None and not retired_collision.required_sources and \
                         local_root_invalidation is not None and isinstance(scanner, ScannerProcess) and \
                         self.__collision_lane_idle() and getattr(self, "_Controller__collision_settlement", None) is None:
                     snapshot = scanner.root_scan_authority_snapshot(retired_collision.authority.target.pair_id)
                     if snapshot is not None:
                         scan_floor = snapshot[2]
                         claim = retired_collision.claim
-                        empty_merge = placement_publication.EmptyDirectoryMerge.bind(
-                            src, dst, claim.original, claim.destination, self._FINALIZED_RETRY_MAX_DEPTH,
-                        )
+                        previous_stage = receipt.source if receipt is not None else claim.original
+                        previous_final = receipt.final if receipt is not None else claim.destination
+                        stage_directory = os.path.dirname(previous_stage)
+                        if receipt is not None or stage_directory != src:
+                            empty_merge = placement_publication.EmptyDirectoryMerge.bind(
+                                src, dst, stage_directory, os.path.dirname(previous_final), self._FINALIZED_RETRY_MAX_DEPTH,
+                            )
                 merged = empty_merge.receipt if empty_merge is not None else self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
                         automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
@@ -9545,9 +9549,11 @@ class Controller:
             return False
 
         def commit(remove: placement_publication.DirectoryRemoval) -> bool:
+            prior_merge = scope.retired.merge_receipt
             return self.__retry_collision_commit_allowed(
                 settlement, scope,
-                lambda permit: collision_claim.retired_collision_is_current(settlement.claim) and remove(permit),
+                lambda permit: (prior_merge is None or prior_merge.is_current()) and
+                collision_claim.retired_collision_is_current(settlement.claim) and remove(permit),
             )
 
         return scope.empty_merge.remove_and_sync(scope.tracker, commit)

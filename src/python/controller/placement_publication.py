@@ -389,17 +389,20 @@ DirectoryRemoval = Callable[[Callable[[], bool]], bool]
 
 @dataclass(frozen=True)
 class EmptyDirectoryMerge:
-    """The first empty staging directory below a retired collision."""
+    """The next empty staging directory in a retired collision merge."""
 
     receipt: MergedDirectorySync
     directories: tuple[_EmptyMergeDirectory, ...]
 
     @classmethod
-    def bind(cls, source: str, final: str, original: str, destination: str, max_depth: int) -> EmptyDirectoryMerge | None:
+    def bind(
+            cls, source: str, final: str, source_directory: str, final_directory: str, max_depth: int,
+    ) -> EmptyDirectoryMerge | None:
         if not sys.platform.startswith("linux") or os.rmdir not in os.supports_dir_fd:
             return None
-        parts = move_path_parts(os.path.relpath(os.path.dirname(original), source))
-        if not parts or len(parts) > max_depth or os.path.join(final, *parts) != os.path.dirname(destination):
+        relative = os.path.relpath(source_directory, source)
+        parts = () if relative == os.curdir else move_path_parts(relative)
+        if parts is None or len(parts) > max_depth or os.path.join(final, *parts) != final_directory:
             return None
         directories = []
         try:
