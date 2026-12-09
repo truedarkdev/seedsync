@@ -1,0 +1,24 @@
+x-run-labels: &run-labels
+  io.seedsync.performance-lab.run: ${PERF_RUN_ID:?PERF_RUN_ID is required}
+
+services:
+  app:
+    labels: *run-labels
+  remote:
+    labels: *run-labels
+  fixture:
+    labels: *run-labels
+  config_seed:
+    labels: *run-labels
+
+volumes:
+  perf_config:
+    labels: *run-labels
+  perf_local_fixture:
+    labels: *run-labels
+  perf_remote_fixture:
+    labels: *run-labels
+
+networks:
+  default:
+    labels: *run-labels

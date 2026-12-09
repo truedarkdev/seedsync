@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Bounded, repeatable performance lab. It has no cleanup or volume-removal
-# command: fixture volumes and artifacts remain available for comparison.
+# Bounded, repeatable performance lab with a guarded disposal route.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR/../../../.." rev-parse --show-toplevel)"
 PROJECT_WAS_EXPLICIT="${PERF_PROJECT:-}"
 PROJECT="${PERF_PROJECT:-seedsync-performance-lab}"
+RUN_WAS_EXPLICIT="${PERF_RUN_ID:-}"
 RUN_ID="${PERF_RUN_ID:-$(date -u +%Y%m%dt%H%M%Sz)}"
 if [[ ! "$RUN_ID" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]; then
   echo "PERF_RUN_ID must be a lowercase safe slug (1-64 characters; alphanumeric, underscore, hyphen)" >&2
@@ -15,7 +15,13 @@ if [[ ! "$RUN_ID" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]; then
 fi
 ARTIFACT_ROOT="${PERF_ARTIFACT_ROOT:-$REPO_ROOT/tmp/pytest/performance-lab}"
 ARTIFACT_DIR="$ARTIFACT_ROOT/$RUN_ID"
+case "${1:-}" in
+  disposal-plan|dispose)
+    exec python3 "$SCRIPT_DIR/dispose_fixture.py" "$PROJECT_WAS_EXPLICIT" "$RUN_WAS_EXPLICIT" "$ARTIFACT_DIR" "$@"
+    ;;
+esac
 PERF_IMAGE="${PERF_IMAGE:-}"
+PERF_DISPOSABLE="${PERF_DISPOSABLE:-off}"
 PERF_API_TOKEN="${PERF_API_TOKEN:-seedsync-performance-local-token}"
 PERF_BREADCRUMB_MODE="${PERF_BREADCRUMB_MODE:-on}"
 PERF_DIAGNOSTICS_MODE="${PERF_DIAGNOSTICS_MODE:-on}"
@@ -62,6 +68,10 @@ if [[ -z "$PERF_IMAGE" ]]; then
   echo "PERF_IMAGE must name the exact SeedSync image or candidate" >&2
   exit 2
 fi
+if [[ "$PERF_DISPOSABLE" != on && "$PERF_DISPOSABLE" != off ]]; then
+  echo "PERF_DISPOSABLE must be on or off" >&2
+  exit 2
+fi
 if [[ "$PERF_BREADCRUMB_MODE" != on && "$PERF_BREADCRUMB_MODE" != off ]]; then
   echo "PERF_BREADCRUMB_MODE must be on or off" >&2
   exit 2
@@ -103,6 +113,11 @@ export PERF_ARTIFACT_DIR="$ARTIFACT_DIR"
 export PERF_PROJECT="$PROJECT"
 export PERF_RUN_ID="$RUN_ID"
 
+if [[ "$PERF_DISPOSABLE" == on ]]; then
+  DISPOSABLE_CONTEXT="$(python3 "$SCRIPT_DIR/dispose_fixture.py" "$PROJECT_WAS_EXPLICIT" "$RUN_WAS_EXPLICIT" "$ARTIFACT_DIR" local-context)"
+  export DOCKER_CONTEXT="$DISPOSABLE_CONTEXT"
+fi
+
 compose() {
   local compose_files=(--file "$SCRIPT_DIR/compose.yml")
   if [[ -n "${PERF_EXTERNAL_NETWORK:-}" ]]; then
@@ -111,6 +126,17 @@ compose() {
   fi
   if [[ -n "${PERF_COMPOSE_OVERRIDE:-}" ]]; then
     compose_files+=(--file "$PERF_COMPOSE_OVERRIDE")
+  fi
+  if [[ "$PERF_DISPOSABLE" == on ]]; then
+    compose_files+=(--file "$SCRIPT_DIR/compose.disposable.yml")
+    case "$1" in
+      run|up|build)
+        docker --context "$DISPOSABLE_CONTEXT" compose --project-name "$PROJECT" "${compose_files[@]}" config --format json |
+          python3 "$SCRIPT_DIR/dispose_fixture.py" "$PROJECT_WAS_EXPLICIT" "$RUN_WAS_EXPLICIT" "$ARTIFACT_DIR" check-config || return
+        ;;
+    esac
+    docker --context "$DISPOSABLE_CONTEXT" compose --project-name "$PROJECT" "${compose_files[@]}" "$@"
+    return
   fi
   docker compose --project-name "$PROJECT" "${compose_files[@]}" "$@"
 }
@@ -1339,5 +1365,5 @@ case "${1:-}" in
   measure) shift; measure "$@" ;;
   browser) shift; browser "$@" ;;
   stop) stop ;;
-  *) echo "usage: $0 prepare|start|status|measure baseline|candidate|browser label|stop" >&2; exit 2 ;;
+  *) echo "usage: $0 prepare|start|status|measure baseline|candidate|browser label|stop|disposal-plan|dispose [DIGEST]" >&2; exit 2 ;;
 esac

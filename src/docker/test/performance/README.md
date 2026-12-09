@@ -64,12 +64,33 @@ The lab must be given the exact app image under test:
 export PERF_IMAGE=seedsync:local
 export PERF_PROFILE=mixed
 export PERF_RUN_ID=baseline-$(date -u +%Y%m%dt%H%M%Sz)
+export PERF_PROJECT=seedsync-perf-$PERF_RUN_ID
+export PERF_DISPOSABLE=on
 src/docker/test/performance/lab.sh prepare
 src/docker/test/performance/lab.sh start
 src/docker/test/performance/lab.sh status
 src/docker/test/performance/lab.sh measure baseline
 src/docker/test/performance/lab.sh stop
+src/docker/test/performance/lab.sh dispose
 ~~~
+
+Use a fresh project for an explicitly disposable single-use run. After exporting
+any evidence needed from the stopped fixture, the Manager or an assigned local
+fixture owner with the exact grant can run `dispose` on the local Docker context.
+It inspects and rechecks the exact fixture plan before removal. To review or pin
+targets separately, run `disposal-plan` and pass its digest to `dispose <digest>`.
+Keep the project stopped between planning and execution. A change to the
+inventory or run evidence requires a fresh plan. Execution retains the host
+evidence and adds a receipt in the run artifact directory. `stop` alone retains
+a project with an identified reuse need.
+
+Disposable runs use the four lab services, three locally managed named volumes,
+and the owned default network. An override may change local port or IPAM settings
+and provide read-only seed inputs to fixture setup. The effective configuration
+must keep the app loopback-only, preserve the app and remote mount sets, and keep
+the configured images, remote build recipe, and Compose-generated resource names.
+The default project, external networks, and older resources without the matching
+run labels stay outside this route.
 
 Worker self-check (implementation lane): run the focused
 `src/docker/test/performance/tests/test_performance_lab.py` pytest file and
@@ -288,6 +309,5 @@ own truncation state. Request, schema, or validation failures produce an
 explicit `capture_status` of `unavailable` without retaining the raw response.
 
 The local fixture uses Linux Docker volumes and does not reproduce Unraid's
-btrfs/FUSE mount mix. Run metadata records this limitation; never point this
-harness at Unraid or production data. stop only stops containers and never
-removes volumes or artifacts.
+btrfs/FUSE mount mix. Run metadata records this limitation. Use the harness
+only with local synthetic data. `stop` retains the fixture for reuse.
