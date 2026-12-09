@@ -8,6 +8,18 @@ from enum import Enum, auto
 import math
 import time
 
+from .scan.authority import ScanToken, generation_order, read_scan_token
+
+
+def classify_rescan_ack(value: object, baseline: ScanToken) -> tuple[str, ScanToken | None]:
+    """Use one receipt classification for both Queue readiness and its diagnostics."""
+    token = read_scan_token(value, nonempty=False)
+    if token is None:
+        return ("missing" if value is None else "invalid"), None
+    if token[0] != baseline[0]:
+        return "run_mismatch", token
+    return generation_order(token[1], baseline[1]), token
+
 
 class InitialScanWait(Enum):
     PENDING = auto()

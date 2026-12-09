@@ -1,5 +1,14 @@
 from controller import queue_retry
-from controller.queue_retry import InitialScanDeadline, InitialScanWait
+from controller.queue_retry import InitialScanDeadline, InitialScanWait, classify_rescan_ack
+
+
+def test_rescan_ack_preserves_ordinary_pair_order_and_legacy_token_shapes():
+    assert classify_rescan_ack(("", 0), ("", -1)) == ("newer", ("", 0))
+    assert classify_rescan_ack(("run", 2), ("run", 2)) == ("equal", ("run", 2))
+    assert classify_rescan_ack(("run", 2), ("run", 3)) == ("older", ("run", 2))
+    assert classify_rescan_ack(("other", 8), ("run", 2)) == ("run_mismatch", ("other", 8))
+    assert classify_rescan_ack(("run", True), ("run", 0)) == ("invalid", None)
+    assert classify_rescan_ack(None, ("run", 2)) == ("missing", None)
 
 
 def test_initial_scan_deadline_reuses_the_budget_and_allows_one_grace_turn(monkeypatch):

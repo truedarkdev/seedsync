@@ -19405,6 +19405,32 @@ class TestController(unittest.TestCase):
         )
         self.assertTrue(self.controller._Controller__queue_scoped_rescan_ready(intent))
 
+        # A newer receipt for a sibling cannot stand in for the selected pair.
+        # Alter the exact accepted result after real ScannerProcess intake and
+        # check that the decision and the diagnostic describe the same token.
+        tokens = self.controller._Controller__scan_authority_tokens["remote"]
+        accepted = tokens.pop(pair_id)
+        tokens[other_pair_id] = accepted
+        check_ready = self.controller._Controller__queue_scoped_rescan_ready
+        for token, state, generation in (
+                (None, "missing", None),
+                ((accepted[0], True), "invalid", None),
+                (("replaced-run", accepted[1]), "run_mismatch", accepted[1]),
+                ((accepted[0], 5), "older", 5),
+                ((accepted[0], 6), "equal", 6),
+        ):
+            with self.subTest(state=state):
+                if token is not None:
+                    tokens[pair_id] = token
+                diagnostic = {}
+                self.assertFalse(check_ready(intent, diagnostic=diagnostic))
+                self.assertEqual(diagnostic["remote_ack_state"], state)
+                self.assertEqual(diagnostic["remote_ack_generation"], generation)
+                reason = "remote_run_mismatch" if state == "run_mismatch" else "remote_ack_" + state
+                self.assertEqual(diagnostic["reason"], reason)
+        tokens[pair_id] = accepted
+        self.assertTrue(check_ready(intent))
+
     def test_partial_scanner_authority_never_advances_unknown_or_unproven_pair(self):
         pair_id = "pair-a"
         session_token = "local-session"

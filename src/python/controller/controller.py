@@ -32,8 +32,11 @@ import pexpect
 
 # my libs
 from .scan.scanner_process import force_scan_with_caller
-from .scan.authority import ScanAuthorityIntake, external_scan_failure_reason, read_scan_token
+from .scan.authority import (
+    ScanAuthorityIntake, external_scan_failure_reason, generation_order, read_scan_token, scan_baseline, token_parts,
+)
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
+from .scan.intake import current_pair_scan_cohort
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, retirement_journal
 from .collision_claim import CollisionClaim
@@ -58,7 +61,9 @@ from .placement_observation import (
 )
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
-from .queue_retry import InitialScanDeadline, InitialScanHandoff, InitialScanWait, is_recoverable_initial_local_failure
+from .queue_retry import (
+    InitialScanDeadline, InitialScanHandoff, InitialScanWait, classify_rescan_ack, is_recoverable_initial_local_failure,
+)
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
@@ -4411,14 +4416,10 @@ class Controller:
             record_diagnostic(root_shape_ok=False)
             return reject("root_shape")
         record_diagnostic(root_shape_ok=True)
-        generations = intent.rescan_generations
-        if not isinstance(generations, tuple) or len(generations) != 2 or \
-                not isinstance(generations[0], tuple) or len(generations[0]) != 2:
+        baseline = read_scan_token(scan_baseline(intent.rescan_generations, "local"))
+        if baseline is None or baseline[1] < 0:
             return reject("baseline_unavailable")
-        baseline_session, baseline_generation = generations[0]
-        if type(baseline_session) is not str or not baseline_session or \
-                type(baseline_generation) is not int or baseline_generation < 0:
-            return reject("baseline_unavailable")
+        baseline_session, baseline_generation = baseline
         proof = self.__current_local_root_scan_proof(file, diagnostic)
         token = proof[1:] if proof is not None else (
             self.__queue_missing_root_token(file, probe=True) if intent.phase == "initial_rescan" else None
@@ -4430,8 +4431,7 @@ class Controller:
             record_diagnostic(
                 run_matches_baseline=run_matches,
                 generation_vs_baseline=(
-                    "newer" if token[1] > baseline_generation else
-                    "equal" if token[1] == baseline_generation else "older"
+                    generation_order(token[1], baseline_generation)
                 ) if 0 <= token[1] <= 2**63 - 1 and 0 <= baseline_generation <= 2**63 - 1 else "unknown",
             )
         if not run_matches:
@@ -12075,9 +12075,9 @@ class Controller:
                 return None
             side_tokens = scan_tokens.get(side)
             prior = side_tokens.get(pair_id) if isinstance(side_tokens, dict) else None
-            if isinstance(prior, tuple) and len(prior) == 2 and \
-                    type(prior[0]) is str and type(prior[1]) is int and prior[0] == session_token:
-                generation = max(generation, prior[1])
+            prior_token = read_scan_token(prior, nonempty=False)
+            if prior_token is not None and prior_token[0] == session_token:
+                generation = max(generation, prior_token[1])
             return session_token, generation
 
         local_baseline = baseline("local", self.__local_scan_process)
@@ -12278,25 +12278,15 @@ class Controller:
         proof_state = "not_checked"
 
         def reject(reason: str, *, side: Optional[str] = None,
-                   baseline: Optional[tuple[str, int]] = None,
-                   acknowledged: object = None, pair_ready: Optional[bool] = None) -> bool:
+                   ack_state: Optional[str] = None, ack_token: Optional[tuple[str, int]] = None,
+                   pair_ready: Optional[bool] = None) -> bool:
             if isinstance(diagnostic, dict):
                 try:
                     diagnostic["reason"] = reason
                     diagnostic["proof"] = proof_state
                     if side is not None:
-                        state = "missing" if acknowledged is None else "invalid"
-                        ack_generation = None
-                        if isinstance(acknowledged, tuple) and len(acknowledged) == 2 and \
-                                type(acknowledged[0]) is str and type(acknowledged[1]) is int:
-                            if baseline is not None and acknowledged[0] != baseline[0]:
-                                state = "run_mismatch"
-                            elif baseline is not None:
-                                state = "newer" if acknowledged[1] > baseline[1] else \
-                                    "equal" if acknowledged[1] == baseline[1] else "older"
-                            ack_generation = acknowledged[1]
-                        diagnostic[side + "_ack_state"] = state
-                        diagnostic[side + "_ack_generation"] = ack_generation
+                        diagnostic[side + "_ack_state"] = ack_state
+                        diagnostic[side + "_ack_generation"] = ack_token[1] if ack_token is not None else None
                     if pair_ready is not None:
                         diagnostic["pair_ready"] = pair_ready
                 except Exception:
@@ -12306,19 +12296,15 @@ class Controller:
 
         if not intent.rescan_requested:
             return reject("not_requested")
-        generations = intent.rescan_generations
-        if not isinstance(generations, tuple) or len(generations) != 2 or \
-                any(
-                    not isinstance(token, tuple) or len(token) != 2 or
-                    type(token[0]) is not str or type(token[1]) is not int
-                    for token in generations
-                ):
+        local = read_scan_token(scan_baseline(intent.rescan_generations, "local"), nonempty=False)
+        remote = read_scan_token(scan_baseline(intent.rescan_generations, "remote"), nonempty=False)
+        if local is None or remote is None:
             return reject("fence_unknown")
         if isinstance(diagnostic, dict):
             try:
                 diagnostic["fence_known"] = True
-                diagnostic["local_base"] = generations[0][1]
-                diagnostic["remote_base"] = generations[1][1]
+                diagnostic["local_base"] = local[1]
+                diagnostic["remote_base"] = remote[1]
             except Exception:
                 pass
         scan_tokens = getattr(self, "_Controller__scan_authority_tokens", None)
@@ -12336,40 +12322,23 @@ class Controller:
             if isinstance(file, ModelFile):
                 local_root_proof_fresh = self.__has_fresh_local_root_scan_proof(file, intent)
                 proof_state = "fresh" if local_root_proof_fresh else "rejected"
-        for side, baseline in zip(("local", "remote"), generations):
+        for side, baseline in (("local", local), ("remote", remote)):
             side_tokens = scan_tokens.get(side)
             acknowledged = side_tokens.get(intent.path_pair_id) \
                 if isinstance(side_tokens, dict) else None
+            state, token = classify_rescan_ack(acknowledged, baseline)
             if side == "remote" and local_root_proof_fresh:
                 process = getattr(self, "_Controller__remote_scan_process", None)
-                current_session = getattr(process, "session_token", None)
-                current_generation = getattr(process, "generation", None)
-                if type(current_session) is not str or not current_session or \
-                        current_session != baseline[0] or type(current_generation) is not int or \
-                        current_generation < baseline[1] or not isinstance(acknowledged, tuple) or \
-                        len(acknowledged) != 2 or acknowledged[0] != current_session:
-                    return reject("remote_process_mismatch", side=side, baseline=baseline,
-                                  acknowledged=acknowledged)
-            token_is_fresh = isinstance(acknowledged, tuple) and len(acknowledged) == 2 and \
-                type(acknowledged[0]) is str and type(acknowledged[1]) is int and \
-                acknowledged[0] == baseline[0] and acknowledged[1] > baseline[1]
-            if token_is_fresh:
-                fresh_tokens[side] = acknowledged
-            if not token_is_fresh and not (side == "local" and local_root_proof_fresh):
-                if side == "remote" and acknowledged is None:
-                    reason = "remote_ack_missing"
-                elif acknowledged is None:
-                    reason = "local_ack_missing"
-                elif not isinstance(acknowledged, tuple) or len(acknowledged) != 2 or \
-                        type(acknowledged[0]) is not str or type(acknowledged[1]) is not int:
-                    reason = side + "_ack_invalid"
-                elif acknowledged[0] != baseline[0]:
-                    reason = side + "_run_mismatch"
-                else:
-                    relation = "newer" if acknowledged[1] > baseline[1] else \
-                        "equal" if acknowledged[1] == baseline[1] else "older"
-                    reason = side + "_ack_" + relation
-                return reject(reason, side=side, baseline=baseline, acknowledged=acknowledged)
+                current = read_scan_token((getattr(process, "session_token", None),
+                                           getattr(process, "generation", None)))
+                if current is None or current[0] != baseline[0] or current[1] < baseline[1] or \
+                        token_parts(acknowledged)[0] != current[0]:
+                    return reject("remote_process_mismatch", side=side, ack_state=state, ack_token=token)
+            if state == "newer" and token is not None:
+                fresh_tokens[side] = token
+            elif side != "local" or not local_root_proof_fresh:
+                reason = side + ("_run_mismatch" if state == "run_mismatch" else "_ack_" + state)
+                return reject(reason, side=side, ack_state=state, ack_token=token)
         try:
             pair_ready = self.is_path_pair_reconciled(intent.path_pair_id)
         except Exception:
@@ -12395,20 +12364,17 @@ class Controller:
                             not process.root_scan_admission_lock.acquire(blocking=False):
                         return reject(side + "_joined_scan_not_current")
                     locks.callback(process.root_scan_admission_lock.release)
-                for (side, process), baseline in zip(processes, generations):
-                    acknowledged = fresh_tokens.get(side)
+                for side, process in processes:
                     if side == "local" and local_root_proof_fresh:
                         current_root = self.__current_local_root_scan_proof(file)
-                        if current_root is not None and current_root[1] == baseline[0] and \
-                                current_root[2] > baseline[1]:
+                        if current_root is not None and current_root[1] == local[0] and current_root[2] > local[1]:
                             continue
                         if not pair_ready:
                             return reject("pair_unreconciled", pair_ready=False)
-                    snapshot = process.root_scan_authority_snapshot(intent.path_pair_id)
-                    if snapshot is None or acknowledged is None or acknowledged[0] != snapshot[0] or \
-                            not snapshot[2] <= acknowledged[1] <= snapshot[1]:
-                        return reject(side + "_joined_scan_not_current", side=side, baseline=baseline,
-                                      acknowledged=acknowledged)
+                    token = fresh_tokens.get(side)
+                    if current_pair_scan_cohort(process, intent.path_pair_id, token) is None:
+                        return reject(side + "_joined_scan_not_current", side=side,
+                                      ack_state="newer" if token is not None else "missing", ack_token=token)
                 if "local" in intent.joined_rescan_tokens and file.local_present:
                     # The exact modeled root must still have its accepted
                     # source even after a completed pair result arrived.
@@ -12419,24 +12385,22 @@ class Controller:
                     self.__pending_queues.admit(file.file_id, dispatch_reservation)
         elif dispatch_reservation is not None:
             return reject("joined_scan_reservation_unavailable")
-        if ready:
-            self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
-                "schema": "queue_readiness.v1",
-                "phase": "rescan_ready",
-                "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                "outcome": "ready",
-                "reason": "authoritative_local_root" if local_root_proof_fresh
-                    else "authoritative_scoped_scan",
-                "local_scope_basis": "selected_root" if local_root_proof_fresh else "pair",
-                "ready": True,
-            })
-            self._record_authority_handoff_breadcrumb(
-                intent.file_id,
-                event="readiness",
-                side="both",
-                outcome="ready",
-            )
-        return ready
+        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
+            "schema": "queue_readiness.v1",
+            "phase": "rescan_ready",
+            "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
+            "outcome": "ready",
+            "reason": "authoritative_local_root" if local_root_proof_fresh else "authoritative_scoped_scan",
+            "local_scope_basis": "selected_root" if local_root_proof_fresh else "pair",
+            "ready": True,
+        })
+        self._record_authority_handoff_breadcrumb(
+            intent.file_id,
+            event="readiness",
+            side="both",
+            outcome="ready",
+        )
+        return True
 
     def __record_deferred_queue_wait(
             self, intent: DeferredQueueIntent, observation: Mapping[str, object],
@@ -12579,15 +12543,15 @@ class Controller:
                 (self.__local_scan_process, self.__remote_scan_process),
                 generations,
         ):
-            if not isinstance(baseline, tuple) or len(baseline) != 2 or \
-                    type(baseline[0]) is not str or type(baseline[1]) is not int:
+            baseline_token = read_scan_token(baseline, nonempty=False)
+            if baseline_token is None:
                 continue
             session_token = getattr(process, "session_token", None)
-            if type(session_token) is str and session_token and session_token != baseline[0]:
+            if type(session_token) is str and session_token and session_token != baseline_token[0]:
                 return "initial_{}_scan_session_changed".format(side)
             generation = getattr(process, "generation", None)
-            earlier_generation = intent.joined_rescan_tokens.get(side, baseline)[1]
-            if type(session_token) is str and session_token == baseline[0] and \
+            earlier_generation = intent.joined_rescan_tokens.get(side, baseline_token)[1]
+            if type(session_token) is str and session_token == baseline_token[0] and \
                     type(generation) is int and generation < earlier_generation:
                 return "initial_{}_scan_generation_reset".format(side)
         return failure_reason
