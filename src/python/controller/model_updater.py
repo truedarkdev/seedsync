@@ -26,6 +26,7 @@ from functools import cache
 from itertools import islice
 from types import SimpleNamespace
 from enum import Enum
+from concurrent.futures import Future
 from threading import Lock, RLock, get_ident
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
@@ -115,7 +116,7 @@ from .pending_completion_floor import (
     merge_pending_completion_counters, project_pending_completion_floor,
 )
 from .scan import ScannerProcess, ScannerResult
-from .scan.authority import datetime_strictly_after as _datetime_strictly_after
+from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
 from .scan.intake import (
     completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )
@@ -129,6 +130,7 @@ from .scan.publication import (
     scan_side_publication, stamp_scan_authority_snapshot,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
+from .startup_resume import StartupStageListing, start_startup_stage_listing
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .private_move_copy import PreparedMoveCopy
@@ -4588,7 +4590,11 @@ class _ControllerCoreAccess:
     ) -> None: ...
     def _Controller__recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: set[Optional[str]],
+            stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
     ) -> None: ...
+    def _startup_recovery_stage_path(self, pair_id: Optional[str]) -> Optional[str]: ...
+    def is_path_pair_reconciled(self, pair_id: Optional[str]) -> bool: ...
+    def wake_process(self) -> None: ...
     def _Controller__set_active_scanner_files(
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
     ) -> None: ...
@@ -4665,9 +4671,23 @@ def _unaffected_local_proofs_match(builder, selected_pair, retained, candidate):
     return old_directories == new_directories and regular_current
 
 
+@dataclass(frozen=True)
+class _StartupStageBinding:
+    path: str
+    refresh_generation: Optional[int]
+    scanner_tokens: tuple[tuple[object, Optional[ScanToken]], ...]
+
+
+@dataclass
+class _StartupStageWork:
+    requested: _StartupStageBinding
+    reading: Optional[tuple[_StartupStageBinding, Future[StartupStageListing]]] = None
+
+
 class ModelUpdater(_ControllerCoreAccess):
     """Runs the per-tick model update loop for a controller instance."""
 
+    _MAX_STARTUP_STAGE_READS = 2
     # LFTP persists pget checkpoints every two seconds. Keep the active
     # scanner responsive to that cadence without changing the user's normal
     # scan interval or waking it on every controller tick.
@@ -4704,6 +4724,7 @@ class ModelUpdater(_ControllerCoreAccess):
         ] = {}
         self.__remote_refresh_overlay_expired_remote_tokens: dict[str, tuple[str, int]] = {}
         self.__startup_local_refresh_remote_tokens: dict[str, tuple[str, int]] = {}
+        self.__startup_stage_work: dict[Optional[str], _StartupStageWork] = {}
         self.__malformed_status_rechecks: dict[str, _MalformedStatusRecheck] = {}
         self.__active_scan_observed_session: Optional[str] = None
         self.__active_scan_observed_generation = -1
@@ -4724,6 +4745,90 @@ class ModelUpdater(_ControllerCoreAccess):
     @staticmethod
     def _current_pair_scan_token(process: ScannerProcess, pair_id: str, token: object) -> bool:
         return current_pair_scan_cohort(process, pair_id, token) is not None
+
+    def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[_StartupStageBinding]:
+        controller = self._controller
+        if (pair_id in controller._Controller__startup_recovered_path_pair_ids
+                or getattr(controller, "_Controller__path_pair_refresh_requested", False)
+                or not controller.is_path_pair_reconciled(pair_id)):
+            return None
+        path = controller._startup_recovery_stage_path(pair_id)
+        if path is None:
+            return None
+        tokens: list[tuple[object, Optional[ScanToken]]] = []
+        for side in ("local", "remote"):
+            process = getattr(controller, f"_Controller__{side}_scan_process")
+            token = None
+            if isinstance(process, ScannerProcess):
+                if pair_id is None:
+                    token = (process.session_token, process.generation)
+                else:
+                    accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
+                    if not isinstance(accumulator, _ProgressiveScanAccumulator):
+                        return None
+                    token = accumulator.completed_pair_token(pair_id)
+                    if not self._current_pair_scan_token(process, pair_id, token):
+                        return None
+            tokens.append((process, token))
+        return _StartupStageBinding(path, getattr(controller, "_Controller__path_pair_refresh_generation", None),
+                                    tuple(tokens))
+
+    def __request_startup_stage_read(self, pair_id: Optional[str], binding: _StartupStageBinding) -> None:
+        work = self.__startup_stage_work.get(pair_id)
+        if work is None:
+            self.__startup_stage_work[pair_id] = _StartupStageWork(binding)
+        else:
+            work.requested = binding
+
+    def __request_startup_recovery(self, roots: list[SystemFile], scopes: set[Optional[str]]) -> None:
+        controller = self._controller
+        stage_path = getattr(controller, "_startup_recovery_stage_path", None)
+        if not callable(stage_path):
+            controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=scopes)
+            return
+        has_source = {root.path_pair_id for root in roots}
+        immediate = set()
+        for pair_id in scopes:
+            if pair_id not in has_source or stage_path(pair_id) is None:
+                immediate.add(pair_id)
+            elif (binding := self.__startup_stage_binding(pair_id)) is not None:
+                self.__request_startup_stage_read(pair_id, binding)
+        if immediate:
+            controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=immediate, stage_listings={})
+
+    def __advance_startup_stage_reads(self) -> None:
+        controller = self._controller
+        stage_work = self.__startup_stage_work
+        active = 0
+        ready: dict[Optional[str], StartupStageListing | OSError] = {}
+        to_start: list[_StartupStageWork] = []
+        for pair_id, work in tuple(stage_work.items()):
+            reading = work.reading
+            if reading is not None and not reading[1].done():
+                active += 1
+                continue
+            current = self.__startup_stage_binding(pair_id)
+            if current is None or current != work.requested:
+                del stage_work[pair_id]
+                continue
+            if reading is not None and reading[0] == current:
+                del stage_work[pair_id]
+                try:
+                    ready[pair_id] = reading[1].result()
+                except OSError as error:
+                    ready[pair_id] = error
+                continue
+            to_start.append(work)
+        # A hung filesystem read keeps its slot. A second pair can
+        # enumerate independently, and Controller never waits for either.
+        for work in to_start[:self._MAX_STARTUP_STAGE_READS - active]:
+            binding = work.requested
+            work.reading = (binding, start_startup_stage_listing(binding.path, controller.wake_process))
+        if ready:
+            roots = controller._Controller__model_builder.remote_source_roots_snapshot()
+            controller._Controller__recover_interrupted_downloads(
+                [root for root in roots if root.path_pair_id in ready], path_pair_ids=set(ready), stage_listings=ready,
+            )
 
     def __request_startup_local_refresh(self, pair_id: Optional[str], builder: ModelBuilder) -> bool:
         """Revalidate saved folders when an adopted remote refresh leaves local authority unknown."""
@@ -7362,6 +7467,8 @@ class ModelUpdater(_ControllerCoreAccess):
                 child_candidate_trace_enabled=child_candidate_trace_enabled,
                 child_candidate_events=child_candidate_events,
             )
+            if self.__startup_stage_work:
+                self.__advance_startup_stage_reads()
             succeeded = True
             return result
         finally:
@@ -14634,9 +14741,9 @@ class ModelUpdater(_ControllerCoreAccess):
                 if gate == "ready":
                     recovery_scopes.add(pair_id)
             if recovery_scopes:
-                controller._Controller__recover_interrupted_downloads(
+                self.__request_startup_recovery(
                     [root for root in model_builder.remote_source_roots_snapshot() if root.path_pair_id in recovery_scopes],
-                    path_pair_ids=recovery_scopes,
+                    recovery_scopes,
                 )
 
         # Emit one bounded authority decision after source adoption and the

@@ -98,8 +98,8 @@ from .storage_geometry import (
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
-    FileResumePermission, classify_startup_checkpoint, discover_nested_checkpoints, file_resume_permission,
-    file_resume_queue_options,
+    FileResumePermission, StartupStageListing, classify_startup_checkpoint, discover_nested_checkpoints,
+    file_resume_permission, file_resume_queue_options,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
 from .lftp_operation_owner import (
@@ -11455,8 +11455,13 @@ class Controller:
                     retained_bytes[relative] = remote_payload.size
         return retained_bytes
 
+    def _startup_recovery_stage_path(self, pair_id: Optional[str]) -> Optional[str]:
+        staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
+        return staging_roots.get(pair_id)
+
     def __recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
+            stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
     ) -> None:
         enabled_scopes: set[Optional[str]] = set(self.__path_pairs_by_id) or {None}
         requested_scopes = enabled_scopes if path_pair_ids is None else path_pair_ids & enabled_scopes
@@ -11479,7 +11484,6 @@ class Controller:
             if pair_id in scopes:
                 add_remote_file(remote_file, remote_file.name, pair_id)
 
-        staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
         for path_pair_id in scopes:
             remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
             folder_intents = self.__startup_recovery_relative_paths(
@@ -11489,11 +11493,20 @@ class Controller:
                 for folder in folder_intents:
                     self.__retire_startup_folder_presentation(ModelFile.build_file_id(folder, path_pair_id))
                 continue
-            staging_path = staging_roots.get(path_pair_id)
+            staging_path = self._startup_recovery_stage_path(path_pair_id)
             if staging_path is None:
                 continue
             try:
-                staging_entries = os.listdir(staging_path)
+                if stage_listings is None:
+                    staging_entries = os.listdir(staging_path)
+                else:
+                    listing = stage_listings.get(path_pair_id)
+                    if listing is None:
+                        retry_scopes.add(path_pair_id)
+                        continue
+                    if isinstance(listing, OSError):
+                        raise listing
+                    staging_entries = listing.current_entries(staging_path)
             except OSError as error:
                 self.logger.warning("Failed to inspect staging path '%s': %s", staging_path, error)
                 retry_scopes.add(path_pair_id)

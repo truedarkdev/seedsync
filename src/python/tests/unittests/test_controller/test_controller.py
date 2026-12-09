@@ -26351,6 +26351,10 @@ class TestController(unittest.TestCase):
             updater.update()
             self.assertTrue(controller.is_path_pair_reconciled("pair-a"))
             self.assertFalse(controller.is_path_pair_reconciled("pair-b"))
+            deadline = time.monotonic() + 2
+            while "pair-a" not in controller._Controller__startup_recovered_path_pair_ids and time.monotonic() < deadline:
+                updater.update()
+                time.sleep(0.005)
             self.assertEqual({"pair-a"}, controller._Controller__startup_recovered_path_pair_ids)
             for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)

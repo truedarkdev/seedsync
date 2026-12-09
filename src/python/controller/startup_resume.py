@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum, auto
+import errno
 import math
 import os
 import stat
+from threading import Thread
 from typing import AbstractSet, Callable, Mapping
 
 from common import Constants
@@ -64,6 +67,49 @@ class StartupCheckpoint:
     target: str
     is_dir: bool
     source: SystemFile
+
+
+def _stage_directory_identity(path: str) -> tuple[int, int, int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+
+
+@dataclass(frozen=True)
+class StartupStageListing:
+    path: str
+    identity: tuple[int, int, int, int]
+    names: tuple[str, ...]
+
+    def current_entries(self, path: str) -> list[str]:
+        if self.path != path or _stage_directory_identity(path) != self.identity:
+            raise OSError(errno.EAGAIN, "Startup staging directory changed before recovery")
+        return list(self.names)
+
+
+def start_startup_stage_listing(path: str, wake: Callable[[], None]) -> Future[StartupStageListing]:
+    """Read immutable names. The model owner limits concurrency and admits results."""
+    result: Future[StartupStageListing] = Future()
+
+    def read() -> None:
+        try:
+            identity = _stage_directory_identity(path)
+            names = tuple(os.listdir(path))
+            if _stage_directory_identity(path) != identity:
+                raise OSError(errno.EAGAIN, "Startup staging directory changed during enumeration")
+            result.set_result(StartupStageListing(path, identity, names))
+        except OSError as error:
+            result.set_exception(error)
+        except Exception as error:
+            result.set_exception(OSError(errno.EIO, f"Startup staging enumeration failed ({type(error).__name__})"))
+        finally:
+            wake()
+
+    try:
+        Thread(target=read, name="SeedSyncStartupStage", daemon=True).start()
+    except RuntimeError as error:
+        result.set_exception(OSError(errno.EBUSY, str(error)))
+        wake()
+    return result
 
 
 def discover_nested_checkpoints(
