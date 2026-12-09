@@ -14,7 +14,6 @@ from enum import Enum
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import heapq
 import math
 import multiprocessing
 import os
@@ -123,7 +122,7 @@ from .ownership_census import (
     unavailable_ownership_census,
 )
 from common import (
-    AppError, AppProcess, Args, Config, Constants, Context,
+    AppProcess, Args, Config, Constants, Context,
     Localization, MultiprocessingLogger, PathPair, PathPairManager, PathPairError,
 )
 from common.performance_diagnostics import (
@@ -145,6 +144,12 @@ from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_statu
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
 from model.file import rendered_descendant_matches
+from .errors import ControllerError, ModelPageBusyError, ModelPageCursorError
+from .model_query import (
+    MODEL_LEGACY_SCOPE_ID, model_file_progress_presentation, model_page_record, model_scope_pair_id,
+    prepare_model_root_updates, query_model_page, query_model_root_updates, resolve_scoped_model_file,
+    scoped_file_path, startup_folder_is_published_queued,
+)
 from model.model import ModelFileCommandIdentity
 from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
@@ -575,12 +580,6 @@ def _incoming_recovery_debug_enabled(controller: object) -> bool:
         return False
 
 
-# A single-path configuration still has no persisted path-pair id.  The web
-# model API exposes it through this explicit synthetic scope without changing
-# command/file identities (which remain the legacy unscoped file ids).
-MODEL_LEGACY_SCOPE_ID = "__legacy__"
-
-
 class _PathPairTransferBackend(Protocol):
     def set_path_pairs(self, path_pairs: list[PathPair]) -> None: ...
 
@@ -641,13 +640,6 @@ class _NativeChildAuthority:
     child_resume: PendingQueueDispatch | None = None
 
 
-class ControllerError(AppError):
-    """
-    Exception indicating a controller error
-    """
-    pass
-
-
 class _PathPairRuntimeRestoreError(ControllerError):
     """Activation failed and the previous collaborators could not be restored."""
 
@@ -679,24 +671,6 @@ class _ControllerProcessStageTimer:
             diagnostics.finish_duration(metric, started_at)
         except Exception:
             pass
-
-
-class ModelPageCursorError(ControllerError):
-    """The client supplied an invalid page cursor for a scoped model page."""
-    pass
-
-
-class ModelPageBusyError(ControllerError):
-    """The model read lock could not be acquired within the requested budget."""
-
-
-class _ReverseModelSortKey:
-    """heapq adapter that keeps the greatest selected key at heap[0]."""
-    def __init__(self, key: str):
-        self.key = key
-
-    def __lt__(self, other: "_ReverseModelSortKey") -> bool:
-        return self.key > other.key
 
 
 @dataclass(frozen=True)
@@ -5409,7 +5383,7 @@ class Controller:
             file_id, _, pair_id = identity
             if pair_id is None:
                 raise ModelPageCursorError("Detached commands require a path-pair identity")
-            path = self.__scoped_file_path(pair_id, file_id)
+            path = scoped_file_path(pair_id, file_id)
             return ModelFile.build_file_id(path.split(os.sep, 1)[0], pair_id)
 
         # The ordinary snapshot visits canonical roots in descending order,
@@ -5467,9 +5441,7 @@ class Controller:
                 if isinstance(scope, str) and scope and isinstance(path, str) and os.sep in path:
                     candidates = (key for key, _, _ in self.get_model_file_command_identities() if key == file_id)
                     if next(candidates, None) is not None and next(candidates, None) is None:
-                        file = self.__resolve_scoped_model_file(scope, file_id)
-                        if file.file_id == file_id:
-                            return file
+                        return resolve_scoped_model_file(self.__model, scope, file_id)
             except (TypeError, ValueError, RecursionError, ModelPageCursorError):
                 pass
         # Older unscoped or unusual rendered shapes still use their historic order.
@@ -5494,223 +5466,24 @@ class Controller:
     def _model_scope_id(path_pair_id: Optional[str]) -> str:
         return path_pair_id if path_pair_id is not None else MODEL_LEGACY_SCOPE_ID
 
-    @staticmethod
-    def _model_state_name(file: ModelFile) -> str:
-        return file.state.name.lower()
-
-    @staticmethod
-    def _model_file_page_record(file: ModelFile, file_id: Optional[str] = None) -> dict[str, object]:
-        """Build one JSON-ready, shallow model record while the model is locked.
-
-        Do not copy the ModelFile and, in particular, do not walk descendants
-        here.  Children are fetched through the scoped child-page endpoint.
-        """
-        child_count = file.child_count
-        return {
-            "name": file.name,
-            "is_dir": file.is_dir,
-            "state": Controller._model_state_name(file),
-            "remote_size": file.remote_size,
-            "local_size": file.local_size,
-            "remote_present": file.remote_present,
-            "local_present": file.local_present,
-            "remote_has_transferable_content": file.remote_has_transferable_content,
-            "transferred_size": file.transferred_size,
-            "display_size_total": file.display_size_total,
-            "display_transferred_size": file.display_transferred_size,
-            "download_progress": file.download_progress,
-            "downloading_speed": file.downloading_speed,
-            "eta": file.eta,
-            "is_extractable": file.is_extractable,
-            "is_stoppable": file.is_stoppable,
-            "current_child_active": file.current_child_active,
-            "explicitly_stopped": file.explicitly_stopped,
-            "complete_local_coverage": file.complete_local_coverage,
-            "local_created_timestamp": str(file.local_created_timestamp.timestamp()) if file.local_created_timestamp else None,
-            "local_modified_timestamp": str(file.local_modified_timestamp.timestamp()) if file.local_modified_timestamp else None,
-            "remote_created_timestamp": str(file.remote_created_timestamp.timestamp()) if file.remote_created_timestamp else None,
-            "remote_modified_timestamp": str(file.remote_modified_timestamp.timestamp()) if file.remote_modified_timestamp else None,
-            "downloaded_timestamp": str(file.downloaded_timestamp.timestamp()) if file.downloaded_timestamp else None,
-            "full_path": file.full_path,
-            "file_id": file.file_id if file_id is None else file_id,
-            "path_pair_id": file.path_pair_id,
-            "path_pair_name": file.path_pair_name,
-            "validation_progress": file.validation_progress,
-            "validation_error": file.validation_error,
-            "corrupt_chunks": file.corrupt_chunks,
-            "final_move_succeeded": file.final_move_succeeded,
-            "final_move_pending": file.final_move_pending,
-            "final_move_active": file.final_move_active,
-            # Keep the established object shape without smuggling the tree
-            # through a page response.
-            "children": [],
-            "child_count": child_count,
-            "has_children": child_count > 0,
-        }
+    _model_file_page_record = staticmethod(model_page_record)
+    _model_record_visible_state = staticmethod(model_record_visible_state)
 
     def _model_file_page_record_with_overlay(
             self, file: ModelFile, file_id: Optional[str] = None,
     ) -> dict[str, object]:
-        # Root publication is materialized by Model at the mutation/version
-        # boundary.  Retain the live root's shallow structural fields while
-        # applying only the already-committed effective counters.
-        if file_id is None:
-            file_id = file.file_id
-        record = self._model_file_page_record(file, file_id)
-        record.update(self._model_file_progress_presentation(file, file_id))
-        return record
+        return model_page_record(file, file_id, model=self.__model)
 
     def _model_file_progress_presentation(
             self, file: ModelFile, file_id: Optional[str] = None,
     ) -> ModelProgressPresentation:
-        """Return the one live-progress projection shared by pages and summaries.
-
-        LFTP counters do not grant command authority. A saved folder Queue can
-        report its own waiting state while the restart scanner revalidates it.
-        """
-        file_id = file.file_id if file_id is None else file_id
-        published = self.__model.published_file(file_id)
-        if published is None:
-            return {
-                "download_progress": file.download_progress,
-                "transferred_size": file.transferred_size,
-                "downloading_speed": file.downloading_speed,
-                "eta": file.eta,
-            }
-        presentation: ModelProgressPresentation = {
-            "download_progress": published.download_progress,
-            "transferred_size": published.transferred_size,
-            "downloading_speed": published.downloading_speed,
-            "eta": published.eta,
-        }
-        if Controller.__startup_folder_is_published_queued(self.__model, file, published, file_id):
-            presentation["state"] = "queued"
-        return presentation
-
-    @staticmethod
-    def __startup_folder_is_published_queued(
-            model: Model, file: ModelFile, published: ModelFile, file_id: str | None = None,
-    ) -> bool:
-        return file.is_dir and file.state == ModelFile.State.DEFAULT and \
-            model.has_startup_folder_queue(file.file_id if file_id is None else file_id) is True and \
-            published.state == ModelFile.State.QUEUED
-
-    _model_record_visible_state = staticmethod(model_record_visible_state)
-
-    @staticmethod
-    def __scoped_file_path(scope_id: str, file_id: str) -> str:
-        """Decode one canonical ModelFile identity without searching the model."""
-        if scope_id == MODEL_LEGACY_SCOPE_ID:
-            path = file_id
-        else:
-            try:
-                payload = json.loads(file_id)
-            except (TypeError, ValueError) as exc:
-                raise ModelPageCursorError("File identity is malformed") from exc
-            if (
-                not isinstance(payload, list) or len(payload) != 2
-                or payload[0] != scope_id or not isinstance(payload[1], str)
-            ):
-                raise ModelPageCursorError("File identity is outside this path-pair scope")
-            path = payload[1]
-        if not isinstance(path, str) or not path or os.path.isabs(path):
-            raise ModelPageCursorError("File identity is malformed")
-        normalized = os.path.normpath(path)
-        if normalized in {".", ".."} or normalized.startswith(".." + os.sep):
-            raise ModelPageCursorError("File identity is malformed")
-        expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
-        if ModelFile.build_file_id(normalized, expected_path_pair_id) != file_id:
-            raise ModelPageCursorError("File identity is not canonical")
-        return normalized
-
-    def __resolve_scoped_model_file(self, scope_id: str, file_id: str) -> ModelFile:
-        path = self.__scoped_file_path(scope_id, file_id)
-        components = path.split(os.sep)
-        if not components or any(not component for component in components):
-            raise ModelPageCursorError("File identity is malformed")
-        expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
-        root_id = ModelFile.build_file_id(components[0], expected_path_pair_id)
-        try:
-            current = self.__model.get_file(root_id)
-        except ModelError as exc:
-            raise ModelPageCursorError("File does not exist in this path-pair scope") from exc
-        if current.path_pair_id != expected_path_pair_id:
-            raise ModelPageCursorError("File is outside this path-pair scope")
-        for component in components[1:]:
-            current = next((child for child in current.iter_children() if child.name == component), None)
-            if current is None:
-                raise ModelPageCursorError("File does not exist in this path-pair scope")
-        if current.file_id != file_id:
-            raise ModelPageCursorError("File identity is not canonical")
-        return current
-
-    def __bounded_model_child_page(
-        self,
-        candidates: Iterable[ModelFile],
-        limit: int,
-        after_id: Optional[str],
-    ) -> tuple[int, list[tuple[str, ModelFile]], bool]:
-        total = 0
-        # Children are not part of the dashboard transport path, but retain a
-        # bounded identity page for API symmetry without copying their list.
-        selected_heap: list[tuple[_ReverseModelSortKey, int, ModelFile]] = []
-        has_successor = False
-        serial = 0
-        for candidate in candidates:
-            total += 1
-            file_id = candidate.file_id
-            if after_id is not None and file_id <= after_id:
-                continue
-            entry = (_ReverseModelSortKey(file_id), serial, candidate)
-            serial += 1
-            if len(selected_heap) < limit:
-                heapq.heappush(selected_heap, entry)
-            elif file_id < selected_heap[0][0].key:
-                heapq.heapreplace(selected_heap, entry)
-                has_successor = True
-            else:
-                has_successor = True
-        selected = [(entry[0].key, entry[2]) for entry in selected_heap]
-        selected.sort(key=lambda entry: entry[0])
-        return total, selected, has_successor
+        return model_file_progress_presentation(self.__model, file, file_id)
 
     def __get_model_page_locked(
-        self,
-        scope_id: str,
-        limit: int,
-        cursor_file_id: Optional[str] = None,
-        cursor_version: Optional[int] = None,
-        cursor_sort_key: Optional[tuple[object, ...]] = None,
-        parent_file_id: Optional[str] = None, sort_mode: int = 1, status_filter: Optional[str] = None,
-        name_filter: Optional[str] = None,
+        self, scope_id: str, limit: int, cursor_file_id: str | None,
+        cursor_sort_key: tuple[object, ...] | None, parent_file_id: str | None,
     ) -> dict[str, object]:
-        expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
-        version = self.__model.scope_version(expected_path_pair_id)
-        after_id = cursor_file_id
-        if cursor_sort_key is not None and len(cursor_sort_key) == 1 and isinstance(cursor_sort_key[0], str):
-            after_id = cursor_sort_key[0]
-        if parent_file_id is None:
-            total, page_files, has_successor = self.__model.scoped_root_page(expected_path_pair_id, limit, after_id)
-        else:
-            parent = self.__resolve_scoped_model_file(scope_id, parent_file_id)
-            total, page_files, has_successor = self.__bounded_model_child_page(parent.iter_children(), limit, after_id)
-        next_cursor_file_id = page_files[-1][0] if has_successor and page_files else None
-        page = {
-            "model_version": version,
-            # Private handler correlation captured by the same model-lock
-            # snapshot as this scoped page. It is stripped before transport.
-            "_global_model_version": self.__model.version,
-            "path_pair_id": scope_id,
-            "parent_file_id": parent_file_id,
-            "limit": limit,
-            "total": total,
-            "records": [self._model_file_page_record_with_overlay(file, file_id) for file_id, file in page_files],
-            # The handler turns this identity/version pair into an opaque
-            # cursor; keeping it primitive here lets the controller stay HTTP
-            # agnostic and makes atomic setup reusable by SSE.
-            "next_cursor_file_id": next_cursor_file_id,
-            "next_cursor_sort_key": (next_cursor_file_id,) if next_cursor_file_id else None,
-        }
+        page = query_model_page(self.__model, scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id)
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
         if _breadcrumb_effectively_enabled(breadcrumb_trace, "model_stream", "debug"):
             # Capture only the standing aggregate authority projection while
@@ -5750,8 +5523,7 @@ class Controller:
                 if traced:
                     acquired_ns = _model_page_snapshot_time()
                 page = self.__get_model_page_locked(
-                    scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key,
-                    parent_file_id, sort_mode, status_filter, name_filter,
+                    scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
                 )
                 return page
             except BaseException:
@@ -5792,7 +5564,7 @@ class Controller:
             diagnostics.increment("model_scoped_snapshot_registrations")
         with self.__model_lock:
             page = self.__get_model_page_locked(
-                scope_id, limit, cursor_file_id, cursor_version, cursor_sort_key, parent_file_id, sort_mode, status_filter, name_filter
+                scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
             )
             self.__model.add_listener(listener)
             return page
@@ -5804,49 +5576,15 @@ class Controller:
         identity maps to its root at emission time so dashboard rows can patch
         without rescanning the selected scope.
         """
-        expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
         try:
             selected = _private_terminal_target()
         except Exception:
             selected = None
-        diagnostic_source = None
-        root_ids: set[str] = set()
-        for file_id in file_ids:
-            try:
-                path = self.__scoped_file_path(scope_id, file_id)
-            except ModelPageCursorError:
-                continue
-            root_name, separator, _ = path.partition(os.sep)
-            root_ids.add(ModelFile.build_file_id(root_name, expected_path_pair_id) if separator else file_id)
-        ordered_root_ids = sorted(root_ids)
+        root_ids = prepare_model_root_updates(scope_id, file_ids)
         with self.__model_lock:
-            model = self.__model
-            records: list[dict[str, object]] = []
-            removed_root_ids: list[str] = []
-            for root_id in ordered_root_ids:
-                try:
-                    root = model.get_file(root_id)
-                except ModelError:
-                    removed_root_ids.append(root_id)
-                    continue
-                if root.path_pair_id == expected_path_pair_id:
-                    # The legacy name fallback can resolve a different indexed identity.
-                    indexed_id = root_id if model.has_root_file(root_id) else None
-                    records.append(self._model_file_page_record_with_overlay(root, indexed_id))
-                    if selected is not None and root_id == selected[0]:
-                        try:
-                            source = model.private_selected_publication(root_id)
-                            diagnostic_source = source or {"source": "omitted"}
-                        except Exception:
-                            pass
-                else:
-                    removed_root_ids.append(root_id)
-            result = {
-                "model_version": model.scope_version(expected_path_pair_id),
-                "_global_model_version": model.version,
-                "records": records,
-                "removed_file_ids": removed_root_ids,
-            }
+            result, diagnostic_source = query_model_root_updates(
+                self.__model, scope_id, root_ids, selected[0] if selected is not None else None,
+            )
         if diagnostic_source is not None and selected is not None:
             try:
                 projection_ref = secrets.token_hex(12)
@@ -5862,10 +5600,9 @@ class Controller:
 
     def get_model_scope_version_snapshot(self, scope_id: str) -> dict[str, int]:
         """Capture scoped and global versions atomically for an SSE reset."""
-        expected_path_pair_id = None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
         with self.__model_lock:
             return {
-                "model_version": self.__model.scope_version(expected_path_pair_id),
+                "model_version": self.__model.scope_version(model_scope_pair_id(scope_id)),
                 "_global_model_version": self.__model.version,
             }
 
@@ -5932,7 +5669,7 @@ class Controller:
             for file_id, file in model.iter_file_items():
                 published = model.published_file(file_id)
                 counters = published if published is not None else file
-                startup_queued = published is not None and Controller.__startup_folder_is_published_queued(
+                startup_queued = published is not None and startup_folder_is_published_queued(
                     model, file, published, file_id,
                 )
                 yield ModelSummaryRoot(
@@ -6670,7 +6407,7 @@ class Controller:
                 snapshot.transferred_size = published.transferred_size
                 snapshot.downloading_speed = published.downloading_speed
                 snapshot.eta = published.eta
-                if Controller.__startup_folder_is_published_queued(self.__model, snapshot, published):
+                if startup_folder_is_published_queued(self.__model, snapshot, published):
                     snapshot.state = ModelFile.State.QUEUED
             model_files.append(snapshot)
         return model_files

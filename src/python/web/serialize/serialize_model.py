@@ -7,6 +7,7 @@ from typing import Callable, List, Mapping, Optional
 
 from .serialize import Serialize
 from model import ModelFile
+from model.file_record import model_file_record
 
 
 class SerializeModel(Serialize):
@@ -83,55 +84,6 @@ class SerializeModel(Serialize):
     __KEY_UPDATE_NEW_FILE = "new_file"
     __KEY_UPDATE_TRACE = "trace"
 
-    # Model file keys
-    __KEY_FILE_NAME = "name"
-    __KEY_FILE_IS_DIR = "is_dir"
-    __KEY_FILE_STATE = "state"
-    __VALUES_FILE_STATE = {
-        ModelFile.State.DEFAULT: "default",
-        ModelFile.State.QUEUED: "queued",
-        ModelFile.State.DOWNLOADING: "downloading",
-        ModelFile.State.DOWNLOADED: "downloaded",
-        ModelFile.State.DELETED: "deleted",
-        ModelFile.State.EXTRACTING: "extracting",
-        ModelFile.State.EXTRACTED: "extracted",
-        ModelFile.State.VALIDATING: "validating",
-        ModelFile.State.VALIDATED: "validated",
-        ModelFile.State.CORRUPT: "corrupt",
-        ModelFile.State.MOVE_FAILED: "move_failed"
-    }
-    __KEY_FILE_REMOTE_SIZE = "remote_size"
-    __KEY_FILE_LOCAL_SIZE = "local_size"
-    __KEY_FILE_REMOTE_PRESENT = "remote_present"
-    __KEY_FILE_LOCAL_PRESENT = "local_present"
-    __KEY_FILE_REMOTE_HAS_TRANSFERABLE_CONTENT = "remote_has_transferable_content"
-    __KEY_FILE_TRANSFERRED_SIZE = "transferred_size"
-    __KEY_FILE_DISPLAY_SIZE_TOTAL = "display_size_total"
-    __KEY_FILE_DISPLAY_TRANSFERRED_SIZE = "display_transferred_size"
-    __KEY_FILE_DOWNLOAD_PROGRESS = "download_progress"
-    __KEY_FILE_DOWNLOADING_SPEED = "downloading_speed"
-    __KEY_FILE_ETA = "eta"
-    __KEY_FILE_IS_EXTRACTABLE = "is_extractable"
-    __KEY_FILE_IS_STOPPABLE = "is_stoppable"
-    __KEY_FILE_EXPLICITLY_STOPPED = "explicitly_stopped"
-    __KEY_FILE_COMPLETE_LOCAL_COVERAGE = "complete_local_coverage"
-    __KEY_FILE_LOCAL_CREATED_TIMESTAMP = "local_created_timestamp"
-    __KEY_FILE_LOCAL_MODIFIED_TIMESTAMP = "local_modified_timestamp"
-    __KEY_FILE_REMOTE_CREATED_TIMESTAMP = "remote_created_timestamp"
-    __KEY_FILE_REMOTE_MODIFIED_TIMESTAMP = "remote_modified_timestamp"
-    __KEY_FILE_DOWNLOADED_TIMESTAMP = "downloaded_timestamp"
-    __KEY_FILE_FULL_PATH = "full_path"
-    __KEY_FILE_ID = "file_id"
-    __KEY_FILE_PATH_PAIR_ID = "path_pair_id"
-    __KEY_FILE_PATH_PAIR_NAME = "path_pair_name"
-    __KEY_FILE_VALIDATION_PROGRESS = "validation_progress"
-    __KEY_FILE_VALIDATION_ERROR = "validation_error"
-    __KEY_FILE_CORRUPT_CHUNKS = "corrupt_chunks"
-    __KEY_FILE_FINAL_MOVE_SUCCEEDED = "final_move_succeeded"
-    __KEY_FILE_FINAL_MOVE_PENDING = "final_move_pending"
-    __KEY_FILE_FINAL_MOVE_ACTIVE = "final_move_active"
-    __KEY_FILE_CHILDREN = "children"
-
     @staticmethod
     def __model_file_to_json_dict(
         model_file: ModelFile,
@@ -139,47 +91,7 @@ class SerializeModel(Serialize):
             Callable[[ModelFile], Mapping[str, object]]
         ] = None,
     ) -> dict[str, object]:
-        json_dict: dict[str, object] = {}
-        json_dict[SerializeModel.__KEY_FILE_NAME] = model_file.name
-        json_dict[SerializeModel.__KEY_FILE_IS_DIR] = model_file.is_dir
-        json_dict[SerializeModel.__KEY_FILE_STATE] = SerializeModel.__VALUES_FILE_STATE[model_file.state]
-        json_dict[SerializeModel.__KEY_FILE_REMOTE_SIZE] = model_file.remote_size
-        json_dict[SerializeModel.__KEY_FILE_LOCAL_SIZE] = model_file.local_size
-        json_dict[SerializeModel.__KEY_FILE_REMOTE_PRESENT] = model_file.remote_present
-        json_dict[SerializeModel.__KEY_FILE_LOCAL_PRESENT] = model_file.local_present
-        json_dict[SerializeModel.__KEY_FILE_REMOTE_HAS_TRANSFERABLE_CONTENT] = \
-            model_file.remote_has_transferable_content
-        json_dict[SerializeModel.__KEY_FILE_TRANSFERRED_SIZE] = model_file.transferred_size
-        json_dict[SerializeModel.__KEY_FILE_DISPLAY_SIZE_TOTAL] = model_file.display_size_total
-        json_dict[SerializeModel.__KEY_FILE_DISPLAY_TRANSFERRED_SIZE] = model_file.display_transferred_size
-        json_dict[SerializeModel.__KEY_FILE_DOWNLOAD_PROGRESS] = model_file.download_progress
-        json_dict[SerializeModel.__KEY_FILE_DOWNLOADING_SPEED] = model_file.downloading_speed
-        json_dict[SerializeModel.__KEY_FILE_ETA] = model_file.eta
-        json_dict[SerializeModel.__KEY_FILE_IS_EXTRACTABLE] = model_file.is_extractable
-        json_dict[SerializeModel.__KEY_FILE_IS_STOPPABLE] = model_file.is_stoppable
-        json_dict["current_child_active"] = model_file.current_child_active
-        json_dict[SerializeModel.__KEY_FILE_EXPLICITLY_STOPPED] = model_file.explicitly_stopped
-        json_dict[SerializeModel.__KEY_FILE_COMPLETE_LOCAL_COVERAGE] = model_file.complete_local_coverage
-        json_dict[SerializeModel.__KEY_FILE_LOCAL_CREATED_TIMESTAMP] = \
-            str(model_file.local_created_timestamp.timestamp()) if model_file.local_created_timestamp else None
-        json_dict[SerializeModel.__KEY_FILE_LOCAL_MODIFIED_TIMESTAMP] = \
-            str(model_file.local_modified_timestamp.timestamp()) if model_file.local_modified_timestamp else None
-        json_dict[SerializeModel.__KEY_FILE_REMOTE_CREATED_TIMESTAMP] = \
-            str(model_file.remote_created_timestamp.timestamp()) if model_file.remote_created_timestamp else None
-        json_dict[SerializeModel.__KEY_FILE_REMOTE_MODIFIED_TIMESTAMP] = \
-            str(model_file.remote_modified_timestamp.timestamp()) if model_file.remote_modified_timestamp else None
-        json_dict[SerializeModel.__KEY_FILE_DOWNLOADED_TIMESTAMP] = \
-            str(model_file.downloaded_timestamp.timestamp()) if model_file.downloaded_timestamp else None
-        json_dict[SerializeModel.__KEY_FILE_FULL_PATH] = model_file.full_path
-        json_dict[SerializeModel.__KEY_FILE_ID] = model_file.file_id
-        json_dict[SerializeModel.__KEY_FILE_PATH_PAIR_ID] = model_file.path_pair_id
-        json_dict[SerializeModel.__KEY_FILE_PATH_PAIR_NAME] = model_file.path_pair_name
-        json_dict[SerializeModel.__KEY_FILE_VALIDATION_PROGRESS] = model_file.validation_progress
-        json_dict[SerializeModel.__KEY_FILE_VALIDATION_ERROR] = model_file.validation_error
-        json_dict[SerializeModel.__KEY_FILE_CORRUPT_CHUNKS] = model_file.corrupt_chunks
-        json_dict[SerializeModel.__KEY_FILE_FINAL_MOVE_SUCCEEDED] = model_file.final_move_succeeded
-        json_dict[SerializeModel.__KEY_FILE_FINAL_MOVE_PENDING] = model_file.final_move_pending
-        json_dict[SerializeModel.__KEY_FILE_FINAL_MOVE_ACTIVE] = model_file.final_move_active
+        json_dict = model_file_record(model_file)
         if progress_presentation_provider is not None:
             try:
                 presentation = progress_presentation_provider(model_file)
@@ -187,15 +99,10 @@ class SerializeModel(Serialize):
                 # Presentation diagnostics must never interrupt model delivery.
                 presentation = None
             if isinstance(presentation, Mapping):
-                for key in (
-                    SerializeModel.__KEY_FILE_DOWNLOAD_PROGRESS,
-                    SerializeModel.__KEY_FILE_TRANSFERRED_SIZE,
-                    SerializeModel.__KEY_FILE_DOWNLOADING_SPEED,
-                    SerializeModel.__KEY_FILE_ETA,
-                ):
+                for key in ("download_progress", "transferred_size", "downloading_speed", "eta"):
                     if key in presentation:
                         json_dict[key] = presentation[key]
-        json_dict[SerializeModel.__KEY_FILE_CHILDREN] = [
+        json_dict["children"] = [
             SerializeModel.__model_file_to_json_dict(child, progress_presentation_provider)
             for child in model_file.get_children()
         ]

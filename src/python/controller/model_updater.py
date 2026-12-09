@@ -88,6 +88,7 @@ from lftp import (
 )
 from model import ActiveProgressOverlay, Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
 from model.file import rendered_descendant_matches
+from model.file_record import MODEL_FILE_STATE_NAMES
 from system import SystemFile
 from transfer import RcloneTransferBackend
 
@@ -14374,10 +14375,9 @@ class ModelUpdater(_ControllerCoreAccess):
         if terminal_selected is not None:
             terminal_target, terminal_pair, _terminal_name = terminal_selected
             try:
-                from web.serialize.serialize_model import SerializeModel
                 published = controller._Controller__model.published_file(terminal_target)
                 state = getattr(published, "state", None)
-                serialized_state = SerializeModel._SerializeModel__VALUES_FILE_STATE.get(state) if state is not None else None
+                serialized_state = MODEL_FILE_STATE_NAMES.get(state)
                 pending = controller._Controller__pending_completion_file_names
                 reservations = getattr(controller, "_Controller__move_attempt_reservations", set())
                 _private_terminal_emit(controller, terminal_target, "publication", {

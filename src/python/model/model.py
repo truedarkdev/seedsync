@@ -1684,6 +1684,11 @@ class Model:
         """
         return self.__files_by_id[self.__resolve_file_id(name)]
 
+    def get_file_item(self, identifier: str) -> tuple[str, ModelFile]:
+        """Return the indexed identity and live root after one resolution."""
+        file_id = self.__resolve_file_id(identifier)
+        return file_id, self.__files_by_id[file_id]
+
     def get_file_names(self) -> Set[str]:
         return set(self.__file_ids_by_name.keys())
 
