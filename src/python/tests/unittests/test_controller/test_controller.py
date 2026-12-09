@@ -942,10 +942,12 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         queued = threading.Event()
         release = threading.Event()
+        backend_finished = threading.Event()
 
         def blocking_queue(*_args, **_kwargs):
             queued.set()
-            release.wait(2)
+            release.wait(5)
+            backend_finished.set()
 
         self.controller._Controller__lftp.queue.side_effect = blocking_queue
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -953,17 +955,18 @@ class TestController(unittest.TestCase):
         command.add_callback(callback)
         self.controller.queue_command(command)
 
-        started_at = time.monotonic()
-        self.controller._Controller__process_commands()
-        self.assertLess(time.monotonic() - started_at, 0.2)
-        self.assertTrue(queued.wait(1))
-        callback.on_success.assert_called_once_with()
-        pending = self.controller._Controller__pending_queues._pending[file.file_id]
-        self.assertEqual(file.name, pending.name)
-        synthetic = self.controller._lftp_statuses_with_pending_dispatches([])
-        self.assertEqual([file.file_id], [status.file_id for status in synthetic])
-        release.set()
-        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
+        try:
+            self.controller._Controller__process_commands()
+            self.assertTrue(queued.wait(1))
+            self.assertFalse(backend_finished.is_set())
+            callback.on_success.assert_called_once_with()
+            pending = self.controller._Controller__pending_queues._pending[file.file_id]
+            self.assertEqual(file.name, pending.name)
+            synthetic = self.controller._lftp_statuses_with_pending_dispatches([])
+            self.assertEqual([file.file_id], [status.file_id for status in synthetic])
+        finally:
+            release.set()
+            self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_manual_queue_resumes_valid_sidecar_binding_once_after_idle_retirement(self):
         """A resumable DEFAULT row keeps the confirmed remote binding on Queue."""
@@ -11991,6 +11994,7 @@ class TestController(unittest.TestCase):
         finally:
             self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = actual_settle
             actual_settle()
+            self._wait_for_collision_restoration()
             temp_dir.cleanup()
 
     def test_process_commands_delete_local_directory_keeps_active_root_rejection(self):
