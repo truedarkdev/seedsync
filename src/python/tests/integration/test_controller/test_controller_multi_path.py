@@ -661,6 +661,73 @@ class TestControllerMultiPath(unittest.TestCase):
         self.controller.process()
         self.assertNotIn(operation, self.controller._Controller__lftp_owner._operations)
 
+    def test_authenticated_folder_stop_preserves_same_name_peer_during_native_kill(self):
+        name, leaf = "stop-folder", "part.bin"
+        size = 3 * 1024 * 1024
+        for root, length in ((self.remote_movies, 3 * size), (self.remote_tv, size)):
+            path = os.path.join(root, name)
+            os.mkdir(path)
+            self._write_file(path, leaf, length)
+            self._allow_group_access(root)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self._start_controller()
+        controller = self.controller
+        app = self._authenticated_delete_app()
+        selected, peer = self.movies_pair_id, self.tv_pair_id
+        peer_stage = os.path.join(controller._Controller__get_staging_path(peer), name, leaf)
+        peer_final = os.path.join(self.local_tv, name, leaf)
+        entered, release = Event(), Event()
+        kill = Lftp.kill
+
+        def held_kill(backend, target, path_pair_id=None, **kwargs):
+            self.assertEqual((name, selected), (target, path_pair_id))
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return kill(backend, target, path_pair_id=path_pair_id, **kwargs)
+
+        def model(pair):
+            return controller._Controller__model.get_file(ModelFile.build_file_id(name, pair))
+
+        def staged_bytes():
+            return os.path.getsize(peer_stage) if os.path.isfile(peer_stage) else 0
+
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (selected, peer)),
+                            "Both path pairs must reconcile before Queue")
+        with ThreadPoolExecutor(max_workers=1) as http:
+            def post(action, pair):
+                query = urlencode({"file_id": ModelFile.build_file_id(name, pair), "path_pair_id": pair})
+                return http.submit(app.post, f"/server/command/{action}/{name}?{query}", expect_errors=True)
+
+            for pair in (selected, peer):
+                queued = post("queue", pair)
+                self._process_until(queued.done, "Authenticated folder Queue did not return")
+                self.assertEqual(200, queued.result().status_int)
+            self._process_until(lambda: all(model(pair).state == ModelFile.State.DOWNLOADING
+                                            for pair in (selected, peer)) and 0 < staged_bytes() < size,
+                                "Both folders must be downloading before selected Stop")
+            with patch.object(Lftp, "kill", held_kill):
+                stopped = post("stop", selected)
+                try:
+                    self._process_until(entered.is_set, "Native kill did not enter the selected hold")
+                    before = staged_bytes()
+                    self.assertLess(before, size)
+                    self._process_until(lambda: staged_bytes() > before, "Disjoint peer did not write during held kill")
+                    self.assertFalse(stopped.done())
+                    self.assertFalse(model(peer).explicitly_stopped)
+                finally:
+                    release.set()
+                self._process_until(stopped.done, "Selected Stop did not return after native release")
+            self.assertEqual(200, stopped.result().status_int)
+            self._process_until(lambda: model(selected).explicitly_stopped and
+                                model(peer).state == ModelFile.State.DOWNLOADED,
+                                "Selected Stop and disjoint Final did not settle")
+        self.assertIn(ModelFile.build_file_id(name, selected), self.controller_persist.stopped_file_names)
+        self.assertNotIn(ModelFile.build_file_id(name, peer), self.controller_persist.stopped_file_names)
+        with open(peer_final, "rb") as payload:
+            self.assertEqual(bytes([255]) * size, payload.read())
+
     def test_queue_and_delete_commands_use_matching_path_pair_roots(self):
         self._start_controller()
         self._wait_for_duplicate_roots()

@@ -12,7 +12,7 @@ from web.handler.controller import ControllerHandler
 from controller import Controller
 from controller.controller import _LftpOperation
 from controller.controller_persist import ControllerPersist
-from controller.stop_settlement import StopSettlement
+from controller.stop_settlement import StopAdmission, StopSettlement
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
 import tests.unittests.test_controller.test_controller as controller_fixture
@@ -329,6 +329,94 @@ def test_cancelled_stop_rolls_back_and_reports_unavailable():
     controller._Controller__drain_lftp_operations()
     assert received == [503]
     assert file_id not in controller._Controller__persist.stopped_file_names
+
+
+@pytest.mark.parametrize(('outcome', 'newer_intent', 'marked', 'predecessor_failed'), [
+    ('rejected', False, False, False),
+    ('rejected', True, True, False),
+    ('rejected', False, True, True),
+    ('error', False, False, False),
+])
+def test_current_stop_failure_restores_only_owned_admission(outcome, newer_intent, marked, predecessor_failed):
+    from controller.controller import PendingQueueDispatch
+
+    ct = controller_fixture.TestController()
+    ct.setUp()
+    controller = ct.controller
+    target = ModelFile('target', True)
+    owner = controller._Controller__lftp_owner
+    target.path_pair_id = 'pair-a'
+    target.state = ModelFile.State.DOWNLOADING
+    target.is_stoppable = True
+    file_id = target.file_id
+    peer_id = ModelFile.build_file_id(target.name, 'pair-b')
+    old, newer = ('a' * 64, 'b' * 64), ('c' * 64, 'd' * 64)
+    persist = ControllerPersist()
+    persist.folder_resume_intents = {file_id: old, peer_id: newer}
+    if marked:
+        persist.stopped_file_names.add(file_id)
+    controller._Controller__persist = persist
+    controller._Controller__persist_controller_state = MagicMock()
+    controller._Controller__model.get_file.return_value = target
+    controller._Controller__lftp.backend_name = 'lftp'
+    registry = controller._Controller__pending_queues
+    sequence = registry.next_sequence(file_id)
+    prior = PendingQueueDispatch(0.0, target.name, operation_sequence=sequence)
+    registry.admit(file_id, prior)
+    controller._Controller__arm_download_start_lifecycle(file_id)
+    original_lifecycle = controller._Controller__download_start_lifecycle_snapshot(file_id)
+    entered, release = threading.Event(), threading.Event()
+
+    def kill(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        if outcome == 'error':
+            raise RuntimeError('backend did not confirm the Stop')
+        return False
+
+    controller._Controller__lftp.kill.side_effect = kill
+    command = Controller.Command(Controller.Command.Action.STOP, file_id)
+    callback = MagicMock()
+    command.add_callback(callback)
+    try:
+        controller.queue_command(command)
+        controller._Controller__process_commands()
+        assert entered.wait(1)
+        operation, = owner.operations()
+        assert persist.folder_resume_intents == {peer_id: newer}
+        assert file_id in persist.stopped_file_names
+        assert registry.get(file_id) is None
+        callback.on_failure.assert_not_called()
+        if newer_intent:
+            persist.folder_resume_intents[file_id] = newer
+        if predecessor_failed:
+            registry.record_failure(file_id, sequence)
+        release.set()
+        if outcome == 'error':
+            with pytest.raises(RuntimeError, match='backend did not confirm'):
+                operation.future.result(timeout=1)
+        else:
+            assert operation.future.result(timeout=1) is False
+        controller._Controller__drain_lftp_operations()
+        controller._Controller__drain_lftp_operations()
+        if outcome == 'error':
+            callback.on_failure.assert_called_once_with('Transfer backend error', 500)
+        else:
+            callback.on_failure.assert_called_once_with('File could not be stopped', 409)
+        callback.on_success.assert_not_called()
+        assert (file_id in persist.stopped_file_names) is marked
+        assert persist.folder_resume_intents[peer_id] == newer
+        expected = newer if newer_intent else None
+        if not newer_intent and outcome == 'rejected' and not predecessor_failed:
+            expected = old
+        assert persist.folder_resume_intents.get(file_id) == expected
+        assert registry.get(file_id) is (None if predecessor_failed else prior)
+        assert controller._Controller__download_start_lifecycle_snapshot(file_id) == original_lifecycle
+    finally:
+        release.set()
+        if owner._executor is not None:
+            owner._executor.shutdown(wait=True)
+        ct.doCleanups()
 
 
 def test_shutdown_settles_pending_stop_as_unavailable_once():
@@ -945,8 +1033,9 @@ def test_expired_unknown_stop_restores_prior_pending_intent_once():
     future.set_result(True)
     callback = MagicMock()
     pending = PendingQueueDispatch(time.monotonic(), 'target.bin', None, False, 1)
-    operation = _LftpOperation('stop', future, 'target.bin', 2, pending_dispatch=pending,
-                               stop=StopSettlement(callbacks=[callback], waiting=True, deadline=time.monotonic() - 1))
+    operation = _LftpOperation('stop', future, 'target.bin', 2, stop=StopSettlement(
+        [callback], StopAdmission(False, dispatch=pending), waiting=True, deadline=time.monotonic() - 1,
+    ))
     controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__pending_queues._revisions = {'target.bin': 2}
     controller._Controller__pending_queues._pending = {}

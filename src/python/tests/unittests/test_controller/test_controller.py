@@ -40,7 +40,7 @@ from controller.lftp_operation_owner import lftp_executor_exception_family
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import QueueStatusRows
 from controller.queue_retry import InitialScanWait
-from controller.stop_settlement import StopSettlement
+from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
 from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
@@ -2081,13 +2081,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.stopped_file_names.add(file_id)
         self.controller._Controller__pending_queues._revisions = {file_id: 2}
         self.controller._Controller__lftp_owner._operations = [
-            SimpleNamespace(
-                action="stop",
-                future=operation_future,
-                file_id=file_id,
-                operation_sequence=2,
-                pending_dispatch=prior_dispatch,
-            )
+            _LftpOperation("stop", operation_future, file_id, 2,
+                           stop=StopSettlement(None, StopAdmission(False, dispatch=prior_dispatch)))
         ]
 
         self.controller._Controller__drain_lftp_operations()
@@ -2110,7 +2105,7 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         stop = _LftpOperation(
             "stop", Future(), file_id, registry.next_sequence(file_id),
-            pending_dispatch=prior, stop=StopSettlement([callback]),
+            stop=StopSettlement([callback], StopAdmission(False, dispatch=prior)),
         )
         controller._Controller__lftp_owner._operations = [stop]
         current = PendingQueueDispatch(1.0, prior.name, operation_sequence=registry.next_sequence(file_id))
@@ -2142,14 +2137,8 @@ class TestController(unittest.TestCase):
                 file_id=file_id,
                 operation_sequence=1,
             ),
-            SimpleNamespace(
-                action="stop",
-                future=stop_future,
-                file_id=file_id,
-                operation_sequence=2,
-                pending_dispatch=prior_dispatch,
-                download_start_lifecycle_before=None,
-            ),
+            _LftpOperation("stop", stop_future, file_id, 2,
+                           stop=StopSettlement(None, StopAdmission(False, dispatch=prior_dispatch))),
         ]
 
         self.controller._Controller__drain_lftp_operations()

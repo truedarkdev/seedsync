@@ -5,10 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import os
-from typing import Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Optional, Protocol, Sequence
 
 from lftp import LftpJobStatus
 from model import ModelFile
+
+if TYPE_CHECKING:
+    from .controller import DownloadStartLifecycleEntry
+    from .queue_dispatch_registry import PendingQueueDispatch
 
 
 class StopCallback(Protocol):
@@ -17,15 +21,24 @@ class StopCallback(Protocol):
     def on_failure(self, error: str, error_code: int = 400) -> None: ...
 
 
+@dataclass(frozen=True)
+class StopAdmission:
+    """The exact state displaced when a Stop takes ownership of its target."""
+
+    marker_before: bool
+    folder_resume: Optional[tuple[str, tuple[str, str]]] = None
+    dispatch: Optional[PendingQueueDispatch] = None
+    download_start: Optional[DownloadStartLifecycleEntry] = None
+
+
 @dataclass
 class StopSettlement:
     callbacks: Optional[list[StopCallback]]
+    admission: StopAdmission = StopAdmission(False)
     remote_path: Optional[str] = None
     pair_id: Optional[str] = None
     is_dir: bool = False
     pending_completion: bool = False
-    marker_before: bool = False
-    folder_resume: Optional[tuple[str, tuple[str, str]]] = None
     deadline: Optional[float] = None
     epoch: Optional[int] = None
     waiting: bool = False
