@@ -1,9 +1,9 @@
-"""Bound the lifetime of an initial Queue scan and describe its ready handoff."""
+"""Own the scan and terminal state of a deferred Queue attempt."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 import math
 import time
@@ -85,3 +85,75 @@ def is_recoverable_initial_local_failure(reason: str | None) -> bool:
 class InitialScanHandoff:
     allow_local_root_proof: bool
     pair_fallback: bool = False
+
+
+@dataclass(kw_only=True)
+class DeferredQueueState:
+    """One attempt's transitions without scanners, callbacks or physical claims."""
+
+    phase: str = "collision"
+    rescan_requested: bool = False
+    # A successor must publish exact authority beyond these per-side baselines.
+    rescan_generations: tuple[ScanToken, ScanToken] | None = None
+    joined_rescan_tokens: dict[str, ScanToken] = field(default_factory=dict)
+    scoped_rescan_attempts: int = 0
+    rescan_failure_reason: str | None = None
+    initial_scan_deadline: InitialScanDeadline = field(default_factory=InitialScanDeadline)
+    stop_requested: bool = False
+    terminal_failure: tuple[str, int] | None = None
+    failure_notified: bool = False
+
+    def begin_retirement(self, reason: str) -> None:
+        if reason in ("stopped", "file_missing", "stop_state_unknown"):
+            self.stop_requested = True
+
+    def retain_failure_for_restore(self, reason: str, error_code: int) -> None:
+        self.stop_requested = True
+        if self.terminal_failure is None:
+            self.terminal_failure = reason, error_code
+
+    @property
+    def queue_failure(self) -> tuple[str, int]:
+        return self.terminal_failure or ("stopped", 409)
+
+    def reserve_failure_delivery(self) -> bool:
+        if self.failure_notified:
+            return False
+        self.failure_notified = True
+        return True
+
+    def can_settle_initial_deadline(self, current: DeferredQueueState | None) -> bool:
+        return current is self and not self.stop_requested and not self.failure_notified
+
+    def accept_scan_request(self, phase: str, initial_timeout: float) -> None:
+        self.phase = phase
+        self.rescan_requested = True
+        if phase == "initial_rescan":
+            self.initial_scan_deadline.start(initial_timeout)
+        elif phase == "rescan":
+            # Only post-collision rescans consume collision retry budget.
+            self.scoped_rescan_attempts += 1
+
+    def reset_for_collision(self, *, clear_deadline: bool = False) -> None:
+        self.phase = "collision"
+        self.rescan_requested = False
+        self.rescan_generations = None
+        if clear_deadline:
+            self.initial_scan_deadline.at = None
+
+    def abort_scan_request(self) -> None:
+        self.joined_rescan_tokens.clear()
+        self.reset_for_collision(clear_deadline=True)
+
+    def retry_failed_joined_scan(self, reason: str, timeout: float) -> bool:
+        if not self.initial_scan_deadline.can_retry_joined_failure(reason, self.joined_rescan_tokens, timeout):
+            return False
+        self.rescan_requested = False
+        return True
+
+    def accept_initial_handoff(self, handoff: InitialScanHandoff) -> bool:
+        """Return whether dispatch still needs the exact joined scanner fence."""
+        if self.joined_rescan_tokens:
+            return True
+        self.reset_for_collision(clear_deadline=not handoff.pair_fallback)
+        return False

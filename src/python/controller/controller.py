@@ -63,7 +63,7 @@ from .placement_observation import (
 from .private_move_copy import PreparedMoveCopy
 from .queue_admission import QueueRoute, plan_queue
 from .queue_retry import (
-    InitialScanDeadline, InitialScanHandoff, InitialScanWait, classify_rescan_ack, is_recoverable_initial_local_failure,
+    DeferredQueueState, InitialScanHandoff, InitialScanWait, classify_rescan_ack, is_recoverable_initial_local_failure,
 )
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
@@ -1003,22 +1003,12 @@ class _AuxiliaryStartDispatch:
 
 
 @dataclass
-class DeferredQueueIntent:
+class DeferredQueueIntent(DeferredQueueState):
     """Controller-owned Queue intent while scan or collision work settles."""
 
     command: "Controller.Command"
     file_id: str
     path_pair_id: Optional[str]
-    phase: str = "collision"
-    rescan_requested: bool = False
-    # Per-side scanner session/generation baselines captured after collision
-    # cleanup.  Readiness requires later authoritative ScannerResult tokens,
-    # not merely a later process generation or standing reconciliation sets.
-    rescan_generations: Optional[
-        tuple[tuple[str, int], tuple[str, int]]
-    ] = None
-    joined_rescan_tokens: dict[str, tuple[str, int]] = field(default_factory=dict)
-    scoped_rescan_attempts: int = 0
     # Runtime-only, root-owned comparison batch. Each entry retains the
     # independent physical twins and source authority before any claim.
     collision_leaf_batch: QueueCollisionBatch | None = None
@@ -1027,16 +1017,8 @@ class DeferredQueueIntent:
     prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
     collision_terminal_reason: str | None = None
     stop_marker_at_defer: bool = False
-    stop_requested: bool = False
-    terminal_failure: tuple[str, int] | None = None
     stop_settlement: Optional[StopSettlement] = None
     stop_restore: Optional[Future[object]] = field(default=None, repr=False, compare=False)
-    failure_notified: bool = False
-    # A failed targeted scan has no success token to satisfy the fence. Keep
-    # the fixed failure reason on the intent so the next controller turn can
-    # retire it instead of waiting indefinitely.
-    rescan_failure_reason: Optional[str] = None
-    initial_scan_deadline: InitialScanDeadline = field(default_factory=InitialScanDeadline)
     # Diagnostic-only rate limit for retained Queue wait snapshots. It never
     # participates in retry/admission decisions and is not persisted.
     diagnostic_last_wait_monotonic: Optional[float] = field(default=None, repr=False, compare=False)
@@ -3233,7 +3215,7 @@ class Controller:
 
     def __finish_deferred_stop(self, intent: DeferredQueueIntent, command: Optional[Command] = None,
                                file: Optional[ModelFile] = None) -> None:
-        self.__notify_deferred_queue_failure(intent, *(intent.terminal_failure or ("stopped", 409)))
+        self.__notify_deferred_queue_failure(intent, *intent.queue_failure)
         stop = intent.stop_settlement
         if stop is None:
             return
@@ -12189,11 +12171,7 @@ class Controller:
                     self.__remote_scan_process.prioritize_scan(pair_id, require_successor=True)
         except Exception:
             self.logger.debug("Queue collision scoped rescan request failed", exc_info=True)
-            intent.rescan_generations = None
-            intent.joined_rescan_tokens.clear()
-            intent.rescan_requested = False
-            intent.initial_scan_deadline.at = None
-            intent.phase = "collision"
+            intent.abort_scan_request()
             self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
                 "schema": "queue_readiness.v1",
                 "phase": "rescan_request",
@@ -12203,13 +12181,8 @@ class Controller:
                 "ready": False,
             })
             return False
-        intent.phase = phase
-        intent.rescan_requested = True
-        if phase == "initial_rescan":
-            intent.initial_scan_deadline.start(self._initial_rescan_timeout_seconds())
-        if phase == "rescan":
-            # Initial scan-authority readiness is not collision retry work.
-            intent.scoped_rescan_attempts += 1
+        initial_timeout = self._initial_rescan_timeout_seconds() if phase == "initial_rescan" else 0.0
+        intent.accept_scan_request(phase, initial_timeout)
         self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
             "schema": "queue_readiness.v1",
             "phase": "rescan_request",
@@ -12300,17 +12273,14 @@ class Controller:
             return False
         if intent is None:
             return True
-        if reason in ("stopped", "file_missing", "stop_state_unknown"):
-            intent.stop_requested = True
+        intent.begin_retirement(reason)
         claim_settled = self.__cancel_matching_deferred_collision_claim(intent)
         if intents.get(file_id) is not intent:
             return False
         if not claim_settled:
             # Keep the entry bounded but terminal: later turns may finish
             # restoring the claim, never re-admit it to Queue/LFTP.
-            intent.stop_requested = True
-            if intent.terminal_failure is None:
-                intent.terminal_failure = reason, error_code
+            intent.retain_failure_for_restore(reason, error_code)
             return False
         del intents[file_id]
         if reason != "stopped" and intent.stop_settlement is not None:
@@ -12369,9 +12339,8 @@ class Controller:
             *, waiters: tuple[Command, ...] | None = None,
     ) -> None:
         """Notify a retired Queue intent exactly once at its caller boundary."""
-        if intent.failure_notified:
+        if not intent.reserve_failure_delivery():
             return
-        intent.failure_notified = True
         if waiters is None:
             waiters = self.__take_queued_deferred_queue_waiters(intent)
         self.__notify_queue_failure_callbacks(intent.command, reason, error_code)
@@ -12726,8 +12695,7 @@ class Controller:
             pass
 
     def __settle_initial_rescan_deadline(self, intent: DeferredQueueIntent, wait: InitialScanWait) -> None:
-        if intent.stop_requested or intent.failure_notified or \
-                self.__deferred_queue_intents_map().get(intent.file_id) is not intent:
+        if not intent.can_settle_initial_deadline(self.__deferred_queue_intents_map().get(intent.file_id)):
             return
         grace = wait is InitialScanWait.GRACE
         reason = "awaiting_scan_publication" if grace else "initial_scan_authority_deadline"
@@ -12786,14 +12754,10 @@ class Controller:
             if allow_local_root_proof:
                 failure_reason = None
         if failure_reason is not None:
-            if intent.initial_scan_deadline.can_retry_joined_failure(
-                    failure_reason, intent.joined_rescan_tokens, self._initial_rescan_timeout_seconds(),
-            ):
-                # Retry a failed joined scan once within this caller's deadline.
-                intent.rescan_requested = False
-                if self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
-                    intent.rescan_failure_reason = None
-                    return None
+            if intent.retry_failed_joined_scan(failure_reason, self._initial_rescan_timeout_seconds()) and \
+                    self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
+                intent.rescan_failure_reason = None
+                return None
             external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
             if self.__retire_deferred_queue_intent(intent.file_id, external_reason, expected=intent):
                 if diagnostics:
@@ -12886,7 +12850,7 @@ class Controller:
                     self.__notify_stop_callbacks(
                         stop.take_callbacks() or [], False, "Queue stop is waiting for collision cleanup", 409,
                     )
-                reason, error_code = intent.terminal_failure or ("stopped", 409)
+                reason, error_code = intent.queue_failure
                 if self.__retire_deferred_queue_intent(
                         file_id, "stopped" if stop is not None else reason, error_code, expected=intent,
                 ):
@@ -12911,19 +12875,12 @@ class Controller:
             announce_existing_handoff = False
             if phase == "initial_rescan":
                 handoff = self.__advance_initial_queue_rescan(intent, deferred_file)
-                if handoff is None:
+                if handoff is None or intents.get(file_id) is not intent:
                     continue
-                if intent.joined_rescan_tokens:
+                if intent.accept_initial_handoff(handoff):
                     joined_commands[intent.command] = (intent, handoff.allow_local_root_proof)
                 else:
-                    # Only collision cleanup after this handoff can require
-                    # its own fresh scanner fence.
-                    intents.pop(file_id, None)
-                    intent.phase = "collision"
-                    intent.rescan_requested = False
-                    intent.rescan_generations = None
-                    if not handoff.pair_fallback:
-                        intent.initial_scan_deadline.at = None
+                    del intents[file_id]
                 announce_existing_handoff = not handoff.pair_fallback
             elif phase == "collision":
                 future = getattr(self, "_Controller__collision_compare_future", None)
@@ -12959,7 +12916,7 @@ class Controller:
         try:
             candidate.stop_marker_at_defer = self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
         except Exception:
-            candidate.stop_requested = True
+            candidate.begin_retirement("stop_state_unknown")
             self.__deferred_queue_intents_map()[file.file_id] = candidate
             self.logger.warning("Queue collision preflight stop-state lookup failed", exc_info=True)
             return candidate, True
@@ -13030,10 +12987,8 @@ class Controller:
                     placement_publication.reject_nested_mounts_or_reparse_points, trace,
                 )
                 intent.collision_leaf_batch = batch
-                intent.phase = "collision"
                 # Cleanup gets a successor fence after the earlier classification scan.
-                intent.rescan_requested = False
-                intent.rescan_generations = None
+                intent.reset_for_collision()
             elif batch.rescan_requested or token != batch.token:
                 trace.gate = "retained_batch" if batch.rescan_requested else "remote_token"
                 return outcome("reject", "collision_authority_stale")
@@ -13161,9 +13116,7 @@ class Controller:
                 # that intent before collision preflight so cleanup cannot
                 # reuse its fence or consume its retry budget.
                 self.__deferred_queue_intents_map().pop(intent.file_id, None)
-                intent.phase = "collision"
-                intent.rescan_requested = False
-                intent.rescan_generations = None
+                intent.reset_for_collision()
                 intent = None
             # A ready scan cannot authorize admission while the exact active
             # claim is still private.  Re-enter collision settlement first;
@@ -13423,7 +13376,6 @@ class Controller:
             # This Stop owns the marker without advancing the transfer epoch.
             with self.__command_state_lock():
                 self.__command_processes.preserve_stop_marker(file_id)
-            deferred.stop_requested = True
             deferred.stop_settlement = StopSettlement(
                 list(command.callbacks) or None, marker_before=marker_before,
                 deadline=time.monotonic() + 5.0,
@@ -13959,7 +13911,6 @@ class Controller:
         elif command is not deferred_queue_intent.command:
             deferred_queue_intent.command.callbacks.extend(command.callbacks)
             command = deferred_queue_intent.command
-        deferred_queue_intent.stop_requested = True
         if not self.__fail_deferred_queue_intent(deferred_queue_intent, "stop_state_unknown"):
             fail(command, "Queue stop state is unavailable; Queue was rejected", 409, file)
         return None
@@ -14421,7 +14372,7 @@ class Controller:
                     # The outer command boundary owns this failure when
                     # exact claim settlement is still pending.  Mark it so a
                     # later restoration turn cannot notify the same waiter.
-                    deferred_intent.failure_notified = True
+                    deferred_intent.reserve_failure_delivery()
             joined_handoff = joined_queue_commands.get(_command)
             if joined_handoff is not None:
                 intent, _ = joined_handoff
