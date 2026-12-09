@@ -467,6 +467,29 @@ function pathPairReconciled(summary, targetPairId) {
 function runSelfTest() {
   assert(percentile([10, 20, 30, 40]) === 40, 'p95 nearest-rank statistic failed');
   assert(maximum([1, 8, 3]) === 8, 'max statistic failed');
+  const pageHandlers = new Map();
+  const pageEvidence = {errors: [], expected_request_aborts: []};
+  installPageDiagnostics({on: (name, handler) => pageHandlers.set(name, handler), addInitScript: () => {}}, pageEvidence);
+  const rememberRequest = {
+    method: () => 'POST', resourceType: () => 'fetch', failure: () => ({errorText: 'net::ERR_ABORTED'}),
+    url: () => 'http://127.0.0.1/server/browser/v1/remember',
+  };
+  pageHandlers.get('response')({request: () => rememberRequest, ok: () => true, url: rememberRequest.url});
+  pageHandlers.get('requestfailed')(rememberRequest);
+  pageHandlers.get('requestfailed')({...rememberRequest});
+  pageHandlers.get('requestfailed')({...rememberRequest, url: () => 'http://127.0.0.1/server/command/queue/fixture'});
+  assert(pageEvidence.expected_request_aborts.length === 1
+    && pageEvidence.expected_request_aborts[0].reason === 'successful-bootstrap-redirect'
+    && pageEvidence.errors.length === 2, 'bootstrap must match an exact confirmed response before excluding an abort');
+  const thresholdEvidence = baseEvidence('threshold-only', null, null, null);
+  thresholdEvidence.errors.push({kind: 'threshold'});
+  finalizeEvidence(thresholdEvidence);
+  assert(thresholdEvidence.thresholds.browser_errors.pass && !thresholdEvidence.pass,
+    'a failed harness threshold must remain a failure without counting as a browser error');
+  thresholdEvidence.errors.push({kind: 'request-failed'});
+  finalizeEvidence(thresholdEvidence);
+  assert(!thresholdEvidence.thresholds.browser_errors.pass && thresholdEvidence.thresholds.browser_errors.observed === 1,
+    'browser events must still fail the strict browser error gate');
   const completionExpected = new Map([['child-a.bin', 10], ['child-b.bin', 20]]);
   const completionParent = {status: 'downloaded', transferred_size: 30, download_progress: 100};
   const completionChildren = [
@@ -1023,7 +1046,9 @@ async function main() {
     installPageDiagnostics(page, evidence);
     await page.goto(new URL('/bootstrap', baseUrl).href, {waitUntil: 'domcontentloaded', timeout: timeoutMs});
     await rememberBrowser(page, baseUrl, apiToken, timeoutMs, evidence);
-    await page.goto(new URL('/dashboard', baseUrl).href, {waitUntil: 'domcontentloaded', timeout: timeoutMs});
+    if (new URL(page.url()).pathname !== '/dashboard') {
+      await page.goto(new URL('/dashboard', baseUrl).href, {waitUntil: 'domcontentloaded', timeout: timeoutMs});
+    }
     await waitForDashboardShell(page, timeoutMs);
     await selectPairFromSidebar(page, target.pair_name, timeoutMs);
     await page.locator('#file-list').waitFor({state: 'visible', timeout: timeoutMs});
@@ -1264,6 +1289,16 @@ function discoverTarget(manifest) {
 }
 
 function installPageDiagnostics(page, evidence) {
+  const confirmedRememberRequests = new WeakSet();
+  page.on('response', response => {
+    const request = response.request();
+    if (response.ok() && request.method() === 'POST' && request.resourceType() === 'fetch'
+        && new URL(response.url()).pathname === '/server/browser/v1/remember') {
+      // Bootstrap navigates after receiving successful headers. That can
+      // cancel the unused body of this exact response.
+      confirmedRememberRequests.add(request);
+    }
+  });
   page.on('pageerror', error => boundedPush(evidence.errors, errorRecord('pageerror', error), MAX_ERRORS));
   page.on('console', message => {
     if (message.type() === 'error') boundedPush(evidence.errors, {kind: 'console-error', message: safeText(message.text())}, MAX_ERRORS);
@@ -1274,6 +1309,12 @@ function installPageDiagnostics(page, evidence) {
       const failureText = request.failure()?.errorText || '';
       const navigationAbort = typeof request.isNavigationRequest === 'function' && request.isNavigationRequest();
       const eventSourceAbort = typeof request.resourceType === 'function' && request.resourceType() === 'eventsource';
+      if (failureText === 'net::ERR_ABORTED' && confirmedRememberRequests.has(request)) {
+        boundedPush(evidence.expected_request_aborts, {
+          pathname: '/server/browser/v1/remember', resource_type: 'fetch', reason: 'successful-bootstrap-redirect',
+        }, MAX_ERRORS);
+        return;
+      }
       if (failureText === 'net::ERR_ABORTED' && (navigationAbort || eventSourceAbort)) {
         boundedPush(evidence.expected_request_aborts, {
           pathname: normalizeAppPath(url.pathname) || '/server/<route>',
@@ -2919,14 +2960,19 @@ function finalizeEvidence(evidence) {
   const measured = evidence.actions.filter(action => action && action.measured !== false && !action.steps);
   evidence.thresholds.action_http_response_reported.pass = measured.length >= requiredActions.length
     && measured.every(action => action.response_reported === true && Number(action.http_status) >= 200 && Number(action.http_status) < 300);
-  evidence.thresholds.browser_errors.observed = evidence.errors.length;
-  evidence.thresholds.browser_errors.pass = evidence.errors.length === 0;
+  const browserErrors = evidence.errors.filter(error =>
+    ['pageerror', 'console-error', 'request-failed'].includes(error.kind));
+  evidence.thresholds.browser_errors.observed = browserErrors.length;
+  evidence.thresholds.browser_errors.pass = browserErrors.length === 0;
+  // Runner and threshold failures still fail the run independently of
+  // browser events so a derived error cannot obscure their attribution.
+  const noErrors = evidence.errors.length === 0;
   evidence.cleanup.pass = cleanupPass({...evidence.cleanup,
     profile: completionProfile ? 'completion' : legacy ? 'legacy-file' : 'cadence-directory'});
   evidence.pass = completionProfile
     ? Boolean(evidence.completion?.pass && evidence.thresholds.measurement_boundary.pass
       && evidence.thresholds.action_http_response_reported.pass && evidence.readiness.pass
-      && evidence.cleanup.pass && evidence.thresholds.browser_errors.pass)
+      && evidence.cleanup.pass && noErrors)
     : evidence.thresholds.target_dom_p95_ms.pass
     && evidence.thresholds.target_dom_max_ms.pass
     && evidence.thresholds.minimum_progress_gap_count.pass
@@ -2941,7 +2987,7 @@ function finalizeEvidence(evidence) {
     && evidence.thresholds.action_http_response_reported.pass
     && evidence.readiness.pass
     && evidence.cleanup.pass
-    && evidence.thresholds.browser_errors.pass;
+    && noErrors;
   if (evidence.pass) evidence.failure_classification = 'none';
 }
 

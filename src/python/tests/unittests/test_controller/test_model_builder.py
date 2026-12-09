@@ -13863,6 +13863,41 @@ class TestModelBuilder(unittest.TestCase):
         })
         self.__assert_generic_lifecycle_trace_is_private(entries, "active.bin")
 
+    def test_selected_folder_child_trace_reuses_the_rendered_identity(self):
+        root = SystemFile("folder", 0, True)
+        root.path_pair_id = "pair-a"
+        nested = SystemFile("nested", 0, True)
+        nested.add_child(SystemFile("selected.bin", 1000))
+        nested.add_child(SystemFile("peer.bin", 1000))
+        root.add_child(nested)
+        root_id = ModelFile.build_file_id("folder", "pair-a")
+        child_id = ModelFile.build_file_id(os.path.join("folder", "nested", "selected.bin"), "pair-a")
+        status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+        status.path_pair_id = "pair-a"
+        collector = self.__enable_trace()
+        self.model_builder.set_remote_files([root])
+        self.model_builder.set_stopped_files({child_id})
+        self.model_builder.set_lftp_statuses([status])
+        self.model_builder.begin_stop_resume_trace_cycle(10)
+        rebuilds = []
+        get_file_id = ModelFile.file_id.fget
+
+        def observe_file_id(file):
+            caller = sys._getframe(1).f_code.co_name
+            if file.name == "selected.bin" and caller in ("__is_relevant_trace_file", "__trace_target_arbitration"):
+                rebuilds.append(caller)
+            return get_file_id(file)
+
+        with patch.object(ModelFile, "file_id", property(observe_file_id)):
+            self.model_builder.build_model()
+
+        arbitration = [entry for entry in self.__trace_entries(collector)
+                       if entry["message"] == "stop_resume_trace" and entry["details"]["event"] == "arbitration"]
+        child = next(entry for entry in arbitration if entry["file_id"] == child_id)
+        self.assertEqual(root_id, child["details"]["resolved_identity"]["root_file_id"])
+        self.assertEqual("pair-a", child["details"]["resolved_identity"]["path_pair_id"])
+        self.assertEqual([], rebuilds)
+
     def test_live_status_remains_relevant_after_terminal_reconciliation(self):
         remote_file = SystemFile("done.bin", 100, False)
         local_file = SystemFile("done.bin", 100, False)

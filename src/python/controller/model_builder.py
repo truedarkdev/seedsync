@@ -2025,18 +2025,21 @@ class ModelBuilder:
         selector_name = self.__extract_trace_selector_name(self.__target_archive_trace_file_id)
         return selector_name == model_file.name
 
-    def __is_relevant_trace_file(self, model_file: ModelFile, is_stopped: Optional[bool] = None) -> bool:
+    def __is_relevant_trace_file(
+            self, model_file: ModelFile, is_stopped: Optional[bool] = None, *, file_id: Optional[str] = None,
+    ) -> bool:
         """Keep tracing focused on transfer state, not every scanned file."""
-        if model_file.file_id in self.__recent_live_transfer_snapshots or \
-                model_file.file_id in self.__retained_stopped_transfer_snapshots:
+        if file_id is None:
+            file_id = model_file.file_id
+        if file_id in self.__recent_live_transfer_snapshots or file_id in self.__retained_stopped_transfer_snapshots:
             return True
         # A live LFTP root can reconcile to a terminal model state before its
         # transfer snapshot is evicted.  Keep that canonical status membership
         # traceable without treating every active-scan child as a transfer.
-        if model_file.file_id in self.__lftp_statuses:
+        if file_id in self.__lftp_statuses:
             return True
         if is_stopped is None:
-            is_stopped = self.__is_stopped_file(model_file.file_id)
+            is_stopped = self.__is_stopped_file(file_id)
         if is_stopped:
             return True
         return model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
@@ -2625,6 +2628,7 @@ class ModelBuilder:
 
     def __trace_target_arbitration(self,
                                    model_file: ModelFile,
+                                   file_id: str,
                                    root_file_id: str,
                                    is_stopped: bool,
                                    remote_present: bool,
@@ -2638,7 +2642,7 @@ class ModelBuilder:
                                    inherited_remote_queued_child_count: Optional[int] = None) -> None:
         if not self.__is_stop_resume_trace_enabled():
             return
-        if not self.__is_relevant_trace_file(model_file, is_stopped):
+        if not self.__is_relevant_trace_file(model_file, is_stopped, file_id=file_id):
             return
         payload: dict[str, object] = {
             "model_source": "rebuilt",
@@ -2653,7 +2657,7 @@ class ModelBuilder:
                 "live_status_coalesced_with_retained_floor",
             ),
             "resolved_identity": {
-                "file_id": model_file.file_id,
+                "file_id": file_id,
                 "root_file_id": root_file_id,
                 "path_pair_id": model_file.path_pair_id,
                 "path_pair_name": model_file.path_pair_name,
@@ -8713,14 +8717,16 @@ class ModelBuilder:
                 continue
 
             if self.__is_stop_resume_trace_enabled():
+                model_file_id = model_file.file_id
                 self.__trace_target_arbitration(
                     model_file,
-                    status.file_id if status is not None else model_file.file_id,
+                    model_file_id,
+                    status.file_id if status is not None else model_file_id,
                     is_stopped,
                     remote is not None,
                     local is not None,
                     local,
-                    model_file.file_id in self.__active_file_ids,
+                    model_file_id in self.__active_file_ids,
                     ModelBuilder.__summarize_local_freshness(local),
                     status,
                     raw_current_transfer_state,
@@ -9207,6 +9213,7 @@ class ModelBuilder:
                     else:
                         self.__trace_target_arbitration(
                             _child_model_file,
+                            _child_file_id,
                             _root_file_id,
                             _child_is_stopped,
                             _remote_child is not None,
