@@ -130,7 +130,7 @@ from common.performance_diagnostics import (
     DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS,
     DURATION_MODEL_UPDATE,
 )
-from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns
+from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
     opaque_trace_correlation,
@@ -1080,8 +1080,15 @@ class _CollisionSettlement:
 
 
 @dataclass(frozen=True)
+class _FolderResumeProgress:
+    source: SystemFile
+    fingerprint: str
+    stage_bytes: Mapping[str, int]
+
+
+@dataclass(frozen=True)
 class _QueueTransportAdmission:
-    resuming_saved_folder: bool
+    folder_resume_progress: _FolderResumeProgress | None
     pending_completion: bool
     stop_boundary: bool
     local_root_proven: bool
@@ -11494,6 +11501,7 @@ class Controller:
         return True
 
     def __retire_startup_folder_presentation(self, file_id: str) -> None:
+        self.__model_builder.clear_startup_folder_progress(file_id)
         # Do not acquire another shared lock for ordinary transfers or Stop.
         if self.__model.has_startup_folder_queue(file_id) is True:
             with self.__model_lock:
@@ -11562,19 +11570,20 @@ class Controller:
             except (ModelError, OSError):
                 continue
 
-    def __folder_resume_staging_matches(
+    def __folder_resume_staging_bytes(
             self, file: ModelFile, source: SystemFile,
-    ) -> bool:
+    ) -> Optional[dict[str, int]]:
+        """Count verified retained Stage coverage while validating the restart."""
         paths = self.__resolve_safe_final_move_paths(file.name, file.path_pair_id)
         if paths is None:
-            return False
+            return None
         _, _, stage, _ = paths
         try:
             if not stat.S_ISDIR(os.lstat(stage).st_mode):
-                return False
+                return None
         except FileNotFoundError:
             # A committed Queue can precede its first staged write.
-            return True
+            return {}
         remote = {}
         pending = [("", source)]
         while pending:
@@ -11592,6 +11601,7 @@ class Controller:
         lftp_config = self.__context.config.lftp
         single_stream_temp = lftp_config.use_temp_file is True and \
             lftp_config.num_max_connections_per_dir_file == 1
+        retained_bytes: dict[str, int] = {}
         for directory, directories, filenames in os.walk(stage, onerror=propagate, followlinks=False):
             parent = os.path.relpath(directory, stage).replace(os.sep, "/")
             prefix = "" if parent == "." else parent + "/"
@@ -11600,32 +11610,34 @@ class Controller:
                 remote_dir = remote.get(prefix + name)
                 if remote_dir is None or not remote_dir.is_dir or \
                         self.__safe_recovery_staging_entry(stage, prefix + name, True) is None:
-                    return False
+                    return None
             for name in filenames:
                 relative = prefix + name
                 if self.__safe_recovery_staging_entry(stage, relative, False) is None:
-                    return False
+                    return None
                 location = os.path.join(directory, name)
                 local = os.lstat(location)
                 if not stat.S_ISREG(local.st_mode):
-                    return False
+                    return None
                 if name.endswith(suffix) and name[:-len(suffix)] in filename_set:
-                    return False
+                    return None
                 if relative not in remote and name.endswith(status_suffix):
                     payload = name[:-len(status_suffix)]
                     if payload not in filename_set:
-                        return False
+                        return None
                     relative_payload = prefix + payload
                     remote_payload = remote.get(relative_payload)
                     if relative_payload.endswith(suffix):
                         alternate = remote.get(relative_payload[:-len(suffix)])
                         if remote_payload is not None and alternate is not None:
-                            return False
-                        remote_payload = remote_payload or alternate
+                            return None
+                        if alternate is not None:
+                            relative_payload = relative_payload[:-len(suffix)]
+                            remote_payload = alternate
                     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                     with os.fdopen(os.open(location, flags), "rb") as handle:
                         if not os.path.samestat(local, os.fstat(handle.fileno())):
-                            return False
+                            return None
                         status = parse_lftp_pget_status_bytes(handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1))
                     payload_info = os.lstat(os.path.join(directory, payload))
                     if remote_payload is None or remote_payload.is_dir or status is None or \
@@ -11633,11 +11645,12 @@ class Controller:
                             not stat.S_ISREG(payload_info.st_mode) or \
                             not status.covered_size <= payload_info.st_size <= status.total_size or \
                             (status.base_segment_overrun and payload_info.st_size != status.total_size):
-                        return False
+                        return None
+                    retained_bytes[relative_payload] = status.covered_size
                 elif name + status_suffix in filename_set:
                     # The checkpoint's own entry verifies the exact payload.
                     if relative + status_suffix in remote:
-                        return False
+                        return None
                 elif single_stream_temp and relative not in remote and name.endswith(suffix):
                     # A one-connection mirror writes a contiguous .lftp partial
                     # without a pget map. The caller has already matched the
@@ -11650,16 +11663,18 @@ class Controller:
                             base_name + status_suffix in filename_set or \
                             relative + status_suffix in remote or \
                             prefix + base_name + status_suffix in remote:
-                        return False
+                        return None
                     if local.st_size and not Lftp.has_contiguous_prefix(location, local):
-                        return False
+                        return None
+                    retained_bytes[prefix + base_name] = local.st_size
                 else:
                     remote_payload = remote.get(relative)
                     if remote_payload is None or remote_payload.is_dir or \
                             remote_payload.mtime_ns is None or local.st_size != remote_payload.size or \
                             local.st_mtime_ns // 1_000_000_000 != remote_payload.mtime_ns // 1_000_000_000:
-                        return False
-        return True
+                        return None
+                    retained_bytes[relative] = remote_payload.size
+        return retained_bytes
 
     def __recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
@@ -11994,8 +12009,14 @@ class Controller:
             if pending.get(file_id) is not dispatch:
                 continue
             disposition = acknowledgement.disposition
-            if disposition is QueueDisposition.RUNNING and dispatch.resume_source_identity is not None:
-                self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
+            if disposition is QueueDisposition.RUNNING:
+                if dispatch.resume_source_identity is not None:
+                    self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
+                if file_id in recovery_owners and status_counts.get(file_id) == 1:
+                    self.__model_builder.confirm_startup_folder_progress(file_id, operational_rows.by_id[file_id])
+            elif disposition in (QueueDisposition.IDLE_COMPLETION, QueueDisposition.FUTURE_REJECTED) and \
+                    file_id in recovery_owners:
+                self.__model_builder.clear_startup_folder_progress(file_id)
             if disposition is QueueDisposition.IDLE_COMPLETION:
                 pending.settle_status(observation)
             _record_fractional_queue_trace(
@@ -14100,7 +14121,7 @@ class Controller:
             ):
                 return None
             self.__deferred_queue_intents_map().pop(file.file_id, None)
-        recovery_intent = None
+        folder_resume_progress = None
         if command.origin == "startup_recovery":
             recovery_intent = self.__persist.folder_resume_intents.get(file.file_id)
             source = self.__model_builder.get_remote_source_root(file.file_id)
@@ -14116,16 +14137,17 @@ class Controller:
                     not self.__has_pending_completion_transaction(file.file_id) and \
                     not self.__model_builder.has_complete_local_coverage(file.file_id) and \
                     not self.__model_builder.has_unresolved_staging_collision(file.file_id) and \
-                    self.__folder_resume_identity(file, source) == recovery_intent and \
-                    self.__folder_resume_staging_matches(file, source)
+                    self.__folder_resume_identity(file, source) == recovery_intent
+                staged_bytes = self.__folder_resume_staging_bytes(file, source) if ready else None
             except OSError:
                 self.__startup_recovered_path_pair_ids.discard(file.path_pair_id)
                 self.__startup_recovery_done = False
                 return None
-            if not ready:
+            if staged_bytes is None:
                 self.__retire_startup_folder_presentation(file.file_id)
                 self.logger.info("Saved folder resume is waiting for verified source and staging")
                 return None
+            folder_resume_progress = _FolderResumeProgress(source, recovery_intent[0], staged_bytes)
 
         startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
         if any(
@@ -14310,7 +14332,7 @@ class Controller:
             fail(command, "Queue preflight is not safe", 409, file)
             return None
         return _QueueAdmission(file, _QueueTransportAdmission(
-            resuming_saved_folder=recovery_intent is not None,
+            folder_resume_progress=folder_resume_progress,
             pending_completion=pending_completion_recovery,
             stop_boundary=stop_boundary,
             local_root_proven=local_root_scan_proof_current,
@@ -14676,7 +14698,7 @@ class Controller:
                             except Exception:
                                 # Optional child authority must never change Queue admission.
                                 dispatch.child_resume_parent = None
-                        is_new_transfer_lifecycle = not transport.resuming_saved_folder and (
+                        is_new_transfer_lifecycle = transport.folder_resume_progress is None and (
                             transport.pending_completion or transport.stop_boundary or file.state not in (
                                 ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING,
                             )
@@ -14867,8 +14889,15 @@ class Controller:
                             self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
                             continue
                         stopped_queue_lifecycle_ids.discard(file.file_id)
-                        if transport.resuming_saved_folder:
+                        if (resume := transport.folder_resume_progress) is not None:
                             self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
+                            glob_exclusions, exact_exclusions = partition_transfer_exclusions(exclude_patterns)
+                            if not glob_exclusions:
+                                excluded = {entry.relative_path for entry in exact_exclusions}
+                                self.__model_builder.set_startup_folder_progress(
+                                    file.file_id, resume.source, resume.fingerprint,
+                                    sum(size for path, size in resume.stage_bytes.items() if path not in excluded),
+                                )
                         self.__publish_accepted_queue(
                             file, command, operation_sequence, stopped_marked, is_new_transfer_lifecycle,
                         )

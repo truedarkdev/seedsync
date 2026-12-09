@@ -1632,6 +1632,14 @@ class _ProgressiveScanAccumulator:
         """Return only root identities changed by the most recent drain."""
         return set(self.__last_touched_keys)
 
+    def accepted_root_source(self, pair_id: Optional[str], name: str) -> Optional[tuple[SystemFile, str]]:
+        """Return the admitted full-snapshot object and its existing fingerprint."""
+        if pair_id not in self.__committed_pairs:
+            return None
+        root = self.__committed_by_pair.get(pair_id, {}).get(name)
+        fingerprint = self.__committed_root_fingerprints.get(pair_id, {}).get(name)
+        return (root, fingerprint) if root is not None and fingerprint is not None else None
+
     def accepted_root_fingerprints(self) -> dict[Optional[str], dict[str, str]]:
         """Return only digests derived from accepted full-snapshot roots."""
         return {

@@ -25792,10 +25792,10 @@ class TestController(unittest.TestCase):
             )
             paths = (str(stage.parent), root, str(stage), str(Path(root) / "folder"))
             with patch.object(self.controller, "_Controller__resolve_safe_final_move_paths", return_value=paths):
-                for length, expected in ((90, False), (100, True), (101, False)):
+                for length, expected in ((90, None), (100, {"media.bin": 46}), (101, None)):
                     with self.subTest(length=length):
                         payload.write_bytes(b"x" * length)
-                        self.assertIs(expected, self.controller._Controller__folder_resume_staging_matches(file, remote))
+                        self.assertEqual(expected, self.controller._Controller__folder_resume_staging_bytes(file, remote))
 
     @unittest.skipUnless(hasattr(os, "SEEK_HOLE") and hasattr(os, "O_NOFOLLOW"), "requires POSIX extent probing")
     def test_startup_folder_restart_checks_unmapped_single_stream_mirror_partial(self):
@@ -25805,7 +25805,7 @@ class TestController(unittest.TestCase):
         config = self.controller._Controller__context.config.lftp
         config.use_temp_file = True
         config.num_max_connections_per_dir_file = 1
-        matches = self.controller._Controller__folder_resume_staging_matches
+        matches = self.controller._Controller__folder_resume_staging_bytes
 
         with tempfile.TemporaryDirectory() as root:
             stage = Path(root) / "Stage" / "folder"
@@ -25820,7 +25820,7 @@ class TestController(unittest.TestCase):
                             self.skipTest("fixture filesystem lacks precise extent reporting")
                     except OSError:
                         self.skipTest("fixture filesystem lacks extent reporting")
-                self.assertTrue(matches(file, remote))
+                self.assertEqual({"media.bin": 8192}, matches(file, remote))
 
                 config.num_max_connections_per_dir_file = 4
                 self.assertFalse(matches(file, remote))

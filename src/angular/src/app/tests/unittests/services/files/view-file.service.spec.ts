@@ -451,6 +451,35 @@ describe("Testing view file service", () => {
         }
     }));
 
+    it("should keep reported queue status while its progress is unverified", fakeAsync(() => {
+        let latest: ViewFile = null;
+        viewService.files.subscribe(files => {
+            if (files.size === 1) {
+                latest = files.get(0);
+            }
+        });
+        for (const transferred of [null, 27]) {
+            mockModelService._files.next(Immutable.Map<string, ModelFile>().set("folder", new ModelFile({
+                file_id: "folder",
+                name: "folder",
+                state: ModelFile.State.QUEUED,
+                local_size: 10,
+                remote_size: 100,
+                remote_present: true,
+                local_present: true,
+                remote_has_transferable_content: true,
+                transferred_size: transferred,
+                download_progress: null,
+                display_size_total: null,
+                display_transferred_size: null,
+            })));
+            tick();
+            expect(latest.status).toBe(ViewFile.Status.QUEUED);
+            expect(latest.transferredSize).toBe(transferred);
+            expect(latest.percentDownloaded).toBe(transferred);
+        }
+    }));
+
     it("should keep terminal downloaded progress at 100 when counters are unavailable", fakeAsync(() => {
         mockModelService._files.next(Immutable.Map<string, ModelFile>().set("complete", new ModelFile({
             file_id: "complete",

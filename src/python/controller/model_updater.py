@@ -9193,6 +9193,11 @@ class ModelUpdater(_ControllerCoreAccess):
             remote_scan_failed = bool(getattr(latest_remote_scan, "failed", False))
             if progressive_mode:
                 remote_files = joint_remote_files
+                remote_accumulator = getattr(controller, "_Controller__progressive_remote_scan_state", None)
+                if not remote_scan_failed and isinstance(model_builder, ModelBuilder) and \
+                        isinstance(remote_accumulator, _ProgressiveScanAccumulator) and \
+                        remote_accumulator.session_token == getattr(latest_remote_scan, "session_token", None):
+                    model_builder.rebind_startup_folder_progress_sources(remote_accumulator.accepted_root_source)
             else:
                 remote_files = _merge_targeted_legacy_scan_files(
                     controller,

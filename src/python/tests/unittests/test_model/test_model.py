@@ -17,7 +17,10 @@ def test_saved_folder_queue_projects_only_the_exact_pending_publication():
     pending = ModelFile("work", True)
     pending.path_pair_id = "pair-a"
     pending.local_present = True
-    pending.local_size = 0
+    pending.local_size = 13
+    pending.remote_size = 100
+    pending.transferred_size = 13
+    pending.download_progress = 13
     peer = ModelFile("work", True)
     peer.path_pair_id = "pair-b"
     peer.local_present = True
@@ -29,6 +32,9 @@ def test_saved_folder_queue_projects_only_the_exact_pending_publication():
 
     pending_view = model.published_file(pending.file_id)
     assert pending_view.state is ModelFile.State.QUEUED
+    assert pending_view.transferred_size is None
+    assert pending_view.download_progress is None
+    assert pending_view.local_size == 13
     assert listener.file_added.call_args_list[0].args[0].state is ModelFile.State.QUEUED
     assert model.get_file(pending.file_id).state is ModelFile.State.DEFAULT
     assert model.published_file(peer.file_id).state is ModelFile.State.DEFAULT
@@ -36,6 +42,7 @@ def test_saved_folder_queue_projects_only_the_exact_pending_publication():
     model.retire_startup_folder_queue(pending.file_id)
 
     assert model.published_file(pending.file_id).state is ModelFile.State.DEFAULT
+    assert model.published_file(pending.file_id).transferred_size == 13
     assert pending_view.state is ModelFile.State.QUEUED
     assert model.scope_version(pending.path_pair_id) == prior_version + 1
     assert model.scope_version(peer.path_pair_id) == 1

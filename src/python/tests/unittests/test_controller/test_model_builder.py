@@ -4691,6 +4691,84 @@ class TestModelBuilder(unittest.TestCase):
         replacement = render(10, 900, job_id=12)
         self.assertEqual(210, replacement.transferred_size)
 
+    def test_startup_mirror_progress_adds_only_verified_stage_and_current_session_bytes(self):
+        stamp = 1_700_000_000_000_000_000
+        file_id = ModelFile.build_file_id("release", "pair-a")
+        for boundary in ("zero", "new_job", "changed_source", "stop", "ambiguous"):
+            with self.subTest(boundary=boundary):
+                builder = ModelBuilder()
+                remote = SystemFile("release", 100, True, mtime_ns=stamp)
+                remote.path_pair_id = "pair-a"
+                remote.add_child(SystemFile("retained.bin", 20, False, mtime_ns=stamp))
+                remote.add_child(SystemFile("active.bin", 80, False, mtime_ns=stamp))
+                final = SystemFile("release", 20, True)
+                final.path_pair_id = "pair-a"
+                final.add_child(SystemFile("retained.bin", 20, False, mtime_ns=stamp))
+                builder.set_remote_files([remote])
+                builder.set_local_files([final])
+                builder.build_model()
+                builder.set_startup_folder_progress(file_id, remote, "source-digest", 31)
+
+                def status(job, raw):
+                    row, = LftpJobStatusParser().parse(
+                        "[0] queue (sftp://user:@localhost)\n"
+                        "sftp://user:@localhost/remote\n"
+                        "Queue is running.\n"
+                        f"[{job}] mirror -c --exclude ^retained\\.bin$ /remote/release /local/ -- {raw}/80 (0%)\n"
+                    )
+                    row.path_pair_id = "pair-a"
+                    return row
+
+                native = status(7, 10)
+                builder.confirm_startup_folder_progress(file_id, native)
+                builder.set_lftp_statuses([native])
+                overlay = builder.build_read_only_lftp_root_counter_overlays({file_id})
+                self.assertEqual(61, overlay[file_id].transferred_size)
+                row = builder.build_model().published_file(file_id)
+                self.assertEqual((61, 61), (row.transferred_size, row.download_progress))
+                self.assertFalse(row.complete_local_coverage)
+                self.assertEqual(10, native.total_transfer_state.size_local)
+                snapshots = builder._ModelBuilder__recent_live_transfer_snapshots
+                self.assertEqual(10, snapshots[file_id].subset_size_local)
+
+                peer = SystemFile("release", 42, False, mtime_ns=stamp)
+                peer.path_pair_id = "pair-b"
+                builder.set_remote_files([peer, remote])
+                self.assertEqual(61, builder.build_model().published_file(file_id).transferred_size)
+                self.assertNotIn(ModelFile.build_file_id(peer.name, peer.path_pair_id),
+                                 builder._ModelBuilder__startup_folder_progress)
+
+                successor = SystemFile("release", 100, True, mtime_ns=stamp)
+                successor.path_pair_id = "pair-a"
+                successor.add_child(SystemFile("retained.bin", 20, False, mtime_ns=stamp))
+                successor.add_child(SystemFile("active.bin", 80, False, mtime_ns=stamp))
+                builder.rebind_startup_folder_progress_sources(
+                    lambda pair, name: (successor, "source-digest") if (pair, name) == ("pair-a", "release") else None,
+                )
+                builder.set_remote_files([successor])
+                self.assertEqual(61, builder.build_model().published_file(file_id).transferred_size)
+
+                next_status = status(7, 11)
+                if boundary == "zero":
+                    next_status = status(7, 0)
+                if boundary == "new_job":
+                    next_status = status(8, 11)
+                if boundary == "changed_source":
+                    changed = SystemFile("release", 100, True, mtime_ns=stamp)
+                    changed.path_pair_id = "pair-a"
+                    changed.add_child(SystemFile("retained.bin", 20, False, mtime_ns=stamp))
+                    changed.add_child(SystemFile("active.bin", 80, False, mtime_ns=stamp + 1))
+                    builder.set_remote_files([changed])
+                if boundary == "stop":
+                    builder.evict_transfer_progress_for_lifecycle({file_id})
+                    builder.set_stopped_files({file_id})
+                builder.set_lftp_statuses([next_status, next_status] if boundary == "ambiguous" else [next_status])
+                self.assertNotIn(file_id, builder._ModelBuilder__startup_folder_progress)
+                after = builder.build_model().published_file(file_id)
+                self.assertFalse(after.complete_local_coverage)
+                if boundary in ("zero", "new_job", "changed_source"):
+                    self.assertLessEqual(after.transferred_size, 31)
+
     def test_running_mirror_subset_preserves_retained_stop_progress(self):
         stamp = 1_786_400_003_000_000_000
         remote_root = SystemFile("release", 1000, True)
