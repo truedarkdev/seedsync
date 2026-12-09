@@ -593,8 +593,12 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                     assert CHILD_ID not in persist.downloaded_file_names
                     assert _native_marker(tmp_path).is_file() and not relevant_parent_syncs
             if change == "repaired-damage":
-                controller.process()
                 accumulator = controller._Controller__progressive_local_scan_state
+                deadline = time.monotonic() + 2.0
+                while not accumulator.has_root_move_invalidation(PAIR, ROOT) and time.monotonic() < deadline:
+                    controller.process()
+                    scans[1].run_loop()
+                    time.sleep(0.005)
                 assert accumulator.has_root_move_invalidation(PAIR, ROOT)
                 previous = scans[1]
                 replacement = ScannerProcess(MultiPathLocalScanner([
@@ -611,8 +615,11 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                 assert CHILD_ID not in persist.downloaded_file_names and not relevant_parent_syncs
                 marker.write_bytes(receipt_bytes)
             if change == "held-restart":
-                controller.process()
-                assert replay_entered.wait(2)
+                deadline = time.monotonic() + 2.0
+                while not replay_entered.is_set() and time.monotonic() < deadline:
+                    controller.process()
+                    replay_entered.wait(0.005)
+                assert replay_entered.is_set()
                 peer = ModelFile.build_file_id("peer", PAIR)
                 web_fixture = web_fixtures.TestControllerHandler()
                 web_fixture.setUp()

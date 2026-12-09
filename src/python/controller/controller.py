@@ -1881,7 +1881,7 @@ class Controller:
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
         self.__queue_registry = QueueDispatchRegistry()
-        self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority]()
+        self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
         if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
@@ -8425,7 +8425,10 @@ class Controller:
         else:
             staging_path, final_path, src, dst = anchored_paths
         native_owner = automatic_move_boundary.native_placement if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None
-        if self.__queue_collision_io_overlaps(src, dst) or self.__native_children.overlaps(src, dst, native_owner):
+        native_children = self.__native_children
+        if (native_owner is None and native_children.unresolved_root(path_pair_id, name)) or \
+                self.__queue_collision_io_overlaps(src, dst) or \
+                native_children.overlaps(src, dst, native_owner):
             return Controller.MoveFromStagingResult.DEFERRED
 
         if terminal_operation is not None:
@@ -8890,11 +8893,13 @@ class Controller:
     def __native_children(self) -> NativeChildRecovery[_NativeChildAuthority]:
         owner = getattr(self, "_Controller__native_child_recovery", None)
         if owner is None:
-            self.__native_child_recovery = owner = NativeChildRecovery[_NativeChildAuthority]()
+            self.__native_child_recovery = owner = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
         return owner
 
     def __native_child_io_blocks_file(self, file: ModelFile) -> bool:
         owner = self.__native_children
+        if owner.unresolved_root(file.path_pair_id, file.full_path):
+            return True
         if not owner.has_attempts():
             return False
         paths = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
@@ -8902,7 +8907,7 @@ class Controller:
 
     def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list) -> list:
         owner = self.__native_children
-        if owner.inventory_unavailable:
+        if owner.withhold_local_scan():
             return []
         if not owner.has_damage_fences():
             return events
@@ -8918,7 +8923,10 @@ class Controller:
 
     def __recover_native_child_renames(self) -> None:
         owner = self.__native_children
-        change = owner.refresh_inventory(self.__retirement_config_path(), time.monotonic())
+        pairs = getattr(self, "_Controller__path_pairs_by_id", {})
+        configured_roots = tuple((pair_id, self.__get_staging_path(pair_id), pair.local_path)
+                                 for pair_id, pair in pairs.items())
+        change = owner.refresh_inventory(self.__retirement_config_path(), time.monotonic(), configured_roots)
         if change is NativeChildInventoryChange.UNAVAILABLE:
             self.logger.warning("Native child journal inventory is unavailable; local scans will wait")
         if change is NativeChildInventoryChange.DAMAGED:
@@ -10162,6 +10170,8 @@ class Controller:
             batch_authority_current: Optional[Callable[[], bool]] = None,
     ) -> "Controller.MoveFromStagingResult":
         """Publish one proven directory leaf without completing its root."""
+        if self.__native_children.unresolved_root(path_pair_id, root_name):
+            return Controller.MoveFromStagingResult.DEFERRED
         child_name = root_name.rstrip("/\\") + "/" + relative_path
         child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
         native_scope = NativeChildScope(path_pair_id, child_name) if isinstance(path_pair_id, str) else None

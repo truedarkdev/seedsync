@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 import json
 import os
-from typing import Generic, Iterable, Literal, TypeVar
+import posixpath
+from threading import Event, Thread
+from typing import Callable, Generic, Iterable, Literal, TypeVar
 
 from model import ModelFile
 
@@ -16,7 +18,7 @@ from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
 from .placement_publication import PreparedNativeRename, prepare_native_child_rename
 from .retirement_journal import NativeRenameBinding, NativeRenameReceipt
-from .storage_geometry import local_path_pairs_overlap, move_path_parts
+from .storage_geometry import backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts
 
 
 class NativeChildStep(Enum):
@@ -241,6 +243,69 @@ class NativeChildInventoryChange(Enum):
 
 
 @dataclass(frozen=True)
+class _InventoryResult:
+    scopes: tuple[NativeChildScope, ...]
+    damaged: frozenset[str]
+
+
+_ConfiguredRoots = tuple[tuple[str, str | None, str], ...]
+_BackingRoots = tuple[tuple[str, str, str], ...]
+
+
+def _inventory_backing_roots(configured: _ConfiguredRoots) -> _BackingRoots | None:
+    """Use a common mount coordinate before treating unknown receipts as disjoint."""
+    try:
+        mounts = linux_mountinfo_roots()
+        devices, roots = set(), []
+        for pair_id, staging, final in configured:
+            if staging is None:
+                return None
+            _, stage_device, stage_root = backing_directory(staging, mounts)
+            _, final_device, final_root = backing_directory(final, mounts)
+            devices.update((stage_device, final_device))
+            roots.append((pair_id, stage_root, final_root))
+    except (OSError, ValueError, TypeError):
+        return None
+    return tuple(roots) if len(devices) == 1 else None
+
+
+@dataclass
+class _InventoryRead:
+    config_path: str
+    generation: int
+    names: dict[str, str]
+    configured_roots: _ConfiguredRoots
+    backing_roots: Future[_BackingRoots | None] = field(default_factory=Future)
+    result: Future[_InventoryResult | None] = field(default_factory=Future)
+    cancelled: Event = field(default_factory=Event)
+    retired: set[str] = field(default_factory=set)
+
+    def run(self, wake: Callable[[], None]) -> None:
+        try:
+            self.backing_roots.set_result(_inventory_backing_roots(self.configured_roots))
+            if not self.cancelled.is_set():
+                wake()
+            directory = os.path.dirname(self.config_path)
+            scopes, damaged = [], set()
+            for name, root_key in self.names.items():
+                if self.cancelled.is_set():
+                    self.result.set_result(None)
+                    return
+                try:
+                    record = retirement_journal.read(os.path.join(directory, name))
+                    if record is not None:
+                        scopes.append(NativeChildScope.from_record(name, record))
+                except (OSError, ValueError, TypeError, KeyError, IndexError):
+                    damaged.add(root_key)
+            self.result.set_result(_InventoryResult(tuple(scopes), frozenset(damaged)))
+        except BaseException:
+            self.result.set_result(None)
+        finally:
+            if not self.cancelled.is_set():
+                wake()
+
+
+@dataclass(frozen=True)
 class DamagedNativeRoot:
     pair_id: str | None
     name: str
@@ -257,13 +322,22 @@ class NativeChildRecovery(Generic[_Authority]):
     authority is carried with its attempt and is opaque to this owner.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, wake: Callable[[], None] = lambda: None) -> None:
+        self._wake = wake
         self._attempts: dict[str, NativeChildAttempt[_Authority]] = {}
+        self._inventory: _InventoryRead | None = None
+        self._config_path: str | None = None
+        self._configured_roots: _ConfiguredRoots = ()
+        self._inventory_generation = 0
         self._inventory_due = 0.0
         self.inventory_unavailable = False
-        self._damaged: set[str] = set()
+        self._withheld_local = False
+        self._unparsed: frozenset[str] = frozenset()
+        self._damaged: frozenset[str] = frozenset()
+        self._damaged_backing: _BackingRoots | None = None
         self._damage_fences: dict[DamagedNativeRoot, NativeChildScanFence] = {}
         self._rescan_at: float | None = None
+        self._closed = False
 
     def snapshot(self) -> tuple[tuple[str, NativeChildAttempt[_Authority]], ...]:
         return tuple(self._attempts.items())
@@ -279,8 +353,13 @@ class NativeChildRecovery(Generic[_Authority]):
 
     def release(self, file_id: str) -> None:
         self._attempts.pop(file_id, None)
+        if self._inventory is not None:
+            self._inventory.retired.add(file_id)
 
     def close(self) -> None:
+        self._closed = True
+        if self._inventory is not None:
+            self._inventory.cancelled.set()
         for attempt in self._attempts.values():
             if attempt.placement is not None:
                 attempt.placement.close_anchors()
@@ -300,31 +379,104 @@ class NativeChildRecovery(Generic[_Authority]):
                    and local_path_pairs_overlap((move.binding.source, move.binding.final), paths)
                    for move in (attempt.placement for attempt in self._attempts.values()))
 
-    def refresh_inventory(self, config_path: str | None, now: float) -> NativeChildInventoryChange:
-        if now < self._inventory_due or not isinstance(config_path, str) or not config_path:
+    def refresh_inventory(
+            self, config_path: str | None, now: float, configured_roots: _ConfiguredRoots = (),
+    ) -> NativeChildInventoryChange:
+        if self._closed:
             return NativeChildInventoryChange.NONE
-        names = retirement_journal.native_pending_names(config_path)
-        was_unavailable = self.inventory_unavailable
-        self.inventory_unavailable = names is None
-        self._inventory_due = now + 1.0
+        configured = os.path.abspath(config_path) if isinstance(config_path, str) and config_path else None
+        if self._config_path != configured or self._configured_roots != configured_roots:
+            self._config_path = configured
+            self._configured_roots = configured_roots
+            self._inventory_generation += 1
+            self._inventory_due = 0.0
+            self._damaged_backing = None
+            if self._inventory is not None:
+                self._inventory.cancelled.set()
+                self.inventory_unavailable = True
+        pending = self._inventory
+        if pending is not None:
+            if pending.generation == self._inventory_generation:
+                return self._poll_inventory(pending, now)
+            if not pending.result.done():
+                return NativeChildInventoryChange.NONE
+            self._inventory = None
+        if configured is None or now < self._inventory_due:
+            return NativeChildInventoryChange.NONE
+        names = retirement_journal.native_pending_names(configured)
         if names is None:
-            return NativeChildInventoryChange.NONE if was_unavailable else NativeChildInventoryChange.UNAVAILABLE
-        damaged = set()
-        directory = os.path.dirname(os.path.abspath(config_path))
-        for name, root_key in names.items():
-            try:
-                record = retirement_journal.read(os.path.join(directory, name))
-                if record is not None:
-                    self.remember(NativeChildScope.from_record(name, record))
-            except (OSError, ValueError, TypeError, KeyError, IndexError):
-                damaged.add(root_key)
-        newly_damaged = bool(damaged - self._damaged)
-        if not damaged:
-            self._inventory_due = float("inf")
-        if was_unavailable or self._damaged - damaged:
-            self._rescan_at = 0.0
-        self._damaged = damaged
+            return self._inventory_failed(now)
+        if not names:
+            return self._accept_inventory(_InventoryResult((), frozenset()), now)
+        self._unparsed = frozenset(names.values())
+        pending = _InventoryRead(configured, self._inventory_generation, names, configured_roots)
+        self._inventory = pending
+        try:
+            Thread(target=pending.run, args=(self._wake,), name="SeedSyncNativeChildInventory", daemon=True).start()
+        except (OSError, RuntimeError):
+            self._inventory = None
+            return self._inventory_failed(now)
+        return NativeChildInventoryChange.NONE
+
+    def _inventory_failed(self, now: float) -> NativeChildInventoryChange:
+        was_unavailable = self.inventory_unavailable
+        self.inventory_unavailable = True
+        self._damaged_backing = None
+        self._inventory_due = now + 1.0
+        return NativeChildInventoryChange.NONE if was_unavailable else NativeChildInventoryChange.UNAVAILABLE
+
+    def _poll_inventory(self, pending: _InventoryRead, now: float) -> NativeChildInventoryChange:
+        if not pending.result.done():
+            return NativeChildInventoryChange.NONE
+        self._inventory = None
+        result = pending.result.result()
+        if result is None:
+            return self._inventory_failed(now)
+        for scope in result.scopes:
+            if scope.file_id not in pending.retired:
+                self.remember(scope)
+        return self._accept_inventory(result, now, pending.backing_roots.result())
+
+    def _accept_inventory(
+            self, result: _InventoryResult, now: float, backing: _BackingRoots | None = None,
+    ) -> NativeChildInventoryChange:
+        newly_damaged = bool(result.damaged - self._damaged)
+        cleared_damage = bool(self._damaged - result.damaged)
+        self._damaged = result.damaged
+        self._damaged_backing = backing if result.damaged else None
+        self._unparsed = frozenset()
+        # A damaged receipt has no trusted paths. If the mount namespace
+        # cannot establish disjoint roots, no local scan is yet authoritative.
+        if not result.damaged or backing is not None:
+            if (self.inventory_unavailable or self._withheld_local or cleared_damage or
+                    any(not self._needs_inventory(root) for root in self._damage_fences)):
+                self._rescan_at = 0.0
+            self._withheld_local = False
+        self.inventory_unavailable = False
+        self._inventory_due = now + 1.0 if result.damaged else float("inf")
         return NativeChildInventoryChange.DAMAGED if newly_damaged else NativeChildInventoryChange.NONE
+
+    def unresolved_root(self, pair_id: str | None, path: str) -> bool:
+        if not self._damaged and not self._unparsed:
+            return False
+        parts = move_path_parts(path)
+        if parts is None:
+            return True
+        return self._needs_inventory(DamagedNativeRoot(pair_id, parts[0]), parts)
+
+    def _inventory_backing(self) -> _BackingRoots | None:
+        pending = self._inventory
+        if pending is None:
+            return self._damaged_backing
+        if pending.generation != self._inventory_generation or not pending.backing_roots.done():
+            return None
+        return pending.backing_roots.result()
+
+    def withhold_local_scan(self) -> bool:
+        if self.inventory_unavailable or ((self._unparsed or self._damaged) and self._inventory_backing() is None):
+            self._withheld_local = True
+            return True
+        return False
 
     def rescan_due(self, now: float) -> bool:
         return self._rescan_at is not None and now >= self._rescan_at
@@ -336,20 +488,46 @@ class NativeChildRecovery(Generic[_Authority]):
         self._rescan_at = None
 
     def has_damage_fences(self) -> bool:
-        return bool(self._damaged or self._damage_fences)
+        return bool(self._unparsed or self._damaged or self._damage_fences)
+
+    def _needs_inventory(self, root: DamagedNativeRoot, parts: tuple[str, ...] | None = None) -> bool:
+        key = root.key
+        if key in self._damaged or key in self._unparsed:
+            return True
+        if not self._unparsed and not self._damaged:
+            return False
+        layouts = self._inventory_backing()
+        if layouts is None:
+            return True
+        current = next(((stage, final) for pair_id, stage, final in layouts if pair_id == root.pair_id), None)
+        if current is None:
+            return True
+        for base in current:
+            target = posixpath.join(base, *(parts or (root.name,)))
+            for other_pair, stage, final in layouts:
+                for other in (stage, final):
+                    common = posixpath.commonpath((target, other))
+                    if common == target:
+                        return True
+                    if common == other:
+                        alias = posixpath.relpath(target, other).split("/", 1)[0]
+                        alias_key = DamagedNativeRoot(other_pair, alias).key
+                        if alias_key in self._unparsed or alias_key in self._damaged:
+                            return True
+        return False
 
     def expired_damage_fences(self, scanner: object, session: str) -> Iterable[tuple[DamagedNativeRoot, int]]:
         for root, fence in tuple(self._damage_fences.items()):
             same_session = fence.matches(scanner, session)
-            if root.key not in self._damaged or not same_session:
+            if not self._needs_inventory(root) or not same_session:
                 del self._damage_fences[root]
                 if same_session and fence.token is not None:
                     yield root, fence.token
 
     def unfenced_damage(self, roots: Iterable[DamagedNativeRoot]) -> Iterable[DamagedNativeRoot]:
-        if self._damaged:
+        if self._damaged or self._unparsed:
             for root in roots:
-                if root not in self._damage_fences and root.key in self._damaged:
+                if root not in self._damage_fences and self._needs_inventory(root):
                     yield root
 
     def install_damage_fence(self, root: DamagedNativeRoot, fence: NativeChildScanFence) -> None:

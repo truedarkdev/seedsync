@@ -1,9 +1,10 @@
 """Exercise the child recovery registry without controller or scanner fixtures."""
 
 import json
+from threading import Event
 from unittest.mock import patch
 
-from controller import retirement_journal
+from controller import native_child_placement, retirement_journal
 from controller.native_child_placement import (
     DamagedNativeRoot, NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
     NativeChildScanFence, NativeChildScope, NativeChildStep,
@@ -18,6 +19,13 @@ def _record(scope):
     }
 
 
+def _harvest(recovery, config, now):
+    pending = recovery._inventory
+    assert pending is not None
+    pending.result.result(timeout=2)
+    return recovery.refresh_inventory(config, now)
+
+
 def test_native_inventory_only_reads_pending_markers_and_keeps_live_ownership(tmp_path):
     scope = NativeChildScope("pair-a", "root/léaf.bin")
     marker = tmp_path / scope.marker_name
@@ -29,9 +37,11 @@ def test_native_inventory_only_reads_pending_markers_and_keeps_live_ownership(tm
     recovery.register(live)
 
     with patch.object(retirement_journal, "read", wraps=retirement_journal.read) as read:
-        assert recovery.refresh_inventory(str(tmp_path / "settings.cfg"), 0) is NativeChildInventoryChange.NONE
+        config = str(tmp_path / "settings.cfg")
+        assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.NONE
+        assert _harvest(recovery, config, 0) is NativeChildInventoryChange.NONE
         read.assert_called_once_with(str(marker))
-        recovery.refresh_inventory(str(tmp_path / "settings.cfg"), 10)
+        recovery.refresh_inventory(config, 10)
         assert read.call_count == 1
     assert recovery.find(scope.file_id) is live
     assert recovery.find(scope.file_id).authority is permit
@@ -52,16 +62,19 @@ def test_native_inventory_recovers_from_an_unavailable_directory(tmp_path):
     assert not recovery.inventory_unavailable and recovery.rescan_due(2)
 
 
-def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session(tmp_path):
+def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session(tmp_path, monkeypatch):
     scope = NativeChildScope("pair-a", "root/leaf.bin")
     wrong_scope = NativeChildScope("pair-b", "root/leaf.bin")
     root = DamagedNativeRoot(scope.pair_id, scope.root)
     same_name_other_pair = DamagedNativeRoot(wrong_scope.pair_id, wrong_scope.root)
+    layouts = (("pair-a", "/stage-a", "/final-a"), ("pair-b", "/stage-b", "/final-b"))
+    monkeypatch.setattr(native_child_placement, "_inventory_backing_roots", lambda _: layouts)
     marker = tmp_path / scope.marker_name
     marker.write_text(json.dumps(_record(wrong_scope)), encoding="utf-8")
     config = str(tmp_path / "settings.cfg")
     recovery = NativeChildRecovery[object]()
-    assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.DAMAGED
+    assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.NONE
+    assert _harvest(recovery, config, 0) is NativeChildInventoryChange.DAMAGED
     assert not recovery.has_attempts()
     assert list(recovery.unfenced_damage((same_name_other_pair, root))) == [root]
 
@@ -79,9 +92,105 @@ def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session
     assert recovery.refresh_inventory(config, 0.9) is NativeChildInventoryChange.NONE
     assert recovery.find(scope.file_id) is None
     assert recovery.refresh_inventory(config, 1) is NativeChildInventoryChange.NONE
+    assert _harvest(recovery, config, 1) is NativeChildInventoryChange.NONE
     assert recovery.find(scope.file_id).scope == scope and recovery.rescan_due(1)
     assert list(recovery.expired_damage_fences(scanner, "next-session")) == [(root, 9)]
     assert not recovery.has_damage_fences()
+
+
+def test_damaged_native_inventory_withholds_local_scans_when_backing_scope_is_unknown(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    marker = tmp_path / scope.marker_name
+    marker.write_text("damaged receipt", encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    recovery = NativeChildRecovery[object]()
+    recovery.refresh_inventory(config, 0)
+    assert _harvest(recovery, config, 0) is NativeChildInventoryChange.DAMAGED
+    assert recovery.withhold_local_scan() and recovery.unresolved_root("pair-b", "other")
+
+    marker.write_text(json.dumps(_record(scope)), encoding="utf-8")
+    recovery.refresh_inventory(config, 1)
+    assert _harvest(recovery, config, 1) is NativeChildInventoryChange.NONE
+    assert not recovery.withhold_local_scan() and recovery.rescan_due(1)
+    assert recovery.find(scope.file_id).scope == scope
+
+
+def test_native_inventory_fences_named_roots_before_read_and_ignores_stale_generation(tmp_path):
+    directory = tmp_path / "new"
+    directory.mkdir()
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    next_scope = NativeChildScope("pair-b", "root/leaf.bin")
+    marker = tmp_path / scope.marker_name
+    marker.write_text(json.dumps(_record(scope)), encoding="utf-8")
+    (directory / next_scope.marker_name).write_text(json.dumps(_record(next_scope)), encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    next_config = str(directory / "settings.cfg")
+    recovery = NativeChildRecovery[object]()
+    entered, release = Event(), Event()
+    read = retirement_journal.read
+    layouts = (("pair-a", "/final-a/incomplete", "/final-a"),
+               ("pair-b", "/stage-b", "/final-b"), ("alias", "/other-stage", "/final-a"))
+
+    def held_read(path):
+        if path == str(marker):
+            entered.set()
+            assert release.wait(2)
+        return read(path)
+
+    with patch.object(native_child_placement, "_inventory_backing_roots", return_value=layouts), \
+            patch.object(retirement_journal, "read", side_effect=held_read):
+        recovery.refresh_inventory(config, 0)
+        try:
+            assert entered.wait(1)
+            old = recovery._inventory
+            assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.NONE
+            assert not recovery.inventory_unavailable
+            assert recovery.unresolved_root(scope.pair_id, scope.child)
+            assert not recovery.unresolved_root(scope.pair_id, "other")
+            assert not recovery.unresolved_root(next_scope.pair_id, next_scope.child)
+            assert recovery.unresolved_root("alias", scope.child)
+            assert recovery.unresolved_root(scope.pair_id, "incomplete/" + scope.child)
+            assert recovery.unresolved_root(scope.pair_id, "incomplete")
+            assert not recovery.has_attempts()
+            recovery.refresh_inventory(next_config, 1)
+            assert recovery.inventory_unavailable and recovery._inventory is old
+        finally:
+            release.set()
+        old.result.result(timeout=2)
+        recovery.refresh_inventory(next_config, 1)
+        assert _harvest(recovery, next_config, 1) is NativeChildInventoryChange.NONE
+    assert recovery.find(scope.file_id) is None
+    assert recovery.find(next_scope.file_id).scope == next_scope
+    assert recovery.rescan_due(1)
+
+
+def test_native_inventory_close_does_not_wait_or_adopt_a_held_read(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    (tmp_path / scope.marker_name).write_text(json.dumps(_record(scope)), encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    entered, release = Event(), Event()
+    wakes = []
+    recovery = NativeChildRecovery[object](lambda: wakes.append(None))
+    read = retirement_journal.read
+
+    def held_read(path):
+        entered.set()
+        assert release.wait(2)
+        return read(path)
+
+    with patch.object(retirement_journal, "read", side_effect=held_read):
+        recovery.refresh_inventory(config, 0)
+        try:
+            assert entered.wait(1)
+            pending = recovery._inventory
+            assert len(wakes) == 1
+            recovery.close()
+            assert not pending.result.done()
+        finally:
+            release.set()
+        pending.result.result(timeout=2)
+        assert recovery.refresh_inventory(config, 1) is NativeChildInventoryChange.NONE
+    assert not recovery.has_attempts() and len(wakes) == 1
 
 
 def test_native_attempt_retry_and_overlap_use_the_exact_live_owner(tmp_path):

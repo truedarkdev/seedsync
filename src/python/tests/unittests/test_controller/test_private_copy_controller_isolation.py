@@ -284,7 +284,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                 scan.close_queues()
 
 
-def _collision_controller(tmp_path, peer_pair):
+def _collision_controller(tmp_path, peer_pair, *, shared_final=False):
     controller = _fixture_controller(tmp_path)
     controller._Controller__progress_publication_epoch = 0
     stage, remote, final = (tmp_path / name for name in ("stage", "remote", "final"))
@@ -300,9 +300,10 @@ def _collision_controller(tmp_path, peer_pair):
     pair_id = "pair-a"
     roots = {pair_id: (stage, remote, final)}
     if peer_pair != pair_id:
-        roots[peer_pair] = tuple(tmp_path / f"peer-{name}" for name in ("stage", "remote", "final"))
+        peer_final = final if shared_final else tmp_path / "peer-final"
+        roots[peer_pair] = (tmp_path / "peer-stage", tmp_path / "peer-remote", peer_final)
         for path in roots[peer_pair]:
-            path.mkdir()
+            path.mkdir(exist_ok=True)
     peer_remote = roots[peer_pair][1]
     (peer_remote / "peer").mkdir()
     (peer_remote / "peer" / "payload.bin").write_bytes(b"x" * 100)
