@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from typing import Callable, ContextManager, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from queue import Queue
@@ -57,6 +57,9 @@ from .native_child_placement import (
     NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
 from . import placement_publication
+from .placement_commands import (
+    PlacementCommand, PlacementCommandScope, command_may_supersede_child_resume, retry_paths_overlap,
+)
 from .placement_publication import MovePublicationDeferred as _MovePublicationDeferred
 from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
@@ -629,43 +632,54 @@ def _child_census_matches(statuses: object, roots: dict, child: str, pair_id: Op
     return None if inventory is None else _child_census_matches_from_inventory(inventory, child, pair_id)
 
 
+@dataclass(frozen=True)
+class _PlacementControls:
+    queued: Iterable[object]
+    active: Iterable[object]
+    deferred: Iterable[object]
+    stopped: Callable[[str, Optional[str]], bool]
+
+    def overlaps(self, scope: PlacementCommandScope) -> bool:
+        return (any(scope.overlaps(PlacementCommand.observe(command)) for command in self.queued)
+                or any(scope.overlaps(PlacementCommand.observe(getattr(owner, "command", None)))
+                       for owner in self.active)
+                or any(scope.overlaps(PlacementCommand.observe(command)) for command in self.deferred))
+
+
+@dataclass(frozen=True)
+class _PlacementFence:
+    scope: PlacementCommandScope
+    child_id: str
+    refresh_generation: Optional[int]
+    lifecycle_epochs: tuple[int, int]
+    is_current: Callable[[], bool]
+    controls: Callable[[], ContextManager[_PlacementControls]]
+
+
 class _ChildPublicationBoundary:
     """Fence a child publish against controls admitted while private copy runs."""
 
-    def __init__(self, controller: object, root: str, child: str, pair_id: Optional[str],
+    def __init__(self, fence: _PlacementFence,
                  stopped_parent_authorized: Optional[Callable[[], bool]] = None,
                  expected_child_stop: bool = False, *,
                  copy_preparation: Optional[MoveCopyAttempt] = None,
                  copy_paths: Optional[tuple[str, str]] = None,
                  copy_parents: Optional[tuple[int, int]] = None,
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
-                 expected_stage_source: Optional[_ChildPlacementSource] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None,
                  native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-                 defer_native_settlement: bool = False,
-                 command_scope: Optional[Callable[[str], bool]] = None) -> None:
-        self._controller = controller
-        self._root = root
-        self._child = child
-        self._pair_id = pair_id
+                 defer_native_settlement: bool = False) -> None:
+        self._fence = fence
         self._stopped_parent_authorized = stopped_parent_authorized
         self._expected_child_stop = expected_child_stop
         self.requires_atomic_publication = stopped_parent_authorized is not None
-        self._refresh_generation = getattr(controller, "_Controller__path_pair_refresh_generation", None)
-        epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-        self._epochs = tuple(epochs.get(ModelFile.build_file_id(path, pair_id), 0) for path in (root, child))
-        if expected_stage_source is not None:
-            self._refresh_generation = expected_stage_source.refresh_generation
-            self._epochs = expected_stage_source.lifecycle_epochs
-        self._file_id = ModelFile.build_file_id(child, pair_id)
         self._copy = copy_preparation
         self._copy_paths = copy_paths
         self._copy_parents = copy_parents
-        self._copy_key = (self._file_id, self._refresh_generation, self._epochs, self._copy_paths)
+        self._copy_key = (fence.child_id, fence.refresh_generation, fence.lifecycle_epochs, self._copy_paths)
         self._prepared_source_current: Optional[Callable[[], bool]] = None
         self._defer_completed_scan = defer_completed_scan
         self._batch_authority_current = batch_authority_current
-        self._command_scope = command_scope
         self.native_retirement = native_retirement
         self.defer_native_settlement = defer_native_settlement
         self.native_sync_invalidation: int | None = None
@@ -706,13 +720,7 @@ class _ChildPublicationBoundary:
         return self._copy.prepare(self._copy_key, admission, copy_file, current, child_parents=self._copy_parents)
 
     def _scope_epoch_current(self) -> bool:
-        controller = self._controller
-        epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-        current = tuple(epochs.get(ModelFile.build_file_id(path, self._pair_id), 0)
-                        for path in (self._root, self._child))
-        return (getattr(controller, "_Controller__path_pair_refresh_generation", None) == self._refresh_generation
-                and not getattr(controller, "_Controller__path_pair_refresh_requested", False)
-                and current == self._epochs)
+        return self._fence.is_current()
 
     def active_scratch_directory(self) -> Optional[str]:
         return self._copy.scratch_directory() if self._copy is not None else None
@@ -727,61 +735,26 @@ class _ChildPublicationBoundary:
         if self._copy is not None:
             self._copy.discard()
 
-    def _overlaps(self, command: object) -> bool:
-        action = getattr(getattr(command, "action", None), "name", None)
-        if action not in {"STOP", "DELETE_LOCAL", "DELETE_REMOTE", "QUEUE"} and \
-                (self._command_scope is None or action not in {"EXTRACT", "VALIDATE"}):
-            return False
-        for value in (getattr(command, "filename", None), getattr(command, "delete_identity", None)):
-            if not isinstance(value, str):
-                continue
-            try:
-                identity = json.loads(value)
-            except (TypeError, ValueError):
-                identity = None
-            if isinstance(identity, list) and len(identity) == 2:
-                if identity[0] != self._pair_id or not isinstance(identity[1], str):
-                    continue
-                value = identity[1]
-            if self._command_scope is not None:
-                if self._command_scope(value):
-                    return True
-            elif value in (self._root, self._child) or self._child.startswith(value.rstrip("/") + "/"):
-                return True
-        return False
-
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
         return self.run_if_scope_current(operation)
 
     def run_if_scope_current(self, operation: Optional[Callable[[], object]] = None, *,
                              native_already_renamed: bool = False) -> bool:
-        controller = self._controller
-        refresh = getattr(controller, "_Controller__path_pair_refresh_lock", None)
-        flow = getattr(controller, "_Controller__command_flow_lock", None)
-        queue = getattr(controller, "_Controller__command_queue", None)
-        stopped = getattr(controller, "_Controller__is_explicitly_stopped", None)
-        if refresh is None or flow is None or queue is None or not callable(stopped):
-            return False
-        with refresh:
-            with flow:
-                with queue.mutex:
-                    active = getattr(controller, "_Controller__command_processes", ())
-                    deferred = getattr(controller, "_Controller__deferred_delete_command_refs", ())
-                    if (not self._scope_epoch_current()
-                            or (not native_already_renamed and self._batch_authority_current is not None
-                                and not self._batch_authority_current())
-                            or (stopped(self._root, self._pair_id) and
-                                (self._stopped_parent_authorized is None or
-                                 (not native_already_renamed and not self._stopped_parent_authorized())))
-                            or stopped(self._child, self._pair_id) != self._expected_child_stop
-                            or any(self._overlaps(command) for command in queue.queue)
-                            or any(self._overlaps(getattr(wrapper, "command", None)) for wrapper in active)
-                            or any(self._overlaps(command) for command in deferred)
-                            or (self._prepared_source_current is not None and not self._prepared_source_current())):
-                        return False
-                    if operation is not None:
-                        operation()
-                    return True
+        scope = self._fence.scope
+        with self._fence.controls() as controls:
+            if (not self._scope_epoch_current()
+                    or (not native_already_renamed and self._batch_authority_current is not None
+                        and not self._batch_authority_current())
+                    or (controls.stopped(scope.root, scope.pair_id) and
+                        (self._stopped_parent_authorized is None or
+                         (not native_already_renamed and not self._stopped_parent_authorized())))
+                    or controls.stopped(scope.child, scope.pair_id) != self._expected_child_stop
+                    or controls.overlaps(scope)
+                    or (self._prepared_source_current is not None and not self._prepared_source_current())):
+                return False
+            if operation is not None:
+                operation()
+            return True
 
 
 @dataclass
@@ -801,9 +774,9 @@ class _NativeChildAuthority:
 class _ManualRetryMove(_ChildPublicationBoundary):
     """Use the native publisher's private-copy path for one fully staged root."""
 
-    def __init__(self, controller: "Controller", command: "Controller.Command", authority: RootProofAuthority,
+    def __init__(self, fence: _PlacementFence, command: "Controller.Command", authority: RootProofAuthority,
                  attempt: MoveCopyAttempt, copy_paths: tuple[str, str],
-                 overlaps: Callable[[str], bool]) -> None:
+                 finish_invalidation: Callable[[str, int], None]) -> None:
         self.command = command
         self.authority = authority
         self.waiting_for_copy = False
@@ -811,11 +784,10 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         self.copy_started = False
         self.pending_final_verification: _PendingFinalVerification | None = None
         self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
-        target = authority.target
-        name = target.name
+        self._finish_invalidation = finish_invalidation
         super().__init__(
-            controller, name, name, target.pair_id, self._scope_epoch_current, target.explicitly_stopped,
-            copy_preparation=attempt, copy_paths=copy_paths, command_scope=overlaps,
+            fence, self._scope_epoch_current, authority.target.explicitly_stopped,
+            copy_preparation=attempt, copy_paths=copy_paths,
         )
 
     def _scope_epoch_current(self) -> bool:
@@ -896,11 +868,7 @@ class _ManualRetryMove(_ChildPublicationBoundary):
         if pending is not None and pending.invalidation is not None:
             # On cancellation Final may already exist, but Stage is still
             # recoverable. Fence scans that started before the rename.
-            updater = getattr(self._controller, "_Controller__updater", None)
-            finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
-            if callable(finish):
-                root, token = pending.invalidation
-                finish(root, self._pair_id, token, True)
+            self._finish_invalidation(*pending.invalidation)
 
 
 class ControllerError(AppError):
@@ -1395,6 +1363,7 @@ class Controller:
             self.callbacks: List[Controller.Command.ICallback] = []
             self.duplicate_waiter_count = 0
             self.delete_identity = filename
+            self._placement_command: Optional[PlacementCommand] = None
             self.auto_purge: AutoPurgeRequest | None = None
             self.local_delete_preparation: LocalDeletePreparation | None = None
             self.lifecycle_token: Optional[tuple[int, int]] = None
@@ -1411,6 +1380,16 @@ class Controller:
 
         def add_callback(self, callback: ICallback) -> None:
             self.callbacks.append(callback)
+
+        @property
+        def placement_command(self) -> PlacementCommand:
+            captured = self._placement_command
+            action = getattr(self.action, "name", None)
+            if (captured is None or captured.action != action or captured.filename != self.filename
+                    or captured.delete_identity != self.delete_identity):
+                captured = PlacementCommand.capture(action, self.filename, self.delete_identity)
+                self._placement_command = captured
+            return captured
 
     CommandProcessWrapper = CommandProcess
 
@@ -2702,22 +2681,49 @@ class Controller:
                     if mapping is accepted:
                         accepted.pop(child_id, None)
 
+    def _placement_fence(self, scope: PlacementCommandScope,
+                         stage_source: Optional[_ChildPlacementSource] = None) -> _PlacementFence:
+        root_id = ModelFile.build_file_id(scope.root, scope.pair_id)
+        child_id = ModelFile.build_file_id(scope.child, scope.pair_id)
+
+        def epochs() -> tuple[int, int]:
+            # A staged child can be ready before the first transfer command.
+            epochs_by_file = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
+            return (epochs_by_file.get(root_id, 0), epochs_by_file.get(child_id, 0))
+
+        generation = self.__path_pair_refresh_generation if stage_source is None else stage_source.refresh_generation
+        lifecycle = epochs() if stage_source is None else stage_source.lifecycle_epochs
+
+        def is_current() -> bool:
+            return (self.__path_pair_refresh_generation == generation and not self.__path_pair_refresh_requested
+                    and epochs() == lifecycle)
+
+        return _PlacementFence(scope, child_id, generation, lifecycle, is_current, self.__placement_controls)
+
+    @contextmanager
+    def __placement_controls(self) -> Iterator[_PlacementControls]:
+        with self.__path_pair_refresh_lock, self.__command_flow_lock, self.__command_queue.mutex:
+            processes = self.__command_processes
+            yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
+                                     self.__is_explicitly_stopped)
+
     def __invalidate_child_resumes_for_command(self, command: "Controller.Command") -> None:
         """A dequeued control supersedes even if model resolution later fails."""
-        if getattr(getattr(command, "action", None), "name", None) not in {
-                "QUEUE", "STOP", "DELETE_LOCAL", "DELETE_REMOTE"}:
+        if not command_may_supersede_child_resume(command):
             return
         accepted = getattr(self, "_Controller__accepted_child_resumes", {})
         pending = self.__pending_queues
+        placement = None
         for mapping in (accepted, pending):
             if not isinstance(mapping, Mapping):
                 continue
             for child_id, dispatch in tuple(mapping.items()):
                 if not isinstance(dispatch, PendingQueueDispatch) or not isinstance(dispatch.child_resume_parent, str):
                     continue
-                boundary = _ChildPublicationBoundary(self, dispatch.child_resume_parent,
-                                                       dispatch.name, dispatch.path_pair_id)
-                if boundary._overlaps(command):
+                if placement is None:
+                    placement = PlacementCommand.observe(command)
+                scope = PlacementCommandScope(dispatch.child_resume_parent, dispatch.name, dispatch.path_pair_id)
+                if scope.overlaps(placement):
                     dispatch.child_resume_parent = None
                     if mapping is accepted:
                         accepted.pop(child_id, None)
@@ -4742,23 +4748,7 @@ class Controller:
         with self.__work_state_lock:
             return self.__path_pair_busy_file_ids_locked(pair_id)
 
-    @staticmethod
-    def __pending_completion_overlaps_scope(name: object, scope: str) -> bool:
-        def parts(path: object) -> Optional[tuple[str, ...]]:
-            if not isinstance(path, str) or not path or re.match(r"[a-zA-Z]:", path) or \
-                    any(ord(character) < 32 for character in path):
-                return None
-            components = path.replace("\\", "/").split("/")
-            if any(not component or component in (".", "..") or component.endswith((" ", "."))
-                   for component in components):
-                return None
-            return tuple(component.casefold() for component in components)
-
-        pending, selected = parts(name), parts(scope)
-        if pending is None or selected is None:
-            return True
-        length = min(len(pending), len(selected))
-        return pending[:length] == selected[:length]
+    __pending_completion_overlaps_scope = staticmethod(retry_paths_overlap)
 
     def __path_pair_busy_file_ids_locked(
             self, pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
@@ -9008,7 +8998,7 @@ class Controller:
         # Exact custody still needs durability and handoff, without reviving that lifecycle.
         authority = attempt.authority
         boundary = authority.boundary if authority is not None else _ChildPublicationBoundary(
-            self, scope.root, scope.child, scope.pair_id,
+            self._placement_fence(PlacementCommandScope(scope.root, scope.child, scope.pair_id)),
         )
         if (file_id not in self.__persist.final_move_succeeded_file_names
                 and boundary.run_if_scope_current(native_already_renamed=authority is not None)):
@@ -10287,7 +10277,8 @@ class Controller:
             return (
                 (staging_root, final_root, anchored_source, anchored_destination),
                 _ChildPublicationBoundary(
-                    self, root_name, child_name, path_pair_id,
+                    self._placement_fence(PlacementCommandScope(root_name, child_name, path_pair_id),
+                                          expected_stage_source),
                     stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
                     copy_preparation=self.__copy_ownership.child_attempt(
                         path_pair_id, root_name, child_file_id,
@@ -10295,7 +10286,6 @@ class Controller:
                     copy_paths=(source_path, destination_path),
                     copy_parents=(source_parent_fd, destination_parent_fd),
                     defer_completed_scan=defer_completed_scan,
-                    expected_stage_source=expected_stage_source,
                     batch_authority_current=batch_authority_current,
                     native_retirement=native_binding,
                     defer_native_settlement=self.__copy_ownership is not None and isinstance(path_pair_id, str)
@@ -10796,10 +10786,15 @@ class Controller:
         if attempt is None:
             return None
 
-        def overlaps(relative: str) -> bool:
-            return any(self.__pending_completion_overlaps_scope(relative, name) for name in target.logical_scopes)
+        def finish_invalidation(root: str, token: int) -> None:
+            updater = getattr(self, "_Controller__updater", None)
+            finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
+            if callable(finish):
+                finish(root, target.pair_id, token, True)
 
-        return _ManualRetryMove(self, command, authority, attempt, (staging, final), overlaps)
+        scope = PlacementCommandScope.retry(target.name, target.pair_id, target.logical_scopes)
+        return _ManualRetryMove(self._placement_fence(scope), command, authority, attempt, (staging, final),
+                                finish_invalidation)
 
     def __make_retry_moves(self) -> RetryMoveCoordinator:
         return RetryMoveCoordinator(
@@ -14702,9 +14697,12 @@ class Controller:
                                 and dispatch.child_resume_parent is not None):
                             dispatch.guarded_child = _GuardedChildQueue(
                                 command, file,
-                                _ChildPublicationBoundary(self, dispatch.child_resume_parent, dispatch.name,
-                                                          dispatch.path_pair_id, lambda: True,
-                                                          expected_child_stop=stopped_marked),
+                                _ChildPublicationBoundary(
+                                    self._placement_fence(PlacementCommandScope(
+                                        dispatch.child_resume_parent, dispatch.name, dispatch.path_pair_id,
+                                    )),
+                                    lambda: True, expected_child_stop=stopped_marked,
+                                ),
                                 stopped_marked, is_new_transfer_lifecycle,
                             )
                         if staged_leaves:

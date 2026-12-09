@@ -14,6 +14,7 @@ import pytest
 
 from controller import Controller
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
+from controller.placement_commands import PlacementCommandScope
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp
 from model import Model, ModelFile
@@ -214,7 +215,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     with controller._Controller__work_state_lock:
                         controller._Controller__persist.stopped_file_names.add(child_id)
                 return verify(*args)
-            boundary = _ChildPublicationBoundary(controller, name, child_name, pair)
+            boundary = _ChildPublicationBoundary(controller._placement_fence(PlacementCommandScope(name, child_name, pair)))
             final_leaf.parent.mkdir(parents=True, exist_ok=True)
             assert boundary.publish_no_replace(lambda: stage_leaf.rename(final_leaf))
             assert not stage_leaf.exists()

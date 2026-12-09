@@ -1,0 +1,106 @@
+"""Logical scopes that can supersede an in-flight placement."""
+
+import json
+import re
+from dataclasses import dataclass
+
+
+_CHILD_ACTIONS = frozenset({"STOP", "DELETE_LOCAL", "DELETE_REMOTE", "QUEUE"})
+_RETRY_ACTIONS = _CHILD_ACTIONS | {"EXTRACT", "VALIDATE"}
+
+
+def command_may_supersede_child_resume(command: object) -> bool:
+    return getattr(getattr(command, "action", None), "name", None) in _CHILD_ACTIONS
+
+
+def _retry_path_parts(path: object) -> tuple[str, ...] | None:
+    if not isinstance(path, str) or not path or re.match(r"[a-zA-Z]:", path) or any(ord(char) < 32 for char in path):
+        return None
+    components = path.replace("\\", "/").split("/")
+    if any(not part or part in (".", "..") or part.endswith((" ", ".")) for part in components):
+        return None
+    return tuple(part.casefold() for part in components)
+
+
+def _retry_parts_overlap(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
+    if left is None or right is None:
+        return True
+    length = min(len(left), len(right))
+    return left[:length] == right[:length]
+
+
+def retry_paths_overlap(name: object, scope: str) -> bool:
+    return _retry_parts_overlap(_retry_path_parts(name), _retry_path_parts(scope))
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandPath:
+    name: str
+    pair_id: str | None = None
+    scoped: bool = False
+
+    @classmethod
+    def decode(cls, value: object) -> "_CommandPath | None":
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list) and len(parsed) == 2:
+            pair_id, name = parsed
+            if isinstance(name, str) and (pair_id is None or isinstance(pair_id, str)):
+                return cls(name, pair_id, scoped=True)
+            return None
+        return cls(value)
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementCommand:
+    action: str | None
+    filename: object
+    delete_identity: object
+    paths: tuple[_CommandPath, ...]
+
+    @classmethod
+    def capture(cls, action: str | None, filename: object, delete_identity: object) -> "PlacementCommand":
+        values = () if action not in _RETRY_ACTIONS else (
+            (filename,) if filename == delete_identity else (filename, delete_identity)
+        )
+        paths = tuple(path for value in values if (path := _CommandPath.decode(value)) is not None)
+        return cls(action, filename, delete_identity, paths)
+
+    @classmethod
+    def observe(cls, command: object) -> "PlacementCommand":
+        captured = getattr(command, "placement_command", None)
+        if isinstance(captured, cls):
+            return captured
+        return cls.capture(getattr(getattr(command, "action", None), "name", None),
+                           getattr(command, "filename", None), getattr(command, "delete_identity", None))
+
+@dataclass(frozen=True, slots=True)
+class PlacementCommandScope:
+    root: str
+    child: str
+    pair_id: str | None
+    retry_paths: tuple[tuple[str, ...] | None, ...] | None = None
+
+    @classmethod
+    def retry(cls, name: str, pair_id: str | None, logical_scopes: tuple[str, ...]) -> "PlacementCommandScope":
+        return cls(name, name, pair_id, tuple(_retry_path_parts(path) for path in logical_scopes))
+
+    def overlaps(self, command: PlacementCommand) -> bool:
+        retry_paths = self.retry_paths
+        if command.action not in (_CHILD_ACTIONS if retry_paths is None else _RETRY_ACTIONS):
+            return False
+        for path in command.paths:
+            if path.scoped and path.pair_id != self.pair_id:
+                continue
+            if retry_paths is not None:
+                parts = _retry_path_parts(path.name)
+                if any(_retry_parts_overlap(parts, scope) for scope in retry_paths):
+                    return True
+            elif (path.name == self.root or path.name == self.child or
+                  self.child.startswith(path.name.rstrip("/") + "/")):
+                return True
+        return False
