@@ -2647,6 +2647,17 @@ class Controller:
             diagnostic_recorder = self.__incoming_recovery_flow_recorder(
                 file_id, operation_sequence,
             )
+
+        def record_lifecycle(event: str) -> None:
+            if diagnostic_recorder is None:
+                return
+            try:
+                fields = {"classification": "command_error"} if event == "executor_error" else {}
+                diagnostic_recorder(event, fields)
+            except Exception:
+                # Optional evidence cannot change executor admission, receipts or wake-up.
+                pass
+
         queue_flow_id = _fractional_queue_flow_id(
             self, file_id, operation_sequence,
         ) if action == "queue" and isinstance(file_id, str) else None
@@ -2662,13 +2673,11 @@ class Controller:
                     )
                 except Exception:
                     pass
-            if diagnostic_recorder is not None:
-                diagnostic_recorder("executor_error", {"classification": "command_error"})
+            record_lifecycle("executor_error")
             return False
 
         queue_correlation_flow_id = stop_poll_correlation if action == "stop" else queue_flow_id
-        if diagnostic_recorder is not None:
-            diagnostic_recorder("queue_admitted", {})
+        record_lifecycle("queue_admitted")
 
         submitted_operation = operation
         guarded_child = pending_dispatch.guarded_child if pending_dispatch is not None else None
@@ -2683,8 +2692,7 @@ class Controller:
         if action == "queue":
             def queue_operation() -> _LftpQueueResult:
                 self.__record_queue_executor_info(queue_flow_id, "worker_start", "started")
-                if diagnostic_recorder is not None:
-                    diagnostic_recorder("executor_start", {})
+                record_lifecycle("executor_start")
                 if isinstance(file_id, str):
                     _record_fractional_queue_trace(
                         self, file_id, "queue_worker_start", lambda: {
@@ -2725,12 +2733,10 @@ class Controller:
                         queue_flow_id, "worker_terminal", "error",
                         exception_family=exception_family,
                     )
-                    if diagnostic_recorder is not None:
-                        diagnostic_recorder("executor_error", {"classification": "command_error"})
+                    record_lifecycle("executor_error")
                     raise
                 self.__record_queue_executor_info(queue_flow_id, "worker_terminal", "returned")
-                if diagnostic_recorder is not None:
-                    diagnostic_recorder("executor_return", {})
+                record_lifecycle("executor_return")
                 if isinstance(result, _LftpQueueResult):
                     return result
                 # Capture before this worker future completes. A later PTY
@@ -2812,8 +2818,7 @@ class Controller:
                     executor_correlation, action, "enqueue_failed", "failed", error=exc,
                     flow_id=queue_correlation_flow_id,
                 )
-            if diagnostic_recorder is not None:
-                diagnostic_recorder("executor_error", {"classification": "command_error"})
+            record_lifecycle("executor_error")
             return False
         submit_return_monotonic_ns = None
         if action == "queue" and queue_flow_id is not None:
@@ -2828,11 +2833,8 @@ class Controller:
                 monotonic_ns=submit_monotonic_ns,
                 submit_return_monotonic_ns=submit_return_monotonic_ns,
             )
-        if diagnostic_recorder is not None:
-            # ``submit`` returning a Future is the existing executor admission
-            # boundary. Keep the state projection fixed and do not retain the
-            # Future or backend return value in the Queue flow.
-            diagnostic_recorder("operation_scheduled", {})
+        # A returned Future is the executor admission boundary for the Queue flow.
+        record_lifecycle("operation_scheduled")
         if executor_trace_enabled:
             self.__record_lftp_executor_observation(
                 executor_correlation, action, "enqueue_returned", "enqueued",
@@ -2845,8 +2847,7 @@ class Controller:
                     queue_flow_id, "worker_terminal", "cancelled",
                     exception_family="cancelled",
                 )
-                if diagnostic_recorder is not None:
-                    diagnostic_recorder("executor_error", {"classification": "command_error"})
+                record_lifecycle("executor_error")
             if action == "status" and executor_trace_enabled:
                 harvest_error = None
                 harvest_outcome = "accepted"

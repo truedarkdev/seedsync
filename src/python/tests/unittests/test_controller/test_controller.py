@@ -1640,6 +1640,75 @@ class TestController(unittest.TestCase):
             if entry.get("message") == "queue_executor_edge"
         ])
 
+    def test_queue_lifecycle_recorder_failure_preserves_submission_and_backend_result(self):
+        self.controller._Controller__lftp.backend_name = "lftp"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self.controller._Controller__lftp_executor = executor
+            self.controller._Controller__lftp_operations = []
+            for sequence, failing_event in enumerate((
+                    "queue_admitted", "executor_start", "executor_return", "executor_error", "operation_scheduled",
+            ), 1):
+                with self.subTest(event=failing_event):
+                    attempts = []
+
+                    def recorder(event, _fields):
+                        if event == failing_event:
+                            attempts.append(event)
+                            raise RuntimeError("optional recorder unavailable")
+
+                    failure = ValueError("exact backend error")
+                    backend = MagicMock(return_value=True,
+                                        side_effect=failure if failing_event == "executor_error" else None)
+                    self.assertTrue(self.controller._Controller__submit_lftp_operation(
+                        "queue", backend, "sample", sequence, diagnostic_recorder=recorder,
+                    ))
+                    receipt = self.controller._Controller__lftp_operations[-1]
+                    self.assertEqual(sequence, receipt.operation_sequence)
+                    if failing_event == "executor_error":
+                        self.assertIs(failure, receipt.future.exception(timeout=2))
+                    else:
+                        self.assertIs(receipt.future.result(timeout=2).result, True)
+                    backend.assert_called_once_with()
+                    self.assertEqual([failing_event], attempts)
+
+    def test_queue_lifecycle_recorder_failure_preserves_rejection_and_cancellation_wake(self):
+        self.controller._Controller__lftp.backend_name = "lftp"
+        self.controller._Controller__lftp_operations = []
+        self.controller._Controller__lftp_executor = executor = MagicMock()
+        submitted = Future()
+        executor.submit.return_value = submitted
+        failures = []
+
+        def recorder(event, fields):
+            if event == "executor_error":
+                failures.append(fields)
+                raise RuntimeError("optional recorder unavailable")
+
+        backend = MagicMock()
+        self.assertTrue(self.controller._Controller__submit_lftp_operation(
+            "queue", backend, "sample", 1, diagnostic_recorder=recorder,
+        ))
+        with self.subTest(path="cancelled"), patch.object(self.controller, "wake_process") as wake:
+            self.assertTrue(submitted.cancel())
+            self.assertTrue(self.controller._Controller__lftp_operations[0].future.cancelled())
+            wake.assert_called_once_with()
+
+        with self.subTest(path="executor rejected"):
+            executor.submit.side_effect = RuntimeError("executor closed during submit")
+            self.assertFalse(self.controller._Controller__submit_lftp_operation(
+                "queue", backend, "sample", 2, diagnostic_recorder=recorder,
+            ))
+        with self.subTest(path="owner unavailable"):
+            self.controller._Controller__lftp_executor_closing = True
+            self.assertFalse(self.controller._Controller__submit_lftp_operation(
+                "queue", backend, "sample", 3, diagnostic_recorder=recorder,
+            ))
+
+        self.assertEqual([{"classification": "command_error"}] * 3, failures)
+        self.assertEqual(2, executor.submit.call_count)
+        self.assertEqual(1, len(self.controller._Controller__lftp_operations))
+        backend.assert_not_called()
+
     def test_queue_executor_info_admission_does_not_wait_for_collector_retention_lock(self):
         with tempfile.TemporaryDirectory() as spool_dir:
             trace = BreadcrumbTraceCollector(
