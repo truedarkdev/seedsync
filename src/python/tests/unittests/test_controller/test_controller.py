@@ -26321,6 +26321,13 @@ class TestController(unittest.TestCase):
             controller._Controller__remote_scan_process = remote
             updater = ModelUpdater(controller)
 
+            def wait_for_recovery(pair_id):
+                deadline = time.monotonic() + 2
+                recovered = controller._Controller__startup_recovered_path_pair_ids
+                while pair_id not in recovered and time.monotonic() < deadline:
+                    updater.update()
+                    time.sleep(0.005)
+
             remote.run_loop()
             updater.update()
             transfer.queue.assert_not_called()
@@ -26351,10 +26358,7 @@ class TestController(unittest.TestCase):
             updater.update()
             self.assertTrue(controller.is_path_pair_reconciled("pair-a"))
             self.assertFalse(controller.is_path_pair_reconciled("pair-b"))
-            deadline = time.monotonic() + 2
-            while "pair-a" not in controller._Controller__startup_recovered_path_pair_ids and time.monotonic() < deadline:
-                updater.update()
-                time.sleep(0.005)
+            wait_for_recovery("pair-a")
             self.assertEqual({"pair-a"}, controller._Controller__startup_recovered_path_pair_ids)
             for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)
@@ -26377,6 +26381,7 @@ class TestController(unittest.TestCase):
             local.run_loop()
             updater.update()
             self.assertTrue(controller.is_path_pair_reconciled("pair-b"))
+            wait_for_recovery("pair-b")
             self.assertEqual({"pair-a", "pair-b"}, controller._Controller__startup_recovered_path_pair_ids)
             for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)
