@@ -5842,6 +5842,24 @@ class TestModelUpdater(unittest.TestCase):
         self.assertNotIn("pair", accumulator.incomplete_pairs())
         self.assertIn("pair", accumulator.accepted_root_fingerprints())
 
+    def test_local_accumulator_keeps_full_root_authority_without_transport_markers(self):
+        accumulator = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+        root = SystemFile("root", 3)
+        binding = dict(scanned_path_pair_ids={"pair"}, is_progress=True, completed_path_pair_ids={"pair"},
+                       session_token="local", is_full_snapshot=True, full_snapshot_path_pair_ids={"pair"})
+        first = accumulator.apply([ScannerResult(datetime.now(), [root], generation=1, **binding)])
+        self.assertFalse(first.failed)
+        self.assertIs(root, accumulator.snapshot()[("pair", "root")])
+        self.assertEqual({}, accumulator.accepted_root_fingerprints())
+
+        rejected = accumulator.apply([
+            ScannerResult(datetime.now(), [], generation=2,
+                          unchanged_root_fingerprints_by_pair={"pair": {"root": "0" * 64}}, **binding),
+        ])
+        self.assertTrue(rejected.failed)
+        self.assertEqual({"pair"}, accumulator.incomplete_pairs())
+        self.assertIs(root, accumulator.snapshot()[("pair", "root")])
+
     def test_remote_hint_sync_uses_authority_drained_from_the_queued_snapshot(self):
         accumulator = _ProgressiveScanAccumulator()
         accumulator.apply([

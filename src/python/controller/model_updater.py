@@ -4166,7 +4166,7 @@ def _ensure_progressive_scan_state(
     state_name = "_Controller__progressive_{}_scan_state".format(side)
     accumulator = getattr(controller, state_name, None)
     if not isinstance(accumulator, _ProgressiveScanAccumulator):
-        accumulator = _ProgressiveScanAccumulator()
+        accumulator = _ProgressiveScanAccumulator(retain_remote_fingerprints=side == "remote")
         setattr(controller, state_name, accumulator)
     updater = getattr(controller, "_Controller__updater", None)
     if side == "local" and isinstance(updater, ModelUpdater):
