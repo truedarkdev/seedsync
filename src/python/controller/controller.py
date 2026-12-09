@@ -97,7 +97,8 @@ from .storage_geometry import (
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
-    FileResumePermission, StartupStageListing, classify_startup_checkpoint, discover_nested_checkpoints,
+    FileResumePermission, StartupCheckpointDecision, StartupStageListing,
+    classify_startup_checkpoint, discover_nested_checkpoints,
     file_resume_permission, file_resume_queue_options,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
@@ -11187,6 +11188,11 @@ class Controller:
         staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
         return staging_roots.get(pair_id)
 
+    def _startup_recovery_saved_folders(self, pair_id: Optional[str]) -> frozenset[str]:
+        return frozenset(self.__startup_recovery_relative_paths(
+            getattr(self.__persist, "folder_resume_intents", {}), pair_id,
+        ))
+
     def __recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
             stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
@@ -11214,9 +11220,7 @@ class Controller:
 
         for path_pair_id in scopes:
             remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
-            folder_intents = self.__startup_recovery_relative_paths(
-                getattr(self.__persist, "folder_resume_intents", {}), path_pair_id,
-            )
+            folder_intents = self._startup_recovery_saved_folders(path_pair_id)
             if not remote_files_for_pair:
                 for folder in folder_intents:
                     self.__retire_startup_folder_presentation(ModelFile.build_file_id(folder, path_pair_id))
@@ -11224,6 +11228,7 @@ class Controller:
             staging_path = self._startup_recovery_stage_path(path_pair_id)
             if staging_path is None:
                 continue
+            nested_candidates = None
             try:
                 if stage_listings is None:
                     staging_entries = os.listdir(staging_path)
@@ -11235,6 +11240,7 @@ class Controller:
                     if isinstance(listing, OSError):
                         raise listing
                     staging_entries = listing.current_entries(staging_path)
+                    nested_candidates = listing.nested_candidates
             except OSError as error:
                 self.logger.warning("Failed to inspect staging path '%s': %s", staging_path, error)
                 retry_scopes.add(path_pair_id)
@@ -11244,6 +11250,7 @@ class Controller:
 
             nested_checkpoint_roots = discover_nested_checkpoints(
                 staging_path, staging_entries, folder_intents, self.__safe_recovery_staging_entry,
+                candidates=nested_candidates,
             )
             entry_names = set(staging_entries)
 
@@ -11273,8 +11280,11 @@ class Controller:
                 checkpoint = classify_startup_checkpoint(
                     staging_path, entry, entries=entry_names, remote=remote_files_for_pair,
                     nested_roots=nested_checkpoint_roots, safe_entry=self.__safe_recovery_staging_entry,
-                    legacy_identity=legacy_identity,
+                    legacy_identity=legacy_identity, prepared_nested=nested_candidates is not None,
                 )
+                if checkpoint is StartupCheckpointDecision.REFRESH_NESTED_STAGE:
+                    retry_scopes.add(path_pair_id)
+                    continue
                 if checkpoint is None:
                     continue
                 file_name, is_dir, remote_file = checkpoint.target, checkpoint.is_dir, checkpoint.source

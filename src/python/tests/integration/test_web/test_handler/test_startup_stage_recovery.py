@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 import pytest
 from webtest import TestApp as WebTestApp
 
-from controller.startup_resume import start_startup_stage_listing
+from controller.startup_resume import classify_startup_checkpoint, start_startup_stage_listing
 from model import ModelFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
 from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
@@ -20,19 +20,27 @@ from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
 
 
-@pytest.mark.parametrize("control", ["resume", "newer_scan", "read_failure", "user_queue"])
+@pytest.mark.parametrize("control", ["resume", "newer_scan", "read_failure", "user_queue", "nested_resume"])
 def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, control):
     pair, peer = "pair-a", "pair-b"
     controller, scanners, roots, _, _, _, _, peer_id = _collision_controller(tmp_path, peer)
     stage, remote, final = roots[pair]
     _, peer_remote, _ = roots[peer]
-    (remote / "recover.bin").write_bytes(b"complete contents")
-    checkpoint = stage / "recover.bin.lftp"
+    nested = control == "nested_resume"
+    name = "episode/recover.bin" if nested else "recover.bin"
+    checkpoint = stage / (name if nested else name + ".lftp")
+    for path in (remote / name, checkpoint):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    (remote / name).write_bytes(b"complete contents")
     checkpoint.write_bytes(b"complete")
+    if nested:
+        (checkpoint.parent / "recover.bin.lftp-pget-status").write_text(
+            "size=17\n0.pos=8\n0.limit=17\n", encoding="ascii",
+        )
     original = checkpoint.stat()
     (peer_remote / "next").mkdir()
     (peer_remote / "next" / "payload.bin").write_bytes(b"another download")
-    recovery_id = ModelFile.build_file_id("recover.bin", pair)
+    recovery_id = ModelFile.build_file_id(name, pair)
     peer_next = ModelFile.build_file_id("next", peer)
     backend = controller._Controller__lftp
     recovered = controller._Controller__startup_recovered_path_pair_ids
@@ -45,12 +53,14 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
     auth = "Bearer " + fixture.integration_admin_secret
     reading, release = Event(), Event()
     rereading, release_reread = Event(), Event()
-    listdir = os.listdir
+    method = "scandir" if nested else "listdir"
+    read = getattr(os, method)
+    selected_directory = str(checkpoint.parent if nested else stage)
     selected_reads = 0
 
-    def list_stage(path):
+    def read_stage(path):
         nonlocal selected_reads
-        if path == str(stage):
+        if path == selected_directory:
             selected_reads += 1
             if selected_reads == 1:
                 reading.set()
@@ -60,7 +70,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
             elif control == "newer_scan":
                 rereading.set()
                 assert release_reread.wait(5)
-        return listdir(path)
+        return read(path)
 
     def selected_scan(scope, *sources):
         for scanner in sources:
@@ -84,7 +94,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
         drive_until(lambda: controller.get_model_root_updates(peer, [peer_id])["records"][0]["transferred_size"] == transferred)
 
     def a_queue_count():
-        return sum(call.args[:1] == ("recover.bin",) for call in backend.queue.call_args_list)
+        return sum(call.args[:1] == (name,) for call in backend.queue.call_args_list)
 
     try:
         for scanner in scanners:
@@ -96,7 +106,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
             assert _settle_request(http.submit(post, "peer", peer_id), controller.process).status_code == 200
             show_peer_bytes(15)
             selected_scan(pair, *scanners[1:])
-            with patch.object(os, "listdir", side_effect=list_stage):
+            with patch.object(os, method, side_effect=read_stage):
                 try:
                     tick = processing.submit(controller.process)
                     assert reading.wait(2)
@@ -128,7 +138,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                 assert a_queue_count() == 1
                 assert (recovery_id in controller._Controller__startup_recovery_owners) is (control != "user_queue")
                 assert selected_reads == (2 if control in ("newer_scan", "read_failure") else 1)
-                assert os.path.samestat(original, checkpoint.stat()) and not (final / "recover.bin").exists()
+                assert os.path.samestat(original, checkpoint.stat()) and not (final / name).exists()
     finally:
         controller.exit()
         for scanner in scanners:
@@ -154,3 +164,95 @@ def test_startup_stage_inventory_rejects_replaced_directory(tmp_path):
     assert replaced.value.errno == errno.EAGAIN
     assert (previous / "part.lftp").read_bytes() == b"first checkpoint"
     assert (stage / "part.lftp").read_bytes() == b"unrelated checkpoint"
+
+
+def test_startup_stage_inventory_skips_saved_folder_and_lists_sidecar_hints(tmp_path):
+    for name in ("saved", "incoming"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "part.bin").write_bytes(b"checkpoint")
+        (directory / "part.bin.lftp-pget-status").write_text("unvalidated sidecar", encoding="ascii")
+        (directory / "unrelated.bin").write_bytes(b"unrelated")
+    listing = start_startup_stage_listing(str(tmp_path), lambda: None, frozenset({"saved"})).result(timeout=2)
+    assert set(listing.names) == {"saved", "incoming"}
+    assert listing.nested_candidates == ("incoming/part.bin",)
+
+
+@pytest.mark.parametrize("shape", ["late_checkpoint", "malformed_sidecar", "missing_payload", "ambiguous_suffix"])
+def test_prepared_nested_stage_recovery_rechecks_checkpoint_authority(tmp_path, shape):
+    pair, peer = "pair-a", "pair-b"
+    controller, scanners, roots, _, _, _, _, _ = _collision_controller(tmp_path, peer)
+    stage, remote, final = roots[pair]
+    stem = "episode/part.bin"
+    payload_name = stem + ".lftp" if shape == "ambiguous_suffix" else stem
+    payload = stage / payload_name
+    sidecar = payload.with_name(payload.name + ".lftp-pget-status")
+    data = b"checkpoint data!"
+    partial = data[:4]
+    for path in (remote / stem, payload):
+        path.parent.mkdir()
+    (remote / stem).write_bytes(data)
+    if shape == "late_checkpoint":
+        # A literal remote suffix makes this staged sibling eligible for MIRROR.
+        for root in (remote, stage):
+            (root / "episode/literal.lftp").write_bytes(b"mirror entry")
+    elif shape == "ambiguous_suffix":
+        (remote / payload_name).write_bytes(data)
+    if shape != "late_checkpoint":
+        payload.write_bytes(partial)
+        status_text = "malformed" if shape == "malformed_sidecar" else "size=16\n0.pos=4\n0.limit=16\n"
+        sidecar.write_text(status_text, encoding="ascii")
+    backend = controller._Controller__lftp
+    recovery_id = ModelFile.build_file_id(stem, pair)
+    controller._Controller__persist.resume_source_identities[recovery_id] = (
+        len(data), (remote / stem).stat().st_mtime_ns // 1_000_000_000,
+    )
+
+    try:
+        for scanner in scanners:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.process()
+        assert controller.is_path_pair_reconciled(pair)
+        builder = controller._Controller__model_builder
+        sources = [root for root in builder.remote_source_roots_snapshot() if root.path_pair_id == pair]
+        folder = builder.get_remote_source_root(ModelFile.build_file_id("episode", pair))
+        assert folder is not None
+        listing = start_startup_stage_listing(str(stage), lambda: None).result(timeout=2)
+        assert (payload_name in listing.nested_candidates) is (shape != "late_checkpoint")
+        if shape == "late_checkpoint":
+            source_index = {"episode": folder, **{"episode/" + leaf.name: leaf for leaf in folder.iter_children()}}
+            mirror = classify_startup_checkpoint(
+                str(stage), "episode", entries=set(listing.names), remote=source_index, nested_roots=set(),
+                safe_entry=controller._Controller__safe_recovery_staging_entry, legacy_identity=lambda *_: None,
+            )
+            assert mirror is not None and mirror.is_dir
+            payload.write_bytes(partial)
+            sidecar.write_text("size=16\n0.pos=4\n0.limit=16\n", encoding="ascii")
+        elif shape == "missing_payload":
+            payload.rename(payload.with_name("previous.bin"))
+
+        assert listing.current_entries(str(stage)) == list(listing.names)
+        controller._Controller__recover_interrupted_downloads(
+            sources, path_pair_ids={pair}, stage_listings={pair: listing},
+        )
+        backend.queue.assert_not_called()
+        assert recovery_id not in controller._Controller__pending_queues._pending
+        if shape == "late_checkpoint":
+            assert pair not in controller._Controller__startup_recovered_path_pair_ids
+            refreshed = start_startup_stage_listing(str(stage), lambda: None).result(timeout=2)
+            controller._Controller__recover_interrupted_downloads(
+                sources, path_pair_ids={pair}, stage_listings={pair: refreshed},
+            )
+            backend.queue.assert_called_once()
+            assert backend.queue.call_args.args[:2] == (stem, False)
+        assert sidecar.is_file() and not (final / stem).exists()
+        if shape == "missing_payload":
+            assert not payload.exists()
+            assert payload.with_name("previous.bin").read_bytes() == partial
+        else:
+            assert payload.read_bytes() == partial
+    finally:
+        controller.exit()
+        for scanner in scanners:
+            scanner.close_queues()

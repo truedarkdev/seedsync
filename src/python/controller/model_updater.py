@@ -4594,6 +4594,7 @@ class _ControllerCoreAccess:
             stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
     ) -> None: ...
     def _startup_recovery_stage_path(self, pair_id: Optional[str]) -> Optional[str]: ...
+    def _startup_recovery_saved_folders(self, pair_id: Optional[str]) -> frozenset[str]: ...
     def is_path_pair_reconciled(self, pair_id: Optional[str]) -> bool: ...
     def wake_process(self) -> None: ...
     def _Controller__set_active_scanner_files(
@@ -4677,6 +4678,7 @@ class _StartupStageBinding:
     path: str
     refresh_generation: Optional[int]
     scanner_tokens: tuple[tuple[object, Optional[ScanToken]], ...]
+    saved_folders: frozenset[str] = field(compare=False)
 
 
 @dataclass
@@ -4772,7 +4774,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         return None
             tokens.append((process, token))
         return _StartupStageBinding(path, getattr(controller, "_Controller__path_pair_refresh_generation", None),
-                                    tuple(tokens))
+                                    tuple(tokens), controller._startup_recovery_saved_folders(pair_id))
 
     def __request_startup_stage_read(self, pair_id: Optional[str], binding: _StartupStageBinding) -> None:
         work = self.__startup_stage_work.get(pair_id)
@@ -4812,19 +4814,23 @@ class ModelUpdater(_ControllerCoreAccess):
             if current is None or current != work.requested:
                 del stage_work[pair_id]
                 continue
-            if reading is not None and reading[0] == current:
+            # Every subtree skipped by the reader still needs a saved folder owner.
+            if reading is not None and reading[0] == current and reading[0].saved_folders <= current.saved_folders:
                 del stage_work[pair_id]
                 try:
                     ready[pair_id] = reading[1].result()
                 except OSError as error:
                     ready[pair_id] = error
                 continue
+            work.requested = current
             to_start.append(work)
         # A hung filesystem read keeps its slot. A second pair can
         # enumerate independently, and Controller never waits for either.
         for work in to_start[:self._MAX_STARTUP_STAGE_READS - active]:
             binding = work.requested
-            work.reading = (binding, start_startup_stage_listing(binding.path, controller.wake_process))
+            work.reading = (binding, start_startup_stage_listing(
+                binding.path, controller.wake_process, binding.saved_folders,
+            ))
         if ready:
             roots = controller._Controller__model_builder.remote_source_roots_snapshot()
             controller._Controller__recover_interrupted_downloads(

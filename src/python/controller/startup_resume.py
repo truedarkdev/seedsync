@@ -10,7 +10,7 @@ import math
 import os
 import stat
 from threading import Thread
-from typing import AbstractSet, Callable, Mapping
+from typing import AbstractSet, Callable, Iterator, Mapping
 
 from common import Constants
 from lftp import Lftp
@@ -69,6 +69,10 @@ class StartupCheckpoint:
     source: SystemFile
 
 
+class StartupCheckpointDecision(Enum):
+    REFRESH_NESTED_STAGE = auto()
+
+
 def _stage_directory_identity(path: str) -> tuple[int, int, int, int]:
     info = os.stat(path)
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
@@ -79,6 +83,7 @@ class StartupStageListing:
     path: str
     identity: tuple[int, int, int, int]
     names: tuple[str, ...]
+    nested_candidates: tuple[str, ...]
 
     def current_entries(self, path: str) -> list[str]:
         if self.path != path or _stage_directory_identity(path) != self.identity:
@@ -86,17 +91,24 @@ class StartupStageListing:
         return list(self.names)
 
 
-def start_startup_stage_listing(path: str, wake: Callable[[], None]) -> Future[StartupStageListing]:
-    """Read immutable names. The model owner limits concurrency and admits results."""
+def start_startup_stage_listing(
+        path: str, wake: Callable[[], None], saved_folders: frozenset[str] = frozenset(),
+) -> Future[StartupStageListing]:
+    """Read immutable names and lexical hints for the owner's fresh checks."""
     result: Future[StartupStageListing] = Future()
 
     def read() -> None:
         try:
             identity = _stage_directory_identity(path)
             names = tuple(os.listdir(path))
+            nested = tuple(
+                _stage_relative_file(root, name)
+                for root, files in _nested_stage_files(path, saved_folders)
+                for name in _possible_pget_files(files)
+            )
             if _stage_directory_identity(path) != identity:
                 raise OSError(errno.EAGAIN, "Startup staging directory changed during enumeration")
-            result.set_result(StartupStageListing(path, identity, names))
+            result.set_result(StartupStageListing(path, identity, names, nested))
         except OSError as error:
             result.set_exception(error)
         except Exception as error:
@@ -112,37 +124,69 @@ def start_startup_stage_listing(path: str, wake: Callable[[], None]) -> Future[S
     return result
 
 
+def _nested_stage_files(staging_path: str, saved_folders: AbstractSet[str]) -> Iterator[tuple[str, list[str]]]:
+    for root, directories, files in os.walk(staging_path, followlinks=False):
+        relative_root = os.path.relpath(root, staging_path)
+        if relative_root in (".", ""):
+            # The saved folder Queue validates its own staging tree.
+            directories[:] = [name for name in directories if name not in saved_folders]
+        else:
+            yield relative_root, files
+
+
+def _stage_relative_file(relative_root: str, name: str) -> str:
+    return os.path.join(relative_root, name).replace(os.sep, "/")
+
+
+def _possible_pget_files(files: list[str]) -> Iterator[str]:
+    sidecar_stems = {name.removesuffix(_STATUS_SUFFIX) for name in files if name.endswith(_STATUS_SUFFIX)}
+    return (name for name in files if name in sidecar_stems)
+
+
+def _valid_stage_sidecar(staging_path: str, relative_file: str, safe_entry: SafeStageEntry) -> bool:
+    sidecar = safe_entry(staging_path, relative_file + _STATUS_SUFFIX, False)
+    return sidecar is not None and Lftp.is_valid_pget_status_file(sidecar)
+
+
 def discover_nested_checkpoints(
         staging_path: str, entries: list[str], saved_folders: AbstractSet[str], safe_entry: SafeStageEntry,
+        *, candidates: tuple[str, ...] | None = None,
 ) -> set[str]:
     nested_roots = set()
+    paths = candidates if candidates is not None else (
+        _stage_relative_file(root, name)
+        for root, files in _nested_stage_files(staging_path, saved_folders)
+        for name in files
+    )
     try:
-        for root, directories, files in os.walk(staging_path, followlinks=False):
-            relative_root = os.path.relpath(root, staging_path)
-            if relative_root in (".", ""):
-                # The saved folder Queue validates its own staging tree.
-                directories[:] = [name for name in directories if name not in saved_folders]
-                continue
-            for name in files:
-                relative_file = os.path.join(relative_root, name).replace(os.sep, "/")
-                sidecar = safe_entry(staging_path, relative_file + _STATUS_SUFFIX, False)
-                if sidecar is not None and Lftp.is_valid_pget_status_file(sidecar):
-                    entries.append(relative_file)
-                    nested_roots.add(relative_file.split("/", 1)[0])
+        for relative_file in paths:
+            top = relative_file.split("/", 1)[0]
+            if top not in saved_folders and _valid_stage_sidecar(staging_path, relative_file, safe_entry):
+                entries.append(relative_file)
+                nested_roots.add(top)
     except OSError:
         pass
     return nested_roots
 
 
-def _interrupted_mirror(staging_path: str, directory: str, remote: Mapping[str, SystemFile]) -> bool:
+def _interrupted_mirror(
+        staging_path: str, directory: str, remote: Mapping[str, SystemFile],
+        fresh_nested_check: SafeStageEntry | None,
+) -> bool | StartupCheckpointDecision:
     try:
         has_temp_children = any(name.endswith(_TEMP_SUFFIX) for name in os.listdir(directory))
         for root, _, files in os.walk(directory, followlinks=False):
             relative_root = os.path.relpath(root, staging_path)
+            # A checkpoint can appear inside the subtree after the read finished.
+            if fresh_nested_check is not None and any(
+                    _valid_stage_sidecar(staging_path, _stage_relative_file(relative_root, name), fresh_nested_check)
+                    for name in _possible_pget_files(files)
+            ):
+                return StartupCheckpointDecision.REFRESH_NESTED_STAGE
             for name in files:
                 if not name.endswith(_TEMP_SUFFIX):
                     continue
-                relative_file = os.path.join(relative_root, name).replace(os.sep, "/")
+                relative_file = _stage_relative_file(relative_root, name)
                 base_source = remote.get(relative_file[:-len(_TEMP_SUFFIX)])
                 suffix_source = remote.get(relative_file)
                 # A nested PGET temp belongs to its own checkpoint. A suffix
@@ -159,7 +203,8 @@ def classify_startup_checkpoint(
         staging_path: str, entry: str, *, entries: AbstractSet[str], remote: Mapping[str, SystemFile],
         nested_roots: AbstractSet[str], safe_entry: SafeStageEntry,
         legacy_identity: Callable[[str, SystemFile], tuple[int, int] | None],
-) -> StartupCheckpoint | None:
+        prepared_nested: bool = False,
+) -> StartupCheckpoint | StartupCheckpointDecision | None:
     target = entry
     is_dir = False
     file_path = safe_entry(staging_path, entry, False)
@@ -170,14 +215,20 @@ def classify_startup_checkpoint(
         if file_path is None or target in entries or remote.get(entry) is not None:
             return None
     elif (directory := safe_entry(staging_path, entry, True)) is not None:
-        if entry in nested_roots or not _interrupted_mirror(staging_path, directory, remote):
+        if entry in nested_roots:
+            return None
+        mirror = _interrupted_mirror(staging_path, directory, remote, safe_entry if prepared_nested else None)
+        if mirror is StartupCheckpointDecision.REFRESH_NESTED_STAGE:
+            return mirror
+        if not mirror:
             return None
         is_dir = True
     else:
-        sidecar = safe_entry(staging_path, entry + _STATUS_SUFFIX, False)
-        if sidecar is None or not Lftp.is_valid_pget_status_file(sidecar):
+        if file_path is None:
+            return None
+        if not _valid_stage_sidecar(staging_path, entry, safe_entry):
             source = remote.get(entry)
-            if file_path is None or source is None or any(candidate in entries for candidate in (
+            if source is None or any(candidate in entries for candidate in (
                     entry + _TEMP_SUFFIX, entry + _STATUS_SUFFIX, entry + _TEMP_SUFFIX + _STATUS_SUFFIX,
             )):
                 return None
