@@ -5730,20 +5730,8 @@ class ModelBuilder:
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_REMOTE_FILES, started_at)
 
-    def build_progressive_roots(
-        self,
-        local_files: List[SystemFile],
-        remote_files: List[SystemFile],
-        unknown_local_path_pair_ids: Set[Optional[str]],
-        diagnostic_target_root_ids: object = None,
-    ) -> Model:
-        """Render a progressive root delta without walking retained roots.
-
-        Partial scan publications are presence-only hints; destructive
-        authority remains with ``build_model`` at the final reconciliation
-        boundary.  A short-lived builder reuses the standing non-scan inputs
-        while its local/remote maps contain only roots touched by this wave.
-        """
+    def __new_partial_builder(self) -> "ModelBuilder":
+        """Use the same ownership and tracing context for each partial render."""
         partial = ModelBuilder()
         partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
         partial.__current_child_ownership = set(self.__current_child_ownership)
@@ -5759,6 +5747,76 @@ class ModelBuilder:
         partial.__model_publication_trace_last_enabled = self.__model_publication_trace_last_enabled
         partial.__model_publication_trace_epoch = self.__model_publication_trace_epoch
         partial.__model_publication_trace_build_kind = "partial_candidate"
+        return partial
+
+    def __copy_partial_projection_inputs(
+            self, partial: "ModelBuilder", root_ids: Set[str], unknown_local_path_pair_ids: Set[Optional[str]],
+            *, status_pair_ids: Optional[Set[Optional[str]]] = None, detach_snapshots: bool = False,
+    ) -> None:
+        """Bind retained counters and lifecycle inputs after selecting source roots."""
+        partial.__recent_live_transfer_snapshots = {
+            file_id: snapshot for file_id, snapshot in self.__recent_live_transfer_snapshots.items()
+            if file_id in root_ids or snapshot.root_file_id in root_ids
+        }
+        partial.__retained_stopped_transfer_snapshots = {
+            file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
+            if file_id in root_ids or snapshot.root_file_id in root_ids
+        }
+        if detach_snapshots:
+            # Keep shared snapshot aliases inside the detached render only.
+            partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots = deepcopy((
+                partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots,
+            ))
+        partial.__persisted_display_progress_floors = {
+            file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
+            if file_id in root_ids
+        }
+        partial.__startup_folder_progress = {
+            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
+            if progress.matches_source(partial.__remote_file(file_id))
+        }
+        partial.__lifecycle_revoked_status_identities = {
+            file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
+            if file_id in root_ids
+        }
+        partial.__downloaded_files = None if self.__downloaded_files is None else set(self.__downloaded_files)
+        partial.__downloaded_timestamps = dict(self.__downloaded_timestamps)
+        partial.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
+        partial.__extracted_files = set(self.__extracted_files)
+        partial.__stopped_files = set(self.__stopped_files)
+        if status_pair_ids is None:
+            partial.__extract_statuses = dict(self.__extract_statuses)
+            partial.__validation_statuses = dict(self.__validation_statuses)
+        else:
+            partial.__extract_statuses = {
+                file_id: status for file_id, status in self.__extract_statuses.items()
+                if getattr(status, "path_pair_id", None) in status_pair_ids
+            }
+            partial.__validation_statuses = {
+                file_id: status for file_id, status in self.__validation_statuses.items()
+                if getattr(status, "path_pair_id", None) in status_pair_ids
+            }
+        partial.__move_failed_files = set(self.__move_failed_files)
+        partial.__final_move_succeeded_files = set(self.__final_move_succeeded_files)
+        partial.__unknown_local_path_pair_ids = set(unknown_local_path_pair_ids)
+        partial.__local_root_paths = dict(self.__local_root_paths)
+        partial.__local_staging_paths = dict(self.__local_staging_paths)
+
+    def build_progressive_roots(
+        self,
+        local_files: List[SystemFile],
+        remote_files: List[SystemFile],
+        unknown_local_path_pair_ids: Set[Optional[str]],
+        diagnostic_target_root_ids: object = None,
+    ) -> Model:
+        """Render a progressive root delta without walking retained roots.
+
+        Partial scan publications are presence-only hints; destructive
+        authority remains with ``build_model`` at the final reconciliation
+        boundary.  A short-lived builder reuses the standing non-scan inputs
+        while its local/remote maps contain only roots touched by this wave.
+        """
+        partial = self.__new_partial_builder()
         selected_pair_ids = {
             file.path_pair_id for file in local_files + remote_files
         }
@@ -5786,44 +5844,9 @@ class ModelBuilder:
             if file_id in selected_file_ids or
             self.__file_id_path_pair_id(file_id) in selected_pair_ids
         }
-        partial.__recent_live_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__recent_live_transfer_snapshots.items()
-            if file_id in selected_file_ids or snapshot.root_file_id in selected_file_ids
-        }
-        partial.__persisted_display_progress_floors = {
-            file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
-            if file_id in selected_file_ids
-        }
-        partial.__startup_folder_progress = {
-            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
-            if progress.matches_source(partial.__remote_file(file_id))
-        }
-        partial.__lifecycle_revoked_status_identities = {
-            file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
-            if file_id in selected_file_ids
-        }
-        partial.__retained_stopped_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
-            if file_id in selected_file_ids or snapshot.root_file_id in selected_file_ids
-        }
-        partial.__downloaded_files = None if self.__downloaded_files is None else set(self.__downloaded_files)
-        partial.__downloaded_timestamps = dict(self.__downloaded_timestamps)
-        partial.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        partial.__extract_statuses = {
-            file_id: status for file_id, status in self.__extract_statuses.items()
-            if getattr(status, "path_pair_id", None) in selected_pair_ids
-        }
-        partial.__extracted_files = set(self.__extracted_files)
-        partial.__stopped_files = set(self.__stopped_files)
-        partial.__validation_statuses = {
-            file_id: status for file_id, status in self.__validation_statuses.items()
-            if getattr(status, "path_pair_id", None) in selected_pair_ids
-        }
-        partial.__move_failed_files = set(self.__move_failed_files)
-        partial.__final_move_succeeded_files = set(self.__final_move_succeeded_files)
-        partial.__unknown_local_path_pair_ids = set(unknown_local_path_pair_ids)
-        partial.__local_root_paths = dict(self.__local_root_paths)
-        partial.__local_staging_paths = dict(self.__local_staging_paths)
+        self.__copy_partial_projection_inputs(
+            partial, selected_file_ids, unknown_local_path_pair_ids, status_pair_ids=selected_pair_ids,
+        )
         self.__stage_checkpoint_invalidations(partial)
         return partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids)
 
@@ -5935,21 +5958,7 @@ class ModelBuilder:
                 path_pair_id, next_local, next_remote, current_unknown_ids,
         ):
             return None
-        partial = ModelBuilder()
-        partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
-        partial.__current_child_ownership = set(self.__current_child_ownership)
-        partial.__current_child_directories = set(self.__current_child_directories)
-        partial.logger = self.logger
-        partial.__target_archive_trace_logger = self.__target_archive_trace_logger
-        partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
-        partial.__stop_resume_trace_cycle_context = dict(self.__stop_resume_trace_cycle_context)
-        partial.__stop_resume_trace_breadcrumb = self.__stop_resume_trace_breadcrumb
-        partial.__numeric_progress_trace = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-        partial.__stop_resume_trace_last_signatures = OrderedDict(self.__stop_resume_trace_last_signatures)
-        partial.__stop_resume_trace_last_enabled = self.__stop_resume_trace_last_enabled
-        partial.__model_publication_trace_last_enabled = self.__model_publication_trace_last_enabled
-        partial.__model_publication_trace_epoch = self.__model_publication_trace_epoch
-        partial.__model_publication_trace_build_kind = "partial_candidate"
+        partial = self.__new_partial_builder()
         partial.__target_archive_trace_last_signature = self.__target_archive_trace_last_signature
         partial.__performance_diagnostics = self.__performance_diagnostics
         partial.__local_files_by_pair = {path_pair_id: dict(next_local)}
@@ -5974,44 +5983,9 @@ class ModelBuilder:
             if self.__file_id_path_pair_id(file_id) == path_pair_id
         }
         selected_root_ids = set(next_local).union(next_remote)
-        partial.__recent_live_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__recent_live_transfer_snapshots.items()
-            if file_id in selected_root_ids or snapshot.root_file_id in selected_root_ids
-        }
-        partial.__persisted_display_progress_floors = {
-            file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
-            if file_id in selected_root_ids
-        }
-        partial.__startup_folder_progress = {
-            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
-            if progress.matches_source(partial.__remote_file(file_id))
-        }
-        partial.__lifecycle_revoked_status_identities = {
-            file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
-            if file_id in selected_root_ids
-        }
-        partial.__retained_stopped_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
-            if file_id in selected_root_ids or snapshot.root_file_id in selected_root_ids
-        }
-        if defer_render:
-            # The partial builder can canonicalize a selected snapshot in place.
-            # Preserve aliases within the partial builder, isolated from the owner.
-            partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots = deepcopy((
-                partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots,
-            ))
-        partial.__downloaded_files = None if self.__downloaded_files is None else set(self.__downloaded_files)
-        partial.__downloaded_timestamps = dict(self.__downloaded_timestamps)
-        partial.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        partial.__extract_statuses = dict(self.__extract_statuses)
-        partial.__extracted_files = set(self.__extracted_files)
-        partial.__stopped_files = set(self.__stopped_files)
-        partial.__validation_statuses = dict(self.__validation_statuses)
-        partial.__move_failed_files = set(self.__move_failed_files)
-        partial.__final_move_succeeded_files = set(self.__final_move_succeeded_files)
-        partial.__unknown_local_path_pair_ids = set(current_unknown_ids)
-        partial.__local_root_paths = dict(self.__local_root_paths)
-        partial.__local_staging_paths = dict(self.__local_staging_paths)
+        self.__copy_partial_projection_inputs(
+            partial, selected_root_ids, current_unknown_ids, detach_snapshots=defer_render,
+        )
         self.__stage_checkpoint_invalidations(partial)
         pair_build = _AuthoritativePairBuild(
             path_pair_id,
@@ -7048,21 +7022,7 @@ class ModelBuilder:
                     pass
 
         started_ns = time.monotonic_ns() if timing is not None else 0
-        partial = ModelBuilder()
-        partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
-        partial.__current_child_ownership = set(self.__current_child_ownership)
-        partial.__current_child_directories = set(self.__current_child_directories)
-        partial.logger = self.logger
-        partial.__target_archive_trace_logger = self.__target_archive_trace_logger
-        partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
-        partial.__stop_resume_trace_cycle_context = dict(self.__stop_resume_trace_cycle_context)
-        partial.__stop_resume_trace_breadcrumb = self.__stop_resume_trace_breadcrumb
-        partial.__numeric_progress_trace = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-        partial.__stop_resume_trace_last_signatures = OrderedDict(self.__stop_resume_trace_last_signatures)
-        partial.__stop_resume_trace_last_enabled = self.__stop_resume_trace_last_enabled
-        partial.__model_publication_trace_last_enabled = self.__model_publication_trace_last_enabled
-        partial.__model_publication_trace_epoch = self.__model_publication_trace_epoch
-        partial.__model_publication_trace_build_kind = "partial_candidate"
+        partial = self.__new_partial_builder()
         selected_pair_ids = {
             self.__file_id_path_pair_id(file_id) for file_id in root_file_ids
         }
@@ -7107,38 +7067,7 @@ class ModelBuilder:
             file_id for file_id in self.__ambiguous_lftp_status_file_ids
             if file_id in root_file_ids
         }
-        partial.__recent_live_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__recent_live_transfer_snapshots.items()
-            if file_id in root_file_ids or snapshot.root_file_id in root_file_ids
-        }
-        partial.__persisted_display_progress_floors = {
-            file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
-            if file_id in root_file_ids
-        }
-        partial.__startup_folder_progress = {
-            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
-            if progress.matches_source(partial.__remote_file(file_id))
-        }
-        partial.__lifecycle_revoked_status_identities = {
-            file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
-            if file_id in root_file_ids
-        }
-        partial.__retained_stopped_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
-            if file_id in root_file_ids or snapshot.root_file_id in root_file_ids
-        }
-        partial.__downloaded_files = None if self.__downloaded_files is None else set(self.__downloaded_files)
-        partial.__downloaded_timestamps = dict(self.__downloaded_timestamps)
-        partial.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        partial.__extract_statuses = dict(self.__extract_statuses)
-        partial.__extracted_files = set(self.__extracted_files)
-        partial.__stopped_files = set(self.__stopped_files)
-        partial.__validation_statuses = dict(self.__validation_statuses)
-        partial.__move_failed_files = set(self.__move_failed_files)
-        partial.__final_move_succeeded_files = set(self.__final_move_succeeded_files)
-        partial.__unknown_local_path_pair_ids = set(self.__unknown_local_path_pair_ids)
-        partial.__local_root_paths = dict(self.__local_root_paths)
-        partial.__local_staging_paths = dict(self.__local_staging_paths)
+        self.__copy_partial_projection_inputs(partial, root_file_ids, self.__unknown_local_path_pair_ids)
         timed("global_copy", started_ns)
         started_ns = time.monotonic_ns() if timing is not None else 0
         self.__stage_checkpoint_invalidations(partial)
