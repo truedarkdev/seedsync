@@ -16,10 +16,12 @@ class TestSystemFile(unittest.TestCase):
     def test_leaf_children_storage_is_lazy_but_public_list_remains_mutable(self):
         leaf = SystemFile("leaf", 0, False)
         self.assertIsNone(leaf._SystemFile__children)
+        self.assertFalse(leaf.has_children)
         self.assertEqual([], list(leaf.iter_children()))
         self.assertIsNone(leaf._SystemFile__children)
 
         leaf.children.append(SystemFile("compat", 0))
+        self.assertTrue(leaf.has_children)
         self.assertEqual(["compat"], [child.name for child in leaf.children])
 
     def test_compact_flags_serialize_without_removed_slot_names(self):

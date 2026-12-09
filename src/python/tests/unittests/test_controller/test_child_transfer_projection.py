@@ -2,6 +2,8 @@
 
 import os
 
+import pytest
+
 from controller.model_builder import ModelBuilder
 from lftp import LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
@@ -122,3 +124,15 @@ def test_repeated_raw_parser_path_keeps_the_accepted_parser_counter():
     builder.set_lftp_statuses([status])
     child = rendered_child(builder.build_model(), pair, "payload.bin")
     assert child.state == ModelFile.State.DOWNLOADING and child.transferred_size == 40
+
+
+def test_nonempty_scanner_file_still_exposes_invalid_child_shape():
+    remote = folder("pair-selected", ["payload.bin"])
+    nested, = remote.iter_children()
+    leaf, = nested.iter_children()
+    leaf.children.append(SystemFile("unexpected.bin", 1))
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+
+    with pytest.raises(TypeError, match="Cannot add child to a non-directory"):
+        builder.build_model()

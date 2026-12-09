@@ -9040,6 +9040,7 @@ class ModelBuilder:
         trace_arbitration = self.__is_stop_resume_trace_enabled()
         inherited_remote_queued_child_count = 0
         downloaded_files = self.__downloaded_files
+        pair_id, pair_name = root_model_file.path_pair_id, root_model_file.path_pair_name
         root_transfers = None
         root_has_status = status is not None
         root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
@@ -9058,31 +9059,21 @@ class ModelBuilder:
                 _remote, _local, _model_file, _ancestor_has_staging_collision,
                 _model_full_path, _model_file_id, _ancestor_file_ids,
             ) = frontier.popleft()
+            child_ancestors = (_model_file_id,) + _ancestor_file_ids
             _remote_children: dict[str, SystemFile] = {sf.name: sf for sf in _remote.iter_children()} if _remote else {}
             _local_children: dict[str, SystemFile] = {sf.name: sf for sf in _local.iter_children()} if _local else {}
-            _all_children_names: set[str] = set(_remote_children).union(_local_children)
-            for _child_name in _all_children_names:
-                _remote_child = _remote_children.get(_child_name, None)
-                _local_child = _local_children.get(_child_name, None)
-                if _remote_child is not None:
-                    _is_dir = _remote_child.is_dir
-                else:
-                    assert _local_child is not None
-                    _is_dir = _local_child.is_dir
-                # sanity check is_dir
-                if (_remote_child and _is_dir != _remote_child.is_dir) or \
-                   (_local_child and _is_dir != _local_child.is_dir):
+            for _child_name in set(_remote_children).union(_local_children):
+                _remote_child = _remote_children.get(_child_name)
+                _local_child = _local_children.get(_child_name)
+                source = _remote_child or _local_child
+                assert source is not None
+                _is_dir = source.is_dir
+                if _local_child is not None and _is_dir != _local_child.is_dir:
                     raise ModelError("Mismatch in is_dir between child sources")
                 _child_model_file = ModelFile(_child_name, _is_dir)
                 _child_full_path = os.path.join(_model_full_path, _child_name)
-                _child_file_id = ModelFile.build_file_id(
-                    _child_full_path, _model_file.path_pair_id,
-                )
-                self.__apply_path_pair_metadata(
-                    _child_model_file,
-                    _model_file.path_pair_id,
-                    _model_file.path_pair_name
-                )
+                _child_file_id = ModelFile.build_file_id(_child_full_path, pair_id)
+                self.__apply_path_pair_metadata(_child_model_file, pair_id, pair_name)
 
                 # add it to the parent right away so we can access the full path
                 _model_file.add_child(_child_model_file)
@@ -9160,7 +9151,7 @@ class ModelBuilder:
                     lftp_job_id=_child_live_status.id if _child_live_status is not None else None,
                     lftp_job_type=_child_live_status.type.value if _child_live_status is not None else None,
                     file_id=_child_file_id,
-                    ancestor_file_ids=(_model_file_id,) + _ancestor_file_ids,
+                    ancestor_file_ids=child_ancestors,
                     build_local_predicate_cache=build_local_predicate_cache,
                     numeric_credit_facts=input_facts,
                 )
@@ -9174,7 +9165,7 @@ class ModelBuilder:
                 )
                 if not _child_model_file.is_dir and \
                         _child_model_file.state == ModelFile.State.DEFAULT and \
-                        _child_file_id in (self.__downloaded_files or set()) and \
+                        downloaded_files is not None and _child_file_id in downloaded_files and \
                         (_child_model_file.final_move_succeeded or
                          (self.__local_file_proves_download_completion(
                               _local_child, _remote_child,
@@ -9231,13 +9222,14 @@ class ModelBuilder:
                             _child_current_transfer_state,
                             _child_arbitration_source,
                         )
-                # add child to frontier
-                frontier.append((
-                    _remote_child, _local_child, _child_model_file,
-                    _ancestor_has_staging_collision or
-                    bool(getattr(_local_child, "has_staging_collision", False)),
-                    _child_full_path, _child_file_id, (_model_file_id,) + _ancestor_file_ids,
-                ))
+                if (_remote_child is not None and _remote_child.has_children) or \
+                        (_local_child is not None and _local_child.has_children):
+                    frontier.append((
+                        _remote_child, _local_child, _child_model_file,
+                        _ancestor_has_staging_collision or
+                        bool(getattr(_local_child, "has_staging_collision", False)),
+                        _child_full_path, _child_file_id, child_ancestors,
+                    ))
         if trace_arbitration and root_model_file.is_dir:
             return min(inherited_remote_queued_child_count, 2**31 - 1)
         return None

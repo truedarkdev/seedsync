@@ -138,6 +138,10 @@ class SystemFile:
         return iter(self.__children) if self.__children is not None else iter(())
 
     @property
+    def has_children(self) -> bool:
+        return bool(self.__children)
+
+    @property
     def path_pair_id(self) -> str | None: return self.__path_pair_id
 
     @path_pair_id.setter
