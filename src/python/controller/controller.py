@@ -6039,7 +6039,7 @@ class Controller:
             selected = _private_terminal_target()
         except Exception:
             selected = None
-        diagnostic = None
+        diagnostic_source = None
         root_ids: set[str] = set()
         for file_id in file_ids:
             try:
@@ -6066,10 +6066,9 @@ class Controller:
                     if selected is not None and root_id == selected[0]:
                         try:
                             source = model.private_selected_publication(root_id)
-                            diagnostic = {"source": source or {"source": "omitted"},
-                                          "projection_ref": secrets.token_hex(12)}
+                            diagnostic_source = source or {"source": "omitted"}
                         except Exception:
-                            diagnostic = None
+                            pass
                 else:
                     removed_root_ids.append(root_id)
             result = {
@@ -6078,12 +6077,13 @@ class Controller:
                 "records": records,
                 "removed_file_ids": removed_root_ids,
             }
-            if diagnostic is not None:
-                result["_private_projection_ref"] = diagnostic["projection_ref"]
-        if diagnostic is not None and selected is not None:
+        if diagnostic_source is not None and selected is not None:
             try:
+                projection_ref = secrets.token_hex(12)
+                result["_private_projection_ref"] = projection_ref
                 _private_terminal_emit(self, selected[0], "scoped_projection", {
-                    **diagnostic, "scope_version": result["model_version"],
+                    "source": diagnostic_source, "projection_ref": projection_ref,
+                    "scope_version": result["model_version"],
                     "global_version": result["_global_model_version"],
                 })
             except Exception:

@@ -1,5 +1,6 @@
 import json
 import os
+from threading import Lock
 from unittest.mock import patch
 from wsgiref.util import setup_testing_defaults
 
@@ -74,6 +75,43 @@ def test_scoped_timeline_uses_actual_materialization_and_serialization(tmp_path)
             assert not list(capture.glob("status-join-*.jsonl"))
         updater._PRIVATE_STATUS_JOIN_STATE.clear()
     assert outcomes[0] == outcomes[1] == outcomes[2] == outcomes[3]
+
+
+def test_scoped_projection_token_uses_the_captured_versions_outside_the_model_lock():
+    fixture = web_fixture.TestModelApi()
+    fixture.setUp()
+    root = fixture._file("item.bin", "pair-a")
+    fixture.model.add_file(root)
+    lock = Lock()
+    fixture.controller._Controller__model_lock = lock
+    scope_version = fixture.model.scope_version("pair-a")
+    version = fixture.model.version
+
+    def generate_token(nbytes):
+        assert nbytes == 12
+        assert lock.acquire(blocking=False)
+        try:
+            fixture.model.remove_file(root.file_id)
+            fixture.model.add_file(fixture._file("item.bin", "pair-b"))
+        finally:
+            lock.release()
+        return "a" * 24
+
+    with patch("controller.controller._private_terminal_target", return_value=(root.file_id, "pair-a", root.name)), \
+            patch("controller.controller.secrets.token_hex", side_effect=generate_token), \
+            patch("controller.controller._private_terminal_emit") as emit:
+        result = fixture.controller.get_model_root_updates("pair-a", [root.file_id])
+
+    assert [row["file_id"] for row in result["records"]] == [root.file_id]
+    assert result["removed_file_ids"] == []
+    assert result["model_version"] == scope_version
+    assert result["_global_model_version"] == version
+    assert result["_private_projection_ref"] == "a" * 24
+    assert fixture.model.version > version
+    emit.assert_called_once_with(fixture.controller, root.file_id, "scoped_projection", {
+        "source": {"source": "omitted"}, "projection_ref": "a" * 24,
+        "scope_version": scope_version, "global_version": version,
+    })
 
 
 def test_active_scanner_transports_selected_sidecar_without_changing_result(tmp_path):
