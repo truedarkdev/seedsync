@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
-from threading import Event
+from threading import Event, current_thread
 import time
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -11,6 +11,9 @@ from urllib.parse import urlencode
 import pytest
 from webtest import TestApp as WebTestApp
 
+from common import Config
+from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
+from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import classify_startup_checkpoint, start_startup_stage_listing
 from model import ModelFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
@@ -20,7 +23,9 @@ from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
 
 
-@pytest.mark.parametrize("control", ["resume", "newer_scan", "read_failure", "user_queue", "nested_resume"])
+@pytest.mark.parametrize("control", [
+    "resume", "newer_scan", "read_failure", "user_queue", "nested_resume", "local_unknown",
+])
 def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, control):
     pair, peer = "pair-a", "pair-b"
     controller, scanners, roots, _, _, _, _, peer_id = _collision_controller(tmp_path, peer)
@@ -131,6 +136,24 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                         assert _settle_request(http.submit(post, "recover.bin", recovery_id),
                                                controller.process).status_code == 200
                         assert a_queue_count() == 1
+                    elif control == "local_unknown":
+                        scandir = os.scandir
+
+                        def deny_final(path):
+                            if os.fspath(path) == str(final):
+                                raise PermissionError(errno.EACCES, "fixture Final is unreadable")
+                            return scandir(path)
+
+                        with patch.object(os, "scandir", side_effect=deny_final):
+                            selected_scan(pair, scanners[1])
+                        controller.process()
+                        assert not controller.is_path_pair_reconciled(pair)
+                        work = controller._Controller__updater._ModelUpdater__startup_stage_work[pair]
+                        release.set()
+                        work.reading[1].result(timeout=2)
+                        controller.process()
+                        assert pair not in recovered and a_queue_count() == 0
+                        selected_scan(pair, scanners[1])
                 finally:
                     release.set()
                     release_reread.set()
@@ -145,6 +168,94 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
             scanner.close_queues()
         fixture.doCleanups()
         fixture.tearDown()
+
+
+def test_held_startup_stage_read_survives_scheduled_local_scan_churn(tmp_path):
+    pair, peer = "pair-a", "pair-b"
+    controller, scanners, roots, _, _, _, _, _ = _collision_controller(tmp_path, peer)
+    active, old_local, old_remote = scanners
+    old_local.close_queues()
+    old_remote.close_queues()
+    settings = Config.Controller()
+    settings.interval_ms_local_scan, settings.interval_ms_remote_scan = 100, 10000
+    local = ScannerProcess(MultiPathLocalScanner([
+        LocalScanner(str(final), False, staging_path=str(stage), path_pair_id=scope)
+        for scope, (stage, _, final) in roots.items()
+    ]), interval_in_ms=settings.interval_ms_local_scan, verbose=False)
+    remote = ScannerProcess(MultiPathLocalScanner([
+        LocalScanner(str(source), False, path_pair_id=scope)
+        for scope, (_, source, _) in roots.items()
+    ]), interval_in_ms=settings.interval_ms_remote_scan, verbose=False)
+    controller._Controller__local_scan_process = local
+    controller._Controller__remote_scan_process = remote
+    controller._Controller__startup_recovery_done = False
+    stage, source, final = roots[pair]
+    name = "episode/part.bin"
+    payload = stage / name
+    sidecar = payload.with_name("part.bin.lftp-pget-status")
+    for path in (payload, source / name):
+        path.parent.mkdir()
+    payload.write_bytes(b"complete")
+    sidecar.write_text("size=17\n0.pos=8\n0.limit=17\n", encoding="ascii")
+    (source / name).write_bytes(b"complete contents")
+    original = payload.stat()
+    reading, release = Event(), Event()
+    reads = 0
+    scandir = os.scandir
+
+    def held_stage(path):
+        nonlocal reads
+        if path == str(payload.parent) and current_thread().name == "SeedSyncStartupStage":
+            reads += 1
+            reading.set()
+            assert release.wait(5)
+        return scandir(path)
+
+    def drive_until(predicate):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            controller.process()
+            if predicate():
+                return
+            time.sleep(0.005)
+        pytest.fail("Expected startup authority transition was not observed")
+
+    def current_local_token():
+        token = controller._Controller__progressive_local_scan_state.completed_pair_token(pair)
+        return token if current_pair_scan_cohort(local, pair, token) is not None else None
+
+    try:
+        with patch.object(os, "scandir", side_effect=held_stage):
+            local.start()
+            remote.start()
+            drive_until(lambda: reading.is_set() and current_local_token() is not None)
+            local_generation = current_local_token()[1]
+            remote_state = controller._Controller__progressive_remote_scan_state
+            remote_token = remote_state.completed_pair_token(pair)
+
+            def newer_local_completion():
+                token = current_local_token()
+                return token is not None and token[1] >= local_generation + 2 and controller.is_path_pair_reconciled(pair)
+
+            drive_until(newer_local_completion)
+            assert remote_token is not None and remote_state.completed_pair_token(pair) == remote_token
+            assert current_pair_scan_cohort(remote, pair, remote_token) is not None
+            backend = controller._Controller__lftp
+            backend.queue.assert_not_called()
+            release.set()
+            drive_until(lambda: pair in controller._Controller__startup_recovered_path_pair_ids)
+            assert local.is_alive() and reads == 1
+            backend.queue.assert_called_once()
+            assert backend.queue.call_args.args[:2] == (name, False)
+            assert os.path.samestat(original, payload.stat()) and not (final / name).exists()
+    finally:
+        release.set()
+        for scanner in (local, remote):
+            scanner.terminate()
+            scanner.join(2)
+        controller.exit()
+        for scanner in (active, local, remote):
+            scanner.close_queues()
 
 
 def test_startup_stage_inventory_rejects_replaced_directory(tmp_path):

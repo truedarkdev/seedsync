@@ -4680,7 +4680,10 @@ def _unaffected_local_proofs_match(builder, selected_pair, retained, candidate):
 class _StartupStageBinding:
     path: str
     refresh_generation: Optional[int]
-    scanner_tokens: tuple[tuple[object, Optional[ScanToken]], ...]
+    local_scanner: tuple[object, Optional[str], Optional[int]]
+    remote_scanner: tuple[object, Optional[ScanToken]]
+    local_token: Optional[ScanToken] = field(compare=False)
+    eligible: bool = field(compare=False)
     saved_folders: frozenset[str] = field(compare=False)
 
 
@@ -4752,32 +4755,46 @@ class ModelUpdater(_ControllerCoreAccess):
     def _current_pair_scan_token(process: ScannerProcess, pair_id: str, token: object) -> bool:
         return current_pair_scan_cohort(process, pair_id, token) is not None
 
+    def __startup_scan_token(
+            self, side: str, process: object, pair_id: Optional[str],
+    ) -> Optional[ScanToken]:
+        if not isinstance(process, ScannerProcess):
+            return None
+        if pair_id is None:
+            return process.session_token, process.generation
+        accumulator = getattr(self._controller, f"_Controller__progressive_{side}_scan_state", None)
+        if not isinstance(accumulator, _ProgressiveScanAccumulator):
+            return None
+        token = accumulator.completed_pair_token(pair_id)
+        return token if self._current_pair_scan_token(process, pair_id, token) else None
+
     def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[_StartupStageBinding]:
         controller = self._controller
         if (pair_id in controller._Controller__startup_recovered_path_pair_ids
-                or getattr(controller, "_Controller__path_pair_refresh_requested", False)
-                or not controller.is_path_pair_reconciled(pair_id)):
+                or getattr(controller, "_Controller__path_pair_refresh_requested", False)):
             return None
         path = controller._startup_recovery_stage_path(pair_id)
         if path is None:
             return None
-        tokens: list[tuple[object, Optional[ScanToken]]] = []
-        for side in ("local", "remote"):
-            process = getattr(controller, f"_Controller__{side}_scan_process")
-            token = None
-            if isinstance(process, ScannerProcess):
-                if pair_id is None:
-                    token = (process.session_token, process.generation)
-                else:
-                    accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
-                    if not isinstance(accumulator, _ProgressiveScanAccumulator):
-                        return None
-                    token = accumulator.completed_pair_token(pair_id)
-                    if not self._current_pair_scan_token(process, pair_id, token):
-                        return None
-            tokens.append((process, token))
-        return _StartupStageBinding(path, getattr(controller, "_Controller__path_pair_refresh_generation", None),
-                                    tuple(tokens), controller._startup_recovery_saved_folders(pair_id))
+        local = controller._Controller__local_scan_process
+        remote = controller._Controller__remote_scan_process
+        remote_token = self.__startup_scan_token("remote", remote, pair_id)
+        if isinstance(remote, ScannerProcess) and remote_token is None:
+            return None
+        local_token = self.__startup_scan_token("local", local, pair_id)
+        eligible = controller.is_path_pair_reconciled(pair_id) and (
+            local_token is not None or not isinstance(local, ScannerProcess)
+        )
+        if pair_id is None and not eligible:
+            return None
+        # A scoped Local scan authorizes apply. Its generation does not bind
+        # the Stage listing. Legacy recovery retains its generation binding.
+        legacy_generation = local_token[1] if pair_id is None and local_token is not None else None
+        return _StartupStageBinding(
+            path, getattr(controller, "_Controller__path_pair_refresh_generation", None),
+            (local, scan_session_token(local), legacy_generation), (remote, remote_token), local_token, eligible,
+            controller._startup_recovery_saved_folders(pair_id),
+        )
 
     def __request_startup_stage_read(self, pair_id: Optional[str], binding: _StartupStageBinding) -> None:
         work = self.__startup_stage_work.get(pair_id)
@@ -4797,7 +4814,7 @@ class ModelUpdater(_ControllerCoreAccess):
         for pair_id in scopes:
             if pair_id not in has_source or stage_path(pair_id) is None:
                 immediate.add(pair_id)
-            elif (binding := self.__startup_stage_binding(pair_id)) is not None:
+            elif (binding := self.__startup_stage_binding(pair_id)) is not None and binding.eligible:
                 self.__request_startup_stage_read(pair_id, binding)
         if immediate:
             controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=immediate, stage_listings={})
@@ -4816,6 +4833,10 @@ class ModelUpdater(_ControllerCoreAccess):
             current = self.__startup_stage_binding(pair_id)
             if current is None or current != work.requested:
                 del stage_work[pair_id]
+                continue
+            # Keep the read through Local scan churn and wait for startup's
+            # scan gate to admit the current completed Local observation.
+            if not current.eligible or current.local_token != work.requested.local_token:
                 continue
             # Every subtree skipped by the reader still needs a saved folder owner.
             if reading is not None and reading[0] == current and reading[0].saved_folders <= current.saved_folders:
