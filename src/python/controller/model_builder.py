@@ -3438,16 +3438,14 @@ class ModelBuilder:
 
     @staticmethod
     def __has_staging_ambiguity_descendant(
-            system_file: SystemFile, *, include_status_sidecar: bool = True,
-            candidate_final_provenance: bool = False, inherited_final: bool = False,
+            system_file: SystemFile, *, candidate_final_provenance: bool = False, inherited_final: bool = False,
     ) -> bool:
-        """Find staged or colliding content, optionally including ready sidecars."""
+        """Find staged or colliding content, including ready sidecars."""
         # A final-only scanned directory proves provenance for its descendants.
         final = system_file.has_staging_origin is False or (
             system_file.has_staging_origin is None and inherited_final
         )
-        if system_file.is_staging or system_file.has_staging_collision or \
-                (include_status_sidecar and system_file.status_sidecar_ready):
+        if system_file.is_staging or system_file.has_staging_collision or system_file.status_sidecar_ready:
             return True
         if candidate_final_provenance:
             if not system_file.is_dir and not final:
@@ -3456,8 +3454,7 @@ class ModelBuilder:
             return True
         return any(
             ModelBuilder.__has_staging_ambiguity_descendant(
-                child, include_status_sidecar=include_status_sidecar,
-                candidate_final_provenance=candidate_final_provenance,
+                child, candidate_final_provenance=candidate_final_provenance,
                 inherited_final=final,
             )
             for child in system_file.iter_children()
@@ -4969,6 +4966,21 @@ class ModelBuilder:
             ModelBuilder.__has_staging_collision_descendant(child)
             for child in system_file.iter_children()
         )
+
+    @staticmethod
+    def __classify_rendered_local_origin(root: SystemFile) -> tuple[str, bool]:
+        """Read staging origin and collision together for a rendered Local tree."""
+        staging = False
+        pending = [root]
+        while pending:
+            source = pending.pop()
+            if source.has_staging_collision:
+                return "staging", True
+            # Only custody flags contribute to rendered origin.
+            staging = staging or source.is_staging or source.has_staging_origin is True
+            if source.has_children:
+                pending.extend(source.iter_children())
+        return ("staging" if staging else "final"), False
 
     @staticmethod
     def __clone_system_file(system_file: SystemFile,
@@ -8394,11 +8406,13 @@ class ModelBuilder:
         )
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
-        self.__cached_unresolved_staging_collision_file_ids = {
-            file_id
-            for file_id, local_file in effective_local_files.items()
-            if self.__has_staging_collision_descendant(local_file)
-        }
+        candidate_local_source_origins: dict[str, str] = {}
+        self.__cached_unresolved_staging_collision_file_ids = set()
+        for file_id, local_file in effective_local_files.items():
+            origin, has_collision = self.__classify_rendered_local_origin(local_file)
+            candidate_local_source_origins[file_id] = origin
+            if has_collision:
+                self.__cached_unresolved_staging_collision_file_ids.add(file_id)
         self.__cached_terminalizable_staging_collision_file_ids = set()
         for file_id in self.__cached_unresolved_staging_collision_file_ids:
             leaf_observer = None
@@ -8451,10 +8465,8 @@ class ModelBuilder:
                 self.__cached_terminalizable_staging_collision_file_ids.add(file_id)
         remote_files = self.__remote_files()
         all_file_ids: set[str] = set(effective_local_files).union(remote_files)
-        source_file_ids: set[str] = set(effective_local_files).union(remote_files)
-        for status_file_id in self.__lftp_statuses.keys():
-            status = self.__lftp_statuses[status_file_id]
-            if status_file_id not in source_file_ids and \
+        for status_file_id, status in self.__lftp_statuses.items():
+            if status_file_id not in all_file_ids and \
                     self.__nested_lftp_status_root_file_id(status, remote_files) is None:
                 all_file_ids.add(status_file_id)
 
@@ -8462,40 +8474,23 @@ class ModelBuilder:
         # path-pair-scoped roots. Establish that ambiguity before root states
         # are rendered; the later visibility pass retains the suppression only
         # while the ambiguity still exists.
-        source_name_counts: Dict[str, int] = {}
-        for file_id in all_file_ids:
-            source = effective_local_files.get(file_id) or remote_files.get(file_id)
-            if source is None:
-                status = self.__lftp_statuses.get(file_id)
-                source_name = status.name if status is not None else file_id
-            else:
-                source_name = source.name
-            source_name_counts[source_name] = source_name_counts.get(source_name, 0) + 1
-        self.__suppressed_ambiguous_extracted_file_names = {
-            file_name
-            for file_name, count in source_name_counts.items()
-            if count > 1 and file_name in self.__extracted_files
-        }
+        self.__suppressed_ambiguous_extracted_file_names = set()
+        if self.__extracted_files:
+            seen_extracted_names: set[str] = set()
+            for file_id in all_file_ids:
+                source = effective_local_files.get(file_id) or remote_files.get(file_id) or self.__lftp_statuses.get(file_id)
+                name = source.name if source is not None else file_id
+                if name in self.__extracted_files:
+                    if name in seen_extracted_names:
+                        self.__suppressed_ambiguous_extracted_file_names.add(name)
+                    seen_extracted_names.add(name)
 
         built_root_files: List[_BuiltRootFile] = []
-        candidate_local_source_origins: dict[str, str] = {}
         candidate_regular_final_mtimes: dict[str, int] = {}
         for file_id in all_file_ids:
             remote = remote_files.get(file_id, None)
             local = effective_local_files.get(file_id, None)
-            if not isinstance(local, SystemFile):
-                candidate_local_source_origins[file_id] = "unknown"
-            elif local.is_staging or local.has_staging_origin is True or \
-                    file_id in self.__cached_unresolved_staging_collision_file_ids or \
-                    self.__has_staging_ambiguity_descendant(
-                        local, include_status_sidecar=False,
-                    ):
-                candidate_local_source_origins[file_id] = "staging"
-            else:
-                # ``has_staging_origin is None`` is normal for a scanned final
-                # tree. Classify from the effective source tree instead of
-                # treating an absent provenance hint as proof of staging.
-                candidate_local_source_origins[file_id] = "final"
+            local_origin = candidate_local_source_origins.setdefault(file_id, "unknown")
             input_facts = self.__input_witness_root(input_witness, file_id, remote, local) if input_witness is not None and \
                 input_witness["root_rows_sampled"] < input_witness["root_row_limit"] and \
                 (not input_witness["priority_roots"] or file_id in input_witness["priority_roots"]) else None
@@ -8539,7 +8534,7 @@ class ModelBuilder:
                     model_file.complete_local_coverage is True and
                     not self.__has_staging_ambiguity_descendant(
                         local, candidate_final_provenance=True)):
-                candidate_local_source_origins[file_id] = "final"
+                candidate_local_source_origins[file_id] = local_origin = "final"
             if mixed_root_trace_enabled:
                 self.__record_mixed_root_decision(
                     file_id,
@@ -8616,7 +8611,7 @@ class ModelBuilder:
             )
             awaiting_child_placement = (
                 model_file.state == ModelFile.State.DEFAULT and model_file.complete_local_coverage
-                and candidate_local_source_origins[file_id] == "staging" and remote is not None and remote.is_dir
+                and local_origin == "staging" and remote is not None and remote.is_dir
                 and model_file.remote_has_transferable_content
                 and status is None and not is_stopped and file_id not in self.__current_child_directories
                 and file_id not in self.__move_failed_files and file_id not in self.__final_move_succeeded_files
@@ -8633,7 +8628,7 @@ class ModelBuilder:
             if (
                 model_file.state == ModelFile.State.DOWNLOADED
                 and model_file.complete_local_coverage
-                and candidate_local_source_origins[file_id] == "final"
+                and local_origin == "final"
                 and remote is not None
                 and local is not None
                 and type(local.mtime_ns) is int
@@ -8645,7 +8640,7 @@ class ModelBuilder:
             else:
                 self.__verified_staged_placement_views.pop(file_id, None)
             if (arbitration_source == "staging_completion_without_live_status" and
-                    candidate_local_source_origins[file_id] == "staging" and
+                    local_origin == "staging" and
                     model_file.state == ModelFile.State.DOWNLOADED and
                     model_file.complete_local_coverage and not model_file.final_move_succeeded):
                 # The internal Downloaded candidate still drives the normal

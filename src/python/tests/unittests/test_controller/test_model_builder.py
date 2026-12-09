@@ -5955,6 +5955,36 @@ class TestModelBuilder(unittest.TestCase):
         self.assertFalse(release.complete_local_coverage)
         self.assertEqual("default", Controller._model_record_visible_state(release))
 
+    def test_rendered_local_origin_preserves_collision_and_sidecar_distinctions_by_pair(self):
+        local_roots = []
+        remote_roots = []
+        for pair in ("final", "staged", "collision"):
+            for roots in (local_roots, remote_roots):
+                root = SystemFile("shared", 10, True)
+                root.path_pair_id = pair
+                nested = SystemFile("nested", 10, True)
+                leaf = SystemFile("payload.bin", 10)
+                if roots is local_roots:
+                    nested.is_staging = pair != "final"
+                    leaf.status_sidecar_ready = pair == "final"
+                    leaf.has_staging_collision = pair == "collision"
+                nested.add_child(leaf)
+                root.add_child(nested)
+                roots.append(root)
+
+        self.model_builder.set_local_files(local_roots)
+        self.model_builder.set_remote_files(remote_roots)
+        model = self.model_builder.build_model()
+        expected_origins = {
+            ModelFile.build_file_id("shared", pair): origin
+            for pair, origin in (("final", "final"), ("staged", "staging"), ("collision", "staging"))
+        }
+        collision_id = ModelFile.build_file_id("shared", "collision")
+        self.assertEqual(set(expected_origins), model.get_file_ids())
+        self.assertEqual(expected_origins, model._model_builder_candidate_local_source_origins)
+        self.assertEqual({collision_id}, self.model_builder.get_unresolved_staging_collision_file_ids())
+        self.assertEqual({collision_id}, self.model_builder.get_terminalizable_staging_collision_file_ids())
+
     def test_terminal_collision_identity_accepts_fractional_remote_mtime_at_portable_second(self):
         remote_mtime_ns = 1786400003000000100
         remote_root = SystemFile("release", 10, True)
