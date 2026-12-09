@@ -4588,7 +4588,7 @@ class _ControllerCoreAccess:
         self, name: str, path_pair_id: Optional[str] = None
     ) -> "Controller.MoveFromStagingResult": ...
     def _Controller__queue_delete_local_process(
-        self, file: ModelFile, post_callback: Callable[[], None], command: object = None
+        self, file: ModelFile, post_callback: Callable[[], None]
     ) -> None: ...
     def _Controller__record_breadcrumb(
         self, stage: str, message: str, details: Optional[dict[str, object]] = None,

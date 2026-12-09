@@ -6,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from logging import Logger
+from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from time import monotonic
 from typing import TYPE_CHECKING, Callable, ContextManager, Iterator, TypeVar
@@ -22,7 +23,8 @@ from common.performance_diagnostics import (
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
-from .delete.delete_process import DeleteProcess
+from .delete.delete_plan import LocalDeleteProof
+from .delete.delete_process import DeleteLocalProcess, DeleteProcess
 from .delete_ingress import DeleteAdmissions, LocalDeletePreparation
 
 if TYPE_CHECKING:
@@ -83,15 +85,6 @@ class CommandProcess:
         if self.started_at_monotonic is None:
             self.started_at_monotonic = monotonic()
 
-    @classmethod
-    def for_delete(
-            cls, command: Controller.Command, file: ModelFile, process: AppOneShotProcess,
-            post_callback: Callable[[], None], logger: MultiprocessingLogger, *, await_completion: bool,
-    ) -> CommandProcess:
-        process.set_mp_log_queue(logger.queue, logger.log_level)
-        return cls(command, file.file_id, file.name, process, post_callback, await_completion,
-                   event_file=file.detached_snapshot())
-
     @property
     def next_result_poll_deadline(self) -> float | None:
         if self.disposal is not None or self.result_receipt is not None:
@@ -122,6 +115,17 @@ class CommandProcess:
             except Exception:
                 continue
 
+    def result_fields(self, removed: int | None = None, known: bool = False,
+                      partial: bool | None = None) -> dict[str, object]:
+        if self.delete_local_planned_location_count is None:
+            return {}
+        return {
+            "delete_local_planned_location_count": self.delete_local_planned_location_count,
+            "delete_local_removed_location_count": removed,
+            "delete_local_result_known": known,
+            "delete_local_partial_failure": partial,
+        }
+
     def poll_result(self) -> dict[str, object] | None:
         """Return a diagnostic result, or None while its existing grace window is open."""
         planned = self.delete_local_planned_location_count
@@ -144,12 +148,7 @@ class CommandProcess:
         known = isinstance(outcome, dict) and outcome.get("known") is True and \
             type(removed) is int and 0 <= removed <= planned
         partial = outcome.get("partial") if known else None
-        return {
-            "delete_local_planned_location_count": planned,
-            "delete_local_removed_location_count": removed if known else None,
-            "delete_local_result_known": known,
-            "delete_local_partial_failure": partial if type(partial) is bool else None,
-        }
+        return self.result_fields(removed if known else None, known, partial if type(partial) is bool else None)
 
 
 class CommandProcesses:
@@ -199,6 +198,43 @@ class CommandProcesses:
         with command_lock:
             if not self.admissions.park(command):
                 self.admissions.cancel_proof(preparation)
+        return None
+
+    def launch(
+            self, command: Controller.Command, file: ModelFile,
+            target: LocalDeleteProof | Callable[[], AppOneShotProcess],
+            post_callback: Callable[[], None], logger: MultiprocessingLogger, command_lock: ContextManager[object],
+            *, provisional_stop_epoch: int | None = None,
+    ) -> CommandProcess | None:
+        """Keep the launch assets until the exact native lease is accepted or refused."""
+        event_file = file.detached_snapshot()
+        result = planned = None
+        if isinstance(target, LocalDeleteProof):
+            count = int(target.plan.delete_primary) + len(target.plan.additional_targets)
+            result, writer = Pipe(duplex=False) if count > 1 else (None, None)
+            process = DeleteLocalProcess(proof=target, result_writer=writer)
+            planned = count if result is not None else None
+            local = True
+        else:
+            process = target()
+            local = False
+        process.set_mp_log_queue(logger.queue, logger.log_level)
+        owner = CommandProcess(
+            command, file.file_id, file.name, process, post_callback, local, event_file=event_file,
+            delete_local_result=result, delete_local_planned_location_count=planned,
+            provisional_stop_epoch=provisional_stop_epoch,
+        )
+        with command_lock:
+            if self.start(owner):
+                return owner
+            callbacks = owner.reserve_callbacks(final=True)
+        # A refused launch has no child or feeder to join.
+        try:
+            process.close_queues()
+        except Exception:
+            process.logger.exception("Ignoring unstarted Delete process closure failure")
+        owner.close_result()
+        owner.notify_unstarted(callbacks)
         return None
 
     def start(self, owner: CommandProcess) -> bool:

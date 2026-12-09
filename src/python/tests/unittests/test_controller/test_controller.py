@@ -8180,7 +8180,7 @@ class TestController(unittest.TestCase):
         diff_models.return_value = [SimpleNamespace(change=ModelDiff.Change.ADDED, new_file=file)]
         selected = self._zero_byte_auto_purge_path(file)
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__update_model()
             delete_local_process.assert_not_called()
             self.controller._Controller__model_builder.has_changes.return_value = False
@@ -8229,7 +8229,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pairs_by_id["pair-a"] = SimpleNamespace(local_path="/local/a")
         self.controller._Controller__path_pair_staging_paths["pair-a"] = "/local/a/incomplete"
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__update_model()
             self.assertEqual({file.file_id}, self.controller._Controller__pending_auto_purge_file_ids)
 
@@ -8283,7 +8283,7 @@ class TestController(unittest.TestCase):
                 receipt = Future()
                 self.assertTrue(receipt.set_running_or_notify_cancel())
                 with patch.object(owners, "submit", return_value=receipt) as submit, \
-                        patch("controller.controller.DeleteLocalProcess") as worker:
+                        patch("controller.command_cleanup.DeleteLocalProcess") as worker:
                     controller._Controller__queue_delete_local_process(file, MagicMock())
                     controller._Controller__process_commands()
                     submit.assert_called_once()
@@ -8354,7 +8354,7 @@ class TestController(unittest.TestCase):
             Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         )
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__update_model()
 
         delete_local_process.assert_not_called()
@@ -8457,11 +8457,11 @@ class TestController(unittest.TestCase):
 
         with self.subTest(action="delete_local"):
             child = install_nested_child(ModelFile.State.DEFAULT, local_size=10)
-            self.controller._Controller__queue_delete_local_process = MagicMock()
-            self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, child.file_id))
-            self.controller._Controller__process_commands()
-            self.controller._Controller__queue_delete_local_process.assert_called_once()
-            self.assertEqual(child.file_id, self.controller._Controller__queue_delete_local_process.call_args.args[0].file_id)
+            with patch.object(self.controller._Controller__command_processes, "launch", return_value=None) as launch:
+                self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, child.file_id))
+                self.controller._Controller__process_commands()
+            launch.assert_called_once()
+            self.assertEqual(child.file_id, launch.call_args.args[1].file_id)
 
         with self.subTest(action="delete_remote"):
             child = install_nested_child(ModelFile.State.DEFAULT)
@@ -10695,7 +10695,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.DOWNLOADING
         self._seed_pending_completion_command_recovery(file)
 
-        with patch.object(self.controller, "_Controller__queue_delete_local_process") as queue_delete:
+        with patch.object(self.controller._Controller__command_processes, "launch") as queue_delete:
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
             self.controller._Controller__process_commands()
 
@@ -10720,7 +10720,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_completion_progress_floor_overlay_ids = {file.file_id}
         self.controller._Controller__pending_completion_publications = {}
 
-        with patch.object(self.controller, "_Controller__queue_delete_local_process") as queue_delete:
+        with patch.object(self.controller._Controller__command_processes, "launch") as queue_delete:
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
             self.controller._Controller__process_commands()
 
@@ -11119,7 +11119,7 @@ class TestController(unittest.TestCase):
             "Transfer is still pending or active; Delete Local was rejected", 409,
         )
         self.controller._Controller__pending_queues._pending.pop(file.file_id)
-        with patch.object(self.controller, "_Controller__queue_delete_local_process") as queue_delete:
+        with patch.object(self.controller._Controller__command_processes, "launch") as queue_delete:
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
             self.controller._Controller__process_commands()
 
@@ -11139,7 +11139,7 @@ class TestController(unittest.TestCase):
         delete_callback = MagicMock()
         delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         delete.add_callback(delete_callback)
-        with patch.object(self.controller, "_Controller__queue_delete_local_process") as queue_delete:
+        with patch.object(self.controller._Controller__command_processes, "launch") as queue_delete:
             self.controller.queue_command(delete)
             self.controller._Controller__process_commands()
 
@@ -11184,7 +11184,7 @@ class TestController(unittest.TestCase):
         delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         delete.add_callback(delete_callback)
 
-        with patch.object(self.controller, "_Controller__queue_delete_local_process") as queue_delete:
+        with patch.object(self.controller._Controller__command_processes, "launch") as queue_delete:
             # Delete is already queued when retry preparation consumes the
             # intent and appends its Queue command behind it.
             self.controller.queue_command(delete)
@@ -11439,7 +11439,7 @@ class TestController(unittest.TestCase):
             "movies": SimpleNamespace(local_path="/local/movies")
         }
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             delete_local_process.return_value = process
             command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
@@ -11464,7 +11464,7 @@ class TestController(unittest.TestCase):
             for _ in range(Controller._MAX_CONCURRENT_COMMAND_PROCESSES)
         ])
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             delete_local_process.return_value = process
             command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
@@ -11514,7 +11514,7 @@ class TestController(unittest.TestCase):
 
         self.controller.logger.debug.side_effect = queue_duplicate_while_deferred
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__process_commands()
 
         delete_local_process.assert_not_called()
@@ -11539,7 +11539,7 @@ class TestController(unittest.TestCase):
         ])
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             delete_local_process.return_value = process
             callback = MagicMock()
@@ -11692,7 +11692,7 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__path_pairs_by_id = {"movies": SimpleNamespace(local_path=str(final))}
                 self.controller._Controller__path_pair_staging_paths = {"movies": str(stage)}
                 self._set_command_processes([])
-                with patch("controller.controller.DeleteLocalProcess") as worker:
+                with patch("controller.command_cleanup.DeleteLocalProcess") as worker:
                     command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
                     self.controller.queue_command(command)
                     self.controller._Controller__process_commands()
@@ -11729,7 +11729,7 @@ class TestController(unittest.TestCase):
             command.add_callback(callback)
 
             with patch.object(Lftp, "get_safe_file_artifact_delete_paths") as artifact_plan, \
-                    patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+                    patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 process = MagicMock()
                 process.is_alive.return_value = False
                 process.propagate_exception.return_value = None
@@ -11783,7 +11783,7 @@ class TestController(unittest.TestCase):
                 Lftp,
                 "get_safe_file_artifact_delete_paths",
                 return_value=(),
-            ) as artifact_plan, patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+            ) as artifact_plan, patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 process = MagicMock()
                 process.is_alive.return_value = False
                 process.propagate_exception.return_value = None
@@ -11834,7 +11834,7 @@ class TestController(unittest.TestCase):
             command.add_callback(callback)
 
             with patch.object(Lftp, "get_safe_file_artifact_delete_paths") as artifact_plan, \
-                    patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+                    patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 process = MagicMock()
                 process.is_alive.return_value = False
                 process.propagate_exception.return_value = None
@@ -11874,7 +11874,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__path_pair_staging_paths = {"movies": staging_root}
             command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
 
-            with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+            with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 process = MagicMock()
                 process.is_alive.return_value = False
                 process.propagate_exception.return_value = None
@@ -12071,8 +12071,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock(
             side_effect=settle_claim,
         )
-        self.controller._Controller__queue_delete_local_process = MagicMock(
-            return_value=SimpleNamespace(delete_local_planned_location_count=None),
+        self.controller._Controller__command_processes.launch = MagicMock(
+            return_value=SimpleNamespace(result_fields=lambda: {}),
         )
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
 
@@ -12091,8 +12091,8 @@ class TestController(unittest.TestCase):
             self.assertEqual(["settle", "plan"], order)
             self.controller._Controller__cancel_and_settle_collision_claim_for_refresh.assert_called_once_with()
             prepare.assert_called_once()
-            self.controller._Controller__queue_delete_local_process.assert_called_once()
-            proof = self.controller._Controller__queue_delete_local_process.call_args.kwargs["proof"]
+            self.controller._Controller__command_processes.launch.assert_called_once()
+            proof = self.controller._Controller__command_processes.launch.call_args.args[2]
             self.assertEqual((os.path.join(temp_dir.name, "final"), "sample-directory"), proof.plan.primary_target)
             self.assertEqual(((staging, "sample-directory", True),), proof.plan.additional_targets)
         finally:
@@ -12107,7 +12107,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__deferred_queue_intents_map().clear()
         callback = MagicMock()
         future = self.controller._Controller__collision_compare_future
-        self.controller._Controller__queue_delete_local_process = MagicMock()
+        self.controller._Controller__command_processes.launch = MagicMock()
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         command.add_callback(callback)
 
@@ -12122,7 +12122,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(409, callback.on_failure.call_args.args[1])
             callback.on_success.assert_not_called()
             prepare.assert_not_called()
-            self.controller._Controller__queue_delete_local_process.assert_not_called()
+            self.controller._Controller__command_processes.launch.assert_not_called()
             self.assertTrue(os.path.lexists(claimed))
             self.assertTrue(os.path.lexists(sidecar))
             self.assertFalse(os.path.lexists(original))
@@ -12156,8 +12156,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file.return_value = file
         actual_settle = self.controller._Controller__cancel_and_settle_collision_claim_for_refresh
         settle = self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock()
-        self.controller._Controller__queue_delete_local_process = MagicMock(
-            return_value=SimpleNamespace(delete_local_planned_location_count=None),
+        self.controller._Controller__command_processes.launch = MagicMock(
+            return_value=SimpleNamespace(result_fields=lambda: {}),
         )
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
 
@@ -12168,7 +12168,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
             settle.assert_not_called()
-            self.controller._Controller__queue_delete_local_process.assert_called_once()
+            self.controller._Controller__command_processes.launch.assert_called_once()
             self.assertTrue(os.path.lexists(claimed))
             self.assertTrue(os.path.lexists(sidecar))
             self.assertFalse(os.path.lexists(original))
@@ -12204,7 +12204,7 @@ class TestController(unittest.TestCase):
             command.add_callback(callback)
 
             with patch.object(Lftp, "get_safe_file_artifact_delete_paths") as artifact_plan, \
-                    patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+                    patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
 
@@ -12236,7 +12236,7 @@ class TestController(unittest.TestCase):
 
             with patch.object(Lftp, "get_safe_file_artifact_delete_paths",
                               wraps=Lftp.get_safe_file_artifact_delete_paths) as artifact_plan, \
-                    patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+                    patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 process = MagicMock()
                 delete_local_process.return_value = process
                 command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
@@ -13039,7 +13039,7 @@ class TestController(unittest.TestCase):
             return future
 
         with patch.object(owners, "submit", side_effect=park_native_start), \
-                patch("controller.controller.DeleteLocalProcess", side_effect=workers):
+                patch("controller.command_cleanup.DeleteLocalProcess", side_effect=workers):
             callbacks = {}
             for file_id in files:
                 command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file_id)
@@ -13127,7 +13127,7 @@ class TestController(unittest.TestCase):
 
             constructed, release = threading.Event(), threading.Event()
             children, readers = [], []
-            native_admission = controller._Controller__start_delete_worker
+            native_admission = owners.start
 
             def hold_existing_endpoints(**kwargs):
                 process = DeleteLocalProcess(**kwargs)
@@ -13149,8 +13149,8 @@ class TestController(unittest.TestCase):
             command.add_callback(callback)
             command.add_callback(duplicate)
             controller.queue_command(command)
-            with patch("controller.controller.DeleteLocalProcess", side_effect=hold_existing_endpoints), \
-                    patch.object(controller, "_Controller__start_delete_worker", side_effect=observe_admission), \
+            with patch("controller.command_cleanup.DeleteLocalProcess", side_effect=hold_existing_endpoints), \
+                    patch.object(owners, "start", side_effect=observe_admission), \
                     ThreadPoolExecutor(max_workers=1) as executor:
                 dispatch = executor.submit(process_commands)
                 try:
@@ -13238,7 +13238,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__last_remote_reconciliation_healthy = True
         self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             delete_local_process.return_value = process
             post_callback = MagicMock()
@@ -13268,7 +13268,7 @@ class TestController(unittest.TestCase):
             "movies": SimpleNamespace(local_path="/local/movies")
         }
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             process.is_alive.return_value = False
             process.propagate_exception.return_value = None
@@ -13318,7 +13318,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.return_value = set()
         return file
 
-    @patch("controller.controller.DeleteLocalProcess")
+    @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
         file = self._prepare_absent_terminal_move_delete()
         self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
@@ -13343,7 +13343,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.set_move_failed_files.assert_called_with(set())
         self.controller._Controller__model_builder.has_unresolved_staging_collision.assert_not_called()
 
-    @patch("controller.controller.DeleteLocalProcess")
+    @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_absent_terminal_move_failure_repair_fails_closed(self, delete_local_process):
         cases = (
             ("unreconciled", lambda file: self.controller._Controller__reconciled_local_path_pair_ids.clear()),
@@ -13384,7 +13384,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual(4, self.controller._Controller__persist.move_failure_counts[persisted_file_id])
         delete_local_process.assert_not_called()
 
-    @patch("controller.controller.DeleteLocalProcess")
+    @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_absent_non_move_failure_remains_missing(self, delete_local_process):
         file = ModelFile("missing", False)
         file.remote_size = 10
@@ -13432,7 +13432,7 @@ class TestController(unittest.TestCase):
             "movies": SimpleNamespace(local_path="/local/movies")
         }
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             process.is_alive.return_value = False
             process.propagate_exception.return_value = None
@@ -13599,7 +13599,7 @@ class TestController(unittest.TestCase):
                 file.path_pair_id: SimpleNamespace(local_path="/private/local-root")
             }
 
-            with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+            with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
                 process = MagicMock()
                 process.is_alive.return_value = False
                 process.propagate_exception.return_value = None
@@ -13831,7 +13831,7 @@ class TestController(unittest.TestCase):
             "movies": SimpleNamespace(local_path="/local/movies")
         }
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process:
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
             process.is_alive.return_value = False
             process.propagate_exception.side_effect = FileNotFoundError("/local/movies/dup")
@@ -23992,7 +23992,7 @@ class TestController(unittest.TestCase):
             command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
             command.add_callback(callback)
             with patch.object(self.controller._Controller__command_processes, "submit", return_value=future), \
-                    patch("controller.controller.DeleteLocalProcess") as worker:
+                    patch("controller.command_cleanup.DeleteLocalProcess") as worker:
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
                 self.assertIn(file.file_id, self.controller._Controller__pending_command_dispatch_file_ids)
@@ -27100,7 +27100,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model.get_file.return_value = file
             self.controller._Controller__path_pairs_by_id = {"movies": existing}
 
-            def delete_side_effect(file_arg, post_callback, *, command, **_kwargs):
+            def delete_side_effect(command, file_arg, _proof, post_callback, *_args, **_kwargs):
                 with self.assertRaises(PathPairError):
                     self.controller.reserve_path_pair_relocation(existing, updated)
                 return Controller.CommandProcessWrapper(
@@ -27113,7 +27113,7 @@ class TestController(unittest.TestCase):
                 )
 
             with patch.object(
-                self.controller, "_Controller__queue_delete_local_process", side_effect=delete_side_effect
+                self.controller._Controller__command_processes, "launch", side_effect=delete_side_effect
             ):
                 self.controller.queue_command(
                     Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
@@ -27445,7 +27445,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
         self.controller.queue_command(stale_delete)
 
-        with patch("controller.controller.DeleteLocalProcess") as delete_local_process, \
+        with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process, \
                 patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
             delete_local_process.return_value = MagicMock()
             self.controller._Controller__process_commands()
