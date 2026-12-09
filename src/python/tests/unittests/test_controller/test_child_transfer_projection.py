@@ -33,6 +33,12 @@ class CountingMirror(LftpJobStatus):
         self.total_transfer_state = leaf_status(12, 300)
         self.rows = rows
         self.reads = 0
+        self.root_reads = 0
+
+    @LftpJobStatus.total_transfer_state.getter
+    def total_transfer_state(self):
+        self.root_reads += 1
+        return super().total_transfer_state
 
     def get_active_file_transfer_states(self):
         self.reads += 1
@@ -58,17 +64,21 @@ def test_root_active_rows_keep_first_match_and_are_read_once_per_build():
     status = CountingMirror(pair, 7, [(first_path, leaf_status(11)), (first_path, leaf_status(77)),
                                       (f"nested/{names[1]}", leaf_status(22))])
     builder.set_lftp_statuses([status])
+    status.root_reads = 0
     rendered = builder.build_model()
     for name, size in ((names[0], 11), (names[1], 22)):
         row = rendered_child(rendered, pair, name)
         assert row.state == ModelFile.State.DOWNLOADING and row.transferred_size == size
     assert status.reads == 1
+    assert status.root_reads == 1
 
     replacement = CountingMirror(pair, 8, [(first_path, leaf_status(33))])
     builder.set_lftp_statuses([replacement])
+    replacement.root_reads = 0
     refreshed = builder.build_model()
     assert rendered_child(refreshed, pair, names[0]).transferred_size == 33
     assert status.reads == replacement.reads == 1
+    assert replacement.root_reads == 1
 
 
 def test_canonical_child_status_stop_and_local_completion_keep_exact_peer_scope():

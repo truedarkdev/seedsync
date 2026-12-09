@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lftp.job_status import LftpJobStatus
 
 
 @dataclass
@@ -28,6 +31,14 @@ class _TransferState(NamedTuple):
     percent_local: int | float | None
     speed: int | None
     eta: int | None
+
+
+class LiveTransferObservation(NamedTuple):
+    """The validated raw counters and their owner before scan or retained credit."""
+
+    status: LftpJobStatus
+    file_id: str
+    raw: _TransferState
 
 
 class RetainedProgressEviction(Enum):

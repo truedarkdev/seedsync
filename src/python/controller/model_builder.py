@@ -68,7 +68,7 @@ from .final_leaf_inventory import (
 )
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
-    build_retained_transfer_state, coalesce_resumed_progress, normalize_download_progress,
+    LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, normalize_download_progress,
     retained_progress_without_counters, snapshot_matches_job,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
@@ -4197,34 +4197,33 @@ class ModelBuilder:
                                          local: Optional[SystemFile],
                                          root_remote: Optional[SystemFile] = None,
                                          root_local: Optional[SystemFile] = None,
-                                         matching_lftp_job_id: Optional[int] = None,
-                                         matching_lftp_job_type: Optional[LftpJobStatus.Type | str] = None,
+                                         observation: LiveTransferObservation | None = None,
                                          ) -> Optional[_TransferState]:
         # A cold build can ask for this at every node before any transfer exists.
         if not self.__recent_live_transfer_snapshots:
             return None
         root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
-        if matching_lftp_job_id is not None:
+        matching_lftp_job_id = observation.status.id if observation is not None else None
+        if observation is not None and matching_lftp_job_id is not None:
             resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
                 file_id,
                 root_file_id,
                 matching_lftp_job_id,
-                matching_lftp_job_type,
+                observation.status.type,
             )
         else:
             resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
         if snapshot is None:
             return None
-        root_status = self.__lftp_statuses.get(snapshot.root_file_id)
+        current_status = self.__lftp_statuses.get(snapshot.root_file_id)
         stop_remote = root_remote if root_remote is not None else remote
         stop_local = root_local if root_local is not None else local
-        if self.__is_stopped_file(snapshot.root_file_id, stop_remote, stop_local, root_status):
+        if self.__is_stopped_file(snapshot.root_file_id, stop_remote, stop_local, current_status):
             self.__recent_live_transfer_snapshots.pop(
                 resolved_file_id if resolved_file_id is not None else file_id,
                 None
             )
             return None
-        current_status = self.__lftp_statuses.get(snapshot.root_file_id)
         if current_status is not None and matching_lftp_job_id is None:
             return None
         if current_status is not None and snapshot.lftp_job_id != matching_lftp_job_id:
@@ -4233,7 +4232,8 @@ class ModelBuilder:
             # unrelated authoritative reconciliation; a usable counter or a
             # newer identity still supersedes it and fails closed.
             try:
-                current_state = self.__transfer_state(current_status.total_transfer_state)
+                current_state = observation.raw if observation is not None and current_status is observation.status \
+                    else self.__transfer_state(current_status.total_transfer_state)
             except (ModelError, TypeError, ValueError, AttributeError):
                 current_state = None
             older_counterless_status = current_status.state == LftpJobStatus.State.RUNNING and \
@@ -8555,6 +8555,9 @@ class ModelBuilder:
                 local.path_pair_name if local else status.path_pair_name if status else None
             self.__apply_path_pair_metadata(model_file, path_pair_id, path_pair_name)
             root_seen_file_ids: set[str] = set()
+            observation = None
+            if status is not None and status.state == LftpJobStatus.State.RUNNING:
+                observation = LiveTransferObservation(status, status.file_id, self.__transfer_state(status.total_transfer_state))
             (
                 current_transfer_state,
                 recent_transfer_state,
@@ -8568,24 +8571,15 @@ class ModelBuilder:
                 local,
                 status,
                 is_stopped,
+                observation,
             )
-            fill_transfer_state = current_transfer_state
-            if fill_transfer_state is None:
-                fill_transfer_state = recent_transfer_state
-            if fill_transfer_state is None:
-                fill_transfer_state = retained_transfer_state
             self.__fill_model_file(
                 model_file,
                 remote,
                 local,
-                fill_transfer_state,
-                current_transfer_state is not None,
-                status.file_id if status is not None else None,
+                current_transfer_state or recent_transfer_state or retained_transfer_state,
                 live_transferred_file_ids,
-                self.__transfer_state(status.total_transfer_state) if status is not None and
-                status.state == LftpJobStatus.State.RUNNING else None,
-                status.id if status is not None else None,
-                status.type.value if status is not None else None,
+                live_observation=observation if current_transfer_state is not None else None,
                 file_id=file_id,
                 build_local_predicate_cache=build_local_predicate_cache,
                 numeric_credit_facts=input_facts,
@@ -8853,6 +8847,7 @@ class ModelBuilder:
         local: Optional[SystemFile],
         status: Optional[LftpJobStatus],
         is_stopped: bool,
+        observation: LiveTransferObservation | None,
     ) -> Tuple[
         Optional[_TransferState],
         Optional[_TransferState],
@@ -8866,16 +8861,13 @@ class ModelBuilder:
         recent_transfer_state = None
         retained_transfer_state = None
         arbitration_source = "scan_only"
-        source_current_transfer_state = self.__transfer_state(status.total_transfer_state) if status and \
-            status.state == LftpJobStatus.State.RUNNING else None
-        raw_current_transfer_state = source_current_transfer_state
-        if source_current_transfer_state is not None and status is not None:
+        raw_current_transfer_state = None
+        if observation is not None:
             raw_current_transfer_state = self.__split_running_transfer_state(
-                file_id, status, remote, local, source_current_transfer_state,
+                file_id, observation.status, remote, local, observation.raw,
             )
             raw_current_transfer_state = self.__apply_persisted_display_progress_floor(
-                file_id, raw_current_transfer_state, source_current_transfer_state,
-                remote, local, status,
+                file_id, raw_current_transfer_state, observation.raw, remote, local, observation.status,
             )
         current_transfer_state = raw_current_transfer_state if not is_stopped else None
         counterless_current_transfer_state = None
@@ -8888,39 +8880,23 @@ class ModelBuilder:
             # own the displayed bytes/progress during the handoff below.
             counterless_current_transfer_state = current_transfer_state
             current_transfer_state = None
-        if is_stopped and raw_current_transfer_state is not None:
+        if is_stopped and observation is not None and raw_current_transfer_state is not None:
             retained_transfer_state = build_retained_transfer_state(
                 raw_current_transfer_state.size_local,
                 remote.size if remote else None,
                 raw_current_transfer_state.percent_local
             )
-            self.__store_recent_live_transfer_snapshot(
-                model_file.file_id,
-                status.file_id if status is not None else model_file.file_id,
-                raw_current_transfer_state,
-                source_current_transfer_state,
-                status.id if status is not None else None,
-                status.type.value if status is not None else None,
-                merge_matching_subset_floor=False,
+            snapshot = (
+                model_file.file_id, observation.file_id, raw_current_transfer_state, observation.raw,
+                observation.status.id, observation.status.type.value,
             )
-            self.__store_retained_stopped_transfer_snapshot(
-                model_file.file_id,
-                status.file_id if status is not None else model_file.file_id,
-                raw_current_transfer_state,
-                source_current_transfer_state,
-                status.id if status is not None else None,
-                status.type.value if status is not None else None,
-            )
+            self.__store_recent_live_transfer_snapshot(*snapshot, merge_matching_subset_floor=False)
+            self.__store_retained_stopped_transfer_snapshot(*snapshot)
             arbitration_source = "retained_stopped_snapshot_from_live_status"
-        elif current_transfer_state is not None:
+        elif observation is not None and current_transfer_state is not None:
             current_transfer_state = self.__coalesce_retained_stopped_transfer_state(
-                file_id,
-                status.file_id if status is not None else model_file.file_id,
-                remote,
-                current_transfer_state,
-                source_current_transfer_state,
-                status.id if status is not None else None,
-                status.type if status is not None else None,
+                file_id, observation.file_id, remote, current_transfer_state, observation.raw,
+                observation.status.id, observation.status.type,
             )
             arbitration_source = "live_status"
             if current_transfer_state != raw_current_transfer_state:
@@ -8938,26 +8914,21 @@ class ModelBuilder:
             arbitration_source = "retained_stopped_snapshot_without_live_progress" \
                 if retained_transfer_state is not None else \
                 "suppressed_stopped_live_status" if is_stopped else "live_status_without_transfer_state"
-        if current_transfer_state is None and status is not None and \
-                status.state == LftpJobStatus.State.RUNNING and not is_stopped:
+        if current_transfer_state is None and observation is not None and not is_stopped:
             # A target-bearing RUNNING status can briefly publish no usable
             # root counters while its completion/scan handoff is in flight.
             # Reuse the Builder-owned snapshot only for the same LFTP job;
             # replacement identities must fail closed rather than inherit an
             # older lifecycle's progress.
             recent_transfer_state = self.__get_recent_live_transfer_state(
-                file_id,
-                remote,
-                local,
-                matching_lftp_job_id=status.id,
-                matching_lftp_job_type=status.type,
+                file_id, remote, local, observation=observation,
             )
             if recent_transfer_state is not None:
                 _, recent_snapshot = self.__resolve_recent_live_transfer_snapshot(
-                    file_id, status.file_id,
+                    file_id, observation.file_id,
                 )
                 if recent_snapshot is not None and type(recent_snapshot.lftp_job_id) is int and \
-                        recent_snapshot.lftp_job_id > status.id:
+                        recent_snapshot.lftp_job_id > observation.status.id:
                     # Keep a newer direct projection authoritative while an
                     # older counterless row is reconciled with another root.
                     # Treat its retained state as current for stoppability so
@@ -9106,8 +9077,13 @@ class ModelBuilder:
                     canonical, root_transfers if not _child_is_stopped else None, _child_full_path,
                 )
                 _child_live_status = live.status
-                _child_current_transfer_state = self.__transfer_state(live.raw_transfer) \
-                    if live.has_current_transfer else None
+                observation = None
+                if live.has_current_transfer:
+                    assert _child_live_status is not None
+                    observation = LiveTransferObservation(
+                        _child_live_status, _child_live_status.file_id, self.__transfer_state(live.raw_transfer),
+                    )
+                _child_current_transfer_state = observation.raw if observation is not None else None
                 _child_recent_transfer_state = None
                 if _child_current_transfer_state is None and not root_has_status and _child_status is None:
                     _child_recent_transfer_state = self.__get_recent_live_transfer_state(
@@ -9125,31 +9101,23 @@ class ModelBuilder:
                 _child_model_file.state = rendering.state
                 _child_arbitration_source = rendering.source
 
-                _child_raw_transfer_state = _child_current_transfer_state
-                if _child_current_transfer_state is not None and \
-                        not _ancestor_has_staging_collision and not _is_dir:
+                if observation is not None and not _ancestor_has_staging_collision and not _is_dir:
                     _child_current_transfer_state = self.__combine_split_root_transfer_state(
-                        _child_current_transfer_state, _remote_child, _local_child,
+                        observation.raw, _remote_child, _local_child,
                         self.__recent_live_transfer_snapshots.get(_child_file_id) or
                         self.__retained_stopped_transfer_snapshots.get(_child_file_id),
-                        _child_live_status.id if _child_live_status is not None else None,
-                        _child_live_status.type if _child_live_status is not None else None,
+                        observation.status.id, observation.status.type,
                         self.__fresh_checkpoint_bytes(_child_file_id, _remote_child, _local_child)
-                        if _child_current_transfer_state.size_local == 0 else 0,
+                        if observation.raw.size_local == 0 else 0,
                     )
                 # fill the rest
                 self.__fill_model_file(
                     _child_model_file,
                     _remote_child,
                     _local_child,
-                    _child_current_transfer_state if _child_current_transfer_state is not None
-                    else _child_recent_transfer_state,
-                    _child_current_transfer_state is not None,
-                    _child_live_status.file_id if _child_live_status is not None else None,
+                    _child_current_transfer_state or _child_recent_transfer_state,
                     live_transferred_file_ids,
-                    raw_transfer_state=_child_raw_transfer_state,
-                    lftp_job_id=_child_live_status.id if _child_live_status is not None else None,
-                    lftp_job_type=_child_live_status.type.value if _child_live_status is not None else None,
+                    live_observation=observation,
                     file_id=_child_file_id,
                     ancestor_file_ids=child_ancestors,
                     build_local_predicate_cache=build_local_predicate_cache,
@@ -9240,12 +9208,8 @@ class ModelBuilder:
         remote: Optional[SystemFile],
         local: Optional[SystemFile],
         transfer_state: Optional[_TransferState],
-        store_recent_snapshot: bool,
-        recent_snapshot_root_file_id: Optional[str],
         live_transferred_file_ids: Set[str],
-        raw_transfer_state: Optional[_TransferState] = None,
-        lftp_job_id: Optional[int] = None,
-        lftp_job_type: Optional[str] = None,
+        live_observation: LiveTransferObservation | None = None,
         file_id: Optional[str] = None,
         ancestor_file_ids: Optional[Tuple[str, ...]] = None,
         build_local_predicate_cache: Optional[dict[tuple[object, ...], bool]] = None,
@@ -9274,14 +9238,14 @@ class ModelBuilder:
 
         # set the downloading speed and eta
         if transfer_state:
-            if store_recent_snapshot:
+            if live_observation is not None:
                 self.__store_recent_live_transfer_snapshot(
                     effective_file_id,
-                    recent_snapshot_root_file_id if recent_snapshot_root_file_id is not None else effective_file_id,
+                    live_observation.file_id,
                     transfer_state,
-                    raw_transfer_state,
-                    lftp_job_id,
-                    lftp_job_type,
+                    live_observation.raw,
+                    live_observation.status.id,
+                    live_observation.status.type.value,
                     resolve_root_alias=not ancestor_file_ids,
                 )
             download_progress = normalize_download_progress(transfer_state.percent_local)
