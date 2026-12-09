@@ -138,7 +138,10 @@ from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist
-from .model_summary import ModelProgressPresentation, ModelSummary, ModelSummaryRow, ModelSummarySnapshot
+from .model_summary import (
+    ModelProgressPresentation, ModelSummary, ModelSummaryInputs, ModelSummaryRoot,
+    ModelSummarySnapshot, model_record_visible_state,
+)
 from .delete import DeleteLocalProcess, DeleteRemoteProcess
 from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope
 from system import SystemFile
@@ -940,7 +943,7 @@ class ModelPageCursorError(ControllerError):
 
 
 class ModelPageBusyError(ControllerError):
-    """The model page lock could not be acquired within the requested budget."""
+    """The model read lock could not be acquired within the requested budget."""
 
 
 class _ReverseModelSortKey:
@@ -5860,7 +5863,8 @@ class Controller:
         LFTP counters do not grant command authority. A saved folder Queue can
         report its own waiting state while the restart scanner revalidates it.
         """
-        published = self.__model.published_file(file.file_id if file_id is None else file_id)
+        file_id = file.file_id if file_id is None else file_id
+        published = self.__model.published_file(file_id)
         if published is None:
             return {
                 "download_progress": file.download_progress,
@@ -5874,56 +5878,19 @@ class Controller:
             "downloading_speed": published.downloading_speed,
             "eta": published.eta,
         }
-        if Controller.__startup_folder_is_published_queued(self.__model, file, published):
+        if Controller.__startup_folder_is_published_queued(self.__model, file, published, file_id):
             presentation["state"] = "queued"
         return presentation
 
     @staticmethod
-    def __startup_folder_is_published_queued(model: Model, file: ModelFile, published: ModelFile) -> bool:
+    def __startup_folder_is_published_queued(
+            model: Model, file: ModelFile, published: ModelFile, file_id: str | None = None,
+    ) -> bool:
         return file.is_dir and file.state == ModelFile.State.DEFAULT and \
-            model.has_startup_folder_queue(file.file_id) is True and published.state == ModelFile.State.QUEUED
+            model.has_startup_folder_queue(file.file_id if file_id is None else file_id) is True and \
+            published.state == ModelFile.State.QUEUED
 
-    @staticmethod
-    def _model_record_visible_state(file: ModelFile) -> str:
-        if (file.final_move_active or file.final_move_pending and file.complete_local_coverage) and \
-                not file.explicitly_stopped and not file.final_move_succeeded and \
-                file.state in {
-                    ModelFile.State.DEFAULT,
-                    ModelFile.State.DOWNLOADING,
-                    ModelFile.State.DOWNLOADED,
-                }:
-            return "moving"
-        if file.local_present and not file.remote_has_transferable_content:
-            if not (file.final_move_pending and file.complete_local_coverage):
-                return "local_only"
-        has_display_union = file.display_size_total is not None and \
-            file.display_transferred_size is not None
-        has_complete_display_union = file.display_size_total is not None and \
-            file.display_transferred_size is not None and file.display_size_total > 0 and \
-            file.display_transferred_size >= file.display_size_total
-        progress_total = file.display_size_total if has_display_union else file.remote_size
-        progress_transferred = file.display_transferred_size if has_display_union else file.transferred_size
-        has_complete_progress = file.complete_local_coverage and \
-            (not has_display_union or has_complete_display_union) and \
-            not file.explicitly_stopped
-        has_retained_progress = (
-            file.remote_has_transferable_content
-            and (progress_total or 0) > 0
-            and ((progress_transferred or 0) > 0 or (file.download_progress or 0) > 0)
-        )
-        if file.state in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED) and \
-                file.explicitly_stopped:
-            return "stopped"
-        if file.state == ModelFile.State.DEFAULT:
-            if has_complete_progress:
-                return "downloaded"
-            if file.is_dir and file.current_child_active:
-                return "downloading"
-            if has_retained_progress:
-                return "stopped"
-        if file.state == ModelFile.State.DOWNLOADED:
-            return "downloaded"
-        return file.state.name.lower()
+    _model_record_visible_state = staticmethod(model_record_visible_state)
 
     @staticmethod
     def __scoped_file_path(scope_id: str, file_id: str) -> str:
@@ -6243,8 +6210,11 @@ class Controller:
                 covered=True,
             )
 
-    def __capture_model_summary(self, max_age_seconds: float) -> ModelSummarySnapshot:
+    def __capture_model_summary(
+            self, max_age_seconds: float,
+    ) -> tuple[Model, int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
         now = time.monotonic()
+        model = self.__model
         builder = getattr(self, "_Controller__model_builder", None)
         inventory_snapshot = getattr(builder, "local_library_inventory_snapshot", None)
         revision, inventory = inventory_snapshot() if callable(inventory_snapshot) else (0, {})
@@ -6253,39 +6223,66 @@ class Controller:
         if summary is None:
             summary = self.__model_summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
 
-        def rows() -> Iterator[ModelSummaryRow]:
-            for file_id, file in self.__model.iter_file_items():
-                progress = self._model_file_progress_presentation(file, file_id)
-                published_state = progress.get("state")
-                remote_size = file.remote_size
-                total = file.display_size_total
-                completed = file.display_transferred_size
-                transferred = progress["transferred_size"]
-                if completed is None:
-                    completed = transferred if transferred is not None else file.local_size
-                yield ModelSummaryRow(
-                    file.path_pair_id, file.path_pair_name, published_state or self._model_state_name(file),
-                    published_state or self._model_record_visible_state(file), file.state == ModelFile.State.DOWNLOADING,
-                    remote_size, total if total is not None else remote_size, completed, transferred,
-                    progress["downloading_speed"], progress["eta"],
+        def roots() -> Iterator[ModelSummaryRoot]:
+            for file_id, file in model.iter_file_items():
+                published = model.published_file(file_id)
+                counters = published if published is not None else file
+                startup_queued = published is not None and Controller.__startup_folder_is_published_queued(
+                    model, file, published, file_id,
+                )
+                yield ModelSummaryRoot(
+                    file.path_pair_id, file.path_pair_name, file.state, file.is_dir,
+                    file.final_move_active, file.final_move_pending, file.final_move_succeeded,
+                    file.complete_local_coverage, file.explicitly_stopped, file.local_present,
+                    file.remote_has_transferable_content, file.display_size_total, file.display_transferred_size,
+                    file.remote_size, file.transferred_size, file.download_progress, file.current_child_active,
+                    file.local_size, startup_queued, counters.transferred_size, counters.downloading_speed, counters.eta,
                 )
 
-        return summary.capture(
-            model_version=self.__model.version, now=now, max_age_seconds=max_age_seconds,
+        captured = summary.capture(
+            model_version=model.version, now=now, max_age_seconds=max_age_seconds,
             inventory_revision=revision, inventory=inventory,
             configured_pairs=getattr(self, "_Controller__path_pairs_by_id", {}),
             reconciled_local=self.__reconciled_local_path_pair_ids,
             reconciled_remote=self.__reconciled_remote_path_pair_ids,
             unknown_local=unknown_snapshot() if callable(unknown_snapshot) else (),
             scan_authority=getattr(self, "_Controller__scan_authority_snapshot", {}),
-            rows=rows,
+            roots=roots,
         )
+        return model, model.structure_generation, summary, captured
 
-    def get_model_summary(self, max_age_seconds: float = 0.0) -> dict[str, object]:
+    def __render_model_summary(
+            self, captured: tuple[Model, int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot],
+    ) -> dict[str, object]:
+        model, generation, owner, inputs = captured
+        if isinstance(inputs, ModelSummarySnapshot):
+            return inputs.payload()
+        snapshot = owner.aggregate(inputs)
+        # A newer model transaction need not wait for this read, and a
+        # completed read need not wait to cache an already captured result.
+        lock = self.__model_lock
+        if lock.acquire(blocking=False):
+            try:
+                if self.__model is model and model.version == snapshot.model_version and \
+                        model.structure_generation == generation:
+                    owner.remember(inputs, snapshot)
+            finally:
+                lock.release()
+        return snapshot.payload()
+
+    def get_model_summary(
+            self, max_age_seconds: float = 0.0, *, lock_timeout: float | None = None,
+    ) -> dict[str, object]:
         """Return compact root-only counts from one model snapshot."""
-        with self.__model_lock:
-            summary = Controller.__capture_model_summary(self, max_age_seconds)
-        return summary.payload()
+        lock = self.__model_lock
+        acquired = lock.acquire() if lock_timeout is None else lock.acquire(timeout=lock_timeout)
+        if not acquired:
+            raise ModelPageBusyError("model summary lock acquisition timed out")
+        try:
+            captured = Controller.__capture_model_summary(self, max_age_seconds)
+        finally:
+            lock.release()
+        return Controller.__render_model_summary(self, captured)
 
     def notify_model_summary_changed(self) -> None:
         """Publish a bounded summary-only state change without altering roots."""
@@ -6298,9 +6295,15 @@ class Controller:
         if diagnostics is not None:
             diagnostics.increment("model_summary_snapshot_registrations")
         with self.__model_lock:
-            summary = self.__capture_model_summary(0.0)
-            self.__model.add_listener(listener)
-        return summary.payload()
+            captured = Controller.__capture_model_summary(self, 0.0)
+            model = captured[0]
+            model.add_listener(listener)
+        try:
+            return Controller.__render_model_summary(self, captured)
+        except BaseException:
+            with self.__model_lock:
+                model.remove_listener(listener)
+            raise
 
     def is_scoped_model_stream_breadcrumb_enabled(self) -> bool:
         """Return the fail-closed gate for opt-in scoped-stream timing."""

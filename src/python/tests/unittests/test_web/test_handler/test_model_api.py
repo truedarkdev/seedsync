@@ -21,14 +21,14 @@ from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller
 from controller.controller import MODEL_LEGACY_SCOPE_ID, ModelPageBusyError
 from controller.model_builder import ModelBuilder
-from controller.model_summary import ModelSummarySnapshot
+from controller.model_summary import ModelSummary
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile, SystemScanner
 from web.handler.model_api import ModelApiHandler, ScopedModelListener, SummaryModelListener
 from web.auth_store import ApiKeyStore
-from web.web_app import WebApp
+from web.web_app import StreamShutdown, WebApp
 import bottle
 
 
@@ -290,8 +290,10 @@ class TestModelApi(unittest.TestCase):
             policy={"default": "off", "rules": {"model_api": "warning"}},
         )
         handler = ModelApiHandler(self.controller, breadcrumb_trace=trace)
-        self.controller.get_model_summary = MagicMock()
-        with patch.object(self.controller, "_Controller__model_lock") as model_lock:
+        with (
+            patch.object(self.controller, "_Controller__model_lock") as model_lock,
+            patch.object(Controller, "_Controller__capture_model_summary") as capture,
+        ):
             model_lock.acquire.return_value = False
             response = handler._ModelApiHandler__handle_summary()
 
@@ -315,7 +317,7 @@ class TestModelApi(unittest.TestCase):
         }, entry["details"])
         self.assertNotIn("/", str(entry))
         self.assertNotIn("secret", str(entry))
-        self.controller.get_model_summary.assert_not_called()
+        capture.assert_not_called()
         model_lock.release.assert_not_called()
 
     def test_model_page_snapshot_is_default_off_and_keeps_public_page_unchanged(self):
@@ -588,7 +590,7 @@ class TestModelApi(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertEqual([], trace.snapshot(category="model_api")["entries"])
-        self.controller.get_model_summary.assert_called_once_with()
+        self.controller.get_model_summary.assert_called_once_with(lock_timeout=0.25)
 
     def test_summary_lock_timeout_honors_disabled_policy(self):
         trace = BreadcrumbTraceCollector(
@@ -1964,27 +1966,32 @@ class TestModelApi(unittest.TestCase):
                 self.assertEqual(initial, snapshot)
                 self.assertIsNot(initial, snapshot)
 
-    def test_summary_snapshot_subscription_delivers_publication_during_payload_render(self):
+    def test_summary_snapshot_subscription_delivers_publication_during_aggregation(self):
         self.model.add_file(self._file("one", "pair-a"))
         version = self.model.version
-        listener = SummaryModelListener()
+        handler = ModelApiHandler(self.controller)
+        environ = {}
+        setup_testing_defaults(environ)
+        bottle.request.bind(environ)
+        bottle.response.bind()
+        stream = handler._ModelApiHandler__handle_summary_stream()
         lock = self.controller._Controller__model_lock
         capture_entered, release_capture = threading.Event(), threading.Event()
         render_entered, release_render = threading.Event(), threading.Event()
         publisher_blocked = threading.Event()
         iter_file_items = self.model.iter_file_items
-        payload = ModelSummarySnapshot.payload
+        aggregate = ModelSummary.aggregate
 
         def held_capture():
             capture_entered.set()
             self.assertTrue(release_capture.wait(5))
             return iter_file_items()
 
-        def held_payload(snapshot):
-            if snapshot.model_version == version:
+        def held_aggregate(summary, inputs):
+            if inputs.key.model_version == version:
                 render_entered.set()
                 self.assertTrue(release_render.wait(5))
-            return payload(snapshot)
+            return aggregate(summary, inputs)
 
         def publish():
             acquired = lock.acquire(blocking=False)
@@ -1997,9 +2004,13 @@ class TestModelApi(unittest.TestCase):
                 updated.state = ModelFile.State.DOWNLOADING
                 self.model.update_file(updated)
 
-        with patch.object(self.model, "iter_file_items", side_effect=held_capture), \
-                patch.object(ModelSummarySnapshot, "payload", held_payload), ThreadPoolExecutor(max_workers=2) as pool:
-            snapshot = pool.submit(self.controller.get_model_summary_and_add_listener, listener)
+        with (
+            patch.object(self.model, "iter_file_items", side_effect=held_capture),
+            patch.object(ModelSummary, "aggregate", held_aggregate),
+            patch.object(ModelApiHandler, "_SUMMARY_MIN_INTERVAL_SECONDS", 0),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            snapshot = pool.submit(next, stream)
             try:
                 self.assertTrue(capture_entered.wait(2))
                 publication = pool.submit(publish)
@@ -2007,18 +2018,94 @@ class TestModelApi(unittest.TestCase):
                 release_capture.set()
                 self.assertTrue(render_entered.wait(2))
                 publication.result(timeout=2)
-                self.assertEqual("model-summary-update", listener.take_next_event()["event"])
+                self.assertFalse(snapshot.done())
                 newer = pool.submit(self.controller.get_model_summary, max_age_seconds=60).result(timeout=2)
                 self.assertGreater(newer["model_version"], version)
                 self.assertEqual(1, newer["path_pairs"][0]["active_count"])
             finally:
                 release_capture.set()
                 release_render.set()
-            initial = snapshot.result(timeout=2)
+            try:
+                initial = json.loads(snapshot.result(timeout=2).split("data: ", 1)[1])
+                update = json.loads(next(stream).split("data: ", 1)[1])
+            finally:
+                stream.close()
         self.assertEqual(version, initial["model_version"])
         self.assertEqual(0, initial["path_pairs"][0]["active_count"])
+        self.assertEqual(newer, update)
         self.assertEqual(newer, self.controller.get_model_summary(max_age_seconds=60))
-        self.model.remove_listener(listener)
+        self.assertEqual([], self.model._Model__listeners)
+
+    def test_summary_pending_move_capture_is_immutable_and_old_capture_cannot_refresh_cache(self):
+        root = self._file("moving", "pair-a")
+        root.state = ModelFile.State.DOWNLOADED
+        root.complete_local_coverage = True
+        self.model.add_file(root)
+        render_entered, release_render = threading.Event(), threading.Event()
+        aggregate = ModelSummary.aggregate
+
+        def hold_first(summary, inputs):
+            if not render_entered.is_set():
+                render_entered.set()
+                self.assertTrue(release_render.wait(4))
+            return aggregate(summary, inputs)
+
+        with patch.object(ModelSummary, "aggregate", hold_first), ThreadPoolExecutor(max_workers=1) as pool:
+            delayed = pool.submit(self.controller.get_model_summary)
+            try:
+                self.assertTrue(render_entered.wait(2))
+                with self.controller._Controller__model_lock:
+                    self.model.retain_unpublished_move_pending(root.file_id, True)
+            finally:
+                release_render.set()
+            old = delayed.result(timeout=2)
+        current = self.controller.get_model_summary(max_age_seconds=60)
+        self.assertEqual(old["model_version"], current["model_version"])
+        self.assertEqual({"downloaded": 1}, old["path_pairs"][0]["visible_state_counts"])
+        self.assertEqual({"moving": 1}, current["path_pairs"][0]["visible_state_counts"])
+
+    def test_initial_summary_stream_releases_subscription_on_aggregation_failure(self):
+        handler = ModelApiHandler(self.controller)
+        environ = {}
+        setup_testing_defaults(environ)
+        bottle.request.bind(environ)
+        bottle.response.bind()
+        stream = handler._ModelApiHandler__handle_summary_stream()
+        stream.close()
+        self.assertEqual([], self.model._Model__listeners)
+
+        with patch.object(ModelSummary, "aggregate", side_effect=RuntimeError("aggregation failed")):
+            stream = handler._ModelApiHandler__handle_summary_stream()
+            with self.assertRaisesRegex(RuntimeError, "aggregation failed"):
+                next(stream)
+        self.assertEqual([], self.model._Model__listeners)
+
+    def test_initial_summary_stream_releases_subscription_if_shutdown_during_aggregation(self):
+        handler = ModelApiHandler(self.controller)
+        environ = {}
+        setup_testing_defaults(environ)
+        bottle.request.bind(environ)
+        bottle.response.bind()
+        shutdown = StreamShutdown()
+        stream = handler._ModelApiHandler__handle_summary_stream(shutdown)
+        entered, release = threading.Event(), threading.Event()
+        aggregate = ModelSummary.aggregate
+
+        def held_aggregate(summary, inputs):
+            entered.set()
+            self.assertTrue(release.wait(4))
+            return aggregate(summary, inputs)
+
+        with patch.object(ModelSummary, "aggregate", held_aggregate), ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(next, stream, None)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(1, shutdown.stop())
+            finally:
+                release.set()
+            self.assertIsNone(response.result(timeout=2))
+        self.assertEqual([], self.model._Model__listeners)
+        self.assertEqual(0, shutdown.stop())
 
     def test_summary_reuses_indexed_identity_and_reads_live_unpublished_move(self):
         root = self._file("moving", "pair-a")

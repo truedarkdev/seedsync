@@ -83,7 +83,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
                 controller._Controller__process_commands()
             assert entered.wait(1) and thread.is_alive()
             assert operation_count() == 1
-            controller.get_model_summary = lambda: {'model_version': 1}
+            controller.get_model_summary = lambda *, lock_timeout=None: {'model_version': 1}
             summary = client.get('/server/model/v1/summary')
             assert summary.status_code == 200 and summary.json['model_version'] == 1
             release.set()
@@ -764,7 +764,7 @@ def test_pending_stop_waiter_cap_does_not_block_unrelated_requests():
     backend.queue = MagicMock(return_value=True)
     backend._Lftp__last_command_timed_out = False
     controller._Controller__lftp = backend
-    controller.get_model_summary = lambda: {'model_version': 1}
+    controller.get_model_summary = lambda *, lock_timeout=None: {'model_version': 1}
     app = WebAppBuilder(ht.context, controller, ht.auto_queue_persist, ht.auth_store).build()
     client = _WebTestApp(app, extra_environ={'HTTP_AUTHORIZATION': 'Bearer ' + ht.integration_admin_secret})
     replies = {}
@@ -825,7 +825,7 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
     other.remote_size = 100
     controller._Controller__model.get_file.side_effect = lambda key: {'target.bin': target, 'other.bin': other}[key]
     controller._Controller__model_file_command_identities = ((target.file_id, target.name, None), (other.file_id, other.name, None))
-    controller.get_model_summary = lambda: {'model_version': 1}
+    controller.get_model_summary = lambda *, lock_timeout=None: {'model_version': 1}
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(side_effect=[True, False])
     backend.queue = MagicMock(return_value=True)

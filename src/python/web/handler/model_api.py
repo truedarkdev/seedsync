@@ -882,8 +882,9 @@ class ModelApiHandler(IHandler):
         # A fresh multi-pair scan can hold the model publication boundary long
         # enough to exceed clients' admission budget.  Fail explicitly rather
         # than letting the web worker retain an ambiguous, timed-out request.
-        model_lock = getattr(self.__controller, "_Controller__model_lock", None)
-        if model_lock is not None and not model_lock.acquire(timeout=self._SUMMARY_LOCK_TIMEOUT_SECONDS):
+        try:
+            summary = self.__controller.get_model_summary(lock_timeout=self._SUMMARY_LOCK_TIMEOUT_SECONDS)
+        except ModelPageBusyError:
             trace = self.__breadcrumb_trace
             if trace is not None:
                 try:
@@ -913,11 +914,6 @@ class ModelApiHandler(IHandler):
                     # Diagnostics must never change the 503 response or lock path.
                     pass
             return self.__json_response({"error": "model_summary_busy"}, status=503, summary=True)
-        try:
-            summary = self.__controller.get_model_summary()
-        finally:
-            if model_lock is not None:
-                model_lock.release()
         return self.__json_response(summary, summary=True)
 
     def __handle_summary_stream(self, stream_shutdown: Optional[StreamShutdown] = None) -> Iterator[str]:
@@ -925,14 +921,18 @@ class ModelApiHandler(IHandler):
         if shutdown.is_stopping():
             bottle.abort(503)
         listener = SummaryModelListener()
-        summary = self.__controller.get_model_summary_and_add_listener(listener)
         reconnect_id = bottle.request.get_header("Last-Event-ID", "").strip()
         bottle.response.content_type = "text/event-stream"
         bottle.response.cache_control = "no-cache"
 
         def stream() -> Iterator[str]:
             shutdown.register(listener.wake_event)
+            subscribed = False
             try:
+                if shutdown.is_stopping():
+                    return
+                summary = self.__controller.get_model_summary_and_add_listener(listener)
+                subscribed = True
                 if shutdown.is_stopping():
                     return
                 version = summary.get("model_version")
@@ -983,7 +983,8 @@ class ModelApiHandler(IHandler):
             finally:
                 shutdown.unregister(listener.wake_event)
                 listener.close()
-                self.__controller.remove_model_listener(listener)
+                if subscribed:
+                    self.__controller.remove_model_listener(listener)
         return stream()
 
     def __handle_roots(self, path_pair_id: str) -> HTTPResponse:
