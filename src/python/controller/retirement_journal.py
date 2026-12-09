@@ -518,6 +518,10 @@ def _regular_matches(path: str, identity: list[int], snapshot: str) -> bool:
     return path_identity(path) == identity and source_tree_snapshot(path, ignore_root_ctime=True).hex() == snapshot
 
 
+class NativeRenameHasMultipleLinks(Exception):
+    """The staged inode is ineligible for a detached rename."""
+
+
 @dataclass(frozen=True)
 class NativeRenameBinding:
     """The stable child paths behind one descriptor-anchored native rename."""
@@ -551,18 +555,25 @@ class NativeRenameBinding:
 
     def source_current(
             self, record: RetirementRecord, source: str, final: str, expected_source: os.stat_result,
+            *, require_single_link: bool = False,
     ) -> bool:
+        def leaf_current(opened: os.stat_result) -> bool:
+            if require_single_link and opened.st_nlink != 1:
+                raise NativeRenameHasMultipleLinks()
+            return (descriptor_identity_matches(expected_source, opened)
+                    and (opened.st_mode, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) ==
+                    (expected_source.st_mode, expected_source.st_size, expected_source.st_mtime_ns, expected_source.st_ctime_ns))
+
         opened = os.lstat(source)
         return (self._binding_current(record)
-                and descriptor_identity_matches(expected_source, opened)
-                and (opened.st_mode, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) ==
-                (expected_source.st_mode, expected_source.st_size, expected_source.st_mtime_ns, expected_source.st_ctime_ns)
+                and leaf_current(opened)
                 and self._matches(self.source, record)
                 and (source == self.source or (self._matches(source, record)
                                                and self._anchored_parent_current(record, source, "staging")))
                 and not path_exists(self.final)
                 and (final == self.final or (self._anchored_parent_current(record, final, "final")
-                                             and not path_exists(final))))
+                                             and not path_exists(final)))
+                and (not require_single_link or leaf_current(os.lstat(source))))
 
     def clear_rejected(self, record: RetirementRecord, *, already_missing: bool = False) -> bool:
         """Clear only the untouched source after an authoritative syscall rejection."""

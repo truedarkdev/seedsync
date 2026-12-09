@@ -18,18 +18,28 @@ from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
 from .placement_publication import PreparedNativeRename, prepare_native_child_rename
 from .retirement_journal import NativeRenameBinding, NativeRenameReceipt
-from .storage_geometry import backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts
+from .storage_geometry import (
+    backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
+)
 
 
 class NativeChildStep(Enum):
     IDLE = auto()
     WAITING = auto()
     PREPARED = auto()
+    RENAME_READY = auto()
     FALLBACK = auto()
     RETRY = auto()
     UNTOUCHED = auto()
     VERIFIED = auto()
     COMPLETED = auto()
+
+
+@dataclass(frozen=True)
+class NativeChildRenameResult:
+    layout_proven: bool
+    unavailable: OSError | None = None
+    error: Exception | None = None
 
 
 class NativeChildPlacement:
@@ -43,6 +53,8 @@ class NativeChildPlacement:
         self.binding = binding
         self._preparation: Future[PreparedNativeRename] | None = None
         self._preparation_lane: MoveCopyAttempt | None = None
+        self._rename: Future[NativeChildRenameResult] | None = None
+        self._inline_rename = False
         self._rejected: PreparedNativeRename | None = None
         self.prepared: PreparedNativeRename | None = None
         self.fallback: OSError | None = None
@@ -53,6 +65,8 @@ class NativeChildPlacement:
         self._handoff: Future[None] | None = None
 
     def poll(self) -> NativeChildStep:
+        if self._rename is not None:
+            return NativeChildStep.RENAME_READY if self._rename.done() else NativeChildStep.WAITING
         if self._preparation is not None:
             if not self._preparation.done():
                 return NativeChildStep.WAITING
@@ -96,6 +110,46 @@ class NativeChildPlacement:
 
     def has_rename_to_commit(self) -> bool:
         return self.paths is not None
+
+    def has_rename_permit(self) -> bool:
+        return self._rename is not None
+
+    def permits_detached_rename(self) -> bool:
+        return not self._inline_rename and self.prepared is not None and self.prepared.record is not None
+
+    def submit_rename(self, root: str, peer_roots: tuple[str | None, ...],
+                      operation: Callable[[], OSError | None]) -> bool:
+        lane = self._preparation_lane
+        if lane is None:
+            return False
+
+        def publish() -> NativeChildRenameResult:
+            try:
+                proven = retry_root_layout_is_disjoint(root, *self.binding.roots, peer_roots, linux_mountinfo_roots())
+            except (OSError, ValueError):
+                proven = False
+            if not proven:
+                return NativeChildRenameResult(False)
+            try:
+                return NativeChildRenameResult(True, unavailable=operation())
+            except Exception as error:
+                return NativeChildRenameResult(True, error=error.with_traceback(None))
+
+        self._rename = lane.run_native_child(publish)
+        return self._rename is not None
+
+    def harvest_rename(self) -> NativeChildRenameResult | None:
+        finished, self._rename = self._rename, None
+        assert finished is not None
+        try:
+            result = finished.result()
+        except OSError:
+            # A rejected lane launch never ran the typed native operation.
+            return None
+        except Exception as error:
+            return NativeChildRenameResult(True, error=error.with_traceback(None))
+        self._inline_rename = not result.layout_proven
+        return result
 
     def finish_rename(self) -> None:
         self.prepared = None
@@ -143,6 +197,15 @@ class NativeChildPlacement:
         self.paths = None
         if anchors is not None:
             anchors.close()
+
+    def close(self) -> None:
+        rename = self._rename
+        if rename is None or rename.done():
+            self.close_anchors()
+        else:
+            # The lane's bounded shutdown can return while the native syscall
+            # still owns the anchored parents.
+            rename.add_done_callback(lambda _: self.close_anchors())
 
     def verify(self, lane: MoveCopyAttempt) -> None:
         self._verification = lane.run_native_child(self.binding.settle_pending)
@@ -362,7 +425,11 @@ class NativeChildRecovery(Generic[_Authority]):
             self._inventory.cancelled.set()
         for attempt in self._attempts.values():
             if attempt.placement is not None:
-                attempt.placement.close_anchors()
+                attempt.placement.close()
+
+    def has_rename_permits(self) -> bool:
+        return any(attempt.placement is not None and attempt.placement.has_rename_permit()
+                   for _, attempt in self.snapshot())
 
     def retained_preparations(self, pair_id: str) -> int:
         return sum(attempt.scope.pair_id == pair_id and attempt.placement is not None

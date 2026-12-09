@@ -14,9 +14,10 @@ from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .native_child_placement import NativeChildPlacement
 from .placement_commands import PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
-from .placement_publication import MovePublicationDeferred, NativeChildMoveDeferred
+from .placement_publication import MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep
 from .private_move_copy import PreparedMoveCopy
 from .retry_root_proof import RootProof, RootProofAuthority
+from .storage_geometry import retry_root_logical_scopes
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,8 @@ class ChildPublicationBoundary:
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None,
                  native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-                 defer_native_settlement: bool = False) -> None:
+                 defer_native_settlement: bool = False,
+                 native_peer_roots: tuple[str | None, ...] | None = None) -> None:
         self._fence = fence
         self._stopped_parent_authorized = stopped_parent_authorized
         self._expected_child_stop = expected_child_stop
@@ -72,6 +74,7 @@ class ChildPublicationBoundary:
         self.native_sync_invalidation: int | None = None
         self.native_continuation: NativeChildMoveDeferred | None = None
         self.native_placement: NativeChildPlacement | None = None
+        self._native_peer_roots = native_peer_roots
 
     def defer_completed_scan(self) -> bool:
         return self._defer_completed_scan is not None and self._defer_completed_scan()
@@ -129,8 +132,27 @@ class ChildPublicationBoundary:
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
         return self.run_if_scope_current(operation)
 
+    def submit_native_rename(self, operation: Callable[[], OSError | None]) -> NativeChildPublishStep | None:
+        move, peer_roots = self.native_placement, self._native_peer_roots
+        if move is None or peer_roots is None or not move.permits_detached_rename():
+            return None
+        scope = self._fence.scope
+        aliases = PlacementCommandScope.retry(
+            scope.child, scope.pair_id, retry_root_logical_scopes(scope.child, *move.binding.roots),
+        )
+        submitted = False
+
+        def reserve() -> None:
+            nonlocal submitted
+            submitted = move.submit_rename(scope.root, peer_roots, operation)
+
+        if not self.run_if_scope_current(reserve, additional_scope=aliases):
+            return NativeChildPublishStep.REJECTED
+        return NativeChildPublishStep.RENAME if submitted else NativeChildPublishStep.RENAME_BUSY
+
     def run_if_scope_current(self, operation: Optional[Callable[[], object]] = None, *,
-                             native_already_renamed: bool = False) -> bool:
+                             native_already_renamed: bool = False,
+                             additional_scope: PlacementCommandScope | None = None) -> bool:
         scope = self._fence.scope
         with self._fence.controls() as controls:
             if (not self._scope_epoch_current()
@@ -141,6 +163,7 @@ class ChildPublicationBoundary:
                          (not native_already_renamed and not self._stopped_parent_authorized())))
                     or controls.stopped(scope.child, scope.pair_id) != self._expected_child_stop
                     or controls.overlaps(scope)
+                    or (additional_scope is not None and controls.overlaps(additional_scope))
                     or (self._prepared_source_current is not None and not self._prepared_source_current())):
                 return False
             if operation is not None:

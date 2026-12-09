@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from urllib.parse import quote, urlencode
 from unittest.mock import patch
 
@@ -96,6 +96,288 @@ def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tm
         controller.exit()
         for scanner in scans:
             scanner.close_queues()
+
+
+@pytest.mark.parametrize(("peer_pair", "control"), [
+    (PAIR, "normal"), ("pair-b", "normal"), (PAIR, "stop-delete"), ("pair-b", "refresh"),
+    (PAIR, "rename-error"), ("pair-b", "alias"), (PAIR, "shutdown"), ("pair-b", "hardlink"),
+    ("pair-b", "late-hardlink"),
+], ids=["same-pair", "cross-pair", "stop-delete", "refresh", "rename-error", "alias", "shutdown", "hardlink",
+        "late-hardlink"])
+def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer_pair, control):
+    controller, scans, roots, _, _, _, target_id, peer_id = _collision_controller(
+        tmp_path, peer_pair, shared_final=control == "alias",
+    )
+    stage, remote, final = roots[PAIR]
+    peer_stage, peer_remote, peer_final = roots[peer_pair]
+    staged_child, final_child = stage / ROOT / CHILD, final / ROOT / CHILD
+    remote_child = (remote / ROOT / "remaining.bin").rename(remote / ROOT / CHILD)
+    next_name = "next-peer"
+    (peer_remote / next_name).mkdir()
+    (peer_remote / next_name / "payload.bin").write_bytes(b"next transfer")
+    next_id = ModelFile.build_file_id(next_name, peer_pair)
+    peer_payload = peer_stage / "peer" / "payload.bin"
+    linked_source = peer_stage / "other-name.bin"
+    other_parent = "other-placement"
+    other_id = ModelFile.build_file_id(other_parent + "/part.bin", peer_pair)
+    for root in (peer_stage, peer_remote, peer_final):
+        (root / other_parent).mkdir()
+    other_remote, other_stage, other_final = (root / other_parent / "part.bin"
+                                            for root in (peer_remote, peer_stage, peer_final))
+    other_remote.write_bytes(b"independent completed child")
+    (other_remote.parent / "not-yet.bin").write_bytes(b"still remote")
+
+    persist = controller._Controller__persist
+    persist.move_failure_counts[target_id] = Controller._Controller__MAX_MOVE_FAILURES
+    controller._Controller__model_builder.set_move_failed_files({target_id})
+    fixture = web_fixtures.TestControllerHandler()
+    fixture.setUp()
+    web = WebAppBuilder(fixture.context, controller, fixture.auto_queue_persist, fixture.auth_store)
+    web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
+    wsgi = web.build()
+    headers = {"HTTP_AUTHORIZATION": "Bearer " + fixture.integration_admin_secret}
+
+    def command(action, name, file_id):
+        app = WebTestApp(wsgi, extra_environ=headers)
+        url = f"/server/command/{action}/{name}?{urlencode({'file_id': file_id})}"
+        return app.delete(url, expect_errors=True) if action == "delete_local" else app.post(url, expect_errors=True)
+
+    def peer_bytes():
+        return controller.get_model_root_updates(peer_pair, [peer_id])["records"][0]["transferred_size"]
+
+    def publish_peer_bytes(size):
+        peer_payload.write_bytes(b"x" * size)
+        controller._Controller__lftp.status.return_value = [_status(2, peer_pair, size)]
+        controller._Controller__next_lftp_status_poll_at = None
+
+    entered, release, queue_ingress, renamed = Event(), Event(), Event(), Event()
+    late_link_refused = Event()
+    timestamps = {}
+    anchored_parents = []
+    controller_closed = False
+    native_rename = placement_publication.rename_no_replace
+    source_current = retirement_journal.NativeRenameBinding.source_current
+    queue_command = controller.queue_command
+
+    def held_rename(source, destination):
+        selected = os.path.realpath(destination) == str(final_child)
+        if selected:
+            assert _inode_hash(staged_child) == expected and not final_child.exists()
+            assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+            if control == "late-hardlink":
+                assert late_link_refused.is_set()
+                assert current_thread().name != "SeedSyncNativeChild"
+                assert controller._Controller__child_final_move_failure_counts.get(CHILD_ID, 0) == 0
+                assert _inode_hash(linked_source) == expected
+                assert staged_child.stat().st_nlink == linked_source.stat().st_nlink == 2
+            anchored_parents.extend((os.path.dirname(source), os.path.dirname(destination)))
+            timestamps["rename_start"] = time.monotonic()
+            entered.set()
+            assert release.wait(7), "prepared child rename barrier expired"
+            timestamps["rename_release"] = time.monotonic()
+            if control == "rename-error":
+                raise OSError(errno.EIO, "fixture rejected the native rename")
+        result = native_rename(source, destination)
+        if selected:
+            renamed.set()
+        return result
+
+    def held_source_recheck(binding, record, source, destination, expected_source, **kwargs):
+        if control == "late-hardlink" and kwargs.get("require_single_link") and binding.source == str(staged_child):
+            assert _inode_hash(staged_child) == expected and staged_child.stat().st_nlink == 1
+            entered.set()
+            assert release.wait(7), "native source recheck barrier expired"
+            assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+            try:
+                return source_current(binding, record, source, destination, expected_source, **kwargs)
+            except retirement_journal.NativeRenameHasMultipleLinks:
+                late_link_refused.set()
+                raise
+        return source_current(binding, record, source, destination, expected_source, **kwargs)
+
+    def capture_queue(command):
+        if command.filename == next_id:
+            timestamps["queue_ingress"] = time.monotonic()
+            queue_ingress.set()
+        return queue_command(command)
+
+    def run_until_rename():
+        deadline = time.monotonic() + 4
+        while not entered.is_set() and time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.005)
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        with ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
+            assert _settle_request(http.submit(command, "queue", "peer", peer_id), controller.process).status_code == 200
+            peer_payload.parent.mkdir(exist_ok=True)
+            publish_peer_bytes(20)
+            deadline = time.monotonic() + 2
+            while peer_bytes() != 20 and time.monotonic() < deadline:
+                controller.process()
+            assert peer_bytes() == 20
+            staged_child.write_bytes(remote_child.read_bytes())
+            remote_stat = remote_child.stat()
+            os.utime(staged_child, ns=(remote_stat.st_atime_ns, remote_stat.st_mtime_ns))
+            expected = _inode_hash(staged_child)
+            if control == "hardlink":
+                assert roots[PAIR][0] != roots[peer_pair][0] and roots[PAIR][2] != roots[peer_pair][2]
+                os.link(staged_child, linked_source)
+                assert _inode_hash(linked_source) == expected
+                assert staged_child.stat().st_nlink == linked_source.stat().st_nlink == 2
+            scans[1].force_scan(PAIR)
+            scans[1].run_loop()
+            with patch.object(placement_publication, "rename_no_replace", side_effect=held_rename), \
+                    patch.object(retirement_journal.NativeRenameBinding, "source_current", held_source_recheck), \
+                    patch.object(controller, "queue_command", side_effect=capture_queue):
+                turn = processing.submit(run_until_rename)
+                queue = None
+                try:
+                    assert entered.wait(4)
+                    queue = http.submit(command, "queue", next_name, next_id)
+                    assert queue_ingress.wait(1)
+                    publish_peer_bytes(50)
+                    try:
+                        turn.result(timeout=0.35)
+                    except TimeoutError:
+                        held = []
+                        for label, mutex in (
+                            ("work_state", controller._Controller__work_state_lock),
+                            ("model", controller._Controller__model_lock),
+                            ("persist", persist._ControllerPersist__lock),
+                            ("refresh", controller._Controller__path_pair_refresh_lock),
+                            ("command_flow", controller._Controller__command_flow_lock),
+                            ("command_queue", controller._Controller__command_queue.mutex),
+                            ("scanner", scans[1].root_scan_admission_lock),
+                        ):
+                            if mutex.acquire(blocking=False):
+                                mutex.release()
+                            else:
+                                held.append(label)
+                        print(f"held rename {peer_pair} {control}: locks={held} "
+                              f"ingress_ms={(time.monotonic()-timestamps['queue_ingress'])*1000:.1f} "
+                              f"queue_done={queue.done()} bytes={peer_bytes() if 'model' not in held else None} "
+                              f"stage={peer_payload.stat().st_size}", flush=True)
+                        if control in ("alias", "hardlink"):
+                            assert held == ["work_state", "persist", "refresh", "command_flow", "command_queue"]
+                            assert not queue.done() and _inode_hash(staged_child) == expected
+                            release.set()
+                            turn.result(timeout=2)
+                            assert _settle_request(queue, controller.process).status_code == 200
+                            deadline = time.monotonic() + 2
+                            while CHILD_ID not in persist.downloaded_file_names and time.monotonic() < deadline:
+                                controller.process()
+                                time.sleep(0.005)
+                            assert CHILD_ID in persist.downloaded_file_names
+                            assert not staged_child.exists() and _inode_hash(final_child) == expected
+                            if control == "hardlink":
+                                assert _inode_hash(linked_source) == expected
+                                assert final_child.stat().st_nlink == linked_source.stat().st_nlink == 2
+                            return
+                        pytest.fail("The prepared native Final rename pinned ControllerJob")
+                    assert control not in ("alias", "hardlink"), "a physical cross-pair alias entered the detached rename route"
+                    assert _settle_request(queue, controller.process).status_code == 200
+                    queue_elapsed = time.monotonic() - timestamps["queue_ingress"]
+                    for mutex in (controller._Controller__work_state_lock, controller._Controller__model_lock,
+                                  persist._ControllerPersist__lock, controller._Controller__path_pair_refresh_lock,
+                                  controller._Controller__command_flow_lock, controller._Controller__command_queue.mutex):
+                        assert mutex.acquire(blocking=False), "a held rename retained a shared lock"
+                        mutex.release()
+                    published = []
+                    for target in (50, 75):
+                        publish_peer_bytes(target)
+                        deadline = time.monotonic() + 1
+                        while peer_bytes() != target and time.monotonic() < deadline:
+                            controller.process()
+                        assert peer_bytes() == target
+                        published.append(round((time.monotonic() - timestamps["queue_ingress"]) * 1000, 1))
+
+                    other_stage.write_bytes(other_remote.read_bytes())
+                    os.utime(other_stage, ns=(other_remote.stat().st_atime_ns, other_remote.stat().st_mtime_ns))
+                    other_expected = _inode_hash(other_stage)
+                    scans[1].force_scan(peer_pair)
+                    scans[1].run_loop()
+                    deadline = time.monotonic() + 2
+                    while other_id not in persist.final_move_succeeded_file_names and time.monotonic() < deadline:
+                        controller.process()
+                        time.sleep(0.005)
+                    assert other_id in persist.final_move_succeeded_file_names
+                    assert not other_stage.exists() and _inode_hash(other_final) == other_expected
+                    if control == "stop-delete":
+                        for action in ("delete_local", "queue"):
+                            response = _settle_request(http.submit(command, action, ROOT, target_id), controller.process)
+                            assert response.status_code == 409
+                            assert "awaiting durable settlement" in response.text
+                        controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                        controller._Controller__pending_completion_publications[target_id] = _PendingCompletionPublication(
+                            ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
+                        )
+                        assert _settle_request(http.submit(command, "stop", ROOT, target_id), controller.process).status_code == 200
+                        assert controller._Controller__is_explicitly_stopped(ROOT, PAIR)
+                    elif control == "refresh":
+                        generation = controller._Controller__path_pair_refresh_generation
+                        controller.refresh_path_pairs(wait=False)
+                        controller.process()
+                        assert controller._Controller__path_pair_refresh_generation == generation
+                        assert not controller._Controller__path_pair_refresh_requested
+                        assert not controller._Controller__deferred_path_pair_refresh.done()
+                    assert not release.is_set()
+                    assert _inode_hash(staged_child) == expected and not final_child.exists()
+                    print(f"held rename green {peer_pair} {control}: queue_ms={queue_elapsed*1000:.1f} "
+                          f"published_ms={published} independent_final=True", flush=True)
+                    if control == "shutdown":
+                        processing.submit(controller.exit).result(timeout=3)
+                        controller_closed = True
+                        assert not release.is_set() and all(os.path.isdir(path) for path in anchored_parents)
+                    elif control == "late-hardlink":
+                        os.link(staged_child, linked_source)
+                        assert not renamed.is_set() and _inode_hash(linked_source) == expected
+                finally:
+                    release.set()
+                    turn.result(timeout=2)
+                    if queue is not None and not queue.done():
+                        _settle_request(queue, controller.process)
+            if controller_closed:
+                assert renamed.wait(2)
+                deadline = time.monotonic() + 2
+                while any(os.path.exists(path) for path in anchored_parents) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                assert not any(os.path.exists(path) for path in anchored_parents)
+                assert not staged_child.exists() and _inode_hash(final_child) == expected
+                assert CHILD_ID not in persist.downloaded_file_names
+                assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+                return
+            deadline = time.monotonic() + 3
+            with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None), \
+                    patch.object(placement_publication, "rename_no_replace", side_effect=held_rename):
+                while (controller._Controller__native_children.find(CHILD_ID) is not None or
+                       control == "late-hardlink" and not final_child.exists()) and time.monotonic() < deadline:
+                    controller.process()
+                    scans[1].run_loop()
+                    time.sleep(0.005)
+            assert controller._Controller__native_children.find(CHILD_ID) is None
+            if control == "rename-error":
+                assert _inode_hash(staged_child) == expected and not final_child.exists()
+            else:
+                assert not staged_child.exists() and _inode_hash(final_child) == expected
+            assert (CHILD_ID in persist.downloaded_file_names) is (control in ("normal", "late-hardlink"))
+            if control == "late-hardlink":
+                assert late_link_refused.is_set() and renamed.is_set()
+                assert _inode_hash(linked_source) == expected
+                assert final_child.stat().st_nlink == linked_source.stat().st_nlink == 2
+            if control == "refresh":
+                assert controller._Controller__path_pair_refresh_completed_generation == generation + 1
+    finally:
+        release.set()
+        if not controller_closed:
+            controller.exit()
+        for scan in scans:
+            scan.close_queues()
 
 
 @pytest.mark.parametrize(("peer_pair", "control"), [
@@ -640,7 +922,11 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
             deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline:
                 controller.process()
-                scans[1].run_loop()
+                # This manually driven scanner should consume requested work,
+                # not invent a generation on every Controller tick. Startup
+                # Stage listings must be adopted by the scan that requested them.
+                if not scans[1]._ScannerProcess__scan_target_queue.empty():
+                    scans[1].run_loop()
                 pending = controller._Controller__native_children.find(CHILD_ID)
                 ready = controller.is_path_pair_reconciled(PAIR) and controller._Controller__startup_recovery_done
                 if (ready

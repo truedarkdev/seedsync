@@ -29,8 +29,13 @@ class MovePublicationDeferred(Exception):
 
 class NativeChildPublishStep(Enum):
     PREPARE = auto()
+    RENAME = auto()
+    RENAME_BUSY = auto()
     SETTLE = auto()
     REJECTED = auto()
+
+
+NativeChildRenameSubmission = Callable[[Callable[[], OSError | None]], NativeChildPublishStep | None]
 
 
 class NativeChildMoveDeferred(MovePublicationDeferred):
@@ -1058,6 +1063,7 @@ def _try_publish_native_stage(
         src: str, dst: str, parent: str, tracker: _MoveMutationTracker | None, boundary: PublicationFence | None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
         *, defer_native_settlement: bool = False, prepared_native: PreparedNativeRename | None = None,
+        submit_native_rename: NativeChildRenameSubmission | None = None,
 ) -> OSError | None:
     record = partial(_record_publication, tracker, src, dst, parent)
     try:
@@ -1075,14 +1081,30 @@ def _try_publish_native_stage(
         if intent is None:
             unavailable = _attempt_no_replace(lambda: rename_staging_no_replace(src, dst, tracker), boundary)
         else:
-            def rename() -> OSError | None:
+            def rename(*, require_single_link: bool = False) -> OSError | None:
                 if retirement_journal.path_exists(dst):
                     raise FileExistsError(errno.EEXIST, "destination already exists", dst)
                 if not prepared_native.marker_is_current(binding.path) or not binding.source_current(
-                        intent, src, dst, expected_source):
+                        intent, src, dst, expected_source, require_single_link=require_single_link):
                     raise OSError(errno.EAGAIN, "native retirement source changed before rename", src)
                 return rename_staging_no_replace(src, dst, tracker)
 
+            if submit_native_rename is not None and expected_source.st_nlink == 1:
+                def publish_detached() -> OSError | None:
+                    try:
+                        unavailable = rename(require_single_link=True)
+                    except OSError as error:
+                        record("publish", error)
+                        raise
+                    if unavailable is None:
+                        if tracker is not None:
+                            tracker.mutated()
+                        record("publish")
+                    return unavailable
+
+                step = submit_native_rename(publish_detached)
+                if step is not None:
+                    raise NativeChildMoveDeferred(step)
             try:
                 unavailable = _attempt_no_replace(rename, boundary)
             except (MovePublicationDeferred, FileExistsError):
@@ -1165,6 +1187,7 @@ def publish_staging_no_replace(
         defer_native_settlement: bool = False,
         prepared_native: PreparedNativeRename | None = None,
         rejected_native: OSError | None = None,
+        submit_native_rename: NativeChildRenameSubmission | None = None,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1238,6 +1261,7 @@ def publish_staging_no_replace(
         native_error = _try_publish_native_stage(
             src, dst, destination_parent, mutation_tracker, automatic_move_boundary, native_retirement,
             defer_native_settlement=defer_native_settlement, prepared_native=prepared_native,
+            submit_native_rename=submit_native_rename if source_kind is not None and source_stat.st_nlink == 1 else None,
         )
         if native_error is None:
             return
