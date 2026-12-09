@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, Thread
-from typing import AbstractSet, Callable, Optional
+from typing import AbstractSet, Callable, Optional, TypeVar
 import errno
 import hashlib
 import json
@@ -35,6 +35,7 @@ _DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _LOGGER = logging.getLogger(__name__)
 PhysicalLeaf = tuple[int, int, str]
+_ChildResult = TypeVar("_ChildResult")
 
 
 def _identity(fd: int) -> list[int]:
@@ -129,6 +130,7 @@ class PrivateMoveCopy:
         self._child_reservations = child_reservations
         self._lock = Lock()
         self._copy: Optional[_Copy] = None
+        self._native_child: tuple[str, Thread] | None = None
         self._failures: dict[str, _FailedCopy] = {}
         self._closing = False
         self._cleanup_blocked = False
@@ -145,12 +147,43 @@ class PrivateMoveCopy:
     def idle(self) -> bool:
         with self._lock:
             return (not self._closing and not self._cleanup_blocked and
-                    self._copy is None and not self._failures)
+                    self._copy is None and self._native_child is None and not self._failures)
 
     def attempted_targets(self) -> tuple[str, ...]:
         with self._lock:
+            if self._native_child is not None:
+                return (self._native_child[0],)
             target = self._copy.target if self._copy is not None else None
             return (*self._failures, target) if target is not None else tuple(self._failures)
+
+    def run_native_child(self, target: str, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
+        """Use the existing bounded placement slot without allocating scratch."""
+        with self._lock:
+            if self._closing or self._copy is not None or self._native_child is not None:
+                return None
+            future: Future[_ChildResult] = Future()
+
+            def finish() -> None:
+                try:
+                    future.set_result(operation())
+                except BaseException as error:
+                    future.set_exception(error.with_traceback(None))
+                finally:
+                    with self._lock:
+                        self._native_child = None
+                    self._wake()
+
+            thread = Thread(target=finish, daemon=True, name="SeedSyncNativeChild")
+            self._native_child = target, thread
+            try:
+                thread.start()
+            except (OSError, RuntimeError):
+                self._native_child = None
+                future.set_exception(OSError(errno.EAGAIN, "native child placement lane unavailable"))
+            except BaseException:
+                self._native_child = None
+                raise
+            return future
 
     def _lease(self) -> Optional[int]:
         assert fcntl is not None
@@ -378,7 +411,7 @@ class PrivateMoveCopy:
                 destination_parent: Optional[os.stat_result] = None) -> Optional[PreparedMoveCopy]:
         """Schedule preparation, lending the already anchored child parents when supplied."""
         with self._lock:
-            if self._closing:
+            if self._closing or self._native_child is not None:
                 return None
             failure = self._failures.pop(target, None)
             if failure is not None and failure.key == key:
@@ -689,6 +722,6 @@ class PrivateMoveCopy:
             job = self._copy
             if job is not None:
                 self._discard_locked(job)
-            thread = job.thread if job is not None else None
+            thread = job.thread if job is not None else self._native_child[1] if self._native_child is not None else None
         if thread is not None:
             thread.join(timeout=0.25)

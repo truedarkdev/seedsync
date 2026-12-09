@@ -1,4 +1,5 @@
 """Exercise the automatic child crash window with a fresh Linux process."""
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import errno
 import hashlib
 import inspect
@@ -6,16 +7,28 @@ import json
 import multiprocessing
 import os
 import sys
+import time
 from pathlib import Path
+from threading import Event, Thread
+from urllib.parse import quote, urlencode
 from unittest.mock import patch
 
 import pytest
+from webob import Request
+from webtest import TestApp as WebTestApp
 from common.path_pair import PathPair
 from controller import Controller, placement_publication, retirement_journal
 from controller.controller_persist import ControllerPersist
+from controller.model_updater import _PendingCompletionPublication
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
-from model import ModelFile
-from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller, _fixture_controller
+from model import ActiveProgressOverlay, ModelFile
+from tests.integration.test_web.test_handler import test_controller as web_fixtures
+from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
+from tests.unittests.test_controller.test_private_copy_controller_isolation import (
+    _collision_controller, _fixture_controller, _status,
+)
+from web import WebAppBuilder
+from web.handler.controller import ControllerHandler
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native rename and /proc descriptors")
@@ -36,6 +49,273 @@ def _native_marker(sandbox):
 def _inode_hash(path):
     info = path.stat()
     return [info.st_dev, info.st_ino, hashlib.sha256(path.read_bytes()).hexdigest()]
+
+
+@pytest.mark.parametrize(("peer_pair", "control"), [
+    (PAIR, "normal"), ("pair-b", "normal"), (PAIR, "eio"),
+    (PAIR, "submission"), (PAIR, "post-rename-stop"), (PAIR, "post-rename-refresh"), (PAIR, "replacement"),
+])
+def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_placement_live(tmp_path, peer_pair, control):
+    controller, scans, roots, collided, retained, _, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
+    stage, remote, final = roots[PAIR]
+    peer_stage, peer_remote, peer_final = roots[peer_pair]
+    staged_child, final_child = stage / ROOT / CHILD, final / ROOT / CHILD
+    remote_child = (remote / ROOT / "remaining.bin").rename(remote / ROOT / CHILD)
+    peer_folder = "other-placement"
+    (peer_remote / peer_folder).mkdir()
+    (peer_final / peer_folder).mkdir()
+    (peer_stage / peer_folder).mkdir()
+    other_remote = peer_remote / peer_folder / "part.bin"
+    other_stage = peer_stage / peer_folder / "part.bin"
+    other_final = peer_final / peer_folder / "part.bin"
+    other_id = ModelFile.build_file_id(peer_folder + "/part.bin", peer_pair)
+    other_remote.write_bytes(b"independent completed child")
+    (peer_remote / peer_folder / "not-yet.bin").write_bytes(b"still remote")
+
+    persist = controller._Controller__persist
+    persist.move_failure_counts[target_id] = Controller._Controller__MAX_MOVE_FAILURES
+    controller._Controller__model_builder.set_move_failed_files({target_id})
+    web_fixture = web_fixtures.TestControllerHandler()
+    web_fixture.setUp()
+    web = WebAppBuilder(web_fixture.context, controller, web_fixture.auto_queue_persist, web_fixture.auth_store)
+    web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
+    wsgi = web.build()
+    headers = {"Authorization": "Bearer " + web_fixture.integration_admin_secret}
+    entered, release, queue_ingress, sync_failed = Event(), Event(), Event(), Event()
+    timestamps = {}
+    native_sync = os.fsync
+    native_rename = placement_publication.rename_staging_no_replace
+    real_queue = controller.queue_command
+    native_thread_start = Thread.start
+    submission_rejected = Event()
+    target_renames = []
+
+    def stage_from_source(source, destination):
+        destination.write_bytes(source.read_bytes())
+        info = source.stat()
+        os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
+        return _inode_hash(destination)
+
+    def capture_queue(command):
+        if command.filename == peer_id and command.action == Controller.Command.Action.QUEUE:
+            queue_ingress.set()
+        return real_queue(command)
+
+    def post_queue():
+        app = WebTestApp(wsgi, extra_environ={"HTTP_AUTHORIZATION": headers["Authorization"]})
+        timestamps["queue_start"] = time.monotonic()
+        response = app.post(f"/server/command/queue/peer?{urlencode({'file_id': peer_id})}", expect_errors=True)
+        timestamps["queue_done"] = time.monotonic()
+        return response
+
+    def count_native_rename(source, destination, tracker):
+        result = native_rename(source, destination, tracker)
+        if os.path.realpath(destination) == str(final_child):
+            target_renames.append(result)
+        return result
+
+    def reject_first_worker(thread):
+        if control == "submission" and thread.name == "SeedSyncNativeChild" and not submission_rejected.is_set():
+            assert _inode_hash(final_child) == expected and not staged_child.exists()
+            assert CHILD_ID not in persist.downloaded_file_names
+            assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+            submission_rejected.set()
+            raise RuntimeError("fixture placement thread capacity")
+        return native_thread_start(thread)
+
+    def hold_exact_final_sync(descriptor):
+        if Path(os.readlink(f"/proc/self/fd/{descriptor}")) == final_child.parent and final_child.is_file() \
+                and not entered.is_set():
+            assert _inode_hash(final_child) == expected and not staged_child.exists()
+            assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+            timestamps["hold_start"] = time.monotonic()
+            entered.set()
+            assert release.wait(7), "native settlement hold expired"
+            if control == "eio":
+                sync_failed.set()
+                raise OSError(errno.EIO, "fixture native Final-parent sync failed")
+        return native_sync(descriptor)
+
+    def turn_until_start():
+        deadline = time.monotonic() + 4
+        while not entered.is_set() and time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.005)
+
+    def next_stream_payload(stream):
+        event = next(stream).decode("utf-8")
+        return next((json.loads(line[6:]) for line in event.splitlines() if line.startswith("data: ")), {})
+
+    try:
+        for scanner in scans:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        untouched = [_inode_hash(collided), _inode_hash(retained)]
+        expected = stage_from_source(remote_child, staged_child)
+        scans[1].force_scan(PAIR)
+        scans[1].run_loop()
+        with patch.object(os, "fsync", side_effect=hold_exact_final_sync), \
+                patch.object(Thread, "start", reject_first_worker), \
+                patch.object(placement_publication, "rename_staging_no_replace", side_effect=count_native_rename), \
+                patch.object(controller, "queue_command", side_effect=capture_queue), \
+                ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
+            work = processing.submit(turn_until_start)
+            try:
+                assert entered.wait(4)
+                queue = http.submit(post_queue)
+                assert queue_ingress.wait(1)
+                try:
+                    work.result(timeout=0.35)
+                except TimeoutError:
+                    frame = controller.get_model_root_updates(peer_pair, [peer_id])
+                    print(f"held red {peer_pair}: elapsed_ms={(time.monotonic()-timestamps['queue_start'])*1000:.1f} "
+                          f"queue_done={queue.done()} bytes={frame['records'][0]['transferred_size']}", flush=True)
+                    pytest.fail("ControllerJob awaited native child parent sync")
+                for mutex in (controller._Controller__work_state_lock, controller._Controller__model_lock,
+                              persist._ControllerPersist__lock, scans[1].root_scan_admission_lock):
+                    assert mutex.acquire(blocking=False), "worker retained shared authority"
+                    mutex.release()
+                assert controller._Controller__copy_ownership.root_attempt(peer_pair, other_id).idle()
+                assert _settle_request(queue, controller.process).status_code == 200
+
+                route = f"/server/model/v1/pairs/{quote(peer_pair)}/stream"
+                response = []
+                app_iter = wsgi(Request.blank(route, headers=headers).environ,
+                                lambda status, fields, exc_info=None: response.append((status, dict(fields))))
+                try:
+                    stream = iter(app_iter)
+                    assert "records" in next_stream_payload(stream)
+                    assert response[0][0].startswith("200") and "text/event-stream" in response[0][1]["Content-Type"]
+                    observed = []
+                    for transferred in (15, 35, 60):
+                        controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                        controller._Controller__next_lftp_status_poll_at = None
+                        deadline = time.monotonic() + 1
+                        while time.monotonic() < deadline:
+                            controller.process()
+                            frame = controller.get_model_root_updates(peer_pair, [peer_id])
+                            if frame["records"][0]["transferred_size"] == transferred:
+                                break
+                            time.sleep(0.005)
+                        else:
+                            pytest.fail(f"controller did not publish {transferred} peer bytes")
+                        for _ in range(10):
+                            payload = next_stream_payload(stream)
+                            if any(row["file_id"] == peer_id and row["transferred_size"] == transferred
+                                   for row in payload.get("records", ())):
+                                observed.append((payload["model_version"], time.monotonic()))
+                                break
+                        else:
+                            pytest.fail(f"did not observe {transferred} peer bytes on the authenticated stream")
+                finally:
+                    app_iter.close()
+                assert [version for version, _ in observed] == sorted({version for version, _ in observed})
+
+                other_expected = stage_from_source(other_remote, other_stage)
+                scans[1].force_scan(peer_pair)
+                scans[1].run_loop()
+                deadline = time.monotonic() + 2.0
+                while other_id not in persist.final_move_succeeded_file_names and time.monotonic() < deadline:
+                    controller.process()
+                    scans[1].run_loop()
+                    time.sleep(0.005)
+                assert other_id in persist.final_move_succeeded_file_names
+                assert not other_stage.exists() and _inode_hash(other_final) == other_expected
+                assert CHILD_ID not in persist.downloaded_file_names and target_id not in persist.downloaded_file_names
+                assert not release.is_set()
+                print(f"held green {peer_pair} {control}: queue_ms={(timestamps['queue_done']-timestamps['queue_start'])*1000:.1f} "
+                      f"streamed_ms={[round((at-timestamps['queue_start'])*1000, 1) for _, at in observed]} "
+                      f"peer_placement_ms={(time.monotonic()-timestamps['queue_start'])*1000:.1f}", flush=True)
+                if control == "post-rename-stop":
+                    def post_stop():
+                        app = WebTestApp(wsgi, extra_environ={"HTTP_AUTHORIZATION": headers["Authorization"]})
+                        return app.post(f"/server/command/stop/{ROOT}?{urlencode({'file_id': target_id})}", expect_errors=True)
+
+                    # The unrelated failed root has no live job. Exercise the
+                    # existing retired-job Stop route with an exact owned receipt.
+                    assert _settle_request(http.submit(post_stop), controller.process).status_code == 409
+                    controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                    controller._Controller__pending_completion_publications[target_id] = _PendingCompletionPublication(
+                        ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
+                    )
+                    assert _settle_request(http.submit(post_stop), controller.process).status_code == 200
+                    assert controller._Controller__is_explicitly_stopped(ROOT, PAIR)
+                elif control == "post-rename-refresh":
+                    previous_generation = controller._Controller__path_pair_refresh_generation
+                    controller.refresh_path_pairs(wait=False)
+                    # Preserve the mounted fixture's scanners while exercising the
+                    # real refresh generation and publication cutover.
+                    with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                        controller.process()
+                    assert controller._Controller__path_pair_refresh_generation > previous_generation
+                    assert not controller._Controller__path_pair_refresh_requested
+                elif control == "replacement":
+                    backup = final_child.with_name("retained-original.bin")
+                    final_child.rename(backup)
+                    replacement = stage_from_source(backup, final_child)
+                    assert replacement[1] != expected[1] and replacement[2] == expected[2]
+                elif control == "normal":
+                    scanner = scans[1]
+                    previous_generation = scanner.generation
+                    for _ in range(2):
+                        scanner.force_scan(PAIR)
+                        scanner.run_loop()
+                        controller.process()
+                    assert scanner is controller._Controller__local_scan_process
+                    assert scanner.generation >= previous_generation + 2
+                    fences = controller._Controller__progressive_local_scan_state
+                    assert fences.has_root_move_invalidation(PAIR, ROOT)
+                assert CHILD_ID not in persist.downloaded_file_names and _native_marker(tmp_path).exists()
+            finally:
+                release.set()
+                work.result(timeout=2)
+                if "queue" in locals() and not queue.done():
+                    _settle_request(queue, controller.process)
+            if control == "eio":
+                assert sync_failed.wait(2)
+                deadline = time.monotonic() + 1
+                attempt = controller._Controller__native_child_renames()[CHILD_ID]
+                while not attempt.retry_at and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(0.005)
+                assert attempt.retry_at and CHILD_ID not in persist.downloaded_file_names
+                assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+        deadline = time.monotonic() + 3
+        while _native_marker(tmp_path).exists() and time.monotonic() < deadline:
+            controller.process()
+            scans[1].run_loop()
+            attempt = controller._Controller__native_child_renames().get(CHILD_ID)
+            if control == "replacement" and attempt is not None and attempt.retry_at:
+                break
+            time.sleep(0.005)
+        assert (CHILD_ID in persist.downloaded_file_names) is (control in ("normal", "eio", "submission"))
+        assert submission_rejected.is_set() is (control == "submission")
+        assert target_id not in persist.downloaded_file_names and not staged_child.exists()
+        assert _native_marker(tmp_path).exists() is (control == "replacement")
+        assert _inode_hash(final_child) == (replacement if control == "replacement" else expected)
+        if control == "replacement":
+            assert _inode_hash(backup) == expected
+        assert target_renames == [None]
+        assert [_inode_hash(collided), _inode_hash(retained)] == untouched
+        if control == "normal":
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                controller.process()
+                scans[1].run_loop()
+                current = controller._Controller__model.get_file(target_id)
+                child = next(entry for entry in current.iter_children() if entry.name == CHILD)
+                if child.state is ModelFile.State.DOWNLOADED and not fences.has_root_move_invalidation(PAIR, ROOT):
+                    break
+                time.sleep(0.005)
+            else:
+                pytest.fail("the settled child scan left an old generation fence")
+    finally:
+        release.set()
+        controller.exit()
+        for scanner in scans:
+            scanner.close_queues()
 
 
 def _spawn_at_rename_boundary(sandbox, phase):
@@ -109,7 +389,7 @@ def _spawn_at_rename_boundary(sandbox, phase):
         directory = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
         if phase == "after_rename" and directory == final_parent and final_child.is_file():
             frames = [frame.function for frame in inspect.stack(context=0)]
-            assert "_finalize_staging_child" in frames and "_try_publish_native_stage" in frames
+            assert "settle_pending" in frames and "_finalize_staging_child" not in frames
             prove_and_exit(phase, frames)
         return native_sync(descriptor)
 
@@ -122,7 +402,10 @@ def _spawn_at_rename_boundary(sandbox, phase):
     with patch.object(os, "fsync", side_effect=exit_before_native_sync), \
             patch.object(retirement_journal, "write", side_effect=exit_after_durable_write), \
             patch.object(retirement_journal, "sync_directory", side_effect=exit_after_handoff):
-        controller.process()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.005)
     raise AssertionError("the exact native child never reached the crash boundary")
 
 
@@ -150,7 +433,7 @@ def _fresh_controller(sandbox):
     ("before_rename", None), ("after_rename", None), ("after_settled", None),
     ("after_handoff", None), ("after_rename", "final"), ("after_rename", "parent"),
     ("after_rename", "damage"), ("after_rename", "siblings"),
-    ("after_rename", "inventory"),
+    ("after_rename", "inventory"), ("after_rename", "held-restart"),
 ])
 def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, change):
     spawned = multiprocessing.get_context("spawn").Process(target=_spawn_at_rename_boundary, args=(tmp_path, phase))
@@ -210,11 +493,15 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         sibling_final = _inode_hash(final_sibling)
     native_fsync = os.fsync
     relevant_parent_syncs = []
+    replay_entered, release_replay = Event(), Event()
 
     def record_sync(descriptor):
         directory = os.readlink(f"/proc/self/fd/{descriptor}")
         if directory in (str(stage), str(final)):
             relevant_parent_syncs.append(directory)
+            if change == "held-restart" and not replay_entered.is_set():
+                replay_entered.set()
+                assert release_replay.wait(5), "native recovery hold expired"
         return native_fsync(descriptor)
 
     try:
@@ -231,15 +518,48 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                     assert CHILD_ID not in persist.downloaded_file_names
                     assert _native_marker(tmp_path).is_file() and not relevant_parent_syncs
                 controller._Controller__native_child_inventory_due = 0.0
-            for _ in range(3):
+            if change == "held-restart":
+                controller.process()
+                assert replay_entered.wait(2)
+                peer = ModelFile.build_file_id("peer", PAIR)
+                web_fixture = web_fixtures.TestControllerHandler()
+                web_fixture.setUp()
+                web = WebAppBuilder(web_fixture.context, controller, web_fixture.auto_queue_persist, web_fixture.auth_store)
+                web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
+                app = WebTestApp(web.build(), extra_environ={
+                    "HTTP_AUTHORIZATION": "Bearer " + web_fixture.integration_admin_secret,
+                })
+                with ThreadPoolExecutor(max_workers=1) as network:
+                    try:
+                        request = network.submit(app.post, f"/server/command/queue/peer?{urlencode({'file_id': peer})}",
+                                                 expect_errors=True)
+                        assert _settle_request(request, controller.process).status_code == 200
+                        assert CHILD_ID not in persist.downloaded_file_names
+                        assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+                    finally:
+                        release_replay.set()
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
                 controller.process()
                 scans[1].run_loop()
+                pending = controller._Controller__native_child_renames().get(CHILD_ID)
+                ready = controller.is_path_pair_reconciled(PAIR) and controller._Controller__startup_recovery_done
+                if (ready
+                        and final_child.is_file()
+                        and (pending is None or pending.retry_at)
+                        and (_native_marker(tmp_path).exists() is (change in ("damage", "final", "parent")))):
+                    current_root = controller._Controller__model.get_file(ROOT_ID)
+                    current_child = next((entry for entry in current_root.iter_children() if entry.name == CHILD), None)
+                    downloaded = current_child is not None and current_child.state is ModelFile.State.DOWNLOADED
+                    if downloaded is (change in (None, "inventory", "held-restart")):
+                        break
+                time.sleep(0.005)
         assert controller.is_path_pair_reconciled(PAIR)
         assert controller._Controller__startup_recovery_done
         assert not staged_child.exists() and _inode_hash(final_child) == before_restart
         assert all(_inode_hash(tmp_path / path) == identity for path, identity in crash["untouched"].items())
         assert [stage.joinpath("untouched-dir").stat().st_ino, final.joinpath("untouched-dir").stat().st_ino] == crash["siblings"]
-        recovered = change in (None, "inventory", "siblings") and phase != "after_handoff"
+        recovered = change in (None, "inventory", "siblings", "held-restart") and phase != "after_handoff"
         assert (CHILD_ID in persist.downloaded_file_names) is recovered
         assert ROOT_ID not in persist.downloaded_file_names
         assert (CHILD_ID in persist.final_move_succeeded_file_names) is recovered
@@ -247,7 +567,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         assert _native_marker(tmp_path).exists() is (change in ("damage", "final", "parent"))
         published = controller._Controller__model.get_file(ROOT_ID)
         child = next(entry for entry in published.iter_children() if entry.name == CHILD)
-        assert (child.state is ModelFile.State.DOWNLOADED) is (change in (None, "inventory"))
+        assert (child.state is ModelFile.State.DOWNLOADED) is (change in (None, "inventory", "held-restart"))
         if change == "siblings":
             assert sibling_id not in persist.downloaded_file_names
             assert _inode_hash(final_sibling) == sibling_final and not staged_sibling.exists()
@@ -262,6 +582,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
             "child_indexed_for_retirement_recovery": CHILD_ID in controller._Controller__model.get_file_ids(),
         }, sort_keys=True), flush=True)
     finally:
+        release_replay.set()
         controller.exit()
         for scanner in scans:
             scanner.close_queues()

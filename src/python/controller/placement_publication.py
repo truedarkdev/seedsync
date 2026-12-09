@@ -26,6 +26,10 @@ class MovePublicationDeferred(Exception):
     """A fresh lifecycle or command gate refused publication before settlement."""
 
 
+class NativeChildSyncDeferred(MovePublicationDeferred):
+    """The native rename committed and its exact durable intent still owns settlement."""
+
+
 @dataclass(frozen=True)
 class RetirementBinding:
     path: str | None
@@ -1011,6 +1015,7 @@ def _record_publication(
 def _try_publish_native_stage(
         src: str, dst: str, parent: str, tracker: _MoveMutationTracker | None, boundary: PublicationFence | None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
+        *, defer_native_settlement: bool = False,
 ) -> OSError | None:
     manifest = publication_tree_manifest(src)
     record = partial(_record_publication, tracker, src, dst, parent)
@@ -1054,6 +1059,8 @@ def _try_publish_native_stage(
         if tracker is not None:
             tracker.mutated()
         record("publish")
+        if native_retirement is not None and defer_native_settlement:
+            raise NativeChildSyncDeferred()
         try:
             if os.path.lexists(src) or not os.path.lexists(dst):
                 raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
@@ -1114,6 +1121,7 @@ def publish_staging_no_replace(
         *, retirement: RetirementBinding | None = None,
         final_verifier: FinalVerificationOwner | None = None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
+        defer_native_settlement: bool = False,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1184,6 +1192,7 @@ def publish_staging_no_replace(
             native_retirement = None
         native_error = _try_publish_native_stage(
             src, dst, destination_parent, mutation_tracker, automatic_move_boundary, native_retirement,
+            defer_native_settlement=defer_native_settlement,
         )
         if native_error is None:
             return

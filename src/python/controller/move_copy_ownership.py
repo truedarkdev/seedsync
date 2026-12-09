@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from logging import Logger
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 import json
 import os
 
@@ -14,6 +14,7 @@ from . import retirement_journal
 
 
 _PairPaths = tuple[str, Optional[str]]
+_ChildResult = TypeVar("_ChildResult")
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,9 @@ class MoveCopyAttempt:
     def verify_publication(self, verify: Callable[[int], bytes]) -> Future[bytes] | None:
         return self._lane.verify_publication(self._target, verify) if self._current() else None
 
+    def run_native_child(self, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
+        return self._lane.run_native_child(self._target, operation) if self._current() else None
+
     def discard(self) -> None:
         if self._current():
             self._lane.discard(self._target)
@@ -93,7 +97,7 @@ class _PairCopies:
     def lanes(self) -> tuple[PrivateMoveCopy, PrivateMoveCopy]:
         return self.primary, self.additional
 
-    def for_child(self, pair_id: Optional[str], folder: str) -> PrivateMoveCopy:
+    def for_child(self, pair_id: Optional[str], folder: str, *, native: bool = False) -> PrivateMoveCopy:
         folder = folder.rstrip("/\\")
         for lane in self.lanes:
             for target in lane.attempted_targets():
@@ -101,8 +105,10 @@ class _PairCopies:
                 # The scanner reconciles all leaves of this folder together.
                 if path == folder or path.startswith(folder + "/"):
                     return lane
-        # A saturated pair defers through the primary lane's normal request path.
-        return next((lane for lane in self.lanes if lane.idle()), self.primary)
+        # A native child doesn't need scratch. Keep the primary available for a
+        # different root's private copy when both lanes are idle.
+        preferred = (self.additional, self.primary) if native else self.lanes
+        return next((lane for lane in preferred if lane.idle()), preferred[0])
 
 
 @dataclass(frozen=True)
@@ -214,11 +220,13 @@ class MoveCopyOwnership:
             return None
         return MoveCopyAttempt(pair.primary, target, lambda: self._pairs.get(pair_id) is pair)
 
-    def child_attempt(self, pair_id: Optional[str], folder: str, target: str) -> Optional[MoveCopyAttempt]:
+    def child_attempt(self, pair_id: Optional[str], folder: str, target: str, *,
+                      native: bool = False) -> Optional[MoveCopyAttempt]:
         pair = self._configured_pair(pair_id)
         if pair is None:
             return None
-        return MoveCopyAttempt(pair.for_child(pair_id, folder), target, lambda: self._pairs.get(pair_id) is pair)
+        return MoveCopyAttempt(pair.for_child(pair_id, folder, native=native), target,
+                               lambda: self._pairs.get(pair_id) is pair)
 
     def has_current_root(self, pair_id: str, target: str,
                          binding: tuple[object, ...], source: tuple[object, ...]) -> bool:

@@ -608,14 +608,52 @@ class NativeRenameBinding:
         _confirm_settled(self.path, record)
         return True
 
-    def handoff(self) -> None:
+    def settle_pending(self) -> NativeRenameReceipt | Literal[False] | None:
+        """Settle a pending intent and capture the exact durable Final for publication."""
+        record = read(self.path)
+        if record is None:
+            return None
+        outcome = self.recover(record)
+        if outcome is not True:
+            return outcome
+        settled: RetirementRecord = {**record, "phase": "settled"}
+        final = os.lstat(self.final)
+        marker = os.lstat(self.path)
+        receipt = NativeRenameReceipt(self, settled, final, marker)
+        return receipt if read(self.path) == settled and receipt.is_current() else False
+
+    def handoff(self, receipt: NativeRenameReceipt | None = None) -> None:
         """Hand off a durable native result without retaining per-child history."""
         record = read(self.path)
         if (record is None or record["phase"] != "settled" or not self._binding_current(record)
-                or path_exists(self.source) or not self._matches(self.final, record)):
+                or path_exists(self.source) or not self._matches(self.final, record)
+                or (receipt is not None and (receipt.record != record or not receipt.is_current()))):
             raise OSError(errno.EAGAIN, "native retirement handoff is not proved", self.path)
         os.unlink(self.path)
         sync_directory(os.path.dirname(self.path))
+
+
+@dataclass(frozen=True)
+class NativeRenameReceipt:
+    binding: NativeRenameBinding
+    record: RetirementRecord
+    final: os.stat_result
+    marker: os.stat_result
+
+    @staticmethod
+    def _identity(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def is_current(self) -> bool:
+        """Recheck bounded leaf and parent metadata without reopening the journal."""
+        try:
+            return (self._identity(os.lstat(self.binding.path)) == self._identity(self.marker)
+                    and self._identity(os.lstat(self.binding.final)) == self._identity(self.final)
+                    and self.binding._binding_current(self.record)
+                    and not path_exists(self.binding.source)
+                    and self.binding._matches(self.binding.final, self.record))
+        except OSError:
+            return False
 
 
 def _recover_regular_link(src: str, dst: str, path: str,
