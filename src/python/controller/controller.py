@@ -744,7 +744,6 @@ class _FolderResumeProgress:
 
 @dataclass(frozen=True)
 class _QueueTransportAdmission:
-    file: ModelFile
     folder_resume_progress: _FolderResumeProgress | None
     pending_completion: bool
     stop_boundary: bool
@@ -2915,7 +2914,7 @@ class Controller:
                 if not self.__write_folder_resume_intent(file_id, identity):
                     dispatch.folder_resume_intent = None
             elif self.__persist.folder_resume_intents.get(file_id) != identity:
-                source = guarded.restart_source
+                source = dispatch.folder_restart_source
                 if source is not None and self.__folder_queue_source_current(source) is not None:
                     accepted = _AcceptedGuardedFolderQueue(guarded.command, guarded.file, dispatch, source, guarded.leaves)
                     with self.__work_state_lock:
@@ -13594,21 +13593,51 @@ class Controller:
                 message="transfer_stop_queue_backend_outcome",
             )
 
-    def __park_folder_queue_launch(self, launch: _QueueLaunch, target: str, identity: tuple[str, str]) -> bool:
-        file = launch.file
-        source = self.__model_builder.get_remote_source_root(file.file_id)
+    def __prepare_folder_queue_launch(self, launch: _QueueLaunch) -> bool:
+        """Bind one restart source and return whether the launch waits for a durable write."""
+        file, dispatch = launch.file, launch.dispatch
+        if launch.command.origin != "manual" or not file.is_dir or \
+                getattr(self, "_Controller__persist_controller_state", None) is None:
+            return False
+        guard = dispatch.queue_guard
+        guarded = isinstance(guard, StagingQueueGuard)
+        try:
+            source = self.__model_builder.get_remote_source_root(file.file_id)
+            if source is None or (guarded and source is not guard.remote_root):
+                return False
+            identity = self.__folder_resume_identity(file, source)
+        except (OSError, ValueError, TypeError):
+            return False
+        if identity is None:
+            return False
+        target = getattr(self, "_Controller__persist_controller_path", None)
+        if guarded or self.__persist.folder_resume_intents.get(file.file_id) == identity or (
+                target is None and self.__write_folder_resume_intent(file.file_id, identity)
+        ):
+            dispatch.folder_resume_intent = identity
+            if not guarded:
+                return False
+        if target is None:
+            return False
         paths = self.__folder_queue_paths(file.path_pair_id)
-        if source is None or paths is None:
+        if paths is None:
+            return False
+        restart = _FolderQueueSource(
+            file.file_id, file.path_pair_id, source, identity[0], paths, self.__folder_queue_endpoint(),
+        )
+        if guarded:
+            # The accepted native result owns the eventual write; Stage guard
+            # checks are already bound and need no copy to carry persistence.
+            dispatch.folder_restart_source = restart
             return False
         if not self.__schedule_folder_write(launch, target, FolderIntentWrite(file.file_id, identity)):
             return False
-        launch.dispatch.folder_queue_authority = _FolderQueueAuthority(
-            _FolderQueueSource(file.file_id, file.path_pair_id, source, identity[0], paths, self.__folder_queue_endpoint()),
-            partition_transfer_exclusions(launch.exclude_patterns),
+        dispatch.folder_queue_authority = _FolderQueueAuthority(
+            restart, partition_transfer_exclusions(launch.exclude_patterns),
             launch.submit is not None and file.path_pair_id is not None and not launch.stopped_marked,
         )
         # A persistence reservation is a scoped fence, not a transfer receipt.
-        self.__pending_queues.retire(file.file_id, launch.dispatch)
+        self.__pending_queues.retire(file.file_id, dispatch)
         return True
 
     def __schedule_folder_write(
@@ -14368,7 +14397,6 @@ class Controller:
             fail(command, "Queue preflight is not safe", 409, file)
             return None
         return _QueueTransportAdmission(
-            file=file,
             folder_resume_progress=folder_resume_progress,
             pending_completion=pending_completion_recovery,
             stop_boundary=stop_boundary,
@@ -14606,7 +14634,6 @@ class Controller:
                 )
                 if transport is None:
                     continue
-                file = transport.file
                 asynchronous = self.__uses_async_lftp_owner()
                 path_pair = self.__get_path_pair(file.path_pair_id)
                 local_base_dir_path = self.__get_staging_path(file.path_pair_id if path_pair else None)
@@ -14735,6 +14762,8 @@ class Controller:
                 queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(
                     file.file_id, operation_sequence,
                 ) if asynchronous else None
+                if queue_diagnostic_recorder is not None:
+                    queue_kwargs["diagnostic_recorder"] = queue_diagnostic_recorder
                 download_start_before = self.__download_start_lifecycle_snapshot(file.file_id)
                 dispatch = PendingQueueDispatch(
                     time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, operation_sequence,
@@ -14840,8 +14869,6 @@ class Controller:
                         staging_guard: StagingQueueGuard | None = staging_guard,
                         file_id: str = file.file_id,
                         pending: PendingQueueDispatch = dispatch,
-                        diagnostic_recorder: Optional[Callable[[str, dict[str, object]], None]] =
-                            queue_diagnostic_recorder,
                 ) -> object:
                     if pending.folder_queue_authority is not None:
                         authority = self.__native_folder_queue_authority(pending.folder_queue_authority)
@@ -14863,16 +14890,12 @@ class Controller:
                                 "staging custody or controller authority changed; retry Queue"
                                 if authority is _QueueStagingAuthority.CHANGED else "Controller is busy"
                             ), staging_authority=authority)
-                    diagnostic_kwargs = {
-                        "diagnostic_recorder": diagnostic_recorder,
-                    } if diagnostic_recorder is not None else {}
                     return self.__lftp.queue(
                         file_name,
                         is_dir,
                         remote_base_dir_path=remote_base_dir_path,
                         local_base_dir_path=local_base_dir_path,
                         **queue_kwargs,
-                        **diagnostic_kwargs,
                     )
                 submit = partial(
                     self.__submit_lftp_operation, "queue", queue_lftp, file.file_id, operation_sequence,
@@ -14881,30 +14904,8 @@ class Controller:
                 ) if asynchronous else None
                 launch = _QueueLaunch(command, file, dispatch, queue_lftp, submit, stopped_marked,
                                       is_new_transfer_lifecycle, transport, exclude_patterns)
-                if (command.origin == "manual" and file.is_dir and
-                        getattr(self, "_Controller__persist_controller_state", None) is not None):
-                    try:
-                        durable = self.__folder_resume_identity(file)
-                    except (OSError, ValueError, TypeError):
-                        durable = None
-                    if durable is not None:
-                        writer_target = getattr(self, "_Controller__persist_controller_path", None)
-                        if isinstance(guarded := dispatch.queue_guard, StagingQueueGuard):
-                            dispatch.folder_resume_intent = durable
-                            paths = self.__folder_queue_paths(file.path_pair_id)
-                            if writer_target is not None and guarded.remote_root is not None and paths is not None:
-                                source = _FolderQueueSource(
-                                    file.file_id, file.path_pair_id, guarded.remote_root, durable[0], paths,
-                                    self.__folder_queue_endpoint(),
-                                )
-                                dispatch.queue_guard = replace(guarded, restart_source=source)
-                        elif self.__persist.folder_resume_intents.get(file.file_id) == durable:
-                            dispatch.folder_resume_intent = durable
-                        elif writer_target is not None:
-                            if self.__park_folder_queue_launch(launch, writer_target, durable):
-                                continue
-                        elif self.__write_folder_resume_intent(file.file_id, durable):
-                            dispatch.folder_resume_intent = durable
+                if self.__prepare_folder_queue_launch(launch):
+                    continue
                 self.__finish_queue_launch(launch, stopped_queue_lifecycle_ids, _notify_failure)
                 continue
 

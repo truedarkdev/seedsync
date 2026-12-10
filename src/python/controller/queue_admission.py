@@ -13,7 +13,7 @@ from transfer import RcloneTransferError
 if TYPE_CHECKING:
     from system import SystemFile
 
-    from .controller import Controller, _FolderQueueSource
+    from .controller import Controller
     from .model_builder import QueueStagingLeaf
     from .placement_boundary import ChildPublicationBoundary
 
@@ -39,7 +39,6 @@ class StagingQueueGuard(_QueueGuard):
     refresh_generation: int
     deadline: float | None
     final_path: str | None
-    restart_source: _FolderQueueSource | None = None
     target = "folder"
 
 

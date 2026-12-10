@@ -408,6 +408,8 @@ class TestControllerMultiPath(unittest.TestCase):
         prepare = persist._prepare_file
         backend_queue = controller._Controller__lftp.queue
         submit = controller._Controller__submit_lftp_operation
+        staging_current = controller._Controller__queue_staging_dispatch_current
+        submitted = []
 
         def action(scope):
             query = urlencode({"file_id": ModelFile.build_file_id(name, scope), "path_pair_id": scope})
@@ -416,20 +418,36 @@ class TestControllerMultiPath(unittest.TestCase):
         @contextmanager
         def hold(path, serialize):
             with prepare(path, serialize) as tmp:
-                if (Path(path) == destination and not prepared.is_set()
-                        and selected_id in ControllerPersist.from_file(tmp).folder_resume_intents):
-                    self.assertTrue(native_accepted.is_set())
-                    prepared.set()
-                    self.assertTrue(release.wait(10))
+                if Path(path) == destination and not prepared.is_set():
+                    intent = ControllerPersist.from_file(tmp).folder_resume_intents.get(selected_id)
+                    if intent is not None:
+                        self.assertTrue(native_accepted.is_set())
+                        self.assertEqual(submitted[0][2], intent)
+                        prepared.set()
+                        self.assertTrue(release.wait(10))
                 yield tmp
 
         def observe_submit(verb, run, file_id=None, *args, **kwargs):
             if verb == "queue" and file_id == selected_id:
-                self.assertIsInstance(kwargs["pending_dispatch"].queue_guard, StagingQueueGuard)
+                dispatch = kwargs["pending_dispatch"]
+                guard, source = dispatch.queue_guard, dispatch.folder_restart_source
+                self.assertIsInstance(guard, StagingQueueGuard)
+                self.assertIsNotNone(source)
+                self.assertIs(guard.remote_root, source.source)
+                self.assertEqual(selected_id, source.file_id)
+                self.assertEqual(dispatch.folder_resume_intent[0], source.source_digest)
+                submitted.append((dispatch, guard, dispatch.folder_resume_intent))
                 controller._release_move_attempt(child_id, reservation)
                 if destination.exists():
                     self.assertNotIn(selected_id, ControllerPersist.from_file(destination).folder_resume_intents)
             return submit(verb, run, file_id, *args, **kwargs)
+
+        def observe_staging_current(file_id, dispatch, guard):
+            if file_id == selected_id:
+                expected_dispatch, expected_guard, _ = submitted[0]
+                self.assertIs(expected_dispatch, dispatch)
+                self.assertIs(expected_guard, guard)
+            return staging_current(file_id, dispatch, guard)
 
         def queue_backend(*args, **kwargs):
             result = backend_queue(*args, **kwargs)
@@ -444,6 +462,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
         with patch.object(persist, "_prepare_file", hold), \
                 patch.object(controller, "_Controller__submit_lftp_operation", observe_submit), \
+                patch.object(controller, "_Controller__queue_staging_dispatch_current", observe_staging_current), \
                 patch.object(controller._Controller__lftp, "queue", queue_backend), ThreadPoolExecutor(max_workers=3) as pool:
             request = pool.submit(action, pair)
             driver = pool.submit(run)
