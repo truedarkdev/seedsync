@@ -12,6 +12,7 @@ import shlex
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from multiprocessing.process import BaseProcess
 from threading import Event
@@ -31,7 +32,7 @@ from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
 from controller.scan import ScannerProcess
 from lftp import Lftp, LftpJobStatus
-from model import ModelFile
+from model import ModelError, ModelFile
 from tests.utils import TestUtils, requires_live_ssh
 from web import WebAppBuilder
 from web.auth_store import ApiKeyStore
@@ -203,6 +204,126 @@ class TestControllerMultiPath(unittest.TestCase):
     def _start_controller(self):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
+
+    def test_guarded_folder_restart_write_preserves_native_custody_and_peer_progress(self):
+        name, complete, leaf, size = "guarded-folder", "complete.bin", "transfer.bin", 2 * 1024 * 1024
+        pair, peer = self.movies_pair_id, self.tv_pair_id
+        selected_id, peer_id = (ModelFile.build_file_id(name, scope) for scope in (pair, peer))
+        for remote in (self.remote_movies, self.remote_tv):
+            root = Path(remote, name)
+            root.mkdir()
+            self._write_file(root, leaf, size)
+            self._allow_group_access(remote)
+        witness = b"complete synthetic Stage witness" * 1024
+        source = Path(self.remote_movies, name, complete)
+        source.write_bytes(witness)
+        timestamp = 1_700_000_000_000_000_000
+        os.utime(source, ns=(timestamp, timestamp))
+        self._allow_group_access(self.remote_movies)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        destination = Path(self.work_dir, "controller-state.json")
+        persist = self.controller_persist
+        self.controller = Controller(self.context, persist, controller_persist_path=str(destination))
+        controller = self.controller
+        controller.start()
+        selected_stage = Path(controller._Controller__get_staging_path(pair), name, complete)
+        peer_stage = Path(controller._Controller__get_staging_path(peer), name, leaf)
+        selected_stage.parent.mkdir()
+        selected_stage.write_bytes(witness)
+        os.utime(selected_stage, ns=(timestamp, timestamp))
+        inode = selected_stage.stat().st_ino
+        child_id = ModelFile.build_file_id(f"{name}/{complete}", pair)
+        reservation = controller._reserve_move_attempt(child_id)
+        self.assertIsNotNone(reservation)
+
+        def custody():
+            if not all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)):
+                return False
+            try:
+                file = controller._Controller__model.get_file(selected_id)
+            except ModelError:
+                return False
+            return [entry.relative_path for entry in controller._Controller__queue_staging_plan(file) or ()] == [complete]
+
+        self._process_until(custody, "Native scan did not activate exact guarded Stage custody")
+        app = self._authenticated_delete_app()
+        prepared, release, shutdown, native_accepted = (Event() for _ in range(4))
+        prepare = persist._prepare_file
+        backend_queue = controller._Controller__lftp.queue
+        submit = controller._Controller__submit_lftp_operation
+
+        def action(scope):
+            query = urlencode({"file_id": ModelFile.build_file_id(name, scope), "path_pair_id": scope})
+            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+
+        @contextmanager
+        def hold(path, serialize):
+            with prepare(path, serialize) as tmp:
+                if (Path(path) == destination and not prepared.is_set()
+                        and selected_id in ControllerPersist.from_file(tmp).folder_resume_intents):
+                    self.assertTrue(native_accepted.is_set())
+                    prepared.set()
+                    self.assertTrue(release.wait(10))
+                yield tmp
+
+        def observe_submit(verb, run, file_id=None, *args, **kwargs):
+            if verb == "queue" and file_id == selected_id:
+                self.assertIsNotNone(kwargs["pending_dispatch"].guarded_staging)
+                controller._release_move_attempt(child_id, reservation)
+                if destination.exists():
+                    self.assertNotIn(selected_id, ControllerPersist.from_file(destination).folder_resume_intents)
+            return submit(verb, run, file_id, *args, **kwargs)
+
+        def queue_backend(*args, **kwargs):
+            result = backend_queue(*args, **kwargs)
+            if kwargs.get("remote_base_dir_path") == self.remote_movies and result is not False:
+                native_accepted.set()
+            return result
+
+        def run():
+            while not shutdown.is_set():
+                controller.process()
+                shutdown.wait(0.01)
+
+        with patch.object(persist, "_prepare_file", hold), \
+                patch.object(controller, "_Controller__submit_lftp_operation", observe_submit), \
+                patch.object(controller._Controller__lftp, "queue", queue_backend), ThreadPoolExecutor(max_workers=3) as pool:
+            request = pool.submit(action, pair)
+            driver = pool.submit(run)
+            try:
+                self.assertTrue(prepared.wait(4))
+                self.assertFalse(request.done())
+                peer_request = pool.submit(action, peer)
+                self.assertEqual(200, peer_request.result(timeout=3).status_int)
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    frame = controller.get_model_root_updates(peer, [peer_id])["records"]
+                    if (frame and (frame[0]["transferred_size"] or 0) > 0
+                            and peer_stage.is_file() and peer_stage.stat().st_size > 0):
+                        self.assertEqual("downloading", frame[0]["state"])
+                        self.assertFalse(frame[0]["explicitly_stopped"])
+                        break
+                    shutdown.wait(0.02)
+                else:
+                    self.fail("Disjoint scope did not publish physical progress while held")
+                self.assertFalse(request.done())
+                self.assertEqual({peer_id}, set(ControllerPersist.from_file(destination).folder_resume_intents))
+            finally:
+                release.set()
+                try:
+                    response = request.result(timeout=5)
+                finally:
+                    shutdown.set()
+                    driver.result(timeout=5)
+            self.assertEqual(200, response.status_int)
+        selected_final = Path(self.local_movies, name, complete)
+        peer_final = Path(self.local_tv, name, leaf)
+        self._process_until(lambda: selected_final.is_file() and peer_final.is_file(), "The folders did not reach Final")
+        self.assertEqual(inode, selected_final.stat().st_ino)
+        self.assertEqual(witness, selected_final.read_bytes())
+        self.assertEqual(bytes([255]) * size, peer_final.read_bytes())
 
     def test_prepared_folder_queue_write_allows_peer_progress_before_release(self):
         self._assert_prepared_folder_write_allows_peer_progress(superseded=False)
