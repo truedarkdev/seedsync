@@ -66,6 +66,7 @@ from .extract import ExtractStatus, Extract
 from .final_leaf_inventory import (
     QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
 )
+from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
     LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, normalize_download_progress,
@@ -279,14 +280,6 @@ class _AuthoritativePairBuild:
     render: Optional[Callable[["_AuthoritativePairBuild"], None]] = None
 
 
-@dataclass(frozen=True)
-class _LocalLibraryInventory:
-    """One bounded, scan-owned local-library aggregate for a path pair."""
-    file_count: Optional[int]
-    size: Optional[int]
-    state: str
-
-
 class ModelBuilder:
     """
     ModelBuilder combines all the difference sources of file system info
@@ -331,8 +324,7 @@ class ModelBuilder:
         # This is derived while authoritative local source trees are replaced.
         # It deliberately never participates in model rendering or tree
         # traversal on the web-summary path.
-        self.__local_library_inventory_by_pair: dict[Optional[str], _LocalLibraryInventory] = {}
-        self.__local_library_inventory_revision = 0
+        self.__local_inventory = LocalLibraryInventory()
         self.__active_files: dict[str, SystemFile] = {}
         self.__remote_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
         self.__active_file_ids: set[str] = set()
@@ -556,75 +548,14 @@ class ModelBuilder:
                     return tuple(roots)
         return tuple(roots)
 
-    def local_library_inventory_snapshot(
-            self,
-    ) -> tuple[int, dict[Optional[str], _LocalLibraryInventory]]:
-        """Return immutable-value inventory state without walking local trees."""
-        return self.__local_library_inventory_revision, self.__local_library_inventory_by_pair
+    def local_library_inventory_snapshot(self) -> tuple[int, dict[Optional[str], LocalInventory]]:
+        return self.__local_inventory.snapshot
 
     def local_library_inventory_revision(self) -> int:
-        return self.__local_library_inventory_revision
+        return self.__local_inventory.revision
 
-    @staticmethod
-    def __local_regular_file_inventory(files: Iterable[SystemFile]) -> tuple[int, int]:
-        """Count only regular scan leaves while source authority is published."""
-        file_count = 0
-        total_size = 0
-
-        def visit(file: SystemFile) -> None:
-            nonlocal file_count, total_size
-            if file.is_dir:
-                for child in file.iter_children():
-                    visit(child)
-                return
-            file_count += 1
-            total_size += file.size
-
-        for root in files:
-            visit(root)
-        return file_count, total_size
-
-    def __replace_local_library_inventory(
-            self, updated: dict[Optional[str], _LocalLibraryInventory],
-    ) -> None:
-        if updated != self.__local_library_inventory_by_pair:
-            # Copy-on-write lets compact summary reads take the existing
-            # controller model lock without sharing a mutable aggregate map.
-            self.__local_library_inventory_by_pair = updated
-            self.__local_library_inventory_revision += 1
-
-    def begin_local_inventory_runtime_generation(
-            self, enabled_path_pair_ids: Set[Optional[str]], changed_path_pair_ids: Set[Optional[str]],
-    ) -> None:
-        """Invalidate scan freshness at the controller-owned runtime boundary.
-
-        The caller supplies configuration scope and identity changes; this
-        derived cache deliberately never reads configuration itself.  A prior
-        aggregate may remain visible while a same-root generation rescans, but
-        it cannot stay authoritative across a new runtime generation.
-        """
-        enabled = {
-            path_pair_id for path_pair_id in enabled_path_pair_ids
-            if path_pair_id is None or isinstance(path_pair_id, str)
-        }
-        updated = {
-            path_pair_id: inventory
-            for path_pair_id, inventory in self.__local_library_inventory_by_pair.items()
-            if path_pair_id in enabled
-        }
-        for path_pair_id, existing in list(updated.items()):
-            updated[path_pair_id] = _LocalLibraryInventory(
-                existing.file_count,
-                existing.size,
-                # A configuration/root transition needs a replacement scan,
-                # but is not itself a failed scan.  Reserve ``stale`` for
-                # actual failure evidence so a normal runtime refresh cannot
-                # briefly report a false failure.  A retry still cannot
-                # rehabilitate an actual failed snapshot; only the completed
-                # authoritative replacement below may do that.
-                "stale" if existing.state == "stale" else "scanning",
-            )
-        self.__replace_local_library_inventory(updated)
+    def begin_local_inventory_runtime_generation(self, enabled_path_pair_ids: Set[Optional[str]]) -> None:
+        self.__local_inventory.begin_generation(enabled_path_pair_ids)
 
     def observe_local_scan_result(
             self, scanned_path_pair_ids: Set[Optional[str]], completed_path_pair_ids: Set[Optional[str]],
@@ -633,65 +564,19 @@ class ModelBuilder:
             recoverable_failure_path_pair_ids: Optional[Set[Optional[str]]] = None,
             terminal_failure_path_pair_ids: Optional[Set[Optional[str]]] = None,
     ) -> None:
-        """Publish scan freshness without treating partial trees as inventory."""
-        affected = set(scanned_path_pair_ids).union(completed_path_pair_ids, unknown_path_pair_ids)
-        recoverable_failure_ids = set(recoverable_failure_path_pair_ids or set())
-        terminal_failure_ids = (
-            None if terminal_failure_path_pair_ids is None
-            else set(terminal_failure_path_pair_ids)
+        self.__local_inventory.observe(
+            scanned_path_pair_ids, completed_path_pair_ids, unknown_path_pair_ids, failed,
+            recoverable_failure_path_pair_ids or set(), terminal_failure_path_pair_ids,
         )
-        normalized_unknown_path_pair_ids = set(unknown_path_pair_ids)
-        # Normal progressive intake resolves anonymous failures to concrete
-        # scopes before publishing.  Keep this only as a legacy direct-call
-        # fallback; ModelBuilder must not independently attribute config.
-        if not affected:
-            affected = {None}
-        updated = dict(self.__local_library_inventory_by_pair)
-        for path_pair_id in affected:
-            if path_pair_id is not None and not isinstance(path_pair_id, str):
-                continue
-            existing = updated.get(path_pair_id)
-            terminal_failure = path_pair_id in terminal_failure_ids if terminal_failure_ids is not None else (
-                failed and path_pair_id not in recoverable_failure_ids
-            )
-            if terminal_failure:
-                updated[path_pair_id] = _LocalLibraryInventory(
-                    existing.file_count if existing is not None else None,
-                    existing.size if existing is not None else None,
-                    "stale" if existing is not None else "waiting_for_scan",
-                )
-            elif failed or path_pair_id in normalized_unknown_path_pair_ids:
-                updated[path_pair_id] = _LocalLibraryInventory(
-                    existing.file_count if existing is not None else None,
-                    existing.size if existing is not None else None,
-                    "scanning",
-                )
-            else:
-                updated[path_pair_id] = _LocalLibraryInventory(
-                    existing.file_count if existing is not None else None,
-                    existing.size if existing is not None else None,
-                    "stale" if existing is not None and existing.state == "stale" else "scanning",
-                )
-        self.__replace_local_library_inventory(updated)
 
     def record_local_inventory_completion(self, path_pair_ids: Set[Optional[str]]) -> None:
-        """Replace inventory only after a completed authoritative local pair."""
-        updated = dict(self.__local_library_inventory_by_pair)
-        for path_pair_id in path_pair_ids:
-            if path_pair_id is not None and not isinstance(path_pair_id, str):
-                continue
-            file_count, total_size = self.__local_regular_file_inventory(
-                self.__local_files_by_pair.get(path_pair_id, {}).values()
-            )
-            updated[path_pair_id] = _LocalLibraryInventory(file_count, total_size, "up_to_date")
-        self.__replace_local_library_inventory(updated)
+        self.__local_inventory.complete(path_pair_ids, self.__local_files_by_pair)
 
     def __record_local_inventory_after_pair_source_commit(
             self, path_pair_id: Optional[str], local_sources_changed: bool,
     ) -> None:
-        """Count a committed pair only when its local source or state advanced."""
-        existing = self.__local_library_inventory_by_pair.get(path_pair_id)
-        if local_sources_changed or existing is None or existing.state != "up_to_date":
+        inventory = self.__local_inventory.get(path_pair_id)
+        if local_sources_changed or inventory is None or inventory.state != "up_to_date":
             self.record_local_inventory_completion({path_pair_id})
 
     def remote_source_roots_snapshot(self) -> tuple[SystemFile, ...]:
@@ -1491,7 +1376,7 @@ class ModelBuilder:
         path_pair_id = remote.path_pair_id if remote is not None else \
             local.path_pair_id if local is not None else \
             getattr(status, "path_pair_id", None) if status is not None else None
-        inventory = self.__local_library_inventory_by_pair.get(path_pair_id)
+        inventory = self.__local_inventory.get(path_pair_id)
         inventory_state = getattr(inventory, "state", None)
         return {
             "scan": "unknown" if local is None else
@@ -1599,7 +1484,7 @@ class ModelBuilder:
             path_pair_id = remote.path_pair_id if remote is not None else \
                 local.path_pair_id if local is not None else \
                 getattr(status, "path_pair_id", None) if status is not None else None
-            inventory = self.__local_library_inventory_by_pair.get(path_pair_id)
+            inventory = self.__local_inventory.get(path_pair_id)
             details: dict[str, object] = {
                 "schema": self.__MIXED_ROOT_TRACE_SCHEMA,
                 "version": 1,
@@ -1618,7 +1503,7 @@ class ModelBuilder:
                 "scope": freshness["scope"],
                 "versions": {
                     "model": "unknown",
-                    "inventory": self.__local_library_inventory_revision
+                    "inventory": self.__local_inventory.revision
                     if inventory is not None else "unknown",
                     "cycle": self.__stop_resume_trace_cycle_id
                     if self.__stop_resume_trace_cycle_id is not None else "unknown",
@@ -7637,7 +7522,7 @@ class ModelBuilder:
         self.__active_transfer_delta_status_missing_match = None
         self.__local_files_by_pair.clear()
         self.__transient_final_sources.clear()
-        self.__replace_local_library_inventory({})
+        self.__local_inventory.clear()
         self.__active_files.clear()
         self.__remote_files_by_pair.clear()
         self.__source_name_counts.clear()
@@ -7753,7 +7638,7 @@ class ModelBuilder:
                 or live is not None and self.__cached_model not in (None, live)):
             return False
         key = self.__local_root_name_key(source, pair)
-        inventory = self.__local_library_inventory_by_pair.get(pair)
+        inventory = self.__local_inventory.get(pair)
         return (key is not None and not self.__local_root_name_counts.get(key)
                 and not self.__source_name_counts.get(name)
                 and not self.__active_only_name_counts.get(name)
@@ -7787,11 +7672,7 @@ class ModelBuilder:
         self.__local_files_by_pair[pair] = current
         self.__source_name_counts[source.name] = 1
         self.__adjust_local_root_name_count(source, pair, 1)
-        inventory = self.__local_library_inventory_by_pair[pair]
-        self.__replace_local_library_inventory({
-            **self.__local_library_inventory_by_pair,
-            pair: _LocalLibraryInventory(inventory.file_count + 1, inventory.size + source.size, "up_to_date"),
-        })
+        self.__local_inventory.add_regular_file(pair, source.size)
         self.__record_local_source_adoption(
             {pair: previous}, {pair: current}, {pair: current}, "authoritative_pair_commit",
         )
@@ -7852,10 +7733,10 @@ class ModelBuilder:
         renderer.__local_root_paths = dict(self.__local_root_paths)
         renderer.__local_staging_paths = dict(self.__local_staging_paths)
         renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        inventory = self.__local_library_inventory_by_pair.get(pair)
+        inventory = self.__local_inventory.get(pair)
         if inventory is None:
             return None
-        renderer.__local_library_inventory_by_pair[pair] = inventory
+        renderer.__local_inventory = LocalLibraryInventory({pair: inventory})
         sources = self.__local_files_by_pair[pair]
         renderer.__local_files_by_pair[pair] = copy_roots({key: sources[key] for key in selected_roots})
         renderer.__refresh_local_root_name_counts()
@@ -7873,7 +7754,7 @@ class ModelBuilder:
         if any(snapshot.root_file_id in selected or self.__file_id_path_pair_id(snapshot.root_file_id) == pair
                for group in snapshots for snapshot in group.values()):
             return None
-        inventory = self.__local_library_inventory_by_pair.get(pair)
+        inventory = self.__local_inventory.get(pair)
         return (tuple(frozenset(group) for group in collisions), tuple(tuple(group.items()) for group in snapshots),
                 inventory, self.__cached_model_local_scan_authority)
 

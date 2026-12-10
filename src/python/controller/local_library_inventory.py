@@ -1,0 +1,108 @@
+"""Scan-owned Local library counts and per-scope freshness."""
+
+from collections.abc import Iterable, Mapping, Set
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from system import SystemFile
+
+
+Scope = str | None
+InventoryState = Literal["waiting_for_scan", "scanning", "stale", "up_to_date"]
+
+
+@dataclass(frozen=True)
+class LocalInventory:
+    file_count: int | None
+    size: int | None
+    state: InventoryState
+
+    def with_state(self, state: InventoryState) -> "LocalInventory":
+        return self if self.state == state else replace(self, state=state)
+
+
+def count_regular_files(files: Iterable[SystemFile]) -> tuple[int, int]:
+    """Count scan leaves rather than directory aggregate sizes."""
+    count = size = 0
+
+    def visit(file: SystemFile) -> None:
+        nonlocal count, size
+        if file.is_dir:
+            for child in file.iter_children():
+                visit(child)
+        else:
+            count += 1
+            size += file.size
+
+    for root in files:
+        visit(root)
+    return count, size
+
+
+class LocalLibraryInventory:
+    """Replace the revision and its copy-on-write values as one snapshot."""
+
+    def __init__(self, initial: dict[Scope, LocalInventory] | None = None):
+        self._snapshot: tuple[int, dict[Scope, LocalInventory]] = (0, dict(initial or {}))
+
+    @property
+    def snapshot(self) -> tuple[int, dict[Scope, LocalInventory]]:
+        return self._snapshot
+
+    @property
+    def revision(self) -> int:
+        return self._snapshot[0]
+
+    def get(self, scope: Scope) -> LocalInventory | None:
+        return self._snapshot[1].get(scope)
+
+    def _replace(self, updated: dict[Scope, LocalInventory]) -> None:
+        revision, previous = self._snapshot
+        if updated != previous:
+            self._snapshot = revision + 1, updated
+
+    def clear(self) -> None:
+        self._replace({})
+
+    def begin_generation(self, enabled: Set[Scope]) -> None:
+        self._replace({
+            scope: value.with_state("stale" if value.state == "stale" else "scanning")
+            for scope, value in self._snapshot[1].items()
+            if scope in enabled
+        })
+
+    def observe(
+            self, scanned: Set[Scope], completed: Set[Scope], unknown: Set[Scope], failed: bool,
+            recoverable: Set[Scope], terminal: Set[Scope] | None,
+    ) -> None:
+        affected = set(scanned).union(completed, unknown) or {None}
+        updated = dict(self._snapshot[1])
+        for scope in affected:
+            if scope is not None and not isinstance(scope, str):
+                continue
+            existing = updated.get(scope)
+            terminal_failure = scope in terminal if terminal is not None else failed and scope not in recoverable
+            if terminal_failure:
+                state = "stale" if existing is not None else "waiting_for_scan"
+            elif failed or scope in unknown:
+                state = "scanning"
+            else:
+                state = "stale" if existing is not None and existing.state == "stale" else "scanning"
+            updated[scope] = existing.with_state(state) if existing is not None else LocalInventory(None, None, state)
+        self._replace(updated)
+
+    def complete(self, scopes: Set[Scope], sources: Mapping[Scope, Mapping[str, SystemFile]]) -> None:
+        updated = dict(self._snapshot[1])
+        for scope in scopes:
+            if scope is None or isinstance(scope, str):
+                count, size = count_regular_files(sources.get(scope, {}).values())
+                updated[scope] = LocalInventory(count, size, "up_to_date")
+        self._replace(updated)
+
+    def add_regular_file(self, scope: Scope, size: int) -> None:
+        current = self._snapshot[1][scope]
+        assert current.file_count is not None and current.size is not None
+        self._replace({
+            **self._snapshot[1],
+            scope: LocalInventory(current.file_count + 1, current.size + size, "up_to_date"),
+        })

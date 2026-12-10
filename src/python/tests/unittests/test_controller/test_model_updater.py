@@ -31,6 +31,7 @@ from controller.active_progress_publication import (
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
 from controller.lftp_operation_owner import LftpOperationOwner
+from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.persist_keys import KEY_SEP
@@ -8805,9 +8806,8 @@ class TestModelUpdater(unittest.TestCase):
             "local-multi", [[local_final], []],
         )
 
-        with patch.object(
-                builder, "_ModelBuilder__local_regular_file_inventory",
-                wraps=builder._ModelBuilder__local_regular_file_inventory,
+        with patch(
+                "controller.local_library_inventory.count_regular_files", wraps=count_regular_files,
         ) as inventory_count:
             ModelUpdater(controller).update()
             ModelUpdater(controller).update()

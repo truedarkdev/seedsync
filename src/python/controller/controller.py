@@ -3664,10 +3664,7 @@ class Controller:
                 self.__configure_path_pair_runtime_paths(paths)
                 self.__publish_path_pair_runtime_references(replacement)
                 self.__sync_persist_to_model_builder_if_ready()
-                self.__begin_local_inventory_runtime_generation(
-                    previous.paths.path_pairs, previous.paths.staging_paths,
-                    paths.path_pairs, paths.staging_paths,
-                )
+                self.__begin_local_inventory_runtime_generation(paths.path_pairs)
                 if active_files is not None:
                     activating_scanners = True
                     # The exact prepared bundle owns these same queues after
@@ -3731,33 +3728,16 @@ class Controller:
             )
         self.__model_builder.set_local_root_paths(local_root_paths, local_staging_paths)
 
-    @staticmethod
-    def __local_inventory_path_identity(pair: PathPair, staging_path: Optional[str]) -> tuple[object, ...]:
-        """The configured roots that make retained local scan evidence comparable."""
-        return pair.remote_path, pair.local_path, staging_path
-
-    def __begin_local_inventory_runtime_generation(
-            self,
-            old_path_pairs_by_id: Dict[str, PathPair], old_path_pair_staging_paths: Dict[str, str],
-            path_pairs_by_id: Dict[str, PathPair], path_pair_staging_paths: Dict[str, str],
-    ) -> None:
+    def __begin_local_inventory_runtime_generation(self, path_pairs: Mapping[str, PathPair]) -> None:
         """Delegate inventory freshness to the existing path-pair runtime transition."""
         builder = self.__model_builder
         begin = getattr(type(builder), "begin_local_inventory_runtime_generation", None)
         revision_getter = getattr(type(builder), "local_library_inventory_revision", None)
         if not callable(begin) or not callable(revision_getter):
             return
-        enabled_scopes: set[Optional[str]] = set(path_pairs_by_id) or {None}
-        changed_scopes = {
-            path_pair_id for path_pair_id, pair in path_pairs_by_id.items()
-            if path_pair_id not in old_path_pairs_by_id or
-            self.__local_inventory_path_identity(pair, path_pair_staging_paths.get(path_pair_id)) !=
-            self.__local_inventory_path_identity(
-                old_path_pairs_by_id[path_pair_id], old_path_pair_staging_paths.get(path_pair_id),
-            )
-        }
+        enabled_scopes: set[Optional[str]] = set(path_pairs) or {None}
         before = revision_getter(builder)
-        begin(builder, enabled_scopes, changed_scopes)
+        begin(builder, enabled_scopes)
         if revision_getter(builder) != before:
             self.notify_model_summary_changed()
 
@@ -5003,10 +4983,7 @@ class Controller:
         self.__current_process_final_publication_file_ids = set()
         self.__active_scan_lftp_roots_awaiting = set()
         self.__active_scan_lftp_roots_seen = set()
-        self.__begin_local_inventory_runtime_generation(
-            self.__path_pairs_by_id, self.__path_pair_staging_paths,
-            self.__path_pairs_by_id, self.__path_pair_staging_paths,
-        )
+        self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
         with self.__work_state_lock:
             active_files = list(
                 getattr(self, "_Controller__active_downloading_file_names", []) +
@@ -5055,10 +5032,7 @@ class Controller:
         self.__current_process_final_publication_file_ids = set()
         self.__active_scan_lftp_roots_awaiting = set()
         self.__active_scan_lftp_roots_seen = set()
-        self.__begin_local_inventory_runtime_generation(
-            self.__path_pairs_by_id, self.__path_pair_staging_paths,
-            self.__path_pairs_by_id, self.__path_pair_staging_paths,
-        )
+        self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
         self.__preflight_runtime_storage_roots(
             list(self.__path_pairs_by_id.values()),
             self.__path_pair_staging_paths,

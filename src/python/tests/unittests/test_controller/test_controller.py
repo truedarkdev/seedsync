@@ -36,6 +36,7 @@ from controller.model_updater import (
 )
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import lftp_executor_exception_family
+from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueStatusRows
 from controller.queue_retry import InitialScanWait
@@ -5506,9 +5507,6 @@ class TestController(unittest.TestCase):
         # non-authoritative until the replacement generation completes.
         self.controller._Controller__begin_local_inventory_runtime_generation(
             {"pair-a": pair_a, "pair-b": pair_b},
-            {"pair-a": "/local/a/incomplete", "pair-b": "/local/b/incomplete"},
-            {"pair-a": pair_a, "pair-b": pair_b},
-            {"pair-a": "/local/a/incomplete", "pair-b": "/local/b/incomplete"},
         )
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("scanning", inventory["pair-a"].state)
@@ -5518,10 +5516,7 @@ class TestController(unittest.TestCase):
         # replacement scan is in progress; changed roots are not failures.
         relocated_a = PathPair(id="pair-a", name="Pair A", remote_path="/remote/a", local_path="/local/a-new")
         self.controller._Controller__begin_local_inventory_runtime_generation(
-            {"pair-a": pair_a, "pair-b": pair_b},
-            {"pair-a": "/local/a/incomplete", "pair-b": "/local/b/incomplete"},
             {"pair-a": relocated_a},
-            {"pair-a": "/local/a-new/incomplete"},
         )
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("scanning", inventory["pair-a"].state)
@@ -5533,17 +5528,14 @@ class TestController(unittest.TestCase):
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("stale", inventory["pair-a"].state)
         self.controller._Controller__begin_local_inventory_runtime_generation(
-            {"pair-a": relocated_a}, {"pair-a": "/local/a-new/incomplete"},
-            {"pair-a": relocated_a}, {"pair-a": "/local/a-new/incomplete"},
+            {"pair-a": relocated_a},
         )
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("stale", inventory["pair-a"].state)
 
         # Re-enabling a removed scope has no retained runtime authority.
         self.controller._Controller__begin_local_inventory_runtime_generation(
-            {"pair-a": relocated_a}, {"pair-a": "/local/a-new/incomplete"},
             {"pair-a": relocated_a, "pair-b": pair_b},
-            {"pair-a": "/local/a-new/incomplete", "pair-b": "/local/b/incomplete"},
         )
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertNotIn("pair-b", inventory)
@@ -21981,9 +21973,8 @@ class TestController(unittest.TestCase):
 
             updater = ModelUpdater(controller)
             observations = []
-            with patch.object(
-                    builder, "_ModelBuilder__local_regular_file_inventory",
-                    wraps=builder._ModelBuilder__local_regular_file_inventory,
+            with patch(
+                    "controller.local_library_inventory.count_regular_files", wraps=count_regular_files,
             ) as inventory_count:
                 for _cycle in range(5):
                     updater.update()
@@ -22235,9 +22226,8 @@ class TestController(unittest.TestCase):
                 healthy_pair_id in event.completed_path_pair_ids and event.is_full_snapshot
                 for event in removal_wave
             ))
-            with patch.object(
-                    builder, "_ModelBuilder__local_regular_file_inventory",
-                    wraps=builder._ModelBuilder__local_regular_file_inventory,
+            with patch(
+                    "controller.local_library_inventory.count_regular_files", wraps=count_regular_files,
             ) as inventory_count:
                 updater.update()
                 self.assertEqual(1, inventory_count.call_count)
