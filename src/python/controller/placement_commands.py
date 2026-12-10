@@ -115,17 +115,19 @@ class PlacementCommandScope:
         return cls(name, name, pair_id, tuple(_retry_path_parts(path) for path in logical_scopes))
 
     def overlaps(self, command: PlacementCommand) -> bool:
-        retry_paths = self.retry_paths
-        if command.action not in (_CHILD_ACTIONS if retry_paths is None else _RETRY_ACTIONS):
+        if command.action not in (_CHILD_ACTIONS if self.retry_paths is None else _RETRY_ACTIONS):
             return False
-        for path in command.paths:
-            if path.scoped and path.pair_id != self.pair_id:
-                continue
-            if retry_paths is not None:
-                parts = _retry_path_parts(path.name)
-                if any(_retry_parts_overlap(parts, scope) for scope in retry_paths):
-                    return True
-            elif (path.name == self.root or path.name == self.child or
-                  self.child.startswith(path.name.rstrip("/") + "/")):
-                return True
-        return False
+        return any(self._overlaps_path(path) for path in command.paths)
+
+    def overlaps_path(self, identity: object) -> bool:
+        path = _CommandPath.decode(identity)
+        return path is not None and self._overlaps_path(path)
+
+    def _overlaps_path(self, path: _CommandPath) -> bool:
+        if path.scoped and path.pair_id != self.pair_id:
+            return False
+        if self.retry_paths is not None:
+            parts = _retry_path_parts(path.name)
+            return any(_retry_parts_overlap(parts, scope) for scope in self.retry_paths)
+        return (path.name == self.root or path.name == self.child or
+                self.child.startswith(path.name.rstrip("/") + "/"))

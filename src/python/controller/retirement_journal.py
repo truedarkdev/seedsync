@@ -10,8 +10,9 @@ import re
 import secrets
 import stat
 import tempfile
-from dataclasses import dataclass
-from typing import Callable, Iterator, Literal, Optional, Protocol, TypedDict, cast
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from typing import Callable, ContextManager, Iterator, Literal, Optional, Protocol, TypedDict, cast
 
 from common import Constants
 
@@ -355,19 +356,29 @@ def sync_directory(path: str, *, identity: list[int] | None = None) -> None:
         os.close(descriptor)
 
 
-def write(path: str, record: RetirementRecord) -> None:
-    # The record and its directory entry precede the destructive boundary.
-    descriptor, temporary = tempfile.mkstemp(prefix=".seedsync-retirement-write-", dir=os.path.dirname(path))
+@contextmanager
+def _durable_record_file(
+        directory: str, record: RetirementRecord, *, bind_identity: bool = False,
+) -> Iterator[tuple[str, tuple[int, ...] | None]]:
+    descriptor, temporary = tempfile.mkstemp(prefix=".seedsync-retirement-write-", dir=directory)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
             json.dump(record, stream, ensure_ascii=True, separators=(",", ":"))
             stream.flush()
+            stamp = file_stamp(os.fstat(stream.fileno())) if bind_identity else None
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        sync_directory(os.path.dirname(path))
+        yield temporary, stamp
     finally:
         if os.path.lexists(temporary):
             os.unlink(temporary)
+
+
+def write(path: str, record: RetirementRecord) -> None:
+    # The record and its directory entry precede the destructive boundary.
+    directory = os.path.dirname(path)
+    with _durable_record_file(directory, record) as (temporary, _stamp):
+        os.replace(temporary, path)
+        sync_directory(directory)
 
 
 def read(path: str) -> RetirementRecord | None:
@@ -414,6 +425,146 @@ def _confirm_settled(path: str, record: RetirementRecord) -> None:
         sync_directory(os.path.dirname(path))
     else:
         _record_phase(path, record, "settled")
+
+
+def _bind_copy_recovery(
+        src: str, dst: str, context: list | None, roots: tuple[str, str] | None, record: RetirementRecord,
+) -> tuple[str, str]:
+    source, destination = os.path.realpath(src), os.path.realpath(dst)
+    if (not _bound_to(record, source, destination, context) or path_exists(source)
+            or record["root_authority"] != roots_proof(src, dst, roots)):
+        raise OSError(errno.EAGAIN, "retirement publication identity changed", source)
+    return source, destination
+
+
+@dataclass(frozen=True)
+class PreparedCopyRecovery:
+    """A freshly verified v2 directory publication with no payload to retire."""
+
+    source: str
+    destination: str
+    path: str
+    roots: tuple[str, str]
+    record: RetirementRecord
+    marker_stamp: tuple[int, ...]
+    final_stamp: tuple[int, ...]
+
+    def namespace_is_current(self) -> bool:
+        return (file_stamp(_no_link_stat(self.path)) == self.marker_stamp
+                and file_stamp(_no_link_stat(self.destination)) == self.final_stamp
+                and roots_proof(self.source, self.destination, self.roots) == self.record["root_authority"]
+                and not path_exists(self.source) and not path_exists(self.record["claim"]))
+
+    def confirm(self) -> bool:
+        # The updater may take the durable receipt long after its worker
+        # checked Final. Keep the final custody proof in the publishing turn.
+        return (self.namespace_is_current()
+                and source_tree_snapshot(self.destination).hex() == self.record["final_snapshot"]
+                and self.namespace_is_current())
+
+    def settle(
+            self, commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
+            require_entries_current: Callable[[], None],
+    ) -> PreparedCopyRecovery:
+        """Install the exact new phase, keeping the scoped grant through parent durability."""
+        assert self.record["phase"] == "deleting"
+        directory, marker_name = os.path.split(self.path)
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            identity = _journal_identity(os.fstat(descriptor))
+            record = self.record.copy()
+            record["phase"] = "settled"
+            with _durable_record_file(f"/proc/self/fd/{descriptor}", record, bind_identity=True) as (temporary, temporary_stamp):
+                assert temporary_stamp is not None
+                marker_stamp = self.marker_stamp
+                temporary_name = os.path.basename(temporary)
+
+                def install() -> None:
+                    nonlocal marker_stamp
+                    if (_journal_identity(_no_link_stat(directory)) != identity
+                            or file_stamp(os.stat(marker_name, dir_fd=descriptor, follow_symlinks=False)) != marker_stamp
+                            or file_stamp(os.stat(temporary_name, dir_fd=descriptor, follow_symlinks=False)) != temporary_stamp):
+                        raise OSError(errno.EAGAIN, "copy retirement marker changed before settlement", self.path)
+                    os.replace(temporary_name, marker_name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+                    marker_stamp = file_stamp(os.stat(marker_name, dir_fd=descriptor, follow_symlinks=False))
+                    if marker_stamp[:-1] != temporary_stamp[:-1]:
+                        raise OSError(errno.EAGAIN, "copy retirement settlement was replaced", self.path)
+
+                require_entries_current()
+                with commit(self, install):
+                    os.fsync(descriptor)
+                    if read(self.path) != record:
+                        raise OSError(errno.EAGAIN, "copy retirement settlement changed during sync", self.path)
+            return replace(self, record=record, marker_stamp=marker_stamp)
+        finally:
+            os.close(descriptor)
+
+
+class _CopyRecoveryTreeLimit(Exception):
+    pass
+
+
+class CopyRecoveryPermitUnavailable(OSError):
+    """The short publication permit was busy after the subtree was checked."""
+
+
+def prepare_copy_recovery(
+        src: str, dst: str, path: str, context: list | None, roots: tuple[str, str],
+        accept: Callable[[PreparedCopyRecovery], bool],
+        commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
+        layout_is_disjoint: Callable[[], bool],
+) -> PreparedCopyRecovery | None:
+    """Verify only no-payload directory replays. Other records keep the existing recovery path."""
+    marker = _no_link_stat(path)
+    record = read(path)
+    if record is None:
+        raise OSError(errno.EAGAIN, "retirement record disappeared", path)
+    if record["version"] != 2 or record["phase"] not in ("deleting", "settled"):
+        return None
+    identity = record["source_identity"]
+    if not isinstance(identity, list) or len(identity) != 3 or any(type(value) is not int for value in identity):
+        raise OSError(errno.EAGAIN, "invalid copy retirement source identity", path)
+    if not stat.S_ISDIR(identity[2]):
+        return None
+    source, destination = _bind_copy_recovery(src, dst, context, roots, record)
+    if (src, dst) != (source, destination) or path_exists(record["claim"]):
+        return None
+    if record["phase"] == "deleting" and not layout_is_disjoint():
+        return None
+    sync_directory(os.path.dirname(source))
+    if record["phase"] == "settled":
+        sync_directory(os.path.dirname(path))
+    final = _no_link_stat(destination)
+    if not stat.S_ISDIR(final.st_mode):
+        raise OSError(errno.EAGAIN, "retirement destination changed", dst)
+    entries: list[tuple[str, tuple[int, ...]]] = []
+
+    def require_entries_current() -> None:
+        if any(file_stamp(os.lstat(candidate)) != stamp for candidate, stamp in entries):
+            raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
+
+    def require_rename_current() -> None:
+        require_entries_current()
+        if not layout_is_disjoint():
+            raise OSError(errno.EAGAIN, "copy retirement layout changed during settlement", dst)
+
+    def verify_final() -> None:
+        entries.clear()
+        if source_tree_snapshot(destination, max_entries=NATIVE_DIRECTORY_MANIFEST_LIMIT,
+                                observed=entries).hex() != record["final_snapshot"]:
+            raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
+        require_entries_current()
+
+    try:
+        verify_final()
+    except _CopyRecoveryTreeLimit:
+        return None
+    prepared = PreparedCopyRecovery(source, destination, path, roots, record, file_stamp(marker), file_stamp(final))
+    if record["phase"] == "deleting":
+        prepared = prepared.settle(commit, require_rename_current)
+    if not accept(prepared):
+        raise OSError(errno.EAGAIN, "retirement publication authority changed", dst)
+    return prepared
 
 
 def plan_copy_claim(
@@ -474,14 +625,14 @@ def recover(
         return None
     if record["version"] == 3:
         return _recover_regular_link(src, dst, path, context, retirement_roots, record, tracker)
-    source, destination = os.path.realpath(src), os.path.realpath(dst)
+    source, destination = _bind_copy_recovery(src, dst, context, retirement_roots, record)
     claim = record["claim"]
 
     def publication_current() -> bool:
         return (record["root_authority"] == roots_proof(src, dst, retirement_roots)
                 and source_tree_snapshot(destination).hex() == record["final_snapshot"])
 
-    if not _bound_to(record, source, destination, context) or path_exists(source) or not publication_current():
+    if source_tree_snapshot(destination).hex() != record["final_snapshot"]:
         raise OSError(errno.EAGAIN, "retirement publication identity changed", source)
     if path_exists(claim):
         if record["phase"] != "deleting" or \
@@ -1003,11 +1154,21 @@ def _read_source_tree(path: str, record: Callable[[str, os.stat_result, str | No
     return visit(path, ".")
 
 
-def source_tree_snapshot(path: str, ignore_root_ctime: bool = False) -> bytes:
+def source_tree_snapshot(
+        path: str, ignore_root_ctime: bool = False, *, max_entries: int | None = None,
+        observed: list[tuple[str, tuple[int, ...]]] | None = None,
+) -> bytes:
     """Return stable, no-follow source evidence before source deletion."""
     digest = hashlib.sha256()
 
     def record(relative: str, info: os.stat_result, target: str | None) -> None:
+        nonlocal max_entries
+        if max_entries is not None:
+            if max_entries <= 0:
+                raise _CopyRecoveryTreeLimit()
+            max_entries -= 1
+        if observed is not None:
+            observed.append((path if relative == "." else os.path.join(path, relative), file_stamp(info)))
         digest.update(retirement_entry(relative, info, target, ignore_root_ctime=ignore_root_ctime))
 
     _read_source_tree(path, record)

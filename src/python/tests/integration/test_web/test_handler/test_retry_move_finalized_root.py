@@ -893,8 +893,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
                 def held_directory_intent_sync(descriptor):
                     frame = sys._getframe(1)
-                    if (not entered.is_set() and frame.f_globals.get("__name__") == "controller.retirement_journal"
-                            and frame.f_code.co_name == "write"):
+                    while frame is not None and frame.f_code is not retirement_journal.write.__code__:
+                        frame = frame.f_back
+                    if not entered.is_set() and frame is not None:
                         record = frame.f_locals["record"]
                         if record["version"] == 5 and record["phase"] == "intent" and record["source"] == str(stage):
                             entered.set()

@@ -42,6 +42,33 @@ def wait_for(predicate, seconds=4):
     pytest.fail("private copy did not reach the expected state")
 
 
+def test_recovery_check_waits_and_wakes_on_existing_placement_lane(tmp_path):
+    entered, release = Event(), Event()
+    lane = PrivateMoveCopy(str(tmp_path), lambda: None, lambda _: False)
+
+    def held_native():
+        entered.set()
+        assert release.wait(2)
+
+    try:
+        native = lane.run_native_child("another-file", held_native)
+        assert native is not None and entered.wait(1)
+        assert lane.check_copy_recovery("recovery", ("current binding",), lambda: None) is None
+        assert not lane.take_ready_signal("recovery")
+        release.set()
+        native.result(timeout=1)
+        assert wait_for(lambda: lane.take_ready_signal("recovery"))
+        assert not lane.take_ready_signal("recovery")
+        assert lane.check_copy_recovery("recovery", ("current binding",), lambda: None) is None
+        assert wait_for(lambda: lane.take_ready_signal("recovery"))
+        assert lane.check_copy_recovery("different recovery", (), lambda: None) is None
+        verified = lane.check_copy_recovery("recovery", ("current binding",), lambda: None)
+        assert verified is not None and verified.result(timeout=0) is None
+    finally:
+        release.set()
+        lane.close()
+
+
 @pytest.fixture
 def layout(tmp_path):
     source, final, config = (tmp_path / name for name in ("source", "final", "config"))

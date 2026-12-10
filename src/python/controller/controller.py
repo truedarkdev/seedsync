@@ -119,7 +119,8 @@ from .lftp_operation_settlement import (
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import (
-    ModelUpdater, _ChildPlacementSource, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete,
+    ModelUpdater, _AutomaticMoveBoundary, _ChildPlacementSource, _private_terminal_target, _private_terminal_emit,
+    _private_status_join_incomplete,
 )
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .model_builder import ModelBuilder, QueueStagingLeaf
@@ -4477,6 +4478,7 @@ class Controller:
         return (self.__path_pair_refresh_completed_generation >= self.__path_pair_refresh_generation and
                 (retirement is None or retirement.available()) and
                 (native_children is None or not native_children.has_rename_permits()) and
+                not self.__copy_marker_commit_scopes() and
                 not any(move.retirement_admitted for move in self.__manual_retry_moves()))
 
     def __admit_path_pair_refresh_locked(self) -> int:
@@ -7771,13 +7773,24 @@ class Controller:
                 journal_path, retirement_context = self.__retirement_binding(
                     name, path_pair_id, src, dst, (staging_path, final_path),
                 )
-                operation = lambda: placement_publication.settle_retirement_journal(
-                    src, dst, journal_path, retirement_context, (staging_path, final_path), mutation_tracker,
+                operation = partial(
+                    placement_publication.settle_retirement_journal, src, dst, journal_path, retirement_context,
+                    (staging_path, final_path), mutation_tracker,
                 )
                 result_holder = []
                 if automatic_move_boundary is not None and retirement_journal.path_exists(journal_path):
                     if native_only:
                         return Controller.MoveFromStagingResult.DEFERRED
+                    recovery_lane = (automatic_move_boundary.directory_recovery_attempt()
+                                     if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None)
+                    if (path_pair_id is not None and recovery_lane is not None and os.path.basename(name) == name
+                            and isinstance(self.__local_scan_process, ScannerProcess)):
+                        recovery = self.__check_copy_retirement(
+                            recovery_lane, name, path_pair_id,
+                            (staging_path, final_path), src, dst, journal_path, retirement_context,
+                        )
+                        if recovery is not None:
+                            operation = recovery.confirm
                     if automatic_move_boundary.publish_no_replace(lambda: result_holder.append(operation())) is not True:
                         return Controller.MoveFromStagingResult.DEFERRED
                     recovered = result_holder[0]
@@ -8159,6 +8172,62 @@ class Controller:
         context = retirement_journal.placement_context(file_id, self.__retirement_remote_path(path_pair_id),
                                                        src, dst, retirement_roots)
         return path, context
+
+    def __check_copy_retirement(
+            self, lane: MoveCopyAttempt, name: str, pair_id: str, roots: tuple[str, str], source: str, final: str,
+            path: str, context: list,
+    ) -> retirement_journal.PreparedCopyRecovery | None:
+        scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *roots))
+        fence = self._placement_fence(scope)
+        file_id = fence.child_id
+        idle_statuses = self.__last_lftp_statuses
+        scanner = self.__local_scan_process
+        scanner_session = scanner.session_token
+        peers = tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
+                      for root in (self.__get_staging_path(key), pair.local_path))
+
+        def current(proof: retirement_journal.PreparedCopyRecovery, controls: Optional[_PlacementControls]) -> bool:
+            if controls is None:
+                raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery permit busy")
+            return (len(controls.queued) <= 64 and fence.is_current()
+                    and not controls.stopped(name, pair_id) and not controls.overlaps(scope)
+                    and self.__lftp_idle_status_authoritative and self.__last_lftp_statuses is idle_statuses
+                    and self.__local_scan_process is scanner and scanner.session_token == scanner_session
+                    and proof.namespace_is_current())
+
+        def accept(proof: retirement_journal.PreparedCopyRecovery) -> bool:
+            with self.__try_placement_commit() as controls:
+                return current(proof, controls)
+
+        @contextmanager
+        def commit(proof: retirement_journal.PreparedCopyRecovery, install: Callable[[], None]) -> Iterator[None]:
+            with self.__try_placement_commit() as controls:
+                if not current(proof, controls):
+                    raise OSError(errno.EAGAIN, "copy recovery authority changed", path)
+                reservations = self.__move_attempt_reservations
+                if file_id in reservations or any(
+                        self.__move_scope_overlaps(scope, other) or self.__move_scope_overlaps(owner, file_id)
+                        for other, owner in reservations.items()):
+                    raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", path)
+                install()
+                reservations[file_id] = scope
+            try:
+                yield
+            finally:
+                self._release_move_attempt(file_id, scope)
+
+        binding = (roots, source, final, path, context, fence.refresh_generation, fence.lifecycle_epochs,
+                   (id(idle_statuses), idle_statuses), scanner_session)
+        read = partial(retirement_journal.prepare_copy_recovery, source, final, path, context, roots, accept, commit,
+                       lambda: retry_root_layout_is_disjoint(name, *roots, peers, self.__linux_mountinfo_roots()))
+        future = lane.check_copy_recovery(binding, read)
+        if future is None:
+            raise OSError(errno.EAGAIN, "copy retirement proof pending", path)
+        try:
+            return future.result()
+        except retirement_journal.CopyRecoveryPermitUnavailable:
+            lane.check_copy_recovery(binding, read)
+            raise
 
     def _has_retirement_journal(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -9667,6 +9736,17 @@ class Controller:
         path = json.loads(file_id)[1]
         return any(self.__pending_completion_overlaps_scope(path, name) for name in target.logical_scopes)
 
+    def __move_scope_overlaps(self, owner: object, file_id: str) -> bool:
+        if isinstance(owner, PlacementCommandScope):
+            return owner.overlaps_path(file_id)
+        scope = self.__retry_move_scope(owner)
+        return scope is not None and self.__retry_root_overlaps(scope, file_id)
+
+    def __copy_marker_commit_scopes(self) -> tuple[PlacementCommandScope, ...]:
+        with self.__move_attempt_lock:
+            return tuple(owner for owner in self.__move_attempt_reservations.values()
+                         if isinstance(owner, PlacementCommandScope))
+
     def _reserve_move_attempt(self, file_id: str, *,
                               root_proof: Optional[RootProofAuthority | _ManualRetryMove[Controller.Command]] = None,
                               ) -> Optional[object]:
@@ -9674,7 +9754,7 @@ class Controller:
         requested_scope = self.__retry_move_scope(root_proof)
         with self.__move_attempt_lock:
             if file_id in self.__move_attempt_reservations or any(
-                    ((scope := self.__retry_move_scope(token)) is not None and self.__retry_root_overlaps(scope, file_id))
+                    self.__move_scope_overlaps(token, file_id)
                     or requested_scope is not None and self.__retry_root_overlaps(requested_scope, other_id)
                     for other_id, token in self.__move_attempt_reservations.items()):
                 return None
@@ -14463,6 +14543,7 @@ class Controller:
                                   Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE,
                                   Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE) and \
                     (self.__native_child_io_blocks_file(file, own_native) or
+                     any(scope.overlaps_path(file.file_id) for scope in self.__copy_marker_commit_scopes()) or
                      any(move is not retry_copy and move.retirement_admitted and
                          self.__retry_root_overlaps(move.authority, file.file_id) for move in self.__manual_retry_moves())):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)

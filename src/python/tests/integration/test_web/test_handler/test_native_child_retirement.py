@@ -11,11 +11,11 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from threading import Event, Thread, current_thread
+from threading import Event, Thread, current_thread, get_ident
 from urllib.parse import quote, urlencode
 from unittest.mock import patch
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import pytest
 from webob import Request
@@ -1206,10 +1206,14 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         test_normal_retry_move_clears_only_proven_stale_folder_marker(case, persist_path)
 
 
-def _exit_at_copy_retirement(sandbox, boundary):
-    source, destination = (sandbox / side / "selected" for side in ("stage", "final"))
-    marker = sandbox / "retirement.json"
-    roots = str(source.parent), str(destination.parent)
+def _exit_at_copy_retirement(sandbox, boundary, binding=None):
+    if binding is None:
+        source, destination = (sandbox / side / "selected" for side in ("stage", "final"))
+        marker, context = sandbox / "retirement.json", None
+        roots = str(source.parent), str(destination.parent)
+    else:
+        source_path, destination_path, journal, context, roots = binding
+        source, destination, marker = map(Path, (source_path, destination_path, journal))
     witness = retirement_journal.source_tree_witness(str(source))
     write = retirement_journal.write
     sync_directory = retirement_journal.sync_directory
@@ -1230,12 +1234,12 @@ def _exit_at_copy_retirement(sandbox, boundary):
             patch.object(retirement_journal, "sync_directory", exit_after_remaining_parent_sync):
         placement_publication.remove_published_source(
             str(source), witness.root_stat, witness.claim_snapshot,
-            verified_destination=str(destination), retirement_journal_path=str(marker),
+            verified_destination=str(destination), retirement_journal_path=str(marker), retirement_context=context,
             retirement_roots=roots,
             expected_root_authority=retirement_journal.roots_proof(str(source), str(destination), roots),
             expected_final_snapshot=retirement_journal.source_tree_snapshot(str(destination)),
         )
-        placement_publication.settle_retirement_journal(str(source), str(destination), str(marker), None, roots)
+        placement_publication.settle_retirement_journal(str(source), str(destination), str(marker), context, roots)
     raise AssertionError("copy retirement never reached its selected durable phase")
 
 
@@ -1277,6 +1281,409 @@ def test_fresh_process_keeps_v2_copy_retirement_custody(tmp_path, boundary):
         else:
             assert not claim.exists() and retirement_journal.read(marker)["phase"] == "settled"
     assert _inode_hash(destination / "nested" / "payload") == final_identity
+
+
+def _exit_at_detached_v2_sync(sandbox, boundary):
+    source, destination = (sandbox / side / "selected" for side in ("stage", "final"))
+    marker = sandbox / "retirement.json"
+    roots = str(source.parent), str(destination.parent)
+    fsync = os.fsync
+
+    @contextmanager
+    def install(prepared, replace_marker):
+        assert prepared.namespace_is_current()
+        replace_marker()
+        yield
+
+    def interrupt_sync(descriptor):
+        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        if boundary == "temporary" and path.parent == sandbox and path.name.startswith(".seedsync-retirement-write-"):
+            assert retirement_journal.read(str(marker))["phase"] == "deleting"
+            fsync(descriptor)
+            os._exit(CRASH_EXIT)
+        if boundary == "parent" and path == sandbox:
+            assert retirement_journal.read(str(marker))["phase"] == "settled"
+            os._exit(CRASH_EXIT)
+        fsync(descriptor)
+
+    with patch.object(os, "fsync", interrupt_sync):
+        retirement_journal.prepare_copy_recovery(
+            str(source), str(destination), str(marker), None, roots,
+            lambda proof: proof.namespace_is_current(), install, lambda: True,
+        )
+    raise AssertionError("detached v2 replay never reached its selected sync")
+
+
+@pytest.mark.parametrize("boundary", ["temporary", "parent", "marker-replaced", "parent-error"])
+def test_detached_v2_marker_keeps_the_existing_recovery_contract(tmp_path, boundary):
+    source, destination = (tmp_path / side / "selected" for side in ("stage", "final"))
+    for folder in (source, destination):
+        folder.mkdir(parents=True)
+        (folder / "payload").write_bytes(b"fixture retirement payload")
+    marker = str(tmp_path / "retirement.json")
+    roots = str(source.parent), str(destination.parent)
+    expected = _inode_hash(destination / "payload")
+    witness = retirement_journal.source_tree_witness(str(source))
+    placement_publication.remove_published_source(
+        str(source), witness.root_stat, witness.claim_snapshot, verified_destination=str(destination),
+        retirement_journal_path=marker, retirement_roots=roots,
+        expected_root_authority=retirement_journal.roots_proof(str(source), str(destination), roots),
+        expected_final_snapshot=retirement_journal.source_tree_snapshot(str(destination)),
+    )
+    deleting = retirement_journal.read(marker)
+    if boundary in ("temporary", "parent"):
+        spawned = multiprocessing.get_context("spawn").Process(
+            target=_exit_at_detached_v2_sync, args=(tmp_path, boundary),
+        )
+        spawned.start()
+        try:
+            spawned.join(8)
+            assert spawned.exitcode == CRASH_EXIT
+        finally:
+            if spawned.is_alive():
+                spawned.terminate()
+                spawned.join(3)
+    else:
+        replacement = None
+        fsync = os.fsync
+
+        @contextmanager
+        def install(_, replace_marker):
+            nonlocal replacement
+            if boundary == "marker-replaced":
+                retirement_journal.write(marker, deleting.copy())
+                replacement = os.lstat(marker)
+            replace_marker()
+            yield
+
+        def fail_parent_sync(descriptor):
+            if (boundary == "parent-error" and Path(os.readlink(f"/proc/self/fd/{descriptor}")) == tmp_path):
+                raise OSError(errno.EIO, "fixture parent sync failure")
+            return fsync(descriptor)
+
+        with patch.object(os, "fsync", fail_parent_sync), pytest.raises(OSError) as refusal:
+            retirement_journal.prepare_copy_recovery(
+                str(source), str(destination), marker, None, roots,
+                lambda proof: proof.namespace_is_current(), install, lambda: True,
+            )
+        assert refusal.value.errno == (errno.EAGAIN if boundary == "marker-replaced" else errno.EIO)
+        if boundary == "marker-replaced":
+            assert replacement is not None and os.path.samestat(replacement, os.lstat(marker))
+
+    phase = "deleting" if boundary in ("temporary", "marker-replaced") else "settled"
+    assert retirement_journal.read(marker) == dict(deleting, phase=phase)
+    assert not source.exists() and not Path(deleting["claim"]).exists()
+    assert _inode_hash(destination / "payload") == expected
+    assert placement_publication.settle_retirement_journal(str(source), str(destination), marker, None, roots)
+    assert retirement_journal.read(marker) == dict(deleting, phase="settled")
+    assert not source.exists() and _inode_hash(destination / "payload") == expected
+
+
+@pytest.mark.parametrize(("peer_pair", "case"), [
+    (PAIR, "deleting"), ("pair-b", "deleting"), (PAIR, "settled"), ("pair-b", "stage-arrives"),
+    (PAIR, "claim-arrives"), (PAIR, "final-changes"), ("pair-b", "final-changes-after-read"),
+    ("pair-b", "final-changes-during-marker-sync"),
+    ("pair-b", "stop"), (PAIR, "final-changes-after-accept"),
+    (PAIR, "marker-temp-sync"), ("pair-b", "marker-parent-sync"), ("pair-b", "marker-temp-late"),
+    (PAIR, "completion-proof"),
+], ids=["same-pair", "cross-pair", "settled", "stage-arrives", "claim-arrives", "final-changes", "final-changes-after-read",
+        "final-changes-during-marker-sync", "stop", "final-changes-after-accept",
+        "marker-temp-sync", "marker-parent-sync", "marker-temp-late", "completion-proof"])
+def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, case):
+    controller, scans, roots, _, _, _, _, peer_id = _collision_controller(tmp_path, peer_pair)
+    stage_root, remote_root, final_root = roots[PAIR]
+    recovery_name = "recovered"
+    recovery_id = ModelFile.build_file_id(recovery_name, PAIR)
+    stage, remote, final = (parent / recovery_name for parent in (stage_root, remote_root, final_root))
+    for folder in (stage, remote, final):
+        (folder / "nested").mkdir(parents=True)
+        leaf = folder / "nested" / "payload"
+        leaf.write_bytes(b"fixture retirement data")
+        os.utime(leaf, ns=(1_700_000_000_000_000_000,) * 2)
+    source, destination = str(stage), str(final)
+    placement_roots = str(stage_root), str(final_root)
+    marker, context = controller._Controller__retirement_binding(
+        recovery_name, PAIR, source, destination, placement_roots,
+    )
+    expected = _inode_hash(final / "nested" / "payload")
+    starts_settled = case in ("settled", "final-changes-after-accept", "completion-proof")
+    child = multiprocessing.get_context("spawn").Process(
+        target=_exit_at_copy_retirement,
+        args=(tmp_path, "settled" if starts_settled else "removed",
+              (source, destination, marker, context, placement_roots)),
+    )
+    child.start()
+    try:
+        child.join(8)
+        assert child.exitcode == CRASH_EXIT
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(3)
+    interrupted = retirement_journal.read(marker)
+    assert interrupted["phase"] == ("settled" if starts_settled else "deleting")
+    assert not stage.exists() and not Path(interrupted["claim"]).exists()
+    persist = controller._Controller__persist
+    builder = controller._Controller__model_builder
+    persist.stopped_file_names.add(recovery_id)
+    builder.set_stopped_files(persist.stopped_file_names)
+    controller._Controller__sync_private_move_copies()
+
+    fixture = web_fixtures.TestControllerHandler()
+    fixture.setUp()
+    web = WebAppBuilder(fixture.context, controller, fixture.auto_queue_persist, fixture.auth_store)
+    web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
+    app = WebTestApp(web.build(), extra_environ={"HTTP_AUTHORIZATION": "Bearer " + fixture.integration_admin_secret})
+    peer_stage = roots[peer_pair][0] / "peer" / "payload.bin"
+    temp_sync = case in ("marker-temp-sync", "marker-temp-late")
+    parent_sync = case in ("marker-parent-sync", "final-changes-during-marker-sync")
+    entered, release = Event(), Event()
+    checked_after_sync = Event()
+    owners = []
+    scandir = os.scandir
+    fsync = os.fsync
+    snapshot = retirement_journal.source_tree_snapshot
+    prepare_recovery = retirement_journal.prepare_copy_recovery
+
+    def lock_owners():
+        locks = (controller._Controller__work_state_lock, controller._Controller__model_lock,
+                 controller._Controller__command_flow_lock, persist._ControllerPersist__lock)
+        return tuple(lock._hold is not None and lock._hold.thread_id == get_ident() for lock in locks)
+
+    def hold(phase):
+        owners.append(lock_owners())
+        print(f"{peer_pair}: {phase}_work_model_flow_persist={owners[-1]}", flush=True)
+        entered.set()
+        assert release.wait(7), "native v2 recovery barrier expired"
+
+    def held_final_recovery_read(path):
+        if case == "completion-proof":
+            if (path == str(final / "nested") and not entered.is_set() and
+                    any(frame.function == "confirm" for frame in inspect.stack(context=0))):
+                hold("completion_proof")
+            return scandir(path)
+        if (case != "final-changes-after-accept" and path == str(final / "nested") and any(
+                frame.function in ("publication_current", "prepare_copy_recovery", "confirm")
+                for frame in inspect.stack(context=0)
+        )):
+            if not (temp_sync or parent_sync) and not entered.is_set():
+                hold("recovery")
+            elif parent_sync and entered.is_set() and release.is_set():
+                checked_after_sync.set()
+        return scandir(path)
+
+    def held_after_accept(*args, **kwargs):
+        prepared = prepare_recovery(*args, **kwargs)
+        if case == "final-changes-after-accept" and prepared is not None and not entered.is_set():
+            assert prepared.record["phase"] == "settled"
+            entered.set()
+            assert release.wait(7), "native v2 acceptance barrier expired"
+        return prepared
+
+    def held_marker_sync(descriptor):
+        if (temp_sync or parent_sync) and not entered.is_set():
+            path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+            if temp_sync and path.parent == tmp_path and path.name.startswith(".seedsync-retirement-write-"):
+                hold("marker_temp_sync")
+            elif parent_sync and path == tmp_path and any(
+                    frame.function in ("settle", "_confirm_settled") for frame in inspect.stack(context=0)
+            ):
+                hold("marker_parent_sync")
+        fsync(descriptor)
+
+    def change_final():
+        leaf = final / "nested" / "payload"
+        info, root = leaf.stat(), final.stat()
+        leaf.write_bytes(b"fixture updated content")
+        os.utime(leaf, ns=(info.st_atime_ns, info.st_mtime_ns))
+        assert final.stat() == root and os.path.samestat(info, leaf.stat())
+
+    def change_after_read(path, *args, **kwargs):
+        digest = snapshot(path, *args, **kwargs)
+        if case == "final-changes-after-read" and path == destination and kwargs.get("observed"):
+            change_final()
+        return digest
+
+    def reach_recovery():
+        deadline = time.monotonic() + 4
+        while not entered.is_set() and time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.005)
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        assert controller._Controller__model.get_file(peer_id).remote_size == 100
+        assert retirement_journal.read(marker) == interrupted
+        persist.stopped_file_names.remove(recovery_id)
+        builder.set_stopped_files(persist.stopped_file_names)
+        builder.request_rebuild()
+        if case == "completion-proof":
+            with patch.object(os, "scandir", held_final_recovery_read), \
+                    ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
+                work = processing.submit(reach_recovery)
+                try:
+                    assert entered.wait(4)
+                    assert owners == [(True, True, True, True)]
+                    queue_at = time.monotonic()
+                    queue = http.submit(app.post, "/server/command/queue/peer?" + urlencode({"file_id": peer_id}),
+                                        expect_errors=True)
+                    with pytest.raises(TimeoutError):
+                        work.result(timeout=0.25)
+                    assert not queue.done()
+                    print(f"{peer_pair}: Queue pending {(time.monotonic() - queue_at) * 1000:.1f} ms at completion proof",
+                          flush=True)
+                finally:
+                    release.set()
+                work.result(timeout=2)
+                assert _settle_request(queue, controller.process).status_code == 200
+            assert recovery_id in persist.final_move_succeeded_file_names
+            assert _inode_hash(final / "nested" / "payload") == expected
+            return
+        if case == "final-changes-after-accept":
+            with patch.object(retirement_journal, "prepare_copy_recovery", held_after_accept), \
+                    ThreadPoolExecutor(max_workers=1) as processing:
+                work = processing.submit(reach_recovery)
+                try:
+                    assert entered.wait(4)
+                    assert recovery_id not in persist.final_move_succeeded_file_names
+                    change_final()
+                finally:
+                    release.set()
+                work.result(timeout=2)
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                controller.process()
+                time.sleep(0.005)
+            assert recovery_id not in persist.final_move_succeeded_file_names
+            assert retirement_journal.read(marker) == interrupted
+            assert not stage.exists() and (final / "nested" / "payload").read_bytes() == b"fixture updated content"
+            return
+        refresh_guard = patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None) \
+            if parent_sync else nullcontext()
+        with patch.object(os, "scandir", held_final_recovery_read), patch.object(os, "fsync", held_marker_sync), \
+                patch.object(retirement_journal, "source_tree_snapshot", change_after_read), \
+                refresh_guard, \
+                patch.object(ControllerHandler, "_queue_action_timeout", return_value=3), \
+                ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
+            turn = processing.submit(reach_recovery)
+            try:
+                assert entered.wait(4), "automatic completion did not enter existing v2 replay"
+                assert recovery_id not in persist.final_move_succeeded_file_names
+                queued_at = time.monotonic()
+                queue = http.submit(app.post, "/server/command/queue/peer?" + urlencode({"file_id": peer_id}),
+                                    expect_errors=True)
+                try:
+                    turn.result(timeout=0.5)
+                except TimeoutError:
+                    assert not queue.done()
+                    print(f"{peer_pair}: Queue pending {(time.monotonic() - queued_at) * 1000:.1f} ms", flush=True)
+                    pytest.fail("startup v2 recovery still holds the disjoint Controller turn")
+                assert owners == [(False, False, False, False)]
+                assert _settle_request(queue, controller.process).status_code == 200
+                print(f"{peer_pair}: Queue took {(time.monotonic() - queued_at) * 1000:.1f} ms", flush=True)
+                peer_stage.parent.mkdir(exist_ok=True)
+                versions = []
+                for size in (20, 40, 60):
+                    peer_stage.write_bytes(b"x" * size)
+                    assert peer_stage.stat().st_size == size
+                    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, size)]
+                    controller._Controller__next_lftp_status_poll_at = None
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        controller.process()
+                        page = app.get(f"/server/model/v1/pairs/{peer_pair}/roots").json
+                        row, = (record for record in page["records"] if record["file_id"] == peer_id)
+                        if row["transferred_size"] == size:
+                            versions.append(page["model_version"])
+                            break
+                    else:
+                        pytest.fail(f"peer did not publish {size} bytes during recovery")
+                    assert not release.is_set()
+                assert versions[0] < versions[1] < versions[2]
+                current = retirement_journal.read(marker)
+                assert current == (dict(interrupted, phase="settled") if parent_sync else interrupted)
+                if parent_sync:
+                    child = ModelFile.build_file_id(recovery_name + "/nested", PAIR)
+                    assert controller._reserve_move_attempt(child) is None
+                    same = http.submit(app.post, f"/server/command/queue/{recovery_name}?" +
+                                       urlencode({"file_id": recovery_id}), expect_errors=True)
+                    blocked = _settle_request(same, controller.process)
+                    assert blocked.status_code == 409 and "awaiting durable settlement" in blocked.text
+                    prior = controller._Controller__path_pair_refresh_generation
+                    controller.refresh_path_pairs()
+                    assert not controller._Controller__path_pair_refresh_requested
+                    assert controller._Controller__path_pair_refresh_generation == prior
+                    assert controller._Controller__deferred_path_pair_refresh is not None
+                if case in ("stage-arrives", "marker-temp-late"):
+                    stage.mkdir()
+                    (stage / "late").write_bytes(b"later Stage payload")
+                elif case == "claim-arrives":
+                    claim = Path(interrupted["claim"])
+                    claim.mkdir()
+                    (claim / "later").write_bytes(b"unowned Stage payload")
+                elif case in ("final-changes", "final-changes-during-marker-sync"):
+                    change_final()
+                elif case == "stop":
+                    stop_url = f"/server/command/stop/{recovery_name}?" + urlencode({"file_id": recovery_id})
+                    response = _settle_request(http.submit(app.post, stop_url, expect_errors=True), controller.process)
+                    assert response.status_code == 409 and "not Queued or Downloading" in response.text
+            finally:
+                release.set()
+                if "queue" in locals() and not queue.done():
+                    turn.result(timeout=2)
+                    _settle_request(queue, controller.process)
+            turn.result(timeout=2)
+            controller._Controller__lftp.status.return_value = []
+            controller._Controller__next_lftp_status_poll_at = None
+            if parent_sync:
+                deadline = time.monotonic() + 2
+                while (controller._Controller__path_pair_refresh_completed_generation != prior + 1
+                       and time.monotonic() < deadline):
+                    controller.process()
+                    time.sleep(0.005)
+                assert controller._Controller__path_pair_refresh_completed_generation == prior + 1
+                for scan in scans[1:]:
+                    scan.run_loop()
+                builder.request_rebuild()
+            if case == "final-changes-during-marker-sync":
+                deadline = time.monotonic() + 2
+                while not checked_after_sync.is_set() and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(0.005)
+                assert checked_after_sync.is_set()
+        if case in ("stage-arrives", "marker-temp-late", "claim-arrives", "final-changes", "final-changes-after-read",
+                    "final-changes-during-marker-sync"):
+            for _ in range(10):
+                controller.process()
+            assert recovery_id not in persist.final_move_succeeded_file_names
+            expected_phase = "settled" if case == "final-changes-during-marker-sync" else "deleting"
+            assert retirement_journal.read(marker)["phase"] == expected_phase
+            if case in ("stage-arrives", "marker-temp-late"):
+                assert (stage / "late").read_bytes() == b"later Stage payload"
+                assert _inode_hash(final / "nested" / "payload") == expected
+            elif case == "claim-arrives":
+                assert (claim / "later").read_bytes() == b"unowned Stage payload" and not stage.exists()
+                assert _inode_hash(final / "nested" / "payload") == expected
+            else:
+                assert not stage.exists() and (final / "nested" / "payload").read_bytes() == b"fixture updated content"
+            return
+        deadline = time.monotonic() + 3
+        while recovery_id not in persist.final_move_succeeded_file_names and time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.005)
+        assert recovery_id in persist.final_move_succeeded_file_names
+        assert retirement_journal.read(marker)["phase"] == "settled"
+        assert not stage.exists() and _inode_hash(final / "nested" / "payload") == expected
+    finally:
+        fixture.doCleanups()
+        fixture.tearDown()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
 
 
 @pytest.mark.parametrize(("phase", "replacement"), [

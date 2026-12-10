@@ -3597,6 +3597,9 @@ class _AutomaticMoveBoundary:
             return None
         return os.path.dirname(dest)
 
+    def directory_recovery_attempt(self) -> Optional[MoveCopyAttempt]:
+        return self.__private_copy if self.__file.is_dir else None
+
     def active_scratch_directory(self) -> Optional[str]:
         return self.__private_copy.scratch_directory() if self.__private_copy else None
 

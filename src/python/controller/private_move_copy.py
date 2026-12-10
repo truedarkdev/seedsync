@@ -19,6 +19,7 @@ import stat
 import tempfile
 
 from .placement_manifest import TreeManifest, publication_tree_identity, publication_tree_manifest
+from .retirement_journal import PreparedCopyRecovery
 
 try:
     import fcntl
@@ -111,6 +112,13 @@ class PreparedMoveCopy:
                 info.st_ctime_ns == expected.st_ctime_ns)
 
 
+@dataclass
+class _CopyRecoveryCheck:
+    key: tuple[object, ...]
+    future: Future[PreparedCopyRecovery | None] | None
+    notified: bool = False
+
+
 class PrivateMoveCopy:
     """Prepare private bytes only. The caller retains publication authority."""
 
@@ -131,6 +139,7 @@ class PrivateMoveCopy:
         self._lock = Lock()
         self._copy: Optional[_Copy] = None
         self._native_child: tuple[str, Thread] | None = None
+        self._copy_recovery: _CopyRecoveryCheck | None = None
         self._failures: dict[str, _FailedCopy] = {}
         self._closing = False
         self._cleanup_blocked = False
@@ -184,6 +193,29 @@ class PrivateMoveCopy:
                 self._native_child = None
                 raise
             return future
+
+    def check_copy_recovery(
+            self, target: str, binding: tuple[object, ...], read: Callable[[], PreparedCopyRecovery | None],
+    ) -> Future[PreparedCopyRecovery | None] | None:
+        """Retain one matching result between serialized Controller turns."""
+        key = (target, *binding)
+        with self._lock:
+            pending = self._copy_recovery
+            if pending is not None:
+                if pending.key[0] != target:
+                    return None
+                if pending.future is not None:
+                    if not pending.future.done():
+                        return None
+                    if pending.key == key:
+                        self._copy_recovery = None
+                        return pending.future
+                self._copy_recovery = None
+        future = self.run_native_child(target, read)
+        with self._lock:
+            if not self._closing:
+                self._copy_recovery = _CopyRecoveryCheck(key, future)
+        return None
 
     def _lease(self) -> Optional[int]:
         assert fcntl is not None
@@ -691,6 +723,13 @@ class PrivateMoveCopy:
 
     def take_ready_signal(self, target: str) -> bool:
         with self._lock:
+            recovery = self._copy_recovery
+            if recovery is not None and recovery.key[0] == target and not recovery.notified:
+                ready = (recovery.future.done() if recovery.future is not None
+                         else self._native_child is None and self._copy is None)
+                if ready:
+                    recovery.notified = True
+                    return True
             failure = self._failures.get(target)
             if failure is not None and not failure.notified:
                 failure.notified = True
@@ -727,11 +766,15 @@ class PrivateMoveCopy:
     def discard(self, target: str) -> None:
         with self._lock:
             self._failures.pop(target, None)
+            if self._copy_recovery is not None and self._copy_recovery.key[0] == target:
+                self._copy_recovery = None
             if self._copy is not None and self._copy.target == target:
                 self._discard_locked(self._copy)
 
     def drop_unowned(self, owned: set[str]) -> None:
         with self._lock:
+            if self._copy_recovery is not None and self._copy_recovery.key[0] not in owned:
+                self._copy_recovery = None
             for target in self._failures.keys() - owned:
                 del self._failures[target]
             job = self._copy
@@ -741,6 +784,7 @@ class PrivateMoveCopy:
     def close(self) -> None:
         with self._lock:
             self._closing = True
+            self._copy_recovery = None
             self._failures.clear()
             job = self._copy
             if job is not None:
