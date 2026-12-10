@@ -3,8 +3,6 @@
 import logging
 import os
 from typing import List, Optional
-import multiprocessing
-import queue
 import stat
 from datetime import datetime
 
@@ -87,12 +85,7 @@ class _StatusFileScanner(SystemScanner):
 
 
 class ActiveScanner(IScanner):
-    """
-    Scanner implementation to scan the active files only
-    A caller sets the names of the active files that need to be scanned.
-    A multiprocessing.Queue is used to store the names because the set and scan
-    methods are called by different processes.
-    """
+    """Scan an immutable input snapshot on the in-process Active scanner thread."""
     def __init__(self, local_path: str, use_temp_file: bool = False):
         self.__scanner = SystemScanner(local_path, staging=True)
         self.__scanner.set_scan_role("active")
@@ -100,13 +93,9 @@ class ActiveScanner(IScanner):
         self.__use_temp_file = use_temp_file
         if use_temp_file:
             self.__scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
-        self.__active_files_queue: multiprocessing.Queue[List[str]] = multiprocessing.Queue()
-        self.__active_files_queue_closed = False
-        self.__pending_regular_queue = multiprocessing.Queue()
-        self.__pending_regular_enabled = False
-        self.__pending_regular_requests: list[tuple] = []
+        self.__pending_regular_requests: tuple[tuple, ...] = ()
         self.__pending_regular_proofs: dict[str, dict[str, object]] = {}
-        self.__active_files: List[str] = []  # latest state
+        self.__active_files: tuple[str, ...] = ()
         self.__malformed_status_only_file_ids: List[str] = []
         self.logger = logging.getLogger(self.__class__.__name__)
 
@@ -125,11 +114,10 @@ class ActiveScanner(IScanner):
         :param file_names:
         :return:
         """
-        self.__active_files_queue.put(file_names)
+        self.__active_files = tuple(file_names)
 
     def set_pending_regular_requests(self, requests: list[tuple]) -> None:
-        self.__pending_regular_enabled = bool(requests)
-        self.__pending_regular_queue.put(requests)
+        self.__pending_regular_requests = tuple(requests[:32])
 
     def pop_pending_regular_proofs(self) -> dict[str, dict[str, object]]:
         proofs, self.__pending_regular_proofs = self.__pending_regular_proofs, {}
@@ -137,36 +125,17 @@ class ActiveScanner(IScanner):
 
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
+        active_files = self.__active_files
+        pending_requests = self.__pending_regular_requests
         self.__malformed_status_only_file_ids = []
-        # Grab the latest list of active files, if any
-        try:
-            # A freshly enqueued multiprocessing item can lag briefly behind
-            # put() while the feeder thread publishes it to the pipe.
-            self.__active_files = self.__active_files_queue.get(block=True, timeout=0.01)
-            while True:
-                self.__active_files = self.__active_files_queue.get(block=False)
-        except queue.Empty:
-            pass
-
         self.__pending_regular_proofs = {}
-        if self.__pending_regular_enabled:
-            try:
-                self.__pending_regular_requests = self.__pending_regular_queue.get(block=True, timeout=0.01)
-                while True:
-                    self.__pending_regular_requests = self.__pending_regular_queue.get(block=False)
-            except queue.Empty:
-                pass
-        else:
-            self.__pending_regular_requests = []
-        for request in self.__pending_regular_requests[:32]:
+        for request in pending_requests:
             proof = _probe_pending_regular(self.__scanner, request)
             if proof is not None:
                 self.__pending_regular_proofs[proof["file_id"]] = proof
 
-        # Do the scan
-        # self.logger.debug("Scanning files: {}".format(str(self.__active_files)))
         result: List[SystemFile] = []
-        for file_name in self.__active_files:
+        for file_name in active_files:
             try:
                 result.append(self.__scanner.scan_single(file_name))
             except SystemScannerError as ex:
@@ -185,13 +154,8 @@ class ActiveScanner(IScanner):
         return malformed_status_only_file_ids
 
     def close(self) -> None:
-        if self.__active_files_queue_closed:
-            return
-        self.__active_files_queue.close()
-        self.__active_files_queue.join_thread()
-        self.__pending_regular_queue.close()
-        self.__pending_regular_queue.join_thread()
-        self.__active_files_queue_closed = True
+        self.__active_files = ()
+        self.__pending_regular_requests = ()
 
     def __is_status_only_partial(self, file_name: str) -> Optional[bool]:
         if not self.__use_temp_file:
