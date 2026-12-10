@@ -884,8 +884,8 @@ class Model:
         }
         retained_before = {
             file_id: self.__full_effective_file(file)
-            for file_id, file in self.__files_by_id.items()
-            if file_id in self.__active_progress_overlays
+            for file_id in self.__active_progress_overlays
+            if (file := self.__files_by_id.get(file_id)) is not None
         }
         pending_before = {
             file_id: (self.__files_by_id.get(file_id), overlay)
@@ -1007,7 +1007,11 @@ class Model:
             elif (status_type == "mirror" and type(stored_epoch) is int and epoch == stored_epoch
                   and type(byte_count) is int and byte_count > 0):
                 continuing_mirrors[file_id] = identity
-        roots_before_replacement = dict(self.__files_by_id)
+        # A post-replacement overlay can only be refreshed from a supplied
+        # status. Capture those roots even if the operation adds an overlay.
+        roots_before_replacement = {
+            file_id: self.__files_by_id.get(file_id) for file_id in statuses_by_file_id
+        }
         previous_protected = self.__authoritative_replacement_protected_progress
         self.__authoritative_replacement_protected_progress = protected
         previous_continuing_mirrors = self.__authoritative_replacement_continuing_mirrors
@@ -1017,7 +1021,7 @@ class Model:
             file_id: previous.transferred_size
             for file_id in retire
             if statuses_by_file_id.get(file_id) is None
-            and (previous := roots_before_replacement.get(file_id)) is not None
+            and (previous := self.__files_by_id.get(file_id)) is not None
             and type(previous.transferred_size) is int
             and previous.transferred_size >= 0
         }
@@ -1033,10 +1037,6 @@ class Model:
             self.__authoritative_replacement_protected_progress = previous_protected
             self.__authoritative_replacement_continuing_mirrors = previous_continuing_mirrors
             self.__authoritative_replacement_physical_base_fallbacks = previous_physical_base_fallbacks
-        replaced_file_ids = {
-            file_id for file_id, file in self.__files_by_id.items()
-            if roots_before_replacement.get(file_id) is not file
-        }
         # Counters are continuity state; rate metadata is an observation of
         # the current status/candidate.  Keep the former monotonic while
         # publishing the latter from this replacement atomically.
@@ -1049,8 +1049,9 @@ class Model:
                 continue
             identity = self.__active_progress_overlay_job_identities.get(file_id)
             continuing_mirror = identity is not None and identity == continuing_mirrors.get(file_id)
-            if file_id in replaced_file_ids and not self.__replacement_can_retain_active_projection(
-                    roots_before_replacement.get(file_id), file, continuing_mirror=continuing_mirror):
+            previous = roots_before_replacement.get(file_id)
+            if previous is not file and not self.__replacement_can_retain_active_projection(
+                    previous, file, continuing_mirror=continuing_mirror):
                 if isinstance(identity, tuple):
                     self.clear_active_progress_overlay_if_job_identity_matches(
                         file_id, identity,

@@ -12,6 +12,71 @@ from controller.model_updater import _accepted_structural_mirror_identity, _fres
 from lftp import LftpJobStatus
 
 
+def test_authoritative_replacement_uses_indexed_roots_for_new_and_existing_overlays():
+    class ObservedRoots(dict):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+        def keys(self):
+            self.scans += 1
+            return super().keys()
+
+    def downloading(pair, local_bytes):
+        root = ModelFile("same-name", True)
+        root.path_pair_id = pair
+        root.state = ModelFile.State.DOWNLOADING
+        root.is_stoppable = True
+        root.local_size = local_bytes
+        root.remote_size = 100
+        root.transferred_size = 10
+        root.download_progress = 10
+        return root
+
+    model = Model()
+    target = downloading("pair-a", 5)
+    peer = downloading("pair-b", 6)
+    model.add_file(target)
+    model.add_file(peer)
+    model.add_file(ModelFile("unrelated", False))
+    roots = ObservedRoots(model._Model__files_by_id)
+    model._Model__files_by_id = roots
+    identities = {target.file_id: (7, "mirror"), peer.file_id: (8, "mirror")}
+    statuses = {
+        file_id: SimpleNamespace(
+            id=job, type=LftpJobStatus.Type.MIRROR, state=LftpJobStatus.State.RUNNING,
+            total_transfer_state=LftpJobStatus.TransferState(20, 100, 20, 4, 5),
+        )
+        for file_id, (job, _) in identities.items()
+    }
+    overlay = ActiveProgressOverlay(20, 20, 4, 5)
+    assert model.publish_active_lftp_root_counters(
+        {peer.file_id: overlay}, {peer.file_id: identities[peer.file_id]}, lambda _: True, lambda _: 1,
+    )[1] == "accepted"
+
+    def replace_and_publish():
+        # A newly published overlay still needs the old base identity to
+        # distinguish a replaced empty root from continuation of a peer.
+        model.update_file(downloading("pair-a", 0))
+        assert model.publish_active_lftp_root_counters(
+            {target.file_id: overlay, peer.file_id: overlay}, identities, lambda _: True, lambda _: 1,
+        )[1] == "accepted"
+
+    model.apply_authoritative_root_replacement(replace_and_publish, statuses, lambda _: 1)
+
+    assert model.active_progress_overlay(target.file_id) is None
+    assert model.published_file(target.file_id).transferred_size == 10
+    assert model.active_progress_overlay(peer.file_id) == overlay
+    assert model.published_file(peer.file_id).transferred_size == 20
+    assert roots.scans == 0
+
+
 def test_saved_folder_queue_projects_only_the_exact_pending_publication():
     pending = ModelFile("work", True)
     pending.path_pair_id = "pair-a"
