@@ -303,6 +303,20 @@ class LocalScanner(IScanner):
     def set_progress_callback(self, callback: Optional[ScanProgressCallback]) -> None:
         self.__progress_callback = callback
 
+    def __recoverable_scan_error(
+            self, site: str, *, error: OSError | None = None, scanner: SystemScanner | None = None,
+            namespace: frozenset[str] | None = None,
+    ) -> ScannerError:
+        # SystemScanner reports incomplete enumeration only for PermissionError.
+        denied = scanner is not None or isinstance(error, PermissionError)
+        pair_id = self.__path_pair_id
+        return ScannerError(
+            Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
+            failure_origin=self.__failure_origin(site, True, error=error, scanner=scanner),
+            failed_local_namespace_by_pair={pair_id: namespace} if namespace is not None else None,
+            local_access_denied_pairs={pair_id} if denied else None,
+        )
+
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         self.__managed_extract_file_ids = set()
@@ -335,12 +349,7 @@ class LocalScanner(IScanner):
             try:
                 result = self.__scanner.scan()
                 if self.__scanner.scan_had_errors:
-                    raise ScannerError(
-                        Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
-                        failure_origin=self.__failure_origin(
-                            "scan_had_errors", True, scanner=self.__scanner,
-                        ),
-                    )
+                    raise self.__recoverable_scan_error("scan_had_errors", scanner=self.__scanner)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
         except SystemScannerError as error:
@@ -353,12 +362,7 @@ class LocalScanner(IScanner):
             )
         except OSError as error:
             self.logger.exception("Caught local filesystem error")
-            raise ScannerError(
-                Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
-                failure_origin=self.__failure_origin(
-                    "filesystem_error", True, error=error,
-                ),
-            )
+            raise self.__recoverable_scan_error("filesystem_error", error=error)
 
         if self.__managed_extract_folders_enabled:
             managed_extract_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
@@ -380,12 +384,7 @@ class LocalScanner(IScanner):
             try:
                 staging_result = self.__staging_scanner.scan()
                 if self.__staging_scanner.scan_had_errors:
-                    raise ScannerError(
-                        Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
-                        failure_origin=self.__failure_origin(
-                            "scan_had_errors", True, scanner=self.__staging_scanner,
-                        ),
-                    )
+                    raise self.__recoverable_scan_error("scan_had_errors", scanner=self.__staging_scanner)
             except SystemScannerError as error:
                 self.logger.exception("Caught SystemScannerError")
                 raise ScannerError(
@@ -396,12 +395,7 @@ class LocalScanner(IScanner):
                 )
             except OSError as error:
                 self.logger.exception("Caught local staging filesystem error")
-                raise ScannerError(
-                    Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
-                    failure_origin=self.__failure_origin(
-                        "filesystem_error", True, error=error,
-                    ),
-                )
+                raise self.__recoverable_scan_error("filesystem_error", error=error)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
 
@@ -727,13 +721,8 @@ class LocalScanner(IScanner):
                     self.__staging_scanner is not None and self.__staging_scanner.scan_had_errors):
                 source_scanner = self.__scanner if self.__scanner.scan_had_errors else self.__staging_scanner
                 namespace = self.__completed_failed_scan_namespace(all_names)
-                raise ScannerError(
-                    Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
-                    failure_origin=self.__failure_origin(
-                        "scan_had_errors", True, scanner=source_scanner,
-                    ),
-                    failed_local_namespace_by_pair={self.__path_pair_id: namespace}
-                    if namespace is not None else None,
+                raise self.__recoverable_scan_error(
+                    "scan_had_errors", scanner=source_scanner, namespace=namespace,
                 )
             progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
@@ -753,12 +742,7 @@ class LocalScanner(IScanner):
         except OSError as error:
             finish_selected_failure("filesystem_error")
             self.logger.exception("Caught local filesystem error")
-            raise ScannerError(
-                Localization.Error.LOCAL_SERVER_SCAN, recoverable=True,
-                failure_origin=self.__failure_origin(
-                    "filesystem_error", True, error=error,
-                ),
-            )
+            raise self.__recoverable_scan_error("filesystem_error", error=error)
         except BaseException:
             finish_selected_failure("unexpected_error")
             raise

@@ -499,10 +499,12 @@ class ModelBuilder:
             enabled_path_pair_ids: Optional[Set[Optional[str]]] = None,
             recoverable_failure_path_pair_ids: Optional[Set[Optional[str]]] = None,
             terminal_failure_path_pair_ids: Optional[Set[Optional[str]]] = None,
+            local_access_denied_pairs: Optional[Set[Optional[str]]] = None,
     ) -> None:
         self.__local_inventory.observe(
             scanned_path_pair_ids, completed_path_pair_ids, unknown_path_pair_ids, failed,
             recoverable_failure_path_pair_ids or set(), terminal_failure_path_pair_ids,
+            local_access_denied_pairs or set(),
         )
 
     def record_local_inventory_completion(self, path_pair_ids: Set[Optional[str]]) -> None:

@@ -62,6 +62,7 @@ class _ProgressiveScanAccumulator:
         ] = {}
         self.__incomplete_pairs: set[Optional[str]] = set()
         self.__recoverable_incomplete_pairs: set[Optional[str]] = set()
+        self.__local_access_denied_pairs: set[Optional[str]] = set()
         self.__completed_pairs: set[Optional[str]] = set()
         self.__session_has_progressive_evidence = False
         self.__last_touched_keys: set[tuple[Optional[str], str]] = set()
@@ -230,6 +231,7 @@ class _ProgressiveScanAccumulator:
         self.__committed_pairs.clear()
         self.__incomplete_pairs.clear()
         self.__recoverable_incomplete_pairs.clear()
+        self.__local_access_denied_pairs.clear()
         self.__authoritative_by_pair.clear()
         self.__root_scan_outcomes_by_pair.clear()
         self.__regular_root_observations.clear()
@@ -457,6 +459,7 @@ class _ProgressiveScanAccumulator:
             terminal_failure_path_pair_ids=getattr(
                 event, "terminal_failure_path_pair_ids", None,
             ),
+            local_access_denied_pairs=event.local_access_denied_pairs.intersection(selected_ids),
             root_scan_outcomes_by_pair=getattr(event, "root_scan_outcomes_by_pair", None),
             scan_started_at=getattr(event, "scan_started_at", None),
             failure_origin=getattr(event, "failure_origin", None),
@@ -1032,6 +1035,8 @@ class _ProgressiveScanAccumulator:
                     ).intersection(ids)
                     drain_recoverable_path_pair_ids.update(event_recoverable_ids)
                     drain_terminal_path_pair_ids.update(ids - event_recoverable_ids)
+                    if pair_id in event.local_access_denied_pairs:
+                        self.__local_access_denied_pairs.add(pair_id)
                     error_message = event.error_message
                     self.__incomplete_pairs.add(pair_id)
                     continue
@@ -1178,6 +1183,7 @@ class _ProgressiveScanAccumulator:
                     completed.add(pair_id)
                     self.__incomplete_pairs.discard(pair_id)
                     self.__recoverable_incomplete_pairs.discard(pair_id)
+                    self.__local_access_denied_pairs.discard(pair_id)
                     self.__completed_pairs.add(pair_id)
                     for key, entries in list(self.__move_invalidations_by_root.items()):
                         if key[0] != pair_id:
@@ -1258,6 +1264,7 @@ class _ProgressiveScanAccumulator:
                 self.__recoverable_incomplete_pairs.intersection(published_incomplete)
             ),
             terminal_failure_path_pair_ids=terminal_failure_path_pair_ids,
+            local_access_denied_pairs=self.__local_access_denied_pairs.intersection(published_incomplete),
             error_message=error_message,
             generation=newest_generation,
             # The aggregate is the result consumed by ModelUpdater's

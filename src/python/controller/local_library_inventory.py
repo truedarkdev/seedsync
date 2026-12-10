@@ -73,7 +73,7 @@ class LocalLibraryInventory:
 
     def observe(
             self, scanned: Set[Scope], completed: Set[Scope], unknown: Set[Scope], failed: bool,
-            recoverable: Set[Scope], terminal: Set[Scope] | None,
+            recoverable: Set[Scope], terminal: Set[Scope] | None, access_denied: Set[Scope],
     ) -> None:
         affected = set(scanned).union(completed, unknown) or {None}
         updated = dict(self._snapshot[1])
@@ -82,7 +82,9 @@ class LocalLibraryInventory:
                 continue
             existing = updated.get(scope)
             terminal_failure = scope in terminal if terminal is not None else failed and scope not in recoverable
-            if terminal_failure:
+            if scope in access_denied:
+                state = "stale"
+            elif terminal_failure:
                 state = "stale" if existing is not None else "waiting_for_scan"
             elif failed or scope in unknown:
                 state = "scanning"

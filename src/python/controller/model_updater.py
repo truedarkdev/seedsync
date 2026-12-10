@@ -8717,6 +8717,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys()) or {None},
                     set(getattr(latest_local_scan, "recoverable_failure_path_pair_ids", set()) or set()),
                     getattr(latest_local_scan, "terminal_failure_path_pair_ids", None),
+                    getattr(latest_local_scan, "local_access_denied_pairs", None),
                 )
             if local_final and not progressive_mode:
                 controller._Controller__last_local_reconciliation_healthy = not local_scan_failed
