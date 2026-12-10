@@ -9067,9 +9067,11 @@ class TestModelBuilder(unittest.TestCase):
                 file_id, 40, 40, 10, 2, status.id, status.type.value,
             )
 
-        self.model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids(
-            {file_id}, retired_job_identities={},
-        )
+        with patch.object(self.model_builder, "_ModelBuilder__completion_snapshot_canonical_claims",
+                          side_effect=AssertionError("Missing job evidence must skip the legacy census")):
+            self.model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids(
+                {file_id}, retired_job_identities={},
+            )
 
         self.assertIn(file_id, self.model_builder._ModelBuilder__recent_live_transfer_snapshots)
         # A direct legacy compatibility call still has its documented omitted-

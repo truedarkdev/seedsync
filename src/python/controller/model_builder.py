@@ -70,10 +70,11 @@ from .final_leaf_inventory import (
     QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
 )
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
+from .pending_completion_floor import completion_job_identity
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
-    LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, evict_scoped_transfer_snapshots,
-    normalize_download_progress,
+    LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, completed_snapshot_handoffs,
+    evict_scoped_transfer_snapshots, normalize_download_progress,
     retained_progress_without_counters, select_recent_snapshot_key, snapshot_matches_job,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
@@ -6485,6 +6486,9 @@ class ModelBuilder:
         behavior; a supplied mapping, including ``{}``, requires identity
         evidence and fails closed when that evidence is unavailable.
         """
+        handoffs = completed_snapshot_handoffs(completed_file_ids, retired_job_identities)
+        if not handoffs or not self.__recent_live_transfer_snapshots:
+            return
         root_snapshots: dict[str, _RecentLiveTransferSnapshot] = {}
         for snapshot in self.__recent_live_transfer_snapshots.values():
             root_snapshots.setdefault(snapshot.root_file_id, snapshot)
@@ -6497,9 +6501,8 @@ class ModelBuilder:
             file_id for file_id in (release_resumable_checkpoint_file_ids or set())
             if isinstance(file_id, str)
         }
-        root_file_ids_to_evict: set[str] = set()
         retired_identities_by_root: dict[str, set[tuple[int, str]]] = {}
-        for completed_file_id in completed_file_ids:
+        for completed_file_id, identity in handoffs.items():
             _, snapshot = self.__resolve_transfer_snapshot(
                 root_snapshots, completed_file_id, completed_file_id,
             )
@@ -6513,39 +6516,23 @@ class ModelBuilder:
                     canonical_claims_by_legacy_root = self.__completion_snapshot_canonical_claims(completed_file_ids)
                 if canonical_claims_by_legacy_root.get(root_file_id) != {completed_file_id}:
                     continue
-            root_file_ids_to_evict.add(root_file_id)
-            if retired_job_identities is not None:
-                identity = retired_job_identities.get(completed_file_id)
-                if isinstance(identity, tuple) and len(identity) == 2 and \
-                        type(identity[0]) is int and identity[0] >= 0 and \
-                        isinstance(identity[1], str) and identity[1]:
-                    retired_identities_by_root.setdefault(root_file_id, set()).add(identity)
+            expected = retired_identities_by_root.setdefault(root_file_id, set())
+            if identity is not None:
+                expected.add(identity)
 
         removed = False
         for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
-            if snapshot.root_file_id in root_file_ids_to_evict:
-                if retired_job_identities is not None:
-                    expected_identities = retired_identities_by_root.get(snapshot.root_file_id)
-                    snapshot_identity = (snapshot.lftp_job_id, snapshot.lftp_job_type)
-                    # A completion handoff may retire only the job that
-                    # actually ended. If that identity is unavailable, keep
-                    # the floor until a later scan/status boundary supplies
-                    # enough evidence; a same-name replacement must not erase
-                    # or inherit the wrong lifecycle's snapshot.
-                    if not expected_identities or snapshot_identity not in expected_identities:
-                        continue
-                if self.__is_pending_staging_pget_snapshot(file_id, snapshot) and \
-                        file_id not in release_checkpoint_file_ids and \
-                        snapshot.root_file_id not in release_checkpoint_file_ids:
-                    # A healthy status retirement only starts the physical
-                    # completion handoff.  Keep the accepted same-job PGET
-                    # floor while its staging target is still incomplete;
-                    # the next scan can then prove completion or expose a
-                    # genuine reset without presenting the lower staging
-                    # checkpoint as an inferred Stop.
-                    continue
-                self.__recent_live_transfer_snapshots.pop(file_id, None)
-                removed = True
+            expected = retired_identities_by_root.get(snapshot.root_file_id)
+            if expected is None or (expected and (snapshot.lftp_job_id, snapshot.lftp_job_type) not in expected):
+                continue
+            if self.__is_pending_staging_pget_snapshot(file_id, snapshot) and \
+                    file_id not in release_checkpoint_file_ids and \
+                    snapshot.root_file_id not in release_checkpoint_file_ids:
+                # Keep the accepted PGET floor until a scan proves completion
+                # or a reset. Status retirement only starts physical completion.
+                continue
+            self.__recent_live_transfer_snapshots.pop(file_id, None)
+            removed = True
         if removed:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES)
 
@@ -6556,11 +6543,10 @@ class ModelBuilder:
         identities: dict[str, tuple[int, str]] = {}
         for file_id in file_ids:
             _, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, file_id)
-            if snapshot is None or type(snapshot.lftp_job_id) is not int or \
-                    snapshot.lftp_job_id < 0 or not isinstance(snapshot.lftp_job_type, str) or \
-                    not snapshot.lftp_job_type:
-                continue
-            identities[file_id] = (snapshot.lftp_job_id, snapshot.lftp_job_type)
+            if snapshot is not None:
+                identity = completion_job_identity((snapshot.lftp_job_id, snapshot.lftp_job_type))
+                if identity is not None:
+                    identities[file_id] = identity
         return identities
 
     def __is_pending_staging_pget_snapshot(

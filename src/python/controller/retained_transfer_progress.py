@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import AbstractSet, NamedTuple, Sequence, TYPE_CHECKING
+from typing import AbstractSet, Mapping, NamedTuple, Sequence, TYPE_CHECKING
+
+from .pending_completion_floor import completion_job_identity
 
 if TYPE_CHECKING:
     from lftp.job_status import LftpJobStatus
@@ -72,6 +74,16 @@ def normalize_download_progress(percent_local: int | float | None) -> int | None
 
 def snapshot_matches_job(snapshot: _RecentLiveTransferSnapshot, job_id: int | None, job_type: str | None) -> bool:
     return snapshot.lftp_job_id == job_id and snapshot.lftp_job_type == job_type
+
+
+def completed_snapshot_handoffs(
+        completed: AbstractSet[str], retired_jobs: Mapping[str, tuple[int, str]] | None,
+) -> dict[str, tuple[int, str] | None]:
+    """Only omitted job evidence permits legacy eviction by file identity alone."""
+    if retired_jobs is None:
+        return dict.fromkeys(completed)
+    return {file_id: identity for file_id in completed
+            if (identity := completion_job_identity(retired_jobs.get(file_id))) is not None}
 
 
 def select_recent_snapshot_key(
