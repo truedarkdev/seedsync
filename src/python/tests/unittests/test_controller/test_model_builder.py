@@ -20,6 +20,7 @@ from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ActiveProgressOverlay, ModelError, ModelFile, Model
 from controller import placement_publication
 from controller import Controller, ModelBuilder
+from controller.effective_local_source import matches_exact_remote_leaf, merge_split_local_tree
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from controller.model_builder import (
     _RecentLiveTransferSnapshot, _TransferState,
@@ -1403,8 +1404,7 @@ class TestModelBuilder(unittest.TestCase):
                 )
                 self.assertIsNotNone(candidate)
                 assert candidate is not None
-                merge = ModelBuilder._ModelBuilder__merge_active_split_root
-                with patch.object(ModelBuilder, "_ModelBuilder__merge_active_split_root", wraps=merge) as visits:
+                with patch("controller.model_builder.merge_split_local_tree", wraps=merge_split_local_tree) as visits:
                     builder.render_authoritative_pair_if_current(candidate)
                 self.assertEqual(mode == "split", file_id in candidate.complete_local_coverage_file_ids)
                 self.assertEqual(
@@ -5563,7 +5563,7 @@ class TestModelBuilder(unittest.TestCase):
         final_sibling = effective_children["final-sibling.bin"]
         self.assertFalse(final_sibling.is_staging)
         self.assertFalse(final_sibling.has_staging_collision)
-        self.assertFalse(ModelBuilder._ModelBuilder__leaf_matches_remote_identity(
+        self.assertFalse(matches_exact_remote_leaf(
             SystemFile("final-sibling.bin", 10, False, mtime_ns=remote_fractional_mtime),
             final_sibling,
         ))

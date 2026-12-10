@@ -60,7 +60,8 @@ from .child_transfer_projection import (
 )
 from .effective_local_source import (
     EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
-    effective_local_covers_completion, has_staging_descendant, select_effective_local_source,
+    effective_local_covers_completion, has_staging_descendant, matches_exact_remote_leaf,
+    merge_split_local_tree, select_effective_local_source,
     staged_source_covers_completion,
 )
 from .extract import ExtractStatus, Extract
@@ -2616,33 +2617,6 @@ class ModelBuilder:
             return None
         return mtime_ns // 1_000_000_000
 
-    @staticmethod
-    def __is_verified_final_leaf(remote_file: SystemFile, local_file: SystemFile) -> bool:
-        """Require positive content identity before trusting final-only data.
-
-        A final pathname alone is not enough after an interrupted transfer:
-        an older same-name file must remain eligible for download.  The scan
-        carries size and source modification metadata, so require both exact
-        size and equal non-null raw nanosecond mtimes.  Display timestamps are
-        naive local datetimes and cannot establish identity across hosts in
-        different timezones.  This deliberately fails closed for legacy scans
-        without raw epoch provenance.
-        """
-        return not remote_file.is_dir and not local_file.is_dir and \
-            ModelBuilder.__is_authoritative_local_file(local_file) and \
-            ModelBuilder.__leaf_matches_remote_identity(remote_file, local_file)
-
-    @staticmethod
-    def __leaf_matches_remote_identity(remote_file: SystemFile, candidate_file: SystemFile) -> bool:
-        """Whether a leaf has exact scanner-proven remote source identity."""
-        local_mtime_ns = candidate_file.mtime_ns
-        remote_mtime_ns = remote_file.mtime_ns
-        return not remote_file.is_dir and not candidate_file.is_dir and \
-            candidate_file.size == remote_file.size and \
-            type(local_mtime_ns) is int and \
-            type(remote_mtime_ns) is int and \
-            local_mtime_ns == remote_mtime_ns
-
     __leaf_matches_remote_queue_exclusion_identity = staticmethod(matches_portable_final_identity)
 
     @staticmethod
@@ -4646,7 +4620,7 @@ class ModelBuilder:
                 return False
             active_type_conflict = active_type_conflict or (stage is not None and stage.is_dir != local.is_dir)
             if not local.is_dir:
-                strict = ModelBuilder.__is_verified_final_leaf(source, local)
+                strict = ModelBuilder.__is_authoritative_local_file(local) and matches_exact_remote_leaf(source, local)
                 if observations is not None:
                     try:
                         observations.split_leaf(source, local, strict)
@@ -4666,111 +4640,6 @@ class ModelBuilder:
 
         strict_final = visit(existing, remote, active)
         return SplitLeafProof(strict_final, portable_unshadowed_final)
-
-    @staticmethod
-    def __final_split_root_structure(existing_file: SystemFile,
-                                     remote_file: Optional[SystemFile]) -> Optional[SystemFile]:
-        """Retain final-only leaves matching portable Queue identity.
-
-        This identity can contribute to existing local coverage when the
-        remaining payload is complete. It does not establish strict raw-mtime
-        identity or resolve an outstanding staging collision.
-        """
-        if remote_file is None or existing_file.is_dir != remote_file.is_dir:
-            return None
-        if not existing_file.is_dir:
-            if not ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
-                    remote_file, existing_file):
-                return None
-            return existing_file
-        remote_children = {child.name: child for child in remote_file.iter_children()}
-        retained_children = [
-            retained_child
-            for child in existing_file.iter_children()
-            if (retained_child := ModelBuilder.__final_split_root_structure(
-                child, remote_children.get(child.name)
-            )) is not None
-        ]
-        if not retained_children and existing_file.is_staging:
-            return None
-        return existing_file.copy(
-            retained_children,
-            is_staging=False,
-        )
-
-    @staticmethod
-    def __merge_active_split_root(existing_file: SystemFile,
-                                  active_file: SystemFile,
-                                  remote_file: Optional[SystemFile],
-                                  observations: Optional[EffectiveLocalObservations] = None) -> SystemFile:
-        """Overlay fresh staging state without hiding verified final leaves."""
-        if existing_file.is_dir != active_file.is_dir:
-            if remote_file is not None and existing_file.is_dir == remote_file.is_dir:
-                # Keep the shape that matches the remote tree.  The competing
-                # active shape is retained as ambiguity metadata so neither
-                # this node nor its descendants can be trusted as final.
-                merged = existing_file.copy()
-                merged.has_staging_collision = True
-                return merged
-            merged = active_file.copy()
-            merged.has_staging_collision = True
-            return merged
-        if existing_file.is_dir and active_file.is_dir:
-            remote_children = {
-                child.name: child for child in remote_file.iter_children()
-            } if remote_file is not None and remote_file.is_dir else {}
-            active_children = {child.name: child for child in active_file.iter_children()}
-            merged_children: List[SystemFile] = []
-            for existing_child in existing_file.iter_children():
-                active_child = active_children.pop(existing_child.name, None)
-                if active_child is None:
-                    retained_final_child = ModelBuilder.__final_split_root_structure(
-                        existing_child, remote_children.get(existing_child.name)
-                    )
-                    if retained_final_child is not None:
-                        merged_children.append(retained_final_child)
-                    continue
-                merged_children.append(ModelBuilder.__merge_active_split_root(
-                    existing_child,
-                    active_child,
-                    remote_children.get(existing_child.name),
-                    observations,
-                ))
-            merged_children.extend(active_children.values())
-            merged_children.sort(key=lambda child: child.name)
-            merged = existing_file.copy(
-                merged_children,
-                is_staging=existing_file.is_staging and active_file.is_staging,
-            )
-            if active_file.is_staging or active_file.has_staging_origin is True:
-                merged.has_staging_origin = True
-            merged.has_staging_collision = \
-                existing_file.has_staging_collision or active_file.has_staging_collision
-            return merged
-
-        if not existing_file.is_dir and not active_file.is_dir and \
-                not existing_file.is_staging and \
-                remote_file is not None and \
-                ModelBuilder.__leaf_matches_remote_identity(remote_file, existing_file):
-            merged = existing_file.copy()
-            # The final copy always wins.  It is safe to reconcile only when
-            # the staging duplicate independently carries the same portable
-            # source identity; otherwise retain a terminal collision marker.
-            active_matches_remote = ModelBuilder.__leaf_matches_remote_identity(remote_file, active_file)
-            merged.has_staging_collision = not active_matches_remote
-            if observations is not None:
-                try:
-                    observations.merged_leaf(remote_file, active_file, active_matches_remote)
-                except Exception:
-                    pass
-            if active_file.is_staging or active_file.has_staging_origin is True:
-                merged.has_staging_origin = True
-            return merged
-
-        merged = active_file.copy()
-        merged.has_staging_collision = existing_file.has_staging_collision or \
-            active_file.has_staging_collision
-        return merged
 
     @staticmethod
     def __directory_leaves_cover_remote_for_presentation(
@@ -5020,7 +4889,7 @@ class ModelBuilder:
                     observations.selection(file_id, choice.reason, split, retained)
             if choice.source == "split":
                 assert existing is not None
-                effective_local_files[file_id] = self.__merge_active_split_root(
+                effective_local_files[file_id] = merge_split_local_tree(
                     existing, active_file, remote, selected_observations,
                 )
             elif choice.source == "active":

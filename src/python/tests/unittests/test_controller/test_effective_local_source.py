@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
+from controller.effective_local_source import merge_split_local_tree
 from controller.model_builder import ModelBuilder
 from controller.scan import LocalScanner, MultiPathActiveScanner
 from lftp import LftpJobStatus
@@ -13,6 +14,43 @@ from system import SystemFile
 
 
 EPOCH = 1_700_000_000_000_000_000
+
+
+def test_split_merge_preserves_unshadowed_final_and_exact_overlap_identity():
+    def tree(name, *children, staging=False):
+        root = SystemFile(name, sum(child.size for child in children), True, is_staging=staging)
+        root.path_pair_id = "selected"
+        for child in children:
+            root.add_child(child)
+        return root
+
+    def leaf(name, size, offset=0, *, staging=False):
+        return SystemFile(name, size, mtime_ns=EPOCH + offset, is_staging=staging)
+
+    stored_z, stored_a = leaf("z", 10), leaf("a", 9)
+    history = tree("history", stored_z, stored_a, leaf("stale", 8))
+    remote_history = tree("history", leaf("a", 9, 400), leaf("z", 10, 300))
+    old_duplicate, final_duplicate = leaf("duplicate", 3, staging=True), leaf("duplicate", 5)
+    stored_overlap, active_overlap = leaf("overlap", 4), leaf("overlap", 4, staging=True)
+    ongoing = leaf("ongoing", 2, staging=True)
+    ongoing.status_sidecar_ready = True
+    local = tree("release", stored_overlap, history, old_duplicate, final_duplicate)
+    active = tree("release", active_overlap, leaf("duplicate", 4, staging=True), ongoing, staging=True)
+    remote = tree("release", remote_history, leaf("duplicate", 5), leaf("overlap", 4))
+
+    merged = merge_split_local_tree(local, active, remote)
+
+    duplicate, second, retained, current, overlap = list(merged.iter_children())
+    assert [entry.name for entry in merged.iter_children()] == [
+        "duplicate", "duplicate", "history", "ongoing", "overlap",
+    ]
+    assert duplicate.is_staging and duplicate.size == 4
+    assert second is final_duplicate
+    assert list(retained.iter_children()) == [stored_z, stored_a]
+    assert current is ongoing and current.status_sidecar_ready
+    assert not overlap.is_staging and not overlap.has_staging_collision and overlap.has_staging_origin
+    assert not merged.is_staging and merged.has_staging_origin and merged.path_pair_id == "selected"
+    assert merged.size == 34 and local.size == 39
 
 
 def test_published_final_survives_empty_stage_scan_with_same_name_peer_progress(tmp_path):

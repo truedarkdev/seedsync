@@ -1,4 +1,4 @@
-"""Choose which already-acquired Local evidence supplies a root model."""
+"""Select and combine admitted Local evidence for model rendering."""
 
 from collections.abc import Callable
 from typing import Literal, NamedTuple
@@ -63,6 +63,73 @@ def has_staging_descendant(source: SystemFile) -> bool:
     return getattr(source, "is_staging", False) or any(
         has_staging_descendant(child) for child in source.iter_children()
     )
+
+
+def matches_exact_remote_leaf(remote: SystemFile, other: SystemFile) -> bool:
+    """Require equal raw scanner mtimes and sizes for two regular leaves."""
+    remote_mtime, other_mtime = remote.mtime_ns, other.mtime_ns
+    return not remote.is_dir and not other.is_dir and remote.size == other.size and \
+        type(remote_mtime) is int and type(other_mtime) is int and remote_mtime == other_mtime
+
+
+def merge_split_local_tree(
+        local: SystemFile, active: SystemFile, remote: SystemFile | None,
+        observations: "EffectiveLocalObservations | None" = None,
+) -> SystemFile:
+    """Overlay Active Stage on the retained tree once the caller admits a split."""
+    def merge(retained: SystemFile, stage: SystemFile | None, source: SystemFile | None) -> SystemFile | None:
+        if stage is None:
+            if source is None or retained.is_dir != source.is_dir:
+                return None
+            if not retained.is_dir:
+                return retained if matches_portable_final_identity(source, retained) else None
+        elif retained.is_dir != stage.is_dir:
+            chosen = retained if source is not None and retained.is_dir == source.is_dir else stage
+            result = chosen.copy()
+            result.has_staging_collision = True
+            return result
+
+        if not retained.is_dir:
+            assert stage is not None
+            if source is None or retained.is_staging or not matches_exact_remote_leaf(source, retained):
+                result = stage.copy()
+                result.has_staging_collision = retained.has_staging_collision or stage.has_staging_collision
+                return result
+            # An overlapping Stage leaf needs its own exact identity. Portable
+            # Final-only identity cannot reconcile a competing local pathname.
+            result = retained.copy()
+            stage_matches = matches_exact_remote_leaf(source, stage)
+            result.has_staging_collision = not stage_matches
+            if observations is not None:
+                try:
+                    observations.merged_leaf(source, stage, stage_matches)
+                except Exception:
+                    pass
+            if stage.is_staging or stage.has_staging_origin is True:
+                result.has_staging_origin = True
+            return result
+
+        source_children = {child.name: child for child in source.iter_children()} \
+            if source is not None and source.is_dir else {}
+        stage_children = {child.name: child for child in stage.iter_children()} if stage is not None else {}
+        children = []
+        for child in retained.iter_children():
+            resolved = merge(child, stage_children.pop(child.name, None), source_children.get(child.name))
+            if resolved is not None:
+                children.append(resolved)
+        if stage is None:
+            return retained.copy(children, is_staging=False) if children or not retained.is_staging else None
+        children.extend(stage_children.values())
+        children.sort(key=lambda child: child.name)
+        result = retained.copy(children, is_staging=retained.is_staging and stage.is_staging)
+        if stage.is_staging or stage.has_staging_origin is True:
+            result.has_staging_origin = True
+        result.has_staging_collision = retained.has_staging_collision or stage.has_staging_collision
+        return result
+
+    merged = merge(local, active, remote)
+    assert merged is not None
+    return merged
 
 
 def effective_local_covers_completion(

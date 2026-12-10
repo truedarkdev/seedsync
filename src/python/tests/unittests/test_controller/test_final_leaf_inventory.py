@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from controller.effective_local_source import matches_exact_remote_leaf
 from controller.model_builder import ModelBuilder
 from controller.scan import LocalScanner
 from model import ModelFile
@@ -63,7 +64,7 @@ def test_portable_final_inventory_does_not_upgrade_exact_completion_identity():
     file_id = ModelFile.build_file_id("bundle", "pair-a")
     assert builder.get_trusted_final_leaf_paths(file_id) == ("safe",)
     assert ModelBuilder._ModelBuilder__trusted_final_leaf_bytes(remote, local) == 5
-    assert not ModelBuilder._ModelBuilder__is_verified_final_leaf(remote_leaf, local_leaf)
+    assert not matches_exact_remote_leaf(remote_leaf, local_leaf)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires distinct undecodable POSIX filename bytes")
