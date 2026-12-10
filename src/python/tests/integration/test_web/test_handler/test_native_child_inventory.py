@@ -46,7 +46,8 @@ def test_held_native_inventory_read_does_not_block_independent_stage_growth(tmp_
     scope = NativeChildScope(PAIR, ROOT + "/" + CHILD)
     marker = tmp_path / scope.marker_name
     binding = controller._Controller__native_child_binding(scope, (str(stage), str(final), str(staged_child), str(final_child)))
-    binding.prepare(str(staged_child), str(final_child), staged_child.stat())
+    prepared = binding.prepare(staged_child.stat())
+    assert prepared.record is not None
     placement_publication.rename_no_replace(str(staged_child), str(final_child))
     exact_record = marker.read_bytes()
     marker.write_text("damaged native retirement receipt", encoding="utf-8")

@@ -1,3 +1,4 @@
+import errno
 from pathlib import Path
 import os
 
@@ -49,6 +50,34 @@ def test_source_witness_matches_exact_and_rename_safe_snapshots(tmp_path, kind):
     if kind == "directory":
         (claim / "nested/payload").write_bytes(b"changed size")
         assert witness.claim_snapshot != journal.source_tree_snapshot(str(claim), ignore_root_ctime=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native hardlink and symlink metadata")
+def test_regular_retirement_matches_durable_snapshot_from_one_nofollow_read(tmp_path, monkeypatch):
+    source, alias, link = (tmp_path / name for name in ("source", "alias", "link"))
+    source.write_bytes(b"complete")
+    identity = journal.path_identity(str(source))
+    witness = journal.source_tree_snapshot(str(source), ignore_root_ctime=True).hex()
+    os.link(source, alias)
+    link.symlink_to(source)
+
+    lstat = os.lstat
+    reads = []
+
+    def observe_lstat(path, *args, **kwargs):
+        if path == str(alias):
+            reads.append(path)
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as observe:
+        observe.setattr(os, "lstat", observe_lstat)
+        assert journal._regular_matches(str(alias), identity, witness)
+    assert reads == [str(alias)]
+    with pytest.raises(OSError) as error:
+        journal._regular_matches(str(link), identity, witness)
+    assert error.value.errno == errno.EAGAIN
+    alias.write_bytes(b"changed size")
+    assert not journal._regular_matches(str(alias), identity, witness)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires durable directory entries")

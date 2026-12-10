@@ -16,8 +16,7 @@ from model import ModelFile
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
-from .placement_publication import PreparedNativeRename, prepare_native_child_rename
-from .retirement_journal import NativeRenameBinding, NativeRenameReceipt
+from .retirement_journal import NativeRenameBinding, NativeRenameReceipt, PreparedNativeRename
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
 )
@@ -100,7 +99,7 @@ class NativeChildPlacement:
 
     def prepare(self, lane: MoveCopyAttempt, expected: os.stat_result,
                 paths: tuple[str, str, str, str], anchors: ExitStack) -> bool:
-        self._preparation = lane.run_native_child(lambda: prepare_native_child_rename(self.binding, expected))
+        self._preparation = lane.run_native_child(lambda: self.binding.prepare(expected))
         if self._preparation is None:
             return False
         self._preparation_lane = lane

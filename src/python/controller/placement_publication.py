@@ -18,6 +18,8 @@ from typing import Callable, Optional, Protocol, Tuple, cast
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
+from .placement_namespace import can_copy_instead_of_link, file_stamp, is_no_replace_capability_error, rename_no_replace
+from .retirement_journal import PreparedNativeRename
 from .placement_observation import _MoveMutationTracker, publication_clock, publication_elapsed, publication_timing
 from .private_move_copy import PreparedMoveCopy
 from .storage_geometry import linux_mountinfo_roots, move_path_parts, path_is_within
@@ -43,19 +45,6 @@ class NativeChildMoveDeferred(MovePublicationDeferred):
         super().__init__(step)
         self.step = step
         self.unavailable = unavailable
-
-
-@dataclass(frozen=True)
-class PreparedNativeRename:
-    record: retirement_journal.RetirementRecord | None
-    marker: os.stat_result | None = None
-
-    def marker_is_current(self, path: str) -> bool:
-        expected = self.marker
-        current = os.lstat(path)
-        return (expected is not None and os.path.samestat(expected, current)
-                and (expected.st_mode, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns) ==
-                (current.st_mode, current.st_size, current.st_mtime_ns, current.st_ctime_ns))
 
 
 @dataclass(frozen=True)
@@ -90,43 +79,6 @@ class FinalVerificationOwner(Protocol):
             self, destination: str, identity: os.stat_result, tracker: _MoveMutationTracker,
             verify: Callable[[int], bytes], settle: Callable[[Future[bytes]], None],
     ) -> bool: ...
-
-
-_NOREPLACE_UNAVAILABLE = frozenset({errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP,
-                                    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)})
-_HARDLINK_COPY_ERRORS = _NOREPLACE_UNAVAILABLE | {errno.EPERM, errno.EACCES, errno.EMLINK}
-
-
-def rename_no_replace(src: str, dst: str) -> None:
-    """Atomically publish src at dst without replacing an existing target."""
-    if os.name == "nt":
-        # Windows rename fails when dst exists.  Its operation is the
-        # no-clobber primitive; any unsupported filesystem fails closed.
-        os.rename(src, dst)
-        return
-    if os.path.lexists(dst):
-        raise FileExistsError(errno.EEXIST, "destination already exists", dst)
-    try:
-        import ctypes
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-    except (AttributeError, OSError):
-        raise OSError(errno.ENOTSUP, "atomic no-replace rename is unavailable")
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
-    if renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 1) != 0:
-        error_no = ctypes.get_errno()
-        raise OSError(error_no, os.strerror(error_no), dst)
-
-
-def is_no_replace_capability_error(error: OSError) -> bool:
-    """Return whether a no-clobber primitive is unavailable, not failed."""
-    return error.errno in _NOREPLACE_UNAVAILABLE
-
-
-def can_copy_instead_of_link(error: OSError) -> bool:
-    """Whether a failed hardlink can safely fall back to exclusive copy."""
-    return error.errno in _HARDLINK_COPY_ERRORS
 
 
 def settle_retirement_journal(
@@ -1046,25 +998,6 @@ def _record_publication(
         )
 
 
-def prepare_native_child_rename(
-        binding: retirement_journal.NativeRenameBinding, expected_source: os.stat_result,
-) -> PreparedNativeRename:
-    # Capability errors must be known before an intent can survive a crash.
-    # Once admitted, every journal sync must succeed.
-    try:
-        for directory in dict.fromkeys(map(os.path.dirname, (binding.path, binding.source, binding.final))):
-            retirement_journal.sync_directory(directory)
-    except OSError as error:
-        if not is_no_replace_capability_error(error):
-            raise
-        existing = retirement_journal.read(binding.path)
-        if existing is not None and existing["version"] == 4 and existing["phase"] == "intent":
-            raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from error
-        return PreparedNativeRename(None)
-    intent = binding.prepare(binding.source, binding.final, expected_source)
-    return PreparedNativeRename(intent, os.lstat(binding.path))
-
-
 def _try_publish_native_stage(
         src: str, dst: str, parent: str, tracker: _MoveMutationTracker | None, boundary: PublicationFence | None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
@@ -1079,7 +1012,7 @@ def _try_publish_native_stage(
             if prepared_native is None:
                 if defer_native_settlement:
                     raise NativeChildMoveDeferred(NativeChildPublishStep.PREPARE)
-                prepared_native = prepare_native_child_rename(binding, expected_source)
+                prepared_native = binding.prepare(expected_source)
             intent = prepared_native.record
         # A v4 regular-file receipt already binds mode, size and mtime plus
         # the source inode. Use the independent manifest only on the legacy route.
@@ -1211,9 +1144,7 @@ def publish_staging_no_replace(
         source_stat = os.lstat(src)
         source_kind = source_stat.st_mode
         if pending_regular is not None:
-            source_identity = (source_stat.st_dev, source_stat.st_ino, source_stat.st_mode,
-                               source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ctime_ns)
-            if not isinstance(pending_regular, dict) or pending_regular.get("source_identity") != source_identity:
+            if not isinstance(pending_regular, dict) or pending_regular.get("source_identity") != file_stamp(source_stat):
                 raise OSError(errno.EAGAIN, "pending regular source changed", src)
     except FileNotFoundError:
         # Missing public staging still requires exact journal recovery.

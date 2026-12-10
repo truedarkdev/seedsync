@@ -16,6 +16,7 @@ from typing import Callable, Iterator, Literal, Optional, Protocol, TypedDict, c
 from common import Constants
 
 from .placement_manifest import retirement_entry
+from .placement_namespace import file_metadata, file_stamp, is_no_replace_capability_error
 
 
 class RegularRetirementTracker(Protocol):
@@ -282,12 +283,20 @@ def _bound_to(record: RetirementRecord, source: str, destination: str, context: 
             and _owned_claim(source, record["claim"]))
 
 
-def path_identity(path: str) -> list[int]:
+def _no_link_stat(path: str) -> os.stat_result:
     value = os.lstat(path)
     if stat.S_ISLNK(value.st_mode) or getattr(value, "st_file_attributes", 0) & \
             getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
         raise OSError(errno.EAGAIN, "retirement path is a link", path)
-    return [value.st_dev, value.st_ino, value.st_mode]
+    return value
+
+
+def _journal_identity(info: os.stat_result) -> list[int]:
+    return [info.st_dev, info.st_ino, info.st_mode]
+
+
+def path_identity(path: str) -> list[int]:
+    return _journal_identity(_no_link_stat(path))
 
 
 def roots_proof(
@@ -343,8 +352,7 @@ def sync_directory(path: str, *, identity: list[int] | None = None) -> None:
     descriptor = os.open(path, flags)
     try:
         if identity is not None:
-            info = os.fstat(descriptor)
-            if [info.st_dev, info.st_ino, info.st_mode] != identity:
+            if _journal_identity(os.fstat(descriptor)) != identity:
                 raise OSError(errno.ESTALE, "native retirement parent changed", path)
         os.fsync(descriptor)
     finally:
@@ -514,12 +522,28 @@ def recover(
     return True
 
 
+def _regular_snapshot(info: os.stat_result) -> str:
+    """Use the durable v3/v4 digest encoding for one regular-file name."""
+    return hashlib.sha256(retirement_entry(".", info, None, ignore_root_ctime=True)).hexdigest()
+
+
 def _regular_matches(path: str, identity: list[int], snapshot: str) -> bool:
-    return path_identity(path) == identity and source_tree_snapshot(path, ignore_root_ctime=True).hex() == snapshot
+    info = _no_link_stat(path)
+    return _journal_identity(info) == identity and _regular_snapshot(info) == snapshot
 
 
 class NativeRenameHasMultipleLinks(Exception):
     """The staged inode is ineligible for a detached rename."""
+
+
+@dataclass(frozen=True)
+class PreparedNativeRename:
+    record: RetirementRecord | None
+    marker: os.stat_result | None = None
+
+    def marker_is_current(self, path: str) -> bool:
+        current = file_stamp(os.lstat(path))
+        return self.marker is not None and current == file_stamp(self.marker)
 
 
 @dataclass(frozen=True)
@@ -532,21 +556,32 @@ class NativeRenameBinding:
     final: str
     roots: tuple[str, str]
 
-    def prepare(self, source: str, final: str, expected_source: os.stat_result) -> RetirementRecord:
+    def prepare(self, expected_source: os.stat_result) -> PreparedNativeRename:
+        # Refuse unsupported durability before an intent can survive a crash.
+        for directory in dict.fromkeys(map(os.path.dirname, (self.path, self.source, self.final))):
+            try:
+                sync_directory(directory)
+            except OSError as error:
+                if not is_no_replace_capability_error(error):
+                    raise
+                existing = read(self.path)
+                if existing is not None and existing["version"] == 4 and existing["phase"] == "intent":
+                    raise OSError(errno.EAGAIN, "native retirement is still pending", self.path) from error
+                return PreparedNativeRename(None)
         authority = roots_proof(self.source, self.final, self.roots)
-        identity = path_identity(self.source)
-        snapshot = source_tree_snapshot(self.source, ignore_root_ctime=True).hex()
+        info = _no_link_stat(self.source)
+        identity, snapshot = _journal_identity(info), _regular_snapshot(info)
         record: RetirementRecord = {
             "version": 4, "source": self.source, "destination": self.final, "claim": None,
             "source_identity": identity, "source_snapshot": snapshot, "final_snapshot": snapshot,
             "root_authority": authority, "directories": {}, "phase": "intent", "context": self.context,
         }
-        if path_exists(final):
-            raise FileExistsError(errno.EEXIST, "destination already exists", final)
-        if path_exists(self.path) or not self.source_current(record, source, final, expected_source):
-            raise OSError(errno.EAGAIN, "native retirement source changed", source)
+        if path_exists(self.final):
+            raise FileExistsError(errno.EEXIST, "destination already exists", self.final)
+        if path_exists(self.path) or not self.source_current(record, self.source, self.final, expected_source):
+            raise OSError(errno.EAGAIN, "native retirement source changed", self.source)
         write(self.path, record)
-        return record
+        return PreparedNativeRename(record, os.lstat(self.path))
 
     def _parent_identity(self, record: RetirementRecord, side: str) -> list[int]:
         parents = record["root_authority"][side]["parents"]
@@ -561,8 +596,7 @@ class NativeRenameBinding:
             if require_single_link and opened.st_nlink != 1:
                 raise NativeRenameHasMultipleLinks()
             return (descriptor_identity_matches(expected_source, opened)
-                    and (opened.st_mode, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) ==
-                    (expected_source.st_mode, expected_source.st_size, expected_source.st_mtime_ns, expected_source.st_ctime_ns))
+                    and file_metadata(opened) == file_metadata(expected_source))
 
         opened = os.lstat(source)
         return (self._binding_current(record)
@@ -609,8 +643,7 @@ class NativeRenameBinding:
             return False
 
     def _anchored_parent_current(self, record: RetirementRecord, path: str, side: str) -> bool:
-        info = os.stat(os.path.dirname(path))
-        return [info.st_dev, info.st_ino, info.st_mode] == self._parent_identity(record, side)
+        return _journal_identity(os.stat(os.path.dirname(path))) == self._parent_identity(record, side)
 
     def recover(self, record: RetirementRecord) -> bool | None:
         """Clear a proved no-op, confirm exact durable Final, or retain ambiguity."""
@@ -660,15 +693,11 @@ class NativeRenameReceipt:
     final: os.stat_result
     marker: os.stat_result
 
-    @staticmethod
-    def _identity(info: os.stat_result) -> tuple[int, ...]:
-        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
     def is_current(self) -> bool:
         """Recheck bounded leaf and parent metadata without reopening the journal."""
         try:
-            return (self._identity(os.lstat(self.binding.path)) == self._identity(self.marker)
-                    and self._identity(os.lstat(self.binding.final)) == self._identity(self.final)
+            return (file_stamp(os.lstat(self.binding.path)) == file_stamp(self.marker)
+                    and file_stamp(os.lstat(self.binding.final)) == file_stamp(self.final)
                     and self.binding._binding_current(self.record)
                     and not path_exists(self.binding.source)
                     and self.binding._matches(self.binding.final, self.record))
@@ -746,12 +775,12 @@ def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
     """Return a rejected link syscall only after durably clearing its untouched intent."""
     path = journal_path or source_marker_path(src)
     authority = roots_proof(src, dst, roots)
-    identity = path_identity(src)
+    info = _no_link_stat(src)
     if path_exists(dst):
         raise FileExistsError(errno.EEXIST, "destination already exists", dst)
-    if not stat.S_ISREG(identity[2]) or path_exists(path):
+    if not stat.S_ISREG(info.st_mode) or path_exists(path):
         raise OSError(errno.EAGAIN, "regular link precondition changed", src)
-    snapshot = source_tree_snapshot(src, ignore_root_ctime=True).hex()
+    identity, snapshot = _journal_identity(info), _regular_snapshot(info)
     claim = os.path.join(os.path.dirname(os.path.abspath(src)), ".seedsync-retire-" + secrets.token_hex(24))
     record: RetirementRecord = {"version": 3, "source": os.path.abspath(src), "destination": os.path.abspath(dst),
               "claim": claim, "source_identity": identity, "source_snapshot": snapshot,
