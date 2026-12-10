@@ -13769,7 +13769,16 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_lftp_statuses([status])
         self.model_builder.begin_stop_resume_trace_cycle(40)
         model = self.model_builder.build_model()
-        initial_count = len(self.__trace_entries(collector))
+        def trace_count():
+            deadline = time.monotonic() + 2.0
+            while True:
+                # The in-memory collector drains its feeder on snapshot reads.
+                entries = self.__trace_entries(collector)
+                if collector.wait_for_ingress(0):
+                    return len(entries)
+                self.assertLess(time.monotonic(), deadline, "breadcrumb ingress did not drain")
+
+        initial_count = trace_count()
         model_proxy = MagicMock(wraps=model)
         model_proxy.get_file_ids.side_effect = AssertionError("full model walk is forbidden")
 
@@ -13778,7 +13787,7 @@ class TestModelBuilder(unittest.TestCase):
 
         model_proxy.get_file_ids.assert_not_called()
         model_proxy.get_file.assert_called_once_with("active.bin")
-        self.assertEqual(initial_count + 1, len(self.__trace_entries(collector)))
+        self.assertEqual(initial_count + 1, trace_count())
 
     def test_trace_alternating_events_keep_unchanged_arbitration_coalesced(self):
         remote_file = SystemFile("interleave.bin", 1000, False)
