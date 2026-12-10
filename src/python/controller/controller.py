@@ -3479,7 +3479,6 @@ class Controller:
         active_scanner = self.__build_active_scanner(
             enabled_path_pairs, path_pair_staging_paths, fallback_staging_path
         )
-        cleanup.callback(self.__close_path_pair_active_scanner, "unstarted", active_scanner)
         local_scanner = self.__build_local_scanner(
             enabled_path_pairs, path_pair_staging_paths, fallback_local_path, fallback_staging_path
         )
@@ -3531,7 +3530,6 @@ class Controller:
             if retirement is None:
                 retirement = self.__retired_path_pair_scanners = RetiredPathPairScanners(
                     lambda process: self.__teardown_process("retired scanner", process, terminate=False),
-                    partial(self.__close_path_pair_active_scanner, "old"),
                     self.wake_process, self.logger,
                 )
             if not retirement.available():
@@ -3554,7 +3552,7 @@ class Controller:
                     # The exact prepared bundle owns these same queues after
                     # start, but partially started processes now need joining.
                     cleanup.pop_all()
-                    cleanup.callback(self.__teardown_path_pair_runtime_scanners, replacement, "new")
+                    cleanup.callback(self.__teardown_path_pair_runtime_scanners, replacement)
                     self.__configure_path_pair_validation(paths)
                     if self.__started:
                         replacement.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
@@ -4740,17 +4738,10 @@ class Controller:
             corr_id="path_pair_runtime",
         )
 
-    def __teardown_path_pair_runtime_scanners(self, runtime: PathPairRuntime, label: str) -> None:
-        active_stopped = self.__teardown_process("refresh active scanner", runtime.active_process)
+    def __teardown_path_pair_runtime_scanners(self, runtime: PathPairRuntime) -> None:
+        self.__teardown_process("refresh active scanner", runtime.active_process)
         self.__teardown_process("refresh local scanner", runtime.local_process)
         self.__teardown_process("refresh remote scanner", runtime.remote_process)
-        if active_stopped:
-            self.__close_path_pair_active_scanner(label, runtime.active_scanner)
-
-    def __close_path_pair_active_scanner(self, label: str, scanner: ActiveScannerRuntime | None) -> None:
-        close = getattr(scanner, "close", None)
-        if callable(close):
-            self.__best_effort_teardown(f"{label} active scanner close", close)
 
     def __sync_persist_to_model_builder_if_ready(self) -> None:
         """Refresh marker/timestamp overlays after runtime pair identity changes."""

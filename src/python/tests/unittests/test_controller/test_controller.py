@@ -3466,7 +3466,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual({pair_a.id: pair_a}, controller._Controller__path_pairs_by_id)
                 self.assertIs(previous, controller._Controller__active_scan_process)
                 previous.close_queues.assert_not_called()
-                scanner.close.assert_called_once_with()
+                self.assertIsNot(scanner, controller._Controller__active_scanner)
                 for index, worker in enumerate(workers):
                     self.assertEqual(int(fault != "allocation" or index == 0), worker.close_queues.call_count)
                     worker.start.assert_not_called()
@@ -5285,7 +5285,6 @@ class TestController(unittest.TestCase):
         old_active_process = self.controller._Controller__active_scan_process
         old_local_process = self.controller._Controller__local_scan_process
         old_remote_process = self.controller._Controller__remote_scan_process
-        old_active_scanner = self.controller._Controller__active_scanner
         validate_process = self.controller.validate_process
         model_builder = self.controller._Controller__model_builder
 
@@ -5337,7 +5336,6 @@ class TestController(unittest.TestCase):
         old_active_process.close_queues.assert_called_once_with()
         old_local_process.close_queues.assert_called_once_with()
         old_remote_process.close_queues.assert_called_once_with()
-        old_active_scanner.close.assert_called_once_with()
 
         new_active_process.start.assert_called_once_with()
         new_local_process.start.assert_called_once_with()
@@ -5478,7 +5476,6 @@ class TestController(unittest.TestCase):
         old_active_process = self.controller._Controller__active_scan_process
         old_local_process = self.controller._Controller__local_scan_process
         old_remote_process = self.controller._Controller__remote_scan_process
-        old_active_scanner = self.controller._Controller__active_scanner
 
         self.controller._Controller__context.path_pair_manager = MagicMock()
         self.controller._Controller__context.path_pair_manager.get_enabled_pairs.return_value = [movies_pair]
@@ -5527,7 +5524,6 @@ class TestController(unittest.TestCase):
             waiting = self.controller._Controller__deferred_path_pair_refresh
             self.assertFalse(waiting.done())
             old_active_process.close_queues.assert_not_called()
-            old_active_scanner.close.assert_not_called()
             old_local_process.close_queues.assert_called_once_with()
             old_remote_process.close_queues.assert_called_once_with()
             for worker in (new_active_process, new_local_process, new_remote_process):
@@ -5546,7 +5542,6 @@ class TestController(unittest.TestCase):
         old_active_process.terminate.assert_called_once_with()
         self.assertEqual(2, old_active_process.join.call_count)
         old_active_process.close_queues.assert_called_once_with()
-        old_active_scanner.close.assert_called_once_with()
 
     def test_retired_scanner_retries_unexpected_settlement_failure_and_keeps_custody_at_close(self):
         runtime = self.controller._Controller__capture_path_pair_runtime()
@@ -5565,8 +5560,7 @@ class TestController(unittest.TestCase):
             drained.append(process)
             return True
 
-        close_active = MagicMock()
-        owner = RetiredPathPairScanners(settle, close_active, self.controller.wake_process, self.controller.logger)
+        owner = RetiredPathPairScanners(settle, self.controller.wake_process, self.controller.logger)
         try:
             owner.retire(runtime)
             self.assertTrue(entered.wait(2))
@@ -5583,7 +5577,6 @@ class TestController(unittest.TestCase):
         self.assertEqual(2, local_attempts)
         for process in (runtime.active_process, runtime.local_process, runtime.remote_process):
             process.terminate.assert_called_once_with()
-        close_active.assert_called_once_with(runtime.active_scanner)
 
     def test_refresh_path_pairs_marks_pending_refresh_when_started(self):
         self.controller._Controller__started = True

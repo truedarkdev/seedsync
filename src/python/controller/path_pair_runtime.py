@@ -170,14 +170,7 @@ class PathPairRuntime:
 @dataclass(eq=False)
 class _RetiredScanner:
     process: ScannerProcess
-    active: bool
     terminate_sent: bool = False
-
-
-@dataclass
-class _ScannerDrain:
-    scanners: list[_RetiredScanner]
-    active_scanner: ActiveScannerRuntime | None
 
 
 class RetiredPathPairScanners:
@@ -185,15 +178,13 @@ class RetiredPathPairScanners:
 
     def __init__(
             self, settle: Callable[[ScannerProcess], bool],
-            close_active: Callable[[ActiveScannerRuntime], None],
             wake: Callable[[], None], logger: logging.Logger,
     ) -> None:
         self._settle = settle
-        self._close_active = close_active
         self._wake = wake
         self._logger = logger
         self._condition = Condition()
-        self._pending: _ScannerDrain | None = None
+        self._pending: list[_RetiredScanner] | None = None
         self._closing = False
         self._thread = Thread(target=self._run, name="seedsync-scanner-retirement", daemon=True)
         self._thread.start()
@@ -204,20 +195,19 @@ class RetiredPathPairScanners:
 
     def retire(self, runtime: PathPairRuntime) -> None:
         scanners = [
-            _RetiredScanner(process, active)
-            for process, active in ((runtime.active_process, True), (runtime.local_process, False),
-                                    (runtime.remote_process, False))
+            _RetiredScanner(process)
+            for process in (runtime.active_process, runtime.local_process, runtime.remote_process)
             if process is not None
         ]
         with self._condition:
             if self._pending is not None or self._closing:
                 raise RuntimeError("Retired path pair scanner slot is unavailable")
-            self._pending = _ScannerDrain(scanners, runtime.active_scanner)
+            self._pending = scanners
             self._condition.notify()
 
-    def _advance(self, pending: _ScannerDrain) -> bool:
+    def _advance(self, pending: list[_RetiredScanner]) -> bool:
         failed = False
-        for scanner in tuple(pending.scanners):
+        for scanner in tuple(pending):
             try:
                 # Signal each exact scanner once. A failed join can retry
                 # without repeating other scanners' successful closures.
@@ -226,13 +216,10 @@ class RetiredPathPairScanners:
                         scanner.process.terminate()
                     scanner.terminate_sent = True
                 if self._settle(scanner.process):
-                    pending.scanners.remove(scanner)
+                    pending.remove(scanner)
             except Exception:
                 failed = True
                 self._logger.exception("Could not settle a retired path pair scanner")
-        if pending.active_scanner is not None and not any(scanner.active for scanner in pending.scanners):
-            self._close_active(pending.active_scanner)
-            pending.active_scanner = None
         return failed
 
     def _run(self) -> None:
@@ -247,7 +234,7 @@ class RetiredPathPairScanners:
             except Exception:
                 failed = True
                 self._logger.exception("Could not drain retired path pair scanners")
-            if pending.scanners or pending.active_scanner is not None:
+            if pending:
                 time.sleep(0.25 if failed else 0.05)
                 continue
             with self._condition:
