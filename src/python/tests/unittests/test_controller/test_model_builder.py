@@ -11589,6 +11589,50 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(42, staged_root.transferred_size)
         self.assertEqual(100, staged_root.download_progress)
 
+    def test_staged_root_requires_rendered_leaf_bytes_even_when_root_total_matches(self):
+        pair_id = "pair-a"
+        root_id = ModelFile.build_file_id("folder", pair_id)
+        remote = SystemFile("folder", 42, True)
+        remote.path_pair_id = pair_id
+        remote.add_child(SystemFile("leaf.bin", 42, False))
+        for has_leaf in (False, True):
+            with self.subTest(has_leaf=has_leaf):
+                builder = ModelBuilder()
+                stage = SystemFile("folder", 42, True, is_staging=True)
+                stage.path_pair_id = pair_id
+                if has_leaf:
+                    stage.add_child(SystemFile("leaf.bin", 42, False, is_staging=True))
+                builder.set_remote_files([remote])
+                builder.set_local_files([stage])
+
+                full = builder.build_model().published_file(root_id)
+                scoped = builder.build_progressive_roots([stage], [remote], set()).published_file(root_id)
+                for row in (full, scoped):
+                    self.assertEqual(ModelFile.State.DOWNLOADED if has_leaf else ModelFile.State.DEFAULT,
+                                     row.state)
+                    self.assertIs(has_leaf, row.complete_local_coverage)
+                self.assertEqual([ModelFile.State.DEFAULT], [
+                    child.state for child in builder.build_model().get_file(root_id).iter_children()
+                ])
+
+    def test_complete_staged_regular_root_keeps_retirement_after_recent_status(self):
+        remote = SystemFile("file.bin", 100, False)
+        stage = SystemFile("file.bin", 100, False, is_staging=True)
+        builder = ModelBuilder()
+        builder.set_remote_files([remote])
+        builder.set_local_files([stage])
+        status = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "file.bin", "")
+        status.total_transfer_state = LftpJobStatus.TransferState(70, 100, 70, 4, 5)
+        builder.set_lftp_statuses([status])
+        self.assertEqual(ModelFile.State.DOWNLOADING, builder.build_model().get_file("file.bin").state)
+
+        builder.set_lftp_statuses([])
+        row = builder.build_model().published_file("file.bin")
+
+        self.assertEqual(ModelFile.State.DOWNLOADED, row.state)
+        self.assertEqual((100, 100, None, None),
+                         (row.transferred_size, row.download_progress, row.downloading_speed, row.eta))
+
     def test_build_local_created_timestamp(self):
         self.model_builder.set_local_files([
             SystemFile("a", 42, False, time_created=datetime(2018, 11, 9, 21, 40, 18)),

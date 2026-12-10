@@ -80,7 +80,7 @@ from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
     QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields, queue_operation_flow_id,
     queue_submission_fields, queue_trace_correlation,
-    readiness_fields, record_queue_trace, status_membership_fields,
+    readiness_fields, record_queue_trace, startup_dispatch_trace, status_membership_fields,
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
@@ -106,7 +106,6 @@ from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettle
 from .startup_resume import (
     FileResumePermission, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
     file_resume_permission, file_resume_queue_options, index_startup_sources, plan_startup_checkpoints,
-    startup_dispatch_trace,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
 from .command_reply import CommandReply, command_dequeued_details
@@ -2617,18 +2616,20 @@ class Controller:
             self._sync_final_move_succeeded_files_to_model()
 
     def __rollback_queue_dispatch(
-            self, file_id: str, sequence: int | None, attempt: PendingQueueDispatch | None, *,
+            self, file_id: str, attempt: PendingQueueDispatch, *,
             revoke_resume: bool, restore_start: bool = True,
     ) -> None:
-        retired = self.__pending_queues.retire_sequence(file_id, sequence)
-        if revoke_resume and retired is not None and retired.folder_resume_intent is not None:
+        if self.__pending_queues.sequence(file_id) != attempt.operation_sequence:
+            return
+        retired = self.__pending_queues.retire(file_id, attempt)
+        if revoke_resume and retired and attempt.folder_resume_intent is not None:
             self.__retire_folder_resume(file_id)
         if not restore_start:
             return
 
         # Status may already have retired the row. Preserve noneligible state
         # from the original attempt so a failed Queue cannot rearm it.
-        previous = attempt.download_start_before if attempt is not None else None
+        previous = attempt.download_start_before
         with self.__download_start_lock:
             if previous is not None and previous.state != "eligible":
                 self.__download_start_state[file_id] = previous
@@ -2967,15 +2968,14 @@ class Controller:
         file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
         restore_pending = False
         if operation.action == "queue" and file_id is not None:
-            dispatch = Controller.__lftp_completion_dispatch(operation)
-            stale_folder = dispatch is not None and dispatch.folder_queue_authority is not None and \
-                completion.queue_result is not None and completion.queue_result.staging_authority is not None
-            if stale_folder and dispatch is not None:
-                self.__discard_joined_folder_queue_write(dispatch)
-            Controller.__rollback_queue_dispatch(
-                self, file_id, operation.operation_sequence, dispatch,
-                revoke_resume=completion.outcome == "rejected" and not stale_folder,
-            )
+            if (dispatch := Controller.__lftp_completion_dispatch(operation)) is not None:
+                stale_folder = dispatch.folder_queue_authority is not None and \
+                    completion.queue_result is not None and completion.queue_result.staging_authority is not None
+                if stale_folder:
+                    self.__discard_joined_folder_queue_write(dispatch)
+                Controller.__rollback_queue_dispatch(
+                    self, file_id, dispatch, revoke_resume=completion.outcome == "rejected" and not stale_folder,
+                )
             if file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
                 self.__retire_startup_folder_presentation(file_id)
         elif operation.action == "stop" and file_id is not None and stop is not None:
@@ -11067,6 +11067,7 @@ class Controller:
         name, is_dir = checkpoint.target, checkpoint.is_dir
         file_id = ModelFile.build_file_id(name, pair_id)
         asynchronous = self.__uses_async_lftp_owner()
+        dispatch = None
         try:
             sequence = self.__pending_queues.next_sequence(file_id)
             identity = checkpoint.source_identity
@@ -11097,27 +11098,28 @@ class Controller:
                 # Recovery keeps its own diagnostic lifecycle. Suppress the
                 # ordinary Queue recorder fallback for this submission.
                 submit = partial(self.__submit_lftp_operation, "queue", queue_lftp, file_id, sequence,
-                                 diagnostic_admission_attempted=True)
-            submission = submit_queue(queue_lftp, submit)
-            if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
-                self.__pending_queues.retire(file_id, dispatch)
-                self.logger.warning("Failed to recover interrupted download '%s' from '%s': "
-                                    "transfer backend is shutting down", name, staging_path)
-            _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
-                                           lambda: startup_dispatch_trace(submission))
-            if not submission.submitted:
-                return False
-            self.__startup_recovery_owners[file_id] = (name, pair_id)
-            self.__next_lftp_status_poll_at = None
-            self.__lftp_idle_status_authoritative = False
-            self.logger.info("Recovered interrupted download '%s' from '%s'", name, staging_path)
-            return True
+                                 pending_dispatch=dispatch, diagnostic_admission_attempted=True)
         except (LftpError, RcloneTransferError) as error:
-            submission = QueueSubmission.ASYNC_ERROR if asynchronous else QueueSubmission.INLINE_ERROR
-            _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
-                                           lambda: startup_dispatch_trace(submission))
-            self.logger.warning("Failed to recover interrupted download '%s' from '%s': %s", name, staging_path, error)
+            submission, error_text = QueueSubmission.error_for(asynchronous), str(error)
+        else:
+            submission, error_text = submit_queue(queue_lftp, submit)
+        if dispatch is not None and not submission.submitted:
+            self.__pending_queues.retire(file_id, dispatch)
+        if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+            self.logger.warning("Failed to recover interrupted download '%s' from '%s': "
+                                "transfer backend is shutting down", name, staging_path)
+        _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
+                                       lambda: startup_dispatch_trace(submission))
+        if not submission.submitted:
+            if error_text is not None:
+                self.logger.warning("Failed to recover interrupted download '%s' from '%s': %s",
+                                    name, staging_path, error_text)
             return False
+        self.__startup_recovery_owners[file_id] = (name, pair_id)
+        self.__next_lftp_status_poll_at = None
+        self.__lftp_idle_status_authoritative = False
+        self.logger.info("Recovered interrupted download '%s' from '%s'", name, staging_path)
+        return True
 
     def __recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
@@ -13611,22 +13613,23 @@ class Controller:
                 )
 
     def __reject_queue_launch(
-            self, command: Command, file: ModelFile, dispatch: PendingQueueDispatch | None,
-            sequence: int | None, submission: QueueSubmission, backend_error: str, stopped_marked: bool, exclusions: bool,
-            fail: Callable[[Command, str, int, ModelFile | None], None],
+            self, command: Command, file: ModelFile, submission: QueueSubmission, backend_error: str | None,
+            fail: Callable[[Command, str, int, ModelFile | None], None], *, launch: _QueueLaunch | None = None,
     ) -> None:
         if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
-            assert dispatch is not None
-            self.__rollback_queue_dispatch(file.file_id, sequence, dispatch,
-                                           revoke_resume=not isinstance(dispatch.queue_guard, StagingQueueGuard),
+            assert launch is not None
+            self.__rollback_queue_dispatch(file.file_id, launch.dispatch,
+                                           revoke_resume=not isinstance(launch.dispatch.queue_guard, StagingQueueGuard),
                                            restore_start=False)
             self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
         else:
             self.__retire_deferred_queue_intent(file.file_id, "backend_error")
-            self.__rollback_queue_dispatch(file.file_id, sequence, dispatch,
-                                           revoke_resume=submission is QueueSubmission.INLINE_REJECTED)
-        self.__record_queue_submission(file.file_id, sequence, submission, exclusions=exclusions,
-                                       stopped_marked=stopped_marked)
+            if launch is not None:
+                self.__rollback_queue_dispatch(file.file_id, launch.dispatch,
+                                               revoke_resume=submission is QueueSubmission.INLINE_REJECTED)
+        self.__record_queue_submission(file.file_id, launch.dispatch.operation_sequence if launch else None, submission,
+                                       exclusions=bool(launch and launch.exclude_patterns),
+                                       stopped_marked=bool(launch and launch.stopped_marked))
         message, status = submission.failure_response(backend_error)
         fail(command, message, status, file)
 
@@ -13652,15 +13655,9 @@ class Controller:
             "collision_terminalizable": transport.collision_terminalizable,
             "exclusions_present": exclusions,
         })
-        error_text = ""
-        try:
-            submission = submit_queue(launch.run, launch.submit)
-        except (LftpError, RcloneTransferError) as error:
-            submission = QueueSubmission.ASYNC_ERROR if asynchronous else QueueSubmission.INLINE_ERROR
-            error_text = str(error)
+        submission, error_text = submit_queue(launch.run, launch.submit)
         if not submission.submitted:
-            self.__reject_queue_launch(command, file, dispatch, sequence, submission, error_text, launch.stopped_marked,
-                                       exclusions, fail)
+            self.__reject_queue_launch(command, file, submission, error_text, fail, launch=launch)
             return
         self.__record_queue_submission(file.file_id, sequence, submission, exclusions=exclusions,
                                        stopped_marked=launch.stopped_marked)
@@ -14313,10 +14310,8 @@ class Controller:
                 try:
                     relative_path = self.__canonical_relative_transfer_path(file)
                 except LftpError as error:
-                    submission = QueueSubmission.ASYNC_ERROR if asynchronous else QueueSubmission.INLINE_ERROR
-                    self.__reject_queue_launch(
-                        command, file, None, None, submission, str(error), False, False, _notify_failure,
-                    )
+                    self.__reject_queue_launch(command, file, QueueSubmission.error_for(asynchronous),
+                                               str(error), _notify_failure)
                     continue
 
                 # Recheck Stop immediately before exclusion and LFTP admission.

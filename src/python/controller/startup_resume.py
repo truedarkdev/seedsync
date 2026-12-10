@@ -16,8 +16,6 @@ from common import Constants
 from lftp import Lftp
 from system import SystemFile
 
-from .queue_admission import QueueSubmission
-from .queue_trace import dispatch_fields
 from .scan.authority import PairId, ScanToken
 
 
@@ -362,19 +360,3 @@ def plan_startup_checkpoints(
         staging_path, entry, entries=entry_names, remote=remote, nested_roots=nested_roots, safe_entry=safe_entry,
         permits_legacy=permits_legacy, prepared_nested=nested_candidates is not None,
     ) for entry in entries if entry.split("/", 1)[0] not in saved_folders)
-
-
-def startup_dispatch_trace(submission: QueueSubmission) -> dict[str, object]:
-    mode = "async_future" if submission.asynchronous else "sync_backend"
-    if submission.submitted:
-        future = "pending" if submission.asynchronous else "not_applicable"
-        fields = dispatch_fields(mode, future, "pending", "submitted")
-    elif submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
-        fields = dispatch_fields(mode, "backend_rejection", "not_applicable", "rejected",
-                                 outcome="backend_rejection", reason="backend_shutting_down")
-    elif submission is QueueSubmission.INLINE_REJECTED:
-        fields = dispatch_fields(mode, "backend_rejection", "not_applicable", "rejected")
-    else:
-        fields = dispatch_fields(mode, "error", "not_applicable", "rejected", reason="backend_error")
-    fields["schema"] = "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2"
-    return fields

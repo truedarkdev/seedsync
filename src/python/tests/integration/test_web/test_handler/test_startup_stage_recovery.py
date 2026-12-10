@@ -14,11 +14,12 @@ from webtest import TestApp as WebTestApp
 from common import Config
 from controller import Controller
 from controller.queue_admission import QueueSubmission
+from controller.queue_trace import startup_dispatch_trace
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import (
     StartupCheckpoint, classify_startup_checkpoint, index_startup_sources, plan_startup_checkpoints,
-    start_startup_stage_listing, startup_dispatch_trace,
+    start_startup_stage_listing,
 )
 from model import ModelFile
 from system import SystemFile
@@ -69,13 +70,18 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
 def test_startup_dispatch_trace_preserves_its_distinct_recovery_payload(submission, fields):
     trace = startup_dispatch_trace(submission)
     future, confirmation, result = fields
-    assert trace["schema"] == "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2"
-    assert (trace["future_outcome"], trace["status_acknowledgement"], trace["result"]) == (future, confirmation, result)
-    assert ("outcome" in trace) is (submission is QueueSubmission.EXECUTOR_UNAVAILABLE)
-    reason = "backend_error" if future == "error" else (
-        "backend_shutting_down" if submission is QueueSubmission.EXECUTOR_UNAVAILABLE else None
-    )
-    assert trace.get("reason") == reason
+    expected = {
+        "schema": "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2",
+        "dispatch_mode": "async_future" if submission.asynchronous else "sync_backend",
+    }
+    if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+        expected["outcome"] = "backend_rejection"
+    expected.update(future_outcome=future, status_acknowledgement=confirmation, result=result)
+    if future == "error":
+        expected["reason"] = "backend_error"
+    elif submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+        expected["reason"] = "backend_shutting_down"
+    assert tuple(trace.items()) == tuple(expected.items())
 
 
 @pytest.mark.parametrize("control", [

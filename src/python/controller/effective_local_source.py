@@ -102,6 +102,12 @@ def effective_local_covers_completion(
     return covers(remote, local, root=True)
 
 
+def staged_source_covers_completion(remote: SystemFile | None, local: SystemFile | None) -> bool:
+    """Check selected Stage source coverage before considering rendered leaves."""
+    return remote is not None and local is not None and local.is_staging and \
+        local.size >= remote.size and effective_local_covers_completion(remote, local)
+
+
 class EffectiveLocalObservations:
     """Record bounded render observations without granting source authority."""
 

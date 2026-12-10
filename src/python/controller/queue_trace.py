@@ -261,7 +261,7 @@ def dispatch_fields(
     return fields
 
 
-def queue_submission_fields(submission: QueueSubmission, exclusions: bool) -> dict[str, object]:
+def queue_submission_fields(submission: QueueSubmission, exclusions: bool | None) -> dict[str, object]:
     mode = "async_future" if submission.asynchronous else "sync_backend"
     if submission.submitted:
         return dispatch_fields(mode, "pending" if submission.asynchronous else "not_applicable", "pending", "submitted",
@@ -272,6 +272,16 @@ def queue_submission_fields(submission: QueueSubmission, exclusions: bool) -> di
     )
     return dispatch_fields(mode, "error" if error else "backend_rejection", "not_applicable", "rejected",
                            outcome="exception" if error else "backend_rejection", exclusions=exclusions, reason=reason)
+
+
+def startup_dispatch_trace(submission: QueueSubmission) -> dict[str, object]:
+    fields = queue_submission_fields(submission, None)
+    fields["schema"] = "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2"
+    if submission is not QueueSubmission.EXECUTOR_UNAVAILABLE:
+        fields.pop("outcome", None)
+    if submission is QueueSubmission.INLINE_REJECTED:
+        del fields["reason"]
+    return fields
 
 
 def status_membership_fields(

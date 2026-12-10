@@ -61,6 +61,7 @@ from .child_transfer_projection import (
 from .effective_local_source import (
     EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
     effective_local_covers_completion, has_staging_descendant, select_effective_local_source,
+    staged_source_covers_completion,
 )
 from .extract import ExtractStatus, Extract
 from .final_leaf_inventory import (
@@ -168,6 +169,8 @@ class _BuiltRootFile:
 
 class _RenderedChildren(NamedTuple):
     remote_leaves_downloaded: Optional[bool]
+    # None means the source scan did not admit a Stage completion check.
+    stage_leaf_bytes_complete: Optional[bool]
     inherited_remote_queued_count: Optional[int]
 
 
@@ -3468,18 +3471,6 @@ class ModelBuilder:
             if current is None:
                 return False
         return not current.is_dir
-
-    @staticmethod
-    def __has_incomplete_remote_file_children(model_file: ModelFile) -> bool:
-        frontier = deque(model_file.iter_children())
-        while frontier:
-            child_file = frontier.popleft()
-            if child_file.is_dir:
-                frontier.extend(child_file.iter_children())
-            elif child_file.remote_size is not None and \
-                    (child_file.local_size is None or child_file.local_size < child_file.remote_size):
-                return True
-        return False
 
     @staticmethod
     def __has_remote_transferable_content(
@@ -7804,6 +7795,7 @@ class ModelBuilder:
                 root_file_id=file_id,
                 input_witness=input_witness,
                 input_facts=input_facts,
+                check_stage_bytes=status is None and not is_stopped and staged_source_covers_completion(remote, local),
             )
             self.__estimate_eta(model_file)
             incomplete_children, arbitration_source = self.__check_root_downloaded(
@@ -8188,6 +8180,7 @@ class ModelBuilder:
         root_file_id: Optional[str] = None,
         input_witness: Optional[dict] = None,
         input_facts: Optional[dict] = None,
+        check_stage_bytes: bool = False,
     ) -> _RenderedChildren:
         # Each frontier row has already been rendered. Root status, sources,
         # and Stop admission are fixed for the duration of this traversal.
@@ -8203,6 +8196,7 @@ class ModelBuilder:
         root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
         check_rendered_completion = root_model_file.state == ModelFile.State.DEFAULT and remote is not None
         remote_leaves_downloaded = None
+        stage_leaf_bytes_complete = True if check_stage_bytes else None
         if remote or local:
             _root_full_path = root_model_file.full_path
             _root_file_id = root_file_id if root_file_id is not None else root_model_file.file_id
@@ -8328,9 +8322,14 @@ class ModelBuilder:
                           ) if _remote_child is not None else
                           self.__is_authoritative_local_file(_local_child))):
                     _child_model_file.state = ModelFile.State.DOWNLOADED
-                if check_rendered_completion and remote_leaves_downloaded is not False and \
-                        not _is_dir and _child_model_file.remote_size is not None:
-                    remote_leaves_downloaded = _child_model_file.state == ModelFile.State.DOWNLOADED
+                check_downloaded = check_rendered_completion and remote_leaves_downloaded is not False
+                if (check_downloaded or stage_leaf_bytes_complete is True) and not _is_dir and \
+                        (remote_size := _child_model_file.remote_size) is not None:
+                    if check_downloaded:
+                        remote_leaves_downloaded = _child_model_file.state == ModelFile.State.DOWNLOADED
+                    if stage_leaf_bytes_complete is True:
+                        local_size = _child_model_file.local_size
+                        stage_leaf_bytes_complete = local_size is not None and local_size >= remote_size
                 _child_model_file.is_stoppable = self.__is_stoppable_model_file(
                     _child_model_file,
                     _local_child,
@@ -8391,6 +8390,7 @@ class ModelBuilder:
                     ))
         return _RenderedChildren(
             remote_leaves_downloaded,
+            stage_leaf_bytes_complete,
             min(inherited_remote_queued_child_count, 2**31 - 1)
             if trace_arbitration and root_model_file.is_dir else None,
         )
@@ -8694,6 +8694,8 @@ class ModelBuilder:
         incomplete_children = False
         mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
         initial_root_state = model_file.state
+        stage_leaf_bytes_complete = rendered_children.stage_leaf_bytes_complete
+        staged_promotion = None
 
         if model_file.state == ModelFile.State.DOWNLOADING and \
                 self.__local_file_proves_download_completion(local, remote) and \
@@ -8709,28 +8711,13 @@ class ModelBuilder:
             model_file.eta = None
             arbitration_source = "suppressed_by_authoritative_local_completion"
         if model_file.state == ModelFile.State.DOWNLOADING and \
-                status is None and \
-                not is_stopped and \
-                remote is not None and \
-                local is not None and \
-                getattr(local, "is_staging", False) and \
-                local.size >= remote.size and \
-                effective_local_covers_completion(remote, local) and \
-                not self.__has_incomplete_remote_file_children(model_file) and \
+                stage_leaf_bytes_complete is True and \
                 self.__resolve_recent_live_transfer_snapshot(
                     file_id,
-                    status.file_id if status is not None else model_file.file_id
+                    model_file.file_id,
                 )[1] is not None:
-            self.__evict_transfer_completion_snapshots(
-                file_id,
-                status.file_id if status is not None else model_file.file_id
-            )
-            model_file.state = ModelFile.State.DOWNLOADED
-            model_file.transferred_size = remote.size
-            model_file.download_progress = None
-            model_file.downloading_speed = None
-            model_file.eta = None
-            arbitration_source = "suppressed_by_staging_completion_after_live_status_lost"
+            self.__evict_transfer_completion_snapshots(file_id, model_file.file_id)
+            staged_promotion = "suppressed_by_staging_completion_after_live_status_lost"
 
         if model_file.state == ModelFile.State.DEFAULT:
             if not model_file.is_dir and \
@@ -8742,23 +8729,11 @@ class ModelBuilder:
                     model_file.local_size >= model_file.remote_size:
                 # root is a finished single file
                 model_file.state = ModelFile.State.DOWNLOADED
-            elif not model_file.is_dir and \
-                    status is None and \
-                    not is_stopped and \
-                    model_file.local_size is not None and \
-                    model_file.remote_size is not None and \
-                    getattr(local, "is_staging", False) and \
-                    effective_local_covers_completion(remote, local) and \
-                    model_file.local_size >= model_file.remote_size:
-                # Keep scan-only recovery for full-size staging copies so
-                # they can leave incomplete and continue through the
-                # normal completion path.
-                model_file.state = ModelFile.State.DOWNLOADED
-                model_file.transferred_size = model_file.remote_size
-                model_file.download_progress = None
-                model_file.downloading_speed = None
-                model_file.eta = None
-                arbitration_source = "staging_completion_without_live_status"
+            elif stage_leaf_bytes_complete is not None:
+                # Full-size Stage files and directories use the same
+                # scan-only promotion once the rendered leaves agree.
+                if stage_leaf_bytes_complete:
+                    staged_promotion = "staging_completion_without_live_status"
             elif not model_file.is_dir and \
                     model_file.local_size is not None and \
                     model_file.remote_size is None and \
@@ -8767,43 +8742,35 @@ class ModelBuilder:
                 # keep previously-downloaded local-only files recognizable
                 model_file.state = ModelFile.State.DOWNLOADED
             elif model_file.is_dir and model_file.remote_size is not None:
-                if status is None and \
-                        not is_stopped and \
-                        local is not None and \
-                        getattr(local, "is_staging", False) and \
-                        effective_local_covers_completion(remote, local) and \
-                        local.size >= model_file.remote_size:
-                    # A fully staged directory copy should be treated as complete even
-                    # if live transfer state has already disappeared.
-                    if not self.__has_incomplete_remote_file_children(model_file):
-                        model_file.state = ModelFile.State.DOWNLOADED
-                        model_file.transferred_size = model_file.remote_size
-                        model_file.download_progress = None
-                        model_file.downloading_speed = None
-                        model_file.eta = None
+                # A split root can finish through a delta-only LFTP job:
+                # final leaves omitted from Queue use the portable source
+                # identity, while staged leaves retain their physical
+                # completion proof. The same complete-tree proof is
+                # sufficient even before the child display states are
+                # individually promoted.
+                trusted_split_completion = self.__trees_have_verified_complete_remote_identity(
+                    remote, local
+                )
+                # The verified tree already covers every remote leaf and
+                # permits only extras without staging or collision evidence.
+                if rendered_children.remote_leaves_downloaded is not None and (
+                        trusted_split_completion or
+                        (rendered_children.remote_leaves_downloaded and
+                         effective_local_covers_completion(remote, local))
+                ):
+                    model_file.state = ModelFile.State.DOWNLOADED
+                    if trusted_split_completion and status is None and not is_stopped:
                         arbitration_source = "staging_completion_without_live_status"
                 else:
-                    # A split root can finish through a delta-only LFTP job:
-                    # final leaves omitted from Queue use the portable source
-                    # identity, while staged leaves retain their physical
-                    # completion proof.  The same complete-tree proof is
-                    # sufficient even before the child display states are
-                    # individually promoted.
-                    trusted_split_completion = self.__trees_have_verified_complete_remote_identity(
-                        remote, local
-                    )
-                    # The verified tree already covers every remote leaf and
-                    # permits only extras without staging or collision evidence.
-                    if rendered_children.remote_leaves_downloaded is not None and (
-                            trusted_split_completion or
-                            (rendered_children.remote_leaves_downloaded and
-                             effective_local_covers_completion(remote, local))
-                    ):
-                        model_file.state = ModelFile.State.DOWNLOADED
-                        if trusted_split_completion and status is None and not is_stopped:
-                            arbitration_source = "staging_completion_without_live_status"
-                    else:
-                        incomplete_children = True
+                    incomplete_children = True
+
+        if staged_promotion is not None:
+            model_file.state = ModelFile.State.DOWNLOADED
+            model_file.transferred_size = model_file.remote_size
+            model_file.download_progress = None
+            model_file.downloading_speed = None
+            model_file.eta = None
+            arbitration_source = staged_promotion
 
         # Every positive-size Downloaded publication must carry its exact
         # terminal counter.  Completion can be proved by several independent

@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable
 
+from lftp import LftpError
 from model import ModelFile
+from transfer import RcloneTransferError
 
 if TYPE_CHECKING:
     from system import SystemFile
@@ -69,7 +71,11 @@ class QueueSubmission(Enum):
     def submitted(self) -> bool:
         return self in (self.ASYNC_SUBMITTED, self.INLINE_SUBMITTED)
 
-    def failure_response(self, backend_error: str) -> tuple[str, int]:
+    @classmethod
+    def error_for(cls, asynchronous: bool) -> QueueSubmission:
+        return cls.ASYNC_ERROR if asynchronous else cls.INLINE_ERROR
+
+    def failure_response(self, backend_error: str | None) -> tuple[str, int]:
         if self is self.EXECUTOR_UNAVAILABLE:
             return "Transfer backend is shutting down", 503
         if self is self.INLINE_REJECTED:
@@ -79,11 +85,14 @@ class QueueSubmission(Enum):
 
 def submit_queue(
         run: Callable[[], object], submit: Callable[[], bool] | None,
-) -> QueueSubmission:
+) -> tuple[QueueSubmission, str | None]:
     """Classify one immediate submission without predicting its later transport outcome."""
-    if submit is not None:
-        return QueueSubmission.ASYNC_SUBMITTED if submit() else QueueSubmission.EXECUTOR_UNAVAILABLE
-    return QueueSubmission.INLINE_REJECTED if run() is False else QueueSubmission.INLINE_SUBMITTED
+    try:
+        if submit is not None:
+            return (QueueSubmission.ASYNC_SUBMITTED if submit() else QueueSubmission.EXECUTOR_UNAVAILABLE), None
+        return (QueueSubmission.INLINE_REJECTED if run() is False else QueueSubmission.INLINE_SUBMITTED), None
+    except (LftpError, RcloneTransferError) as error:
+        return QueueSubmission.error_for(submit is not None), str(error)
 
 
 def plan_queue(

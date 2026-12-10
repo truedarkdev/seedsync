@@ -59,7 +59,7 @@ def test_late_status_or_failure_cannot_retire_a_replacement_attempt():
     assert replacement.operation_sequence == stop_sequence + 1
     assert registry.owns(file_id, replacement) and not registry.owns(file_id, previous)
     assert not registry.settle_status(outdated)
-    assert registry.retire_sequence(file_id, previous.operation_sequence) is None
+    assert not registry.retire(file_id, previous)
     assert not registry.record_membership(file_id, previous.operation_sequence)
     assert registry.record_membership(file_id, replacement.operation_sequence)
     assert not registry.record_membership(file_id, replacement.operation_sequence)

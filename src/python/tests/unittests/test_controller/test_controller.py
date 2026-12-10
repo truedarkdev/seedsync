@@ -40,6 +40,7 @@ from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueStatusRows
 from controller.queue_retry import InitialScanWait
+from controller.startup_resume import StartupCheckpoint
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
@@ -2041,19 +2042,13 @@ class TestController(unittest.TestCase):
 
     def test_failed_queue_completion_removes_current_pending_dispatch(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
+        attempt = PendingQueueDispatch(0.0, "movie.mkv", None, False, 1)
         operation_future = Future()
         operation_future.set_exception(RuntimeError("queue failed"))
-        self.controller._Controller__pending_queues._pending = {
-            file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 1),
-        }
+        self.controller._Controller__pending_queues._pending = {file_id: attempt}
         self.controller._Controller__pending_queues._revisions = {file_id: 1}
         self.controller._Controller__lftp_owner._operations = [
-            SimpleNamespace(
-                action="queue",
-                future=operation_future,
-                file_id=file_id,
-                operation_sequence=1,
-            )
+            _LftpOperation("queue", operation_future, file_id, 1, pending_dispatch=attempt)
         ]
 
         self.controller._Controller__drain_lftp_operations()
@@ -4725,9 +4720,10 @@ class TestController(unittest.TestCase):
                     trace.record = MagicMock(side_effect=RuntimeError("sink failed"))
                 controller._Controller__context.breadcrumb_trace = trace
                 sequence = registry.next_sequence(file.file_id)
-                registry.admit(file.file_id, PendingQueueDispatch(1, operation_sequence=sequence))
+                dispatch = PendingQueueDispatch(1, operation_sequence=sequence)
+                registry.admit(file.file_id, dispatch)
                 update = controller._Controller__updater.update = MagicMock(
-                    side_effect=lambda: registry.retire_sequence(file.file_id, sequence),
+                    side_effect=lambda: registry.retire(file.file_id, dispatch),
                 )
 
                 with patch.object(registry, "items", wraps=registry.items) as census:
@@ -10125,14 +10121,13 @@ class TestController(unittest.TestCase):
 
     def test_failed_fresh_queue_never_commits_resume_source_binding(self):
         file = ModelFile("resume.bin", False)
+        attempt = PendingQueueDispatch(0.0, file.name, None, False, 1, (100, 1700000001))
         self.controller._Controller__persist.resume_source_identities = {}
-        self.controller._Controller__pending_queues._pending = {
-            file.file_id: PendingQueueDispatch(0.0, file.name, None, False, 1, (100, 1700000001)),
-        }
+        self.controller._Controller__pending_queues._pending = {file.file_id: attempt}
         failed = Future()
         failed.set_exception(LftpError("Cannot safely restart a changed remote file while a local partial exists"))
         self.controller._Controller__lftp_owner._operations = [
-            _LftpOperation("queue", failed, file.file_id, 1),
+            _LftpOperation("queue", failed, file.file_id, 1, pending_dispatch=attempt),
         ]
         self.controller._Controller__pending_queues._revisions = {file.file_id: 1}
         self.controller._Controller__pending_queues._failed = {}
@@ -26221,6 +26216,25 @@ class TestController(unittest.TestCase):
             executor = self.controller._Controller__lftp_owner._executor
             if executor is not None:
                 executor.shutdown(wait=True)
+
+    def test_startup_submission_error_retires_its_reservation_before_retry(self):
+        controller = self.controller
+        controller._Controller__lftp.backend_name = "lftp"
+        registry = controller._Controller__pending_queues
+        checkpoint = StartupCheckpoint("movie.bin.lftp", "movie.bin", False, 8, (16, 1))
+        file_id = ModelFile.build_file_id(checkpoint.target, None)
+        launch = controller._Controller__dispatch_startup_checkpoint
+        with patch.object(controller, "_Controller__submit_lftp_operation",
+                          side_effect=LftpError("startup submission failed")):
+            self.assertFalse(launch(checkpoint, None, "/stage", None))
+        self.assertNotIn(file_id, registry)
+        self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
+
+        with patch.object(controller, "_Controller__submit_lftp_operation", return_value=True) as submit:
+            self.assertTrue(launch(checkpoint, None, "/stage", None))
+        self.assertIs(submit.call_args.kwargs["pending_dispatch"], registry[file_id])
+        self.assertEqual(2, registry[file_id].operation_sequence)
+        self.assertIn(file_id, controller._Controller__startup_recovery_owners)
 
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()

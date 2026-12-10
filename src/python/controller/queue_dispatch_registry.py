@@ -131,12 +131,6 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
         del self._pending[file_id]
         return True
 
-    def retire_sequence(self, file_id: str, sequence: int | None) -> PendingQueueDispatch | None:
-        dispatch = self._pending.get(file_id)
-        if dispatch is not None and (sequence is None or dispatch.operation_sequence == sequence):
-            return self.detach(file_id)
-        return None
-
     def restore(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         self._pending.setdefault(file_id, dispatch)
 

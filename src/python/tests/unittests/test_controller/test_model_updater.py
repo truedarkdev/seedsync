@@ -6938,10 +6938,11 @@ class TestModelUpdater(unittest.TestCase):
             Controller._get_lftp_status_snapshot.__get__(controller, Controller)
         )
         queue_future = Future()
+        dispatch = PendingQueueDispatch(0.0, "fast-get.bin", None, False, 7, (100, 1700000000))
         controller._Controller__pending_queues._revisions = {file_id: 7}
         controller._Controller__pending_queues._failed = {}
         controller._Controller__lftp_owner._operations = [
-            _LftpOperation("queue", queue_future, file_id, 7),
+            _LftpOperation("queue", queue_future, file_id, 7, pending_dispatch=dispatch),
         ]
         controller._Controller__lftp_operation_is_current = (
             Controller._Controller__lftp_operation_is_current.__get__(controller, Controller)
@@ -6957,9 +6958,7 @@ class TestModelUpdater(unittest.TestCase):
         # acceptance is visible when the pre-Queue empty status
         # completes.  The real status-snapshot seam consumes that old result;
         # this mirrors the controller's post-poll scheduler bookkeeping.
-        controller._Controller__pending_queues._pending[file_id] = PendingQueueDispatch(
-            0.0, "fast-get.bin", None, False, 7, (100, 1700000000),
-        )
+        controller._Controller__pending_queues.admit(file_id, dispatch)
         status_future.set_result(([], True))
         self.assertEqual(([], True), controller._get_lftp_status_snapshot())
         controller._Controller__last_lftp_statuses = []
