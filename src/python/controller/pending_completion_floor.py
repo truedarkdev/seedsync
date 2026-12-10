@@ -20,6 +20,29 @@ def completion_job_identity(value: object) -> _JobIdentity | None:
     return None
 
 
+def published_completion_floor_reason(file: ModelFile, file_id: str, job_type: str) -> str:
+    """Classify the published row independently of the caller's job identity proof."""
+    if file.explicitly_stopped:
+        return "explicitly_stopped"
+    if not file.local_present:
+        return "not_local_present"
+    if file.remote_has_transferable_content:
+        # A running mirror can be terminal in the rounded presentation while
+        # the raw count is still below the denominator. Preserve those bytes.
+        if not (job_type == "mirror" and file.is_dir and file.full_path == file.name
+                and ModelFile.build_file_id(file.name, file.path_pair_id) == file_id
+                and file.state == ModelFile.State.DOWNLOADING and file.download_progress == 100
+                and type(file.transferred_size) is int and type(file.remote_size) is int
+                and file.remote_size > 0 and file.transferred_size * 200 >= file.remote_size * 199):
+            return "transferable_remote_content"
+    return "eligible" if file.download_progress == 100 else "nonterminal_progress"
+
+
+class CapturedCompletionFloor(NamedTuple):
+    counters: _Counters
+    job_identity: _JobIdentity
+
+
 @dataclass(frozen=True)
 class PendingCompletionPublication:
     """One accepted presentation retained while physical completion is pending."""
@@ -84,20 +107,12 @@ class PendingCompletionProgress:
     def record(self, file_id: str) -> PendingCompletionRecord:
         return self._records.get(file_id, _EMPTY_RECORD)
 
-    def register(
-            self, file_id: str, counters: _Counters, *, identity: _JobIdentity | None, overlay_sourced: bool,
-    ) -> None:
-        prior = self.record(file_id)
-        merged = merge_pending_completion_counters(prior.counters, counters)
-        publication = prior.publication
-        if overlay_sourced and identity is not None:
-            publication = PendingCompletionPublication(
-                ActiveProgressOverlay(*merged, None, None), identity, datetime.now(),
-            )
-        self._records[file_id] = PendingCompletionRecord(
-            merged, prior.floor_identity if identity is None else identity,
-            prior.overlay_sourced or overlay_sourced, publication,
+    def register(self, file_id: str, capture: CapturedCompletionFloor) -> None:
+        counters = merge_pending_completion_counters(self.record(file_id).counters, capture.counters)
+        publication = PendingCompletionPublication(
+            ActiveProgressOverlay(*counters, None, None), capture.job_identity, datetime.now(),
         )
+        self._records[file_id] = PendingCompletionRecord(counters, capture.job_identity, True, publication)
 
     def remember(self, file_id: str, counters: _Counters, *, overlay_sourced: bool) -> None:
         prior = self.record(file_id)

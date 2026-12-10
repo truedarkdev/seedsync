@@ -904,8 +904,8 @@ def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remo
             moving.final_move_pending = moving.complete_local_coverage = True
             model.update_file(moving)
             controller._Controller__pending_completion_file_names.add((ROOT, PAIR, baseline.path_pair_name))
-            controller._Controller__pending_completion_progress.register(
-                target, (100, moving.remote_size), identity=None, overlay_sourced=False,
+            controller._Controller__pending_completion_progress.remember(
+                target, (100, moving.remote_size), overlay_sourced=False,
             )
             entered = view()
             assert entered["visible"] == "moving" and entered["pending"] and entered["complete"], entered

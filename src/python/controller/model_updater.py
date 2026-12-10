@@ -121,10 +121,10 @@ from .completion_retirement import (
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .model_summary import model_record_visible_state
 from .pending_completion_floor import (
-    PendingCompletionProgress,
+    CapturedCompletionFloor, PendingCompletionProgress,
     PendingCompletionPublication as _PendingCompletionPublication,
     PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence, PendingFloorProvenance,
-    completion_job_identity, project_pending_completion_floor,
+    completion_job_identity, project_pending_completion_floor, published_completion_floor_reason,
 )
 from .pending_completion_proof import (
     ActiveCheckpoints, CompletionAuthority, CompletionScope, LocalScanCohort, RegularSourceProof,
@@ -5664,11 +5664,11 @@ class ModelUpdater(_ControllerCoreAccess):
         retired_identity_resolution: str = "caller_provided",
         retired_identity_source: Optional[str] = None,
         latest_active_scan: object = None,
-    ) -> tuple[Optional[tuple[Optional[int], Optional[int]]], bool, Optional[tuple[int, str]]]:
+    ) -> Optional[CapturedCompletionFloor]:
         """Capture accepted live counters before retirement evicts their source."""
-        retired_identity_valid = completion_job_identity(retired_job_identity) is not None
+        retired_identity = completion_job_identity(retired_job_identity)
         retired_identity_state = (
-            "available" if retired_identity_valid else
+            "available" if retired_identity is not None else
             "absent" if retired_job_identity is None else "invalid"
         )
         if retired_identity_state == "absent" and \
@@ -5682,7 +5682,6 @@ class ModelUpdater(_ControllerCoreAccess):
         published_identity = None
         published_identity_relation = "unknown"
         published_file_shape = "not_attempted"
-        published_terminal_mirror = False
         published_eligibility = "unknown"
         published_display_union = "unknown"
         published_coverage = "unknown"
@@ -5744,27 +5743,23 @@ class ModelUpdater(_ControllerCoreAccess):
             )
 
         overlay = overlays.get(file_id)
-        overlay_identity = overlay_identities.get(file_id)
         if isinstance(overlay, ActiveProgressOverlay):
-            if completion_job_identity(overlay_identity) is None:
+            overlay_identity = completion_job_identity(overlay_identities.get(file_id))
+            if overlay_identity is None:
                 overlay_state = "identity_invalid"
                 record_capture("overlay_identity_invalid")
-                return None, False, None
+                return None
             if retired_job_identity is not None and overlay_identity != retired_job_identity:
                 overlay_state = "identity_mismatch"
                 record_capture("overlay_identity_mismatch")
-                return None, False, None
+                return None
             overlay_progress_present = type(overlay.download_progress) is int
             overlay_transferred_size_present = type(overlay.transferred_size) is int
             if overlay_progress_present or overlay_transferred_size_present:
                 overlay_state = "accepted"
                 capture_source = "overlay"
                 record_capture("overlay_accepted")
-                return (
-                    (overlay.download_progress, overlay.transferred_size),
-                    True,
-                    overlay_identity or retired_job_identity,
-                )
+                return CapturedCompletionFloor((overlay.download_progress, overlay.transferred_size), overlay_identity)
             overlay_state = "counters_missing"
 
         # LFTP retirement can be observed after the active overlay was
@@ -5774,19 +5769,13 @@ class ModelUpdater(_ControllerCoreAccess):
         # into the same pending-completion record so the next candidate cannot
         # replace Local Only 100% with an incomplete DEFAULT/Stopped row.
         #
-        # Keep this deliberately narrow: a real retired identity, a local-only
-        # effective record, and a terminal local-only progress value are all
-        # required.  Ordinary DEFAULT base files remain diagnostic input only.
-        if retired_identity_valid:
+        if retired_identity is not None:
             model = getattr(self._controller, "_Controller__model", None)
             published_reader = getattr(model, "published_file_with_job_identity", None)
             if callable(published_reader):
                 try:
                     model_lock = getattr(self._controller, "_Controller__model_lock", None)
-                    if model_lock is not None and callable(getattr(model_lock, "__enter__", None)):
-                        with model_lock:
-                            published_result = published_reader(file_id)
-                    else:
+                    with model_lock if callable(getattr(model_lock, "__enter__", None)) else nullcontext():
                         published_result = published_reader(file_id)
                     if isinstance(published_result, tuple) and len(published_result) == 2:
                         published, published_identity = published_result
@@ -5799,18 +5788,19 @@ class ModelUpdater(_ControllerCoreAccess):
                     published = None
                     published_identity = None
                     published_lookup = "error"
-                published_terminal_mirror = isinstance(published, ModelFile) and (
-                    retired_job_identity[1] == "mirror" and published.is_dir and
-                    published.full_path == published.name and
-                    ModelFile.build_file_id(published.name, published.path_pair_id) == file_id and
-                    published.state == ModelFile.State.DOWNLOADING and
-                    published.download_progress == 100 and
-                    type(published.transferred_size) is int and
-                    type(published.remote_size) is int and published.remote_size > 0 and
-                    # The accepted display rounds the raw ratio to a whole
-                    # percent. Keep its exact bytes while placement is pending.
-                    published.transferred_size * 200 >= published.remote_size * 199
-                )
+                if published_lookup == "returned_valid_shape":
+                    published_identity_relation = (
+                        "missing" if published_identity is None else
+                        "matching" if published_identity == retired_identity else "different"
+                    )
+                    if published is None and published_identity is None:
+                        published_candidate = "absent"
+                    elif published_identity != retired_identity:
+                        published_candidate = "identity_mismatch"
+                    elif not isinstance(published, ModelFile):
+                        published_candidate = "invalid_model_file"
+                    else:
+                        published_candidate = published_completion_floor_reason(published, file_id, retired_identity[1])
                 if capture_diagnostic_metadata_enabled:
                     try:
                         if published_lookup != "returned_valid_shape":
@@ -5834,48 +5824,18 @@ class ModelUpdater(_ControllerCoreAccess):
                                 "incomplete" if coverage_value is False else
                                 "unknown"
                             )
-                            published_eligibility = (
-                                "eligible"
-                                if not published.explicitly_stopped and published.local_present and
-                                (not published.remote_has_transferable_content or published_terminal_mirror) and
-                                published.download_progress == 100
-                                else "ineligible"
-                            )
+                            reason = published_candidate if published_identity_relation == "matching" else \
+                                published_completion_floor_reason(published, file_id, retired_identity[1])
+                            published_eligibility = "eligible" if reason == "eligible" else "ineligible"
                     except Exception:
                         published_file_shape = "unknown"
                         published_eligibility = "unknown"
                         published_display_union = "unknown"
                         published_coverage = "unknown"
-                if published_lookup == "returned_valid_shape":
-                    published_identity_relation = (
-                        "missing" if published_identity is None else
-                        "matching" if published_identity == retired_job_identity else
-                        "different"
-                    )
-                    if published is None and published_identity is None:
-                        published_candidate = "absent"
-                    elif published_identity != retired_job_identity:
-                        published_candidate = "identity_mismatch"
-                    elif not isinstance(published, ModelFile):
-                        published_candidate = "invalid_model_file"
-                    elif published.explicitly_stopped:
-                        published_candidate = "explicitly_stopped"
-                    elif not published.local_present:
-                        published_candidate = "not_local_present"
-                    elif published.remote_has_transferable_content and not published_terminal_mirror:
-                        published_candidate = "transferable_remote_content"
-                    elif published.download_progress != 100:
-                        published_candidate = "nonterminal_progress"
-                    else:
-                        published_candidate = "eligible"
-                if published_candidate == "eligible":
+                if published_candidate == "eligible" and isinstance(published, ModelFile):
                     capture_source = "published_snapshot"
                     record_capture("published_snapshot_accepted")
-                    return (
-                        (published.download_progress, published.transferred_size),
-                        True,
-                        retired_job_identity,
-                    )
+                    return CapturedCompletionFloor((published.download_progress, published.transferred_size), retired_identity)
             else:
                 published_lookup = "unavailable"
         if retired_identity_state in {"absent", "unknown_after_lookup_failure"}:
@@ -5904,7 +5864,7 @@ class ModelUpdater(_ControllerCoreAccess):
         # projection was retired.  Only the Model-owned active projection or
         # its identity-paired committed published snapshot can authorize the
         # handoff.
-        return None, False, None
+        return None
 
     def _clear_replaced_pending_completion_floors(
         self, statuses: Iterable[LftpJobStatus],
@@ -6455,15 +6415,7 @@ class ModelUpdater(_ControllerCoreAccess):
             if callable(overlay_snapshot_reader):
                 try:
                     model_lock = getattr(controller, "_Controller__model_lock", None)
-                    if model_lock is not None and callable(getattr(model_lock, "__enter__", None)):
-                        with model_lock:
-                            snapshot = overlay_snapshot_reader()
-                            identity_reader = getattr(
-                                live_model, "active_progress_overlay_job_identities_snapshot", None,
-                            )
-                            identity_snapshot = identity_reader() \
-                                if callable(identity_reader) else {}
-                    else:
+                    with model_lock if callable(getattr(model_lock, "__enter__", None)) else nullcontext():
                         snapshot = overlay_snapshot_reader()
                         identity_reader = getattr(
                             live_model, "active_progress_overlay_job_identities_snapshot", None,
@@ -6486,7 +6438,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 retired_identity = retired_jobs.get(file_id)
                 retired_identity_source = retired_identity_sources.get(file_id) \
                     if completion_trace_enabled and isinstance(retired_identity_sources, Mapping) else None
-                current_floor, overlay_sourced, floor_identity = self._capture_pending_completion_progress_floor(
+                capture = self._capture_pending_completion_progress_floor(
                     file_id,
                     retired_identity,
                     live_overlay_snapshot,
@@ -6497,10 +6449,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     retired_identity_source=retired_identity_source,
                     latest_active_scan=latest_active_scan if completion_trace_enabled else None,
                 )
-                if current_floor is not None:
-                    progress.register(
-                        file_id, current_floor, identity=floor_identity, overlay_sourced=overlay_sourced,
-                    )
+                if capture is not None:
+                    progress.register(file_id, capture)
             eviction = CompletionSnapshotEviction(completed_file_ids, preserve_overlay_file_ids, dict(retired_jobs))
             if defer_snapshot_eviction:
                 deferred_snapshot_eviction = eviction

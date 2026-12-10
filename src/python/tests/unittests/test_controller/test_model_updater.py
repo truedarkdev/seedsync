@@ -37,7 +37,7 @@ from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.persist_keys import KEY_SEP
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
-from controller.pending_completion_floor import PendingFloorEvidence
+from controller.pending_completion_floor import PendingFloorEvidence, published_completion_floor_reason
 from controller.model_updater import (
     ModelUpdater,
     _PendingCompletionPublication,
@@ -23838,6 +23838,33 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual((ModelFile.State.DOWNLOADING, previous, 100),
                          (candidate.state, candidate.transferred_size, candidate.download_progress))
         self.assertFalse(candidate.complete_local_coverage)
+
+    def test_published_completion_floor_reason_keeps_exact_rounded_and_local_only_boundaries(self):
+        root = ModelFile("same-name", True)
+        root.path_pair_id = "pair-a"
+        root.state = ModelFile.State.DOWNLOADING
+        root.local_present = True
+        root.remote_size = 200
+        root.remote_has_transferable_content = True
+        root.transferred_size = 199
+        root.download_progress = 100
+
+        self.assertEqual("eligible", published_completion_floor_reason(root, root.file_id, "mirror"))
+        peer = ModelFile.build_file_id(root.name, "pair-b")
+        self.assertEqual("transferable_remote_content", published_completion_floor_reason(root, peer, "mirror"))
+        self.assertEqual("transferable_remote_content", published_completion_floor_reason(root, root.file_id, "pget"))
+        root.transferred_size = 198
+        self.assertEqual("transferable_remote_content", published_completion_floor_reason(root, root.file_id, "mirror"))
+        root.remote_size = 0
+        self.assertEqual("transferable_remote_content", published_completion_floor_reason(root, root.file_id, "mirror"))
+        root.remote_has_transferable_content = False
+        self.assertEqual("eligible", published_completion_floor_reason(root, root.file_id, "pget"))
+        root.download_progress = 99
+        self.assertEqual("nonterminal_progress", published_completion_floor_reason(root, root.file_id, "pget"))
+        root.local_present = False
+        self.assertEqual("not_local_present", published_completion_floor_reason(root, root.file_id, "pget"))
+        root.explicitly_stopped = True
+        self.assertEqual("explicitly_stopped", published_completion_floor_reason(root, root.file_id, "pget"))
 
     def test_completion_floor_capture_diagnostics_distinguish_rejections_and_isolate_sink(self):
         file_name = "private-capture.bin"

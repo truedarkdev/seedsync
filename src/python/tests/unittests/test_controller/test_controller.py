@@ -2753,12 +2753,13 @@ class TestController(unittest.TestCase):
             model.apply_with_active_progress_retained(
                 lambda: model.update_file(local_only), retire_file_ids={file_id},
             )
-            _captured, accepted, captured_identity = ModelUpdater(controller)._capture_pending_completion_progress_floor(
+            capture = ModelUpdater(controller)._capture_pending_completion_progress_floor(
                 file_id, identity, {}, {}, poll_correlation="lftp-poll:0123456789abcdef",
                 poll_source="fresh_healthy",
             )
-            self.assertTrue(accepted)
-            self.assertEqual(identity, captured_identity)
+            self.assertIsNotNone(capture)
+            self.assertEqual(identity, capture.job_identity)
+            self.assertEqual((100, 1000), capture.counters)
             if os.name != "nt":
                 self.assertTrue(trace.flush_durable(2.0))
             trace.close()
