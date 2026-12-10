@@ -10,7 +10,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from itertools import count
 from threading import Event, Lock
-from typing import Iterator, cast
+from typing import Callable, Iterator, cast
 
 from common import Constants, Persist, PersistError, overrides
 from model import ModelFile
@@ -113,6 +113,13 @@ class ControllerPersist(Persist):
         self.__write_file(file_path, folder)
         return folder
 
+    def try_folder_intent_write(
+            self, file_path: str, folder: FolderIntentWrite,
+            permit: Callable[[Callable[[], bool]], bool],
+    ) -> bool:
+        """Prepare ordered bytes before the caller checks and commits its scoped authority."""
+        return self.__write_file(file_path, folder, permit)
+
     def join_folder_intent(self, folder: FolderIntentWrite) -> None:
         with self.state_transaction():
             self.__apply_folder_write(folder, self.folder_resume_intents, self.stopped_file_names)
@@ -139,7 +146,10 @@ class ControllerPersist(Persist):
         with self.state_transaction():
             folder.settled.set()
 
-    def __write_file(self, file_path: str, folder: FolderIntentWrite | None = None) -> None:
+    def __write_file(
+            self, file_path: str, folder: FolderIntentWrite | None = None,
+            permit: Callable[[Callable[[], bool]], bool] | None = None,
+    ) -> bool:
         file_path = os.path.abspath(file_path)
         destination = os.path.normcase(file_path)
         while True:
@@ -147,7 +157,8 @@ class ControllerPersist(Persist):
                 order = next(self.__write_order)
                 published = self.__replacements.get(destination, _NO_REPLACEMENT).unjoined_folders
                 carried = tuple(receipt for receipt in published if not receipt.settled.is_set())
-                snapshot = self.__snapshot(carried + (folder,) if folder is not None else carried)
+                pending = carried + (folder,) if folder is not None else carried
+                snapshot = self.__snapshot(pending)
             # The Controller joins successful writes on a later tick. Carry
             # that exact record across periodic saves until the join, and
             # rebuild if a different writer committed a folder since capture.
@@ -156,18 +167,27 @@ class ControllerPersist(Persist):
                     with self.__replace_lock:
                         previous = self.__replacements.get(destination, _NO_REPLACEMENT)
                         if folder is None and order <= previous.order:
-                            return
+                            return True
                         if order <= previous.order or published != previous.unjoined_folders:
                             break
                     self._backup_before_replace(file_path)
-                    with self.__replace_lock:
-                        if previous is not self.__replacements.get(destination, _NO_REPLACEMENT):
-                            continue
-                        os.replace(prepared, file_path)
-                        self.__replacements[destination] = _PersistReplacement(
-                            order, carried + (folder,) if folder is not None else carried,
-                        )
-                        return
+
+                    def replace_current() -> bool:
+                        if not self.__replace_lock.acquire(blocking=permit is None):
+                            return False
+                        try:
+                            if previous is not self.__replacements.get(destination, _NO_REPLACEMENT):
+                                return False
+                            os.replace(prepared, file_path)
+                            self.__replacements[destination] = _PersistReplacement(order, pending)
+                            return True
+                        finally:
+                            self.__replace_lock.release()
+
+                    if permit is not None:
+                        return permit(replace_current)
+                    if replace_current():
+                        return True
 
     @staticmethod
     def _read_string_set(value: object, field_name: str) -> set[str]:

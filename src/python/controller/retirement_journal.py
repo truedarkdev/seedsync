@@ -526,6 +526,7 @@ def prepare_copy_recovery(
         accept: Callable[[PreparedCopyRecovery], bool],
         commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
         layout_is_disjoint: Callable[[], bool], *, detach_settled_confirmation: bool = False,
+        detach_deleting_confirmation: bool = True,
 ) -> PreparedCopyRecovery | None:
     """Verify only no-payload directory replays. Other records keep the existing recovery path."""
     marker = _no_link_stat(path)
@@ -551,7 +552,7 @@ def prepare_copy_recovery(
     final = _no_link_stat(destination)
     if not stat.S_ISDIR(final.st_mode):
         raise OSError(errno.EAGAIN, "retirement destination changed", dst)
-    detached = detach_settled_confirmation and (deleting or layout_is_disjoint())
+    detached = detach_settled_confirmation and (detach_deleting_confirmation if deleting else layout_is_disjoint())
     prepared = PreparedCopyRecovery(source, destination, path, roots, record, file_stamp(marker), file_stamp(final),
                                     detached_confirmation=detached)
     if detached and not deleting:

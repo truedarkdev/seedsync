@@ -114,6 +114,36 @@ class TestControllerPersist(unittest.TestCase):
             persist.to_file(file_path)
             self.assertFalse(ControllerPersist.from_file(file_path).folder_resume_intents)
 
+    def test_guarded_retirement_cannot_replace_a_newer_ordered_snapshot(self):
+        persist = ControllerPersist()
+        folder_id, peer_id = '["a","folder"]', '["b","folder"]'
+        original, peer = ((value * 64, "f" * 64) for value in ("a", "b"))
+        persist.folder_resume_intents[folder_id] = original
+        edit = FolderIntentWrite(folder_id, None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory, "state.json"))
+            persist.to_file(path)
+
+            def peer_wins(replace_current):
+                persist.write_folder_intent(path, FolderIntentWrite(peer_id, peer))
+                return replace_current()
+
+            self.assertFalse(persist.try_folder_intent_write(path, edit, peer_wins))
+            self.assertEqual({folder_id: original, peer_id: peer}, ControllerPersist.from_file(path).folder_resume_intents)
+            self.assertFalse(edit.settled.is_set())
+            self.assertEqual({folder_id: original}, persist.folder_resume_intents)
+
+            def permit(replace_current):
+                with persist.state_transaction():
+                    self.assertTrue(replace_current())
+                    persist.join_folder_intent(edit)
+                    return True
+
+            self.assertTrue(persist.try_folder_intent_write(path, edit, permit))
+            persist.to_file(path)
+            self.assertEqual({peer_id: peer}, ControllerPersist.from_file(path).folder_resume_intents)
+            self.assertTrue(edit.settled.is_set())
+
     def test_discarding_unjoined_folder_write_preserves_previous_and_peer_intents(self):
         persist = ControllerPersist()
         file_id, peer_id = '["a","folder"]', '["b","folder"]'

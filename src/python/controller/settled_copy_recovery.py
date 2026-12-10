@@ -10,7 +10,7 @@ from typing import Callable, ContextManager
 from model import ModelFile
 
 from . import retirement_journal
-from .controller_persist import ControllerPersist
+from .controller_persist import ControllerPersist, FolderIntentWrite
 from .move_copy_ownership import MoveCopyAttempt
 from .placement_boundary import PlacementFence
 from .placement_completion import DownloadCompletion, commit_terminal_markers
@@ -37,11 +37,23 @@ class CopyRecoverySource:
                 and file.remote_size == self.remote_size and file.remote_modified_timestamp == self.remote_modified_at)
 
 
+@dataclass(frozen=True)
+class CopyRecoverySavedIntent:
+    path: str
+    identity: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class CopyRecoveryProjection:
+    fence: PlacementFence
+    retired_saved_intent: bool
+
+
 class SettledCopyRecovery:
     """Commit durable state once, then release the current projection to Controller."""
 
     def __init__(self) -> None:
-        self._ready: dict[str, PlacementFence] = {}
+        self._ready: dict[str, CopyRecoveryProjection] = {}
         self._closed = False
 
     @property
@@ -53,7 +65,10 @@ class SettledCopyRecovery:
             accept: Callable[[PreparedCopyRecovery], bool],
             install: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
             layout_is_disjoint: Callable[[], bool],
-            publish: Callable[[PreparedCopyRecovery], bool] | None,
+            publish: Callable[[PreparedCopyRecovery, Callable[[], bool] | None], bool] | None,
+            *, saved_intent: CopyRecoverySavedIntent | None = None,
+            persist: ControllerPersist | None = None,
+            file_id: str | None = None,
     ) -> PreparedCopyRecovery | None:
         if self._closed:
             raise OSError(errno.EAGAIN, "copy recovery is closed", paths.journal)
@@ -62,16 +77,41 @@ class SettledCopyRecovery:
             proof = retirement_journal.prepare_copy_recovery(
                 paths.source, paths.final, paths.journal, paths.context, paths.roots,
                 accept, install, layout_is_disjoint, detach_settled_confirmation=publish is not None,
+                detach_deleting_confirmation=saved_intent is None,
             )
             if proof is None or not proof.detached_confirmation:
                 return proof
             assert publish is not None
-            verified = proof.confirm_bounded(layout_is_disjoint)
+            verified = None
+
+            def finish(revoke: Callable[[], bool] | None = None) -> bool:
+                nonlocal verified
+                verified = proof.confirm_bounded(layout_is_disjoint)
+                if verified is None:
+                    return False
+                if not verified:
+                    raise OSError(errno.EAGAIN, "copy recovery Final changed before publication", paths.final)
+                return publish(proof, revoke)
+
+            if saved_intent is None:
+                published = finish()
+            else:
+                assert persist is not None and file_id is not None
+                edit = FolderIntentWrite(file_id, None)
+
+                def permit(replace: Callable[[], bool]) -> bool:
+                    def revoke() -> bool:
+                        if not replace():
+                            return False
+                        persist.join_folder_intent(edit)
+                        return True
+
+                    return finish(revoke)
+
+                published = persist.try_folder_intent_write(saved_intent.path, edit, permit)
             if verified is None:
                 return None
-            if not verified:
-                raise OSError(errno.EAGAIN, "copy recovery Final changed before publication", paths.final)
-            if not publish(proof):
+            if not published:
                 raise retirement_journal.CopyRecoveryPermitUnavailable(
                     errno.EAGAIN, "copy recovery authority changed", paths.journal,
                 )
@@ -86,9 +126,14 @@ class SettledCopyRecovery:
             lane.check_copy_recovery(key, read)
             raise
 
-    def commit(self, persist: ControllerPersist, fence: PlacementFence, completed_at: Callable[[], datetime]) -> bool:
+    def commit(
+            self, persist: ControllerPersist, fence: PlacementFence, completed_at: Callable[[], datetime],
+            revoke: Callable[[], bool] | None = None,
+    ) -> bool:
         file_id = fence.child_id
         if self._closed or file_id in persist.final_move_succeeded_file_names:
+            return False
+        if revoke is not None and not revoke():
             return False
         if file_id not in persist.downloaded_timestamps:
             persist.downloaded_timestamps[file_id] = completed_at().timestamp()
@@ -96,13 +141,13 @@ class SettledCopyRecovery:
         persist.extracted_file_names.discard(file_id)
         persist.move_failure_counts.pop(file_id, None)
         commit_terminal_markers(persist, file_id, DownloadCompletion.PLACED)
-        self._ready[file_id] = fence
+        self._ready[file_id] = CopyRecoveryProjection(fence, retired_saved_intent=revoke is not None)
         return True
 
-    def take_projection(self, persist: ControllerPersist) -> tuple[PlacementFence, ...]:
+    def take_projection(self, persist: ControllerPersist) -> tuple[CopyRecoveryProjection, ...]:
         ready, self._ready = self._ready, {}
-        return tuple(fence for file_id, fence in ready.items()
-                     if fence.is_current() and file_id in persist.final_move_succeeded_file_names)
+        return tuple(projection for file_id, projection in ready.items()
+                     if projection.fence.is_current() and file_id in persist.final_move_succeeded_file_names)
 
     def close(self) -> None:
         self._closed = True

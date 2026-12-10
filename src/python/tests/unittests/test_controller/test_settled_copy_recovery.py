@@ -56,7 +56,7 @@ def test_committed_copy_projects_once_and_never_uses_a_stale_lifecycle():
     assert owner.commit(persist, superseded, lambda: completed)
     assert owner.projection_due
     current.remove("two")
-    assert owner.take_projection(persist) == (first,)
+    assert tuple(projection.fence for projection in owner.take_projection(persist)) == (first,)
     assert not owner.projection_due and not owner.take_projection(persist)
     assert persist.downloaded_timestamps[first.child_id] == completed.timestamp()
     assert persist.move_failure_counts == {peer: 2}
