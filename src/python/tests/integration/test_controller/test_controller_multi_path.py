@@ -373,20 +373,23 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.rate_limit = 512 * 1024
         self.context.config.lftp.num_max_connections_per_dir_file = 1
         self.context.config.lftp.num_max_parallel_downloads = 2
+        # The initial Local scan must see the held Stage witness. Give its
+        # admission proof time to reach the authenticated command drain.
+        self.context.config.controller.interval_ms_local_scan = 10_000
         destination = Path(self.work_dir, "controller-state.json")
         persist = self.controller_persist
         self.controller = Controller(self.context, persist, controller_persist_path=str(destination))
         controller = self.controller
-        controller.start()
         selected_stage = Path(controller._Controller__get_staging_path(pair), name, complete)
         peer_stage = Path(controller._Controller__get_staging_path(peer), name, leaf)
-        selected_stage.parent.mkdir()
+        selected_stage.parent.mkdir(parents=True)
         selected_stage.write_bytes(witness)
         os.utime(selected_stage, ns=(timestamp, timestamp))
         inode = selected_stage.stat().st_ino
         child_id = ModelFile.build_file_id(f"{name}/{complete}", pair)
         reservation = controller._reserve_move_attempt(child_id)
         self.assertIsNotNone(reservation)
+        controller.start()
 
         def custody():
             if not all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)):

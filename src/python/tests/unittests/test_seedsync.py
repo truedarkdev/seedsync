@@ -1049,6 +1049,7 @@ class TestSeedsync(unittest.TestCase):
     @patch("seedsync.NotificationService", new=MagicMock())
     def test_run_skips_controller_join_when_setup_times_out(self):
         seedsync = Seedsync.__new__(Seedsync)
+        seedsync.controller_persist_path = "controller.persist"
         seedsync.context = SimpleNamespace(
             logger=MagicMock(),
             web_access_logger=MagicMock(),
@@ -1118,6 +1119,7 @@ class TestSeedsync(unittest.TestCase):
     @patch("seedsync.NotificationService", new=MagicMock())
     def test_run_propagates_controller_app_error_after_startup(self):
         seedsync = Seedsync.__new__(Seedsync)
+        seedsync.controller_persist_path = "controller.persist"
         seedsync.context = SimpleNamespace(
             logger=MagicMock(),
             web_access_logger=MagicMock(),
@@ -1194,6 +1196,7 @@ class TestSeedsync(unittest.TestCase):
     @patch("seedsync.NotificationService", new=MagicMock())
     def test_run_redirects_restart_request_while_controller_setup_is_degraded(self):
         seedsync = Seedsync.__new__(Seedsync)
+        seedsync.controller_persist_path = "controller.persist"
         seedsync.context = SimpleNamespace(
             logger=MagicMock(),
             web_access_logger=MagicMock(),
