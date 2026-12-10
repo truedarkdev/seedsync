@@ -106,8 +106,9 @@ from .storage_geometry import (
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
-    FileResumePermission, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
-    file_resume_permission, file_resume_queue_options, index_startup_sources, plan_startup_checkpoints,
+    FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
+    eligible_saved_folder, file_resume_permission, file_resume_queue_options, index_startup_sources,
+    plan_startup_checkpoints, startup_recovery_paths,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
 from .command_reply import CommandReply, command_dequeued_details
@@ -737,15 +738,8 @@ class _CollisionSettlement:
 
 
 @dataclass(frozen=True)
-class _FolderResumeProgress:
-    source: SystemFile
-    fingerprint: str
-    stage_bytes: Mapping[str, int]
-
-
-@dataclass(frozen=True)
 class _QueueTransportAdmission:
-    folder_resume_progress: _FolderResumeProgress | None
+    folder_resume_progress: FolderResumeProgress | None
     pending_completion: bool
     stop_boundary: bool
     local_root_proven: bool
@@ -11131,18 +11125,6 @@ class Controller:
         command.lifecycle_token = self.remote_delete_lifecycle_token(file)
         self.queue_command(command)
 
-    @staticmethod
-    def __startup_recovery_relative_paths(file_ids: Iterable[str], pair_id: Optional[str]) -> set[str]:
-        if pair_id is None:
-            return set(file_ids)
-        paths = set()
-        for file_id in file_ids:
-            if Controller.__file_id_targets_path_pair(file_id, pair_id):
-                path = json.loads(file_id)[1]
-                if isinstance(path, str) and ModelFile.build_file_id(path, pair_id) == file_id:
-                    paths.add(path)
-        return paths
-
     def __startup_recovery_owned_paths(
             self, path_pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
     ) -> set[str]:
@@ -11153,7 +11135,7 @@ class Controller:
         busy_ids.update(self.__deferred_queue_intents)
         busy_ids.update(getattr(self, "_Controller__accepted_child_resumes", {}))
         busy_ids.update(file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None)
-        return self.__startup_recovery_relative_paths(busy_ids, path_pair_id)
+        return startup_recovery_paths(busy_ids, path_pair_id)
 
     def __write_folder_resume_intent(
             self, file_id: str, identity: Optional[tuple[str, str]], *, stopped_id: Optional[str] = None,
@@ -11380,7 +11362,7 @@ class Controller:
         return staging_roots.get(pair_id)
 
     def _startup_recovery_saved_folders(self, pair_id: Optional[str]) -> frozenset[str]:
-        return frozenset(self.__startup_recovery_relative_paths(
+        return frozenset(startup_recovery_paths(
             getattr(self.__persist, "folder_resume_intents", {}), pair_id,
         ))
 
@@ -11456,11 +11438,11 @@ class Controller:
             return
         retry_scopes: set[Optional[str]] = set()
         dispatched = stopped = owned = 0
-        remote_files_by_pair = index_startup_sources(remote_files, scopes)
+        saved_folders = {pair_id: self._startup_recovery_saved_folders(pair_id) for pair_id in scopes}
+        remote_files_by_pair = index_startup_sources(remote_files, saved_folders)
 
-        for path_pair_id in scopes:
+        for path_pair_id, folder_intents in saved_folders.items():
             remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
-            folder_intents = self._startup_recovery_saved_folders(path_pair_id)
             if not remote_files_for_pair:
                 for folder in folder_intents:
                     self.__retire_startup_folder_presentation(ModelFile.build_file_id(folder, path_pair_id))
@@ -11486,7 +11468,7 @@ class Controller:
                 retry_scopes.add(path_pair_id)
                 continue
             owned_paths = self.__startup_recovery_owned_paths(path_pair_id)
-            stopped_paths = self.__startup_recovery_relative_paths(self.__persist.stopped_file_names, path_pair_id)
+            stopped_paths = startup_recovery_paths(self.__persist.stopped_file_names, path_pair_id)
 
             def permits_legacy(name: str, identity: tuple[int, int]) -> bool:
                 return self.__allow_legacy_file_resume(ModelFile.build_file_id(name, path_pair_id), False, identity)
@@ -11496,13 +11478,10 @@ class Controller:
                 self.__safe_recovery_staging_entry, permits_legacy, nested_candidates=nested_candidates,
             )
 
+            blocked_folders = owned_paths | stopped_paths
             for folder in folder_intents:
-                remote_folder = remote_files_for_pair.get(folder)
                 folder_id = ModelFile.build_file_id(folder, path_pair_id)
-                if remote_folder is None or not remote_folder.is_dir or any(
-                        self.__pending_completion_overlaps_scope(other, folder)
-                        for other in owned_paths | stopped_paths
-                ):
+                if not eligible_saved_folder(folder, remote_files_for_pair.get(folder), blocked_folders):
                     self.__retire_startup_folder_presentation(folder_id)
                     continue
                 self.queue_command(Controller.Command(
@@ -13274,7 +13253,7 @@ class Controller:
         transfer_busy = (file_id in self.__pending_queues or file_id in deferred
                          or self.__has_queued_queue_command(file_id) or file_id in active_ids)
         if auto_purge is not None and not transfer_busy:
-            owned_paths = self.__startup_recovery_relative_paths(
+            owned_paths = startup_recovery_paths(
                 active_ids | self.__pending_queues.keys() | deferred.keys(), file.path_pair_id,
             )
             transfer_busy = (self.__has_pending_completion_transaction(file_id)
@@ -14198,15 +14177,14 @@ class Controller:
         if command.origin == "startup_recovery":
             recovery_intent = self.__persist.folder_resume_intents.get(file.file_id)
             source = self.__model_builder.get_remote_source_root(file.file_id)
-            stopped_paths = self.__startup_recovery_relative_paths(
+            stopped_paths = startup_recovery_paths(
                 self.__persist.stopped_file_names, file.path_pair_id,
             )
             busy_paths = self.__startup_recovery_owned_paths(file.path_pair_id, file.file_id)
             try:
-                ready = recovery_intent is not None and source is not None and file.is_dir and \
+                ready = recovery_intent is not None and file.is_dir and \
                     self.is_path_pair_reconciled(file.path_pair_id) and \
-                    not any(self.__pending_completion_overlaps_scope(other, file.full_path)
-                            for other in stopped_paths | busy_paths) and \
+                    eligible_saved_folder(file.full_path, source, stopped_paths | busy_paths) and \
                     not self.__has_pending_completion_transaction(file.file_id) and \
                     not self.__model_builder.has_complete_local_coverage(file.file_id) and \
                     not self.__model_builder.has_unresolved_staging_collision(file.file_id) and \
@@ -14220,7 +14198,7 @@ class Controller:
                 self.__retire_startup_folder_presentation(file.file_id)
                 self.logger.info("Saved folder resume is waiting for verified source and staging")
                 return None
-            folder_resume_progress = _FolderResumeProgress(source, recovery_intent[0], staged_bytes)
+            folder_resume_progress = FolderResumeProgress(source, recovery_intent[0], staged_bytes)
 
         startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
         if any(

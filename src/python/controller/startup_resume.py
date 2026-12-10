@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import errno
+import json
 import math
 import os
 import stat
@@ -14,8 +15,10 @@ from typing import AbstractSet, Callable, Iterable, Iterator, Mapping
 
 from common import Constants
 from lftp import Lftp
+from model import ModelFile
 from system import SystemFile
 
+from .placement_commands import retry_paths_overlap
 from .scan.authority import PairId, ScanToken
 
 
@@ -77,8 +80,37 @@ class StartupCheckpointDecision(Enum):
     REFRESH_NESTED_STAGE = auto()
 
 
+@dataclass(frozen=True)
+class FolderResumeProgress:
+    source: SystemFile
+    fingerprint: str
+    stage_bytes: Mapping[str, int]
+
+
+def startup_recovery_paths(file_ids: Iterable[str], pair_id: PairId) -> set[str]:
+    if pair_id is None:
+        return set(file_ids)
+    paths = set()
+    for file_id in file_ids:
+        if not isinstance(file_id, str):
+            continue
+        try:
+            decoded = json.loads(file_id)
+        except ValueError:
+            continue
+        if isinstance(decoded, list) and len(decoded) == 2 and decoded[0] == pair_id:
+            path = decoded[1]
+            if isinstance(path, str) and ModelFile.build_file_id(path, pair_id) == file_id:
+                paths.add(path)
+    return paths
+
+
+def eligible_saved_folder(name: str, source: SystemFile | None, blocked_paths: AbstractSet[str]) -> bool:
+    return source is not None and source.is_dir and not any(retry_paths_overlap(path, name) for path in blocked_paths)
+
+
 def index_startup_sources(
-        roots: Iterable[SystemFile], scopes: AbstractSet[str | None],
+        roots: Iterable[SystemFile], saved_folders_by_pair: Mapping[PairId, AbstractSet[str]],
 ) -> dict[str | None, dict[str, SystemFile]]:
     index: dict[str | None, dict[str, SystemFile]] = {}
 
@@ -91,8 +123,14 @@ def index_startup_sources(
 
     for root in roots:
         pair_id = getattr(root, "path_pair_id", None)
-        if pair_id in scopes:
-            add(root, root.name, index.setdefault(pair_id, {}))
+        if pair_id in saved_folders_by_pair:
+            selected = index.setdefault(pair_id, {})
+            # Saved folder Queue verifies its own children against current Remote.
+            # Legacy checkpoint discovery cannot use descendants of these roots.
+            if root.name in saved_folders_by_pair[pair_id]:
+                selected[root.name] = root
+            else:
+                add(root, root.name, selected)
     return index
 
 

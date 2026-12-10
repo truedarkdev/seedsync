@@ -18,8 +18,8 @@ from controller.queue_trace import startup_dispatch_trace
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import (
-    StartupCheckpoint, classify_startup_checkpoint, index_startup_sources, plan_startup_checkpoints,
-    start_startup_stage_listing,
+    StartupCheckpoint, classify_startup_checkpoint, eligible_saved_folder, index_startup_sources,
+    plan_startup_checkpoints, start_startup_stage_listing, startup_recovery_paths,
 )
 from model import ModelFile
 from system import SystemFile
@@ -38,12 +38,28 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
     saved = SystemFile("saved", 16, True)
     saved.path_pair_id = source.path_pair_id
     saved.add_child(SystemFile("retained.bin", 16, False, mtime_ns=source.mtime_ns))
-    indexed = index_startup_sources([source, peer, saved], {"selected", "peer"})
-    assert indexed["peer"] == {source.name: peer}
+    legacy = SystemFile("legacy", 16, True)
+    legacy.path_pair_id = source.path_pair_id
+    legacy.add_child(SystemFile("part.bin", 16, False, mtime_ns=source.mtime_ns))
+    peer_saved = SystemFile(saved.name, 16, True)
+    peer_saved.path_pair_id = peer.path_pair_id
+    peer_saved.add_child(SystemFile("peer.bin", 16, False, mtime_ns=peer.mtime_ns))
+    intended = frozenset(startup_recovery_paths(
+        [ModelFile.build_file_id(saved.name, "selected"), '["selected", "legacy"]', "malformed"], "selected",
+    ))
+    assert intended == {saved.name}
+    indexed = index_startup_sources([source, peer, saved, legacy, peer_saved], {"selected": intended, "peer": set()})
+    assert indexed["peer"] == {source.name: peer, saved.name: peer_saved, "saved/peer.bin": peer_saved.children[0]}
+    assert indexed["selected"] == {
+        source.name: source, saved.name: saved, legacy.name: legacy, "legacy/part.bin": legacy.children[0],
+    }
     (tmp_path / source.name).write_bytes(b"first bytes")
     (tmp_path / "saved").mkdir()
     (tmp_path / "saved" / "retained.bin").write_bytes(b"kept")
     (tmp_path / "saved" / "retained.bin.lftp-pget-status").write_text("size=16\n0.pos=4\n0.limit=16\n")
+    (tmp_path / "legacy").mkdir()
+    (tmp_path / "legacy" / "part.bin").write_bytes(b"kept")
+    (tmp_path / "legacy" / "part.bin.lftp-pget-status").write_text("size=16\n0.pos=4\n0.limit=16\n")
     permission_checks = []
 
     def permits_legacy(name, identity):
@@ -51,12 +67,21 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
         return True
 
     plans = list(plan_startup_checkpoints(
-        str(tmp_path), [source.name, "saved"], indexed["selected"], frozenset({"saved"}),
+        str(tmp_path), [source.name, saved.name, legacy.name], indexed["selected"], intended,
         Controller._Controller__safe_recovery_staging_entry, permits_legacy,
-        nested_candidates=("saved/retained.bin",),
+        nested_candidates=("saved/retained.bin", "legacy/part.bin"),
     ))
-    assert plans == [StartupCheckpoint(source.name, source.name, False, 12, (12, 1_700_000_000))]
+    assert [plan for plan in plans if plan is not None] == [
+        StartupCheckpoint(source.name, source.name, False, 12, (12, 1_700_000_000)),
+        StartupCheckpoint("legacy/part.bin", "legacy/part.bin", False, 16, (16, 1_700_000_000)),
+    ]
     assert permission_checks == [(source.name, (12, 1_700_000_000))]
+    assert eligible_saved_folder(saved.name, saved, {"legacy/part.bin"})
+    assert not eligible_saved_folder(saved.name, saved, {"SAVED\\retained.bin"})
+    assert not eligible_saved_folder(saved.name, source, set())
+    assert startup_recovery_paths([source.name, '["selected", "legacy"]'], None) == {
+        source.name, '["selected", "legacy"]',
+    }
 
 
 @pytest.mark.parametrize("submission,fields", [
