@@ -7,7 +7,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, cast
 import math
 import json
 import re
@@ -3683,8 +3683,10 @@ class ModelBuilder:
     @staticmethod
     def __get_transfer_snapshot_alias_keys(snapshot_store: dict[str, _RecentLiveTransferSnapshot],
                                            root_file_id: Optional[str],
-                                           excluded_keys: Optional[Set[str]] = None) -> List[str]:
-        root_aliases = ModelBuilder.__candidate_snapshot_root_aliases(root_file_id)
+                                           excluded_keys: Optional[Set[str]] = None, *,
+                                           root_aliases: Sequence[str] | None = None) -> List[str]:
+        if root_aliases is None:
+            root_aliases = ModelBuilder.__candidate_snapshot_root_aliases(root_file_id)
         if not root_aliases:
             return []
         excluded_keys = excluded_keys if excluded_keys is not None else set()
@@ -3702,14 +3704,17 @@ class ModelBuilder:
     def __resolve_transfer_snapshot(self,
                                     snapshot_store: dict[str, _RecentLiveTransferSnapshot],
                                     file_id: str,
-                                    root_file_id: Optional[str] = None
+                                    root_file_id: Optional[str] = None, *,
+                                    root_aliases: tuple[str, ...] | None = None,
                                     ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
         snapshot = snapshot_store.get(file_id)
         if snapshot is not None:
             return file_id, snapshot
         if root_file_id is None:
             return None, None
-        alias_keys = self.__get_transfer_snapshot_alias_keys(snapshot_store, root_file_id, {file_id})
+        alias_keys = self.__get_transfer_snapshot_alias_keys(
+            snapshot_store, root_file_id, {file_id}, root_aliases=root_aliases,
+        )
         if len(alias_keys) == 1:
             alias_key = alias_keys[0]
             return alias_key, snapshot_store.get(alias_key)
@@ -3755,11 +3760,14 @@ class ModelBuilder:
     def __resolve_recent_live_transfer_snapshot(
             self,
             file_id: str,
-            root_file_id: Optional[str] = None) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
+            root_file_id: Optional[str] = None, *,
+            root_aliases: tuple[str, ...] | None = None,
+    ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
         resolved_file_id, snapshot = self.__resolve_transfer_snapshot(
             self.__recent_live_transfer_snapshots,
             file_id,
-            root_file_id
+            root_file_id,
+            root_aliases=root_aliases,
         )
         promoted_snapshot = self.__promote_transfer_snapshot(
             self.__recent_live_transfer_snapshots,
@@ -3937,17 +3945,24 @@ class ModelBuilder:
                                          local: Optional[SystemFile],
                                          root_remote: Optional[SystemFile] = None,
                                          root_local: Optional[SystemFile] = None,
-                                         observation: LiveTransferObservation | None = None,
+                                         observation: LiveTransferObservation | None = None, *,
+                                         child_root_scope: tuple[str, tuple[str, ...]] | None = None,
                                          ) -> Optional[_TransferState]:
         # A cold build can ask for this at every node before any transfer exists.
         if not self.__recent_live_transfer_snapshots:
             return None
-        root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
         matching_lftp_job_id = observation.status.id if observation is not None else None
-        resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
-            file_id, root_file_id, matching_lftp_job_id,
-            observation.status.type if observation is not None and matching_lftp_job_id is not None else None,
-        )
+        if child_root_scope is None or observation is not None:
+            root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
+            resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
+                file_id, root_file_id, matching_lftp_job_id,
+                observation.status.type if observation is not None and matching_lftp_job_id is not None else None,
+            )
+        else:
+            root_file_id, root_aliases = child_root_scope
+            resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot(
+                file_id, root_file_id, root_aliases=root_aliases,
+            )
         if snapshot is None:
             return None
         current_status = self.__lftp_statuses.get(snapshot.root_file_id)
@@ -7963,6 +7978,7 @@ class ModelBuilder:
         pair_id, pair_name = root_model_file.path_pair_id, root_model_file.path_pair_name
         root_transfers = None
         root_has_status = status is not None
+        recent_child_scope: tuple[str, tuple[str, ...]] | None = None
         root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
         check_rendered_completion = root_model_file.state == ModelFile.State.DEFAULT and remote is not None
         remote_leaves_downloaded = None
@@ -8041,9 +8057,15 @@ class ModelBuilder:
                     )
                 _child_current_transfer_state = observation.raw if observation is not None else None
                 _child_recent_transfer_state = None
-                if _child_current_transfer_state is None and not root_has_status and _child_status is None:
+                if (_child_current_transfer_state is None and not root_has_status and _child_status is None
+                        and self.__recent_live_transfer_snapshots):
+                    # The root names are fixed for the traversal. The store
+                    # itself can change as individual children promote snapshots.
+                    if recent_child_scope is None:
+                        snapshot_root_id = self.__resolve_root_file_id(_child_file_id, remote, local)
+                        recent_child_scope = (snapshot_root_id, tuple(self.__candidate_snapshot_root_aliases(snapshot_root_id)))
                     _child_recent_transfer_state = self.__get_recent_live_transfer_state(
-                        _child_file_id, _remote_child, _local_child, remote, local,
+                        _child_file_id, _remote_child, _local_child, remote, local, child_root_scope=recent_child_scope,
                     )
                 rendering = select_child_rendering(
                     live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,

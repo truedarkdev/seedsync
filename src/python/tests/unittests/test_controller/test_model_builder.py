@@ -7457,6 +7457,29 @@ class TestModelBuilder(unittest.TestCase):
         self.assertIsNone(built_child.download_progress)
         self.assertFalse(self.model_builder.has_changes())
 
+    def test_idle_child_render_derives_snapshot_aliases_once_for_an_unrelated_live_root(self):
+        builder = self.model_builder
+        selected, peer = "pair-a", "pair-b"
+        remote = SystemFile("wide", 20, True)
+        remote.path_pair_id = selected
+        for index in range(20):
+            remote.add_child(SystemFile(f"part-{index}.bin", 1))
+        builder.set_remote_files([remote])
+        peer_id = ModelFile.build_file_id(remote.name, peer)
+        builder._ModelBuilder__recent_live_transfer_snapshots[peer_id] = _RecentLiveTransferSnapshot(
+            root_file_id=peer_id, size_local=10, percent_local=50, speed=1, eta=10,
+        )
+        selected_id = ModelFile.build_file_id(remote.name, selected)
+        derive_aliases = ModelBuilder._ModelBuilder__candidate_snapshot_root_aliases
+
+        with patch.object(ModelBuilder, "_ModelBuilder__candidate_snapshot_root_aliases", wraps=derive_aliases) as aliases:
+            root = builder.build_model().get_file(selected_id)
+
+        selected_resolutions = [call for call in aliases.call_args_list if call.args == (selected_id,)]
+        self.assertEqual(root.child_count, 20)
+        self.assertIn(len(selected_resolutions), (1, 2))
+        self.assertTrue(all(child.transferred_size in (None, 0) for child in root.iter_children()))
+
     def test_build_recent_live_transfer_snapshot_without_size_local_is_not_retained(self):
         self.model_builder.clear()
         self.model_builder.set_remote_files([SystemFile("a", 1000, False)])
