@@ -3,7 +3,7 @@ import json
 import pytest
 
 from controller.controller import Controller
-from controller.placement_commands import PlacementCommand, PlacementCommandScope
+from controller.placement_commands import PlacementCommand, PlacementCommandScope, ScopedOwnerOverlap
 
 
 @pytest.mark.parametrize("action, name, pair, expected_child, expected_retry", [
@@ -62,3 +62,22 @@ def test_retry_scope_keeps_selected_alias_and_malformed_legacy_conservative():
     assert retry.overlaps(PlacementCommand.observe(alias))
     assert not retry.overlaps(PlacementCommand.observe(unrelated))
     assert retry.overlaps(PlacementCommand.observe(uncertain))
+
+
+@pytest.mark.parametrize("owner, scoped, legacy", [
+    ('["selected","Release"]', True, True),
+    ('["selected","Release/Season/leaf.bin"]', True, True),
+    ('["selected","Release/Season/sibling/leaf.bin"]', True, True),
+    ('["selected","Release/Seasonal"]', False, False),
+    ('["peer","Release/Season"]', False, False),
+    ('["selected",null]', True, True),
+    ('["peer",null]', False, False),
+    ('  ["selected","Separate Stage Alias/leaf.bin"]', True, True),
+    ("release\\season", False, True),
+    ("Release/../Elsewhere", False, True),
+    ("[malformed/../Release", False, False),
+])
+def test_scoped_owner_overlap_keeps_the_stage_alias_policy(owner, scoped, legacy):
+    paths = ("Release/Season", "Separate Stage Alias")
+    assert ScopedOwnerOverlap("selected", paths)(owner) is scoped
+    assert ScopedOwnerOverlap("selected", paths, include_unscoped=True)(owner) is legacy

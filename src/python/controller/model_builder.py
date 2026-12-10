@@ -165,6 +165,11 @@ class _BuiltRootFile:
     seen_file_ids: set[str]
 
 
+class _RenderedChildren(NamedTuple):
+    remote_leaves_downloaded: Optional[bool]
+    inherited_remote_queued_count: Optional[int]
+
+
 @dataclass(frozen=True)
 class _StartupFolderProgress:
     source: SystemFile
@@ -7773,7 +7778,7 @@ class ModelBuilder:
                     input_facts["numeric_live_credit"] = file_id in live_transferred_file_ids
             except Exception:
                 pass
-            inherited_remote_queued_child_count = self.__build_children(
+            rendered_children = self.__build_children(
                 model_file,
                 remote,
                 local,
@@ -7795,6 +7800,7 @@ class ModelBuilder:
                 is_stopped,
                 retained_transfer_state,
                 arbitration_source,
+                rendered_children,
             )
             awaiting_child_placement = (
                 model_file.state == ModelFile.State.DEFAULT and model_file.complete_local_coverage
@@ -7913,7 +7919,7 @@ class ModelBuilder:
                     status,
                     raw_current_transfer_state,
                     arbitration_source,
-                    inherited_remote_queued_child_count,
+                    rendered_children.inherited_remote_queued_count,
                 )
             if self.__is_target_archive_trace_enabled():
                 try:
@@ -8166,7 +8172,7 @@ class ModelBuilder:
         root_file_id: Optional[str] = None,
         input_witness: Optional[dict] = None,
         input_facts: Optional[dict] = None,
-    ) -> Optional[int]:
+    ) -> _RenderedChildren:
         # Each frontier row has already been rendered. Root status, sources,
         # and Stop admission are fixed for the duration of this traversal.
         frontier: deque[tuple[
@@ -8179,6 +8185,8 @@ class ModelBuilder:
         root_transfers = None
         root_has_status = status is not None
         root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
+        check_rendered_completion = root_model_file.state == ModelFile.State.DEFAULT and remote is not None
+        remote_leaves_downloaded = None
         if remote or local:
             _root_full_path = root_model_file.full_path
             _root_file_id = root_file_id if root_file_id is not None else root_model_file.file_id
@@ -8304,6 +8312,9 @@ class ModelBuilder:
                           ) if _remote_child is not None else
                           self.__is_authoritative_local_file(_local_child))):
                     _child_model_file.state = ModelFile.State.DOWNLOADED
+                if check_rendered_completion and remote_leaves_downloaded is not False and \
+                        not _is_dir and _child_model_file.remote_size is not None:
+                    remote_leaves_downloaded = _child_model_file.state == ModelFile.State.DOWNLOADED
                 _child_model_file.is_stoppable = self.__is_stoppable_model_file(
                     _child_model_file,
                     _local_child,
@@ -8362,9 +8373,11 @@ class ModelBuilder:
                         bool(getattr(_local_child, "has_staging_collision", False)),
                         _child_full_path, _child_file_id, child_ancestors,
                     ))
-        if trace_arbitration and root_model_file.is_dir:
-            return min(inherited_remote_queued_child_count, 2**31 - 1)
-        return None
+        return _RenderedChildren(
+            remote_leaves_downloaded,
+            min(inherited_remote_queued_child_count, 2**31 - 1)
+            if trace_arbitration and root_model_file.is_dir else None,
+        )
 
     def __fill_model_file(
         self,
@@ -8660,6 +8673,7 @@ class ModelBuilder:
         is_stopped: bool,
         retained_transfer_state: Optional[_TransferState],
         arbitration_source: str,
+        rendered_children: _RenderedChildren,
     ) -> Tuple[bool, str]:
         incomplete_children = False
         mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
@@ -8702,9 +8716,6 @@ class ModelBuilder:
             model_file.eta = None
             arbitration_source = "suppressed_by_staging_completion_after_live_status_lost"
 
-        # now we can determine if root is Downloaded
-        # root is Downloaded if all child remote files are Downloaded
-        # again we use BFS to traverse
         if model_file.state == ModelFile.State.DEFAULT:
             if not model_file.is_dir and \
                     not (is_stopped and retained_transfer_state is not None) and \
@@ -8756,20 +8767,6 @@ class ModelBuilder:
                         model_file.eta = None
                         arbitration_source = "staging_completion_without_live_status"
                 else:
-                    # root is a directory that also exists remotely
-                    # check all the children
-                    all_downloaded = True
-                    has_downloadable_children = False
-                    frontier = deque(model_file.iter_children())
-                    while frontier:
-                        _child_file = frontier.popleft()
-                        if not _child_file.is_dir and \
-                                _child_file.remote_size is not None:
-                            has_downloadable_children = True
-                            if _child_file.state != ModelFile.State.DOWNLOADED:
-                                all_downloaded = False
-                                break
-                        frontier.extend(_child_file.iter_children())
                     # A split root can finish through a delta-only LFTP job:
                     # final leaves omitted from Queue use the portable source
                     # identity, while staged leaves retain their physical
@@ -8781,9 +8778,10 @@ class ModelBuilder:
                     )
                     # The verified tree already covers every remote leaf and
                     # permits only extras without staging or collision evidence.
-                    if has_downloadable_children and (
+                    if rendered_children.remote_leaves_downloaded is not None and (
                             trusted_split_completion or
-                            (all_downloaded and effective_local_covers_completion(remote, local))
+                            (rendered_children.remote_leaves_downloaded and
+                             effective_local_covers_completion(remote, local))
                     ):
                         model_file.state = ModelFile.State.DOWNLOADED
                         if trusted_split_completion and status is None and not is_stopped:

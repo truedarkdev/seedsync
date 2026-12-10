@@ -259,18 +259,30 @@ class NativeChildPlacement:
         self._receipt = None
         return False
 
+    @property
+    def verified_receipt(self) -> NativeRenameReceipt:
+        assert self._receipt is not None
+        return self._receipt
+
     def directory_final_is_current(self) -> bool:
         try:
             return self._receipt is not None and self._receipt.final_is_current()
         except OSError:
             return False
 
-    def handoff(self, lane: MoveCopyAttempt, *, directory_publication_accepted: bool = False) -> None:
+    def handoff(
+            self, lane: MoveCopyAttempt, *, directory_publication_accepted: bool = False,
+            wake_active_scan: Callable[[], None] | None = None,
+    ) -> None:
         receipt = self._receipt
         assert receipt is not None
-        self._handoff = lane.run_native_child(
-            lambda: self.binding.handoff(receipt, directory_publication_accepted=directory_publication_accepted),
-        )
+
+        def finish_handoff() -> None:
+            if wake_active_scan is not None:
+                wake_active_scan()
+            self.binding.handoff(receipt, directory_publication_accepted=directory_publication_accepted)
+
+        self._handoff = lane.run_native_child(finish_handoff)
 
 
 @dataclass(frozen=True)
@@ -400,6 +412,8 @@ class NativeChildAttempt(Generic[_Authority]):
     fence: NativeChildScanFence | None = None
     retry_at: float = 0.0
     directory_command: Controller.Command | None = None
+    resume_retirement_handled: bool = False
+    wake_active_scan: Callable[[], None] | None = None
 
     def take_directory_command(self) -> Controller.Command | None:
         command, self.directory_command = self.directory_command, None

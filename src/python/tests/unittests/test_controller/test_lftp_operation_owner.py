@@ -41,6 +41,21 @@ def test_replacing_a_running_status_receipt_keeps_transport_order():
         owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
 
 
+def test_native_owner_ids_ignore_only_the_requested_scope_queue():
+    owner = LftpOperationOwner(lambda: None)
+    trace = LftpExecutionTrace()
+    try:
+        assert owner.submit(LftpCommand("status", lambda: None), trace)
+        assert owner.submit(LftpCommand("queue", lambda: None, "selected"), trace)
+        assert owner.submit(LftpCommand("stop", lambda: None, "selected"), trace)
+        assert owner.submit(LftpCommand("queue", lambda: None, "peer"), trace)
+        assert owner.submit(LftpCommand("reconfigure", lambda: None), trace)
+        assert list(owner.non_status_file_ids()) == ["selected", "selected", "peer", None]
+        assert list(owner.non_status_file_ids(except_queue="selected")) == ["selected", "peer", None]
+    finally:
+        owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
+
+
 def test_cancelled_and_failed_operations_keep_exact_receipts_with_bad_diagnostics():
     running, release, notified = Event(), Event(), Event()
     cancelled = []

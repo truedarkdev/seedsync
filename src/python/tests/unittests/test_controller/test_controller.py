@@ -8540,6 +8540,28 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.queue.assert_not_called()
         callback.on_success.assert_called_once_with()
 
+    def test_repeated_whole_folder_queue_preserves_stopped_child(self):
+        controller = self.controller
+        file = ModelFile("folder", True)
+        file.path_pair_id = "pair-a"
+        file.remote_size = 10
+        file.state = ModelFile.State.DOWNLOADING
+        child = ModelFile("stopped.bin", False)
+        child.path_pair_id = file.path_pair_id
+        file.add_child(child)
+        controller._Controller__model.get_file.return_value = file
+        controller._Controller__persist.stopped_file_names.add(child.file_id)
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+
+        controller.queue_command(command)
+        controller._Controller__process_commands()
+
+        callback.on_success.assert_called_once_with()
+        self.assertIn(child.file_id, controller._Controller__persist.stopped_file_names)
+        controller._Controller__lftp.queue.assert_not_called()
+
     def test_queue_idempotent_pending_claim_settlement_retains_stop_and_fails_once(self):
         temp_dir, file, _, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         file.state = ModelFile.State.DOWNLOADING

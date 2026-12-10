@@ -9,7 +9,7 @@ _CHILD_ACTIONS = frozenset({"STOP", "DELETE_LOCAL", "DELETE_REMOTE", "QUEUE"})
 _RETRY_ACTIONS = _CHILD_ACTIONS | {"EXTRACT", "VALIDATE"}
 
 
-def command_may_supersede_child_resume(command: object) -> bool:
+def command_affects_transfer_paths(command: object) -> bool:
     return getattr(getattr(command, "action", None), "name", None) in _CHILD_ACTIONS
 
 
@@ -31,6 +31,31 @@ def _retry_parts_overlap(left: tuple[str, ...] | None, right: tuple[str, ...] | 
 
 def retry_paths_overlap(name: object, scope: str) -> bool:
     return _retry_parts_overlap(_retry_path_parts(name), _retry_path_parts(scope))
+
+
+class ScopedOwnerOverlap:
+    """Match path-scoped owner IDs using one normalized requested scope."""
+
+    def __init__(self, pair_id: str | None, names: tuple[str, ...], *, include_unscoped: bool = False):
+        self._pair_id = pair_id
+        self._scopes = tuple(_retry_path_parts(name) for name in names)
+        self._include_unscoped = include_unscoped
+
+    def __call__(self, file_id: object) -> bool:
+        if not isinstance(file_id, str):
+            return False
+        if file_id.lstrip().startswith("["):
+            try:
+                scoped = json.loads(file_id)
+            except ValueError:
+                scoped = None
+            if isinstance(scoped, list) and len(scoped) == 2 and scoped[0] == self._pair_id:
+                return self._overlaps(scoped[1])
+        return self._include_unscoped and not file_id.startswith("[") and self._overlaps(file_id)
+
+    def _overlaps(self, path: object) -> bool:
+        parts = _retry_path_parts(path)
+        return any(_retry_parts_overlap(parts, scope) for scope in self._scopes)
 
 
 @dataclass(frozen=True, slots=True)

@@ -836,12 +836,14 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
     native_rename = placement_publication.strict_placement_rename
     native_fsync = os.fsync
     native_write = retirement_journal.write
+    write_folder_intent = ControllerPersist.write_folder_intent
     stage = sandbox / "stage-root" / "Already finalized"
     final = sandbox / "finalized-root" / stage.name
     scope = NativeChildScope(PAIR, stage.name)
     marker = sandbox / "config" / scope.marker_name
     durability = set()
     observed = {}
+    persist_path = sandbox / "controller.persist"
 
     def fixed_fixture_dir(*args, **kwargs):
         return str(sandbox) if kwargs.get("prefix") == "test_web_app" else make_temp(*args, **kwargs)
@@ -861,6 +863,20 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
             os._exit(CRASH_EXIT)
 
+    def exit_after_retirement(persist, path, edit):
+        written = write_folder_intent(persist, path, edit)
+        if phase == "after-resume-retirement" and Path(path) == persist_path and edit.file_id == scope.file_id:
+            assert edit.identity is None
+            saved = ControllerPersist.from_file(path)
+            assert scope.file_id not in saved.folder_resume_intents
+            assert scope.file_id not in saved.final_move_succeeded_file_names
+            assert scope.file_id in persist.folder_resume_intents
+            assert retirement_journal.read(str(marker))["phase"] == "settled"
+            assert _inode_hash(final / "volume/one.bin") == observed["identity"]
+            (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
+            os._exit(CRASH_EXIT)
+        return written
+
     def cut_at_rename(src, dst):
         if (Path(os.path.realpath(src)), Path(os.path.realpath(dst))) != (stage, final):
             return native_rename(src, dst)
@@ -879,7 +895,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         observed.update({
             "identity": original, "directory_inode": directory, "phase": phase,
         })
-        if phase == "after-settled":
+        if phase in ("after-settled", "after-resume-retirement"):
             return None
         (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
         os._exit(CRASH_EXIT)
@@ -887,16 +903,18 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
     with patch.object(test_web_app.tempfile, "mkdtemp", fixed_fixture_dir), \
             patch.object(placement_publication, "strict_placement_rename", cut_at_rename), \
             patch.object(retirement_journal, "write", exit_after_settled), \
+            patch.object(ControllerPersist, "write_folder_intent", exit_after_retirement), \
             patch.object(os, "fsync", record_sync):
-        test_normal_retry_move_clears_only_proven_stale_folder_marker(
-            "held-native-payload-same-mount-same-pair", sandbox / "controller.persist",
-        )
+        case = ("held-native-payload-same-mount-final-proof-retirement" if phase == "after-resume-retirement"
+                else "held-native-payload-same-mount-same-pair")
+        test_normal_retry_move_clears_only_proven_stale_folder_marker(case, persist_path)
 
 
 @pytest.mark.parametrize(("phase", "replacement"), [
     ("before-rename", None), ("after-rename", None), ("after-rename", "root"),
     ("after-rename", "leaf"), ("after-rename", "parent"), ("after-rename", "damaged"),
     ("after-settled", None), ("after-rename", "held-recovery"),
+    ("after-resume-retirement", None), ("after-resume-retirement", "leaf"),
 ])
 def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, phase, replacement):
     spawned = multiprocessing.get_context("spawn").Process(

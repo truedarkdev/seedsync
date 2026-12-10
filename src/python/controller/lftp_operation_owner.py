@@ -128,6 +128,14 @@ class LftpOperationOwner:
     def operations(self) -> Iterator[LftpOperation]:
         return iter(self._operations)
 
+    def non_status_file_ids(self, *, except_queue: str | None = None) -> Iterator[str | None]:
+        """Yield the native owners, including global operations without a file ID."""
+        for operation in self._operations:
+            if operation.action != "status" and not (
+                    except_queue is not None and operation.action == "queue" and operation.file_id == except_queue
+            ):
+                yield operation.file_id
+
     def operation_count(self) -> int:
         return len(self._operations)
 

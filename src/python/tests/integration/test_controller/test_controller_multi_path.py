@@ -1437,6 +1437,13 @@ class TestControllerMultiPath(unittest.TestCase):
             self._process_until(lambda: all(model(pair).state == ModelFile.State.DOWNLOADING
                                             for pair in (selected, peer)) and 0 < staged_bytes() < size,
                                 "Both folders must be downloading before selected Stop")
+            registry = controller._Controller__pending_queues
+            selected_id = ModelFile.build_file_id(name, selected)
+            sequence = registry.sequence(selected_id)
+            duplicate = post("queue", selected)
+            self._process_until(duplicate.done, "Repeated authenticated folder Queue did not return")
+            self.assertEqual(200, duplicate.result().status_int)
+            self.assertEqual(sequence, registry.sequence(selected_id))
             with patch.object(Lftp, "kill", held_kill):
                 stopped = post("stop", selected)
                 try:
