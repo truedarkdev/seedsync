@@ -32,7 +32,7 @@ from .scan.authority import (
     ScanAuthorityIntake, ScanSide, external_scan_failure_reason, generation_order, read_scan_token, scan_baseline,
 )
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
-from .scan.intake import current_pair_scan_cohort
+from .scan.intake import current_pair_scan_cohort, scan_session_token
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, directory_merge, retirement_journal
 from .collision_claim import CollisionClaim
@@ -61,6 +61,7 @@ from .native_child_placement import (
 from . import placement_publication
 from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, is_lftp_artifact
 from .placement_boundary import (
+    AutomaticPlacementAuthority, PublishedPlacementSnapshot, placement_file_snapshot,
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
     PlacementControls as _PlacementControls, PlacementFence as _PlacementFence,
 )
@@ -2283,6 +2284,36 @@ class Controller:
                     dispatch.child_resume_parent = None
                     if mapping is accepted:
                         accepted.pop(child_id, None)
+
+    def _observe_automatic_placement(
+            self, file: ModelFile, regular_proof: dict[str, object] | None,
+    ) -> AutomaticPlacementAuthority:
+        """Capture the selected publication while the model and refresh locks are held."""
+        file_id, pair_id = file.file_id, file.path_pair_id
+        pair = self.__get_path_pair(pair_id)
+        paths = (pair_id, pair.local_path if pair is not None else self.__legacy_local_path,
+                 pair.remote_path if pair is not None else self.__legacy_remote_path,
+                 self.__staging_path if pair_id is None else self.__path_pair_staging_paths.get(pair_id),
+                 pair_id is None or pair is not None)
+
+        # A scan starting does not change placement authority. Take the live
+        # sessions and their adopted result tokens for this pair only.
+        tokens = self.__scan_authority_tokens
+        scans = (("active", scan_session_token(self.__active_scan_process)),
+                 ("local", scan_session_token(self.__local_scan_process)), ("local", tokens["local"].get(pair_id)),
+                 ("remote", scan_session_token(self.__remote_scan_process)), ("remote", tokens["remote"].get(pair_id)))
+        pending = self.__pending_completion_progress.record(file_id).publication
+        job: object = pending.job_identity if pending is not None else None
+        if regular_proof is not None:
+            job = (job, self.__pending_regular_retirements.get(file_id), id(regular_proof),
+                   regular_proof.get("source_identity"), regular_proof.get("scan_session"),
+                   regular_proof.get("scan_generation"))
+
+        return AutomaticPlacementAuthority(
+            self.__progress_publication_epoch, (self.__path_pair_refresh_requested, self.__path_pair_refresh_generation),
+            paths, self.__scan_authority_publication_id, scans, job,
+            PublishedPlacementSnapshot.observe(self.__model, file_id), placement_file_snapshot(file), regular_proof,
+        )
 
     def _placement_fence(self, scope: PlacementCommandScope,
                          stage_source: Optional[_ChildPlacementSource] = None) -> _PlacementFence:

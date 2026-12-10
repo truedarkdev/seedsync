@@ -112,7 +112,9 @@ from model.diff import ModelDiff
 from model import ActiveProgressOverlay, Model, ModelFile
 from system import SystemFile
 from system.scanner import SystemScanner
-from tests.pending_completion_fixture import completion_progress_field, new_completion_progress, seed_completion_progress
+from tests.pending_completion_fixture import (
+    bind_automatic_placement_observation, completion_progress_field, new_completion_progress, seed_completion_progress,
+)
 
 
 def _load_breadcrumb_spool_capture_modules():
@@ -190,6 +192,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__current_process_final_publication_file_ids = {file_id}
         controller._Controller__persist.final_move_succeeded_file_names = {file_id}
         lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
+        bind_automatic_placement_observation(controller)
         boundary = _AutomaticMoveBoundary(updater, controller, lock, candidate, None)
         fence = accumulator.begin_root_invalidation(pair_id, name, 1)
         boundary.bind_move_invalidation(pair_id, name, 1, fence)
@@ -18853,6 +18856,7 @@ class TestModelUpdater(unittest.TestCase):
             automatic_move_boundary.copy_private(wait_for_copy)
             return Controller.MoveFromStagingResult.COMPLETED
 
+        bind_automatic_placement_observation(controller)
         blocked_move.__qualname__ = "Controller.__move_from_staging"
         controller._Controller__move_from_staging = blocked_move
         worker_errors = []
@@ -18963,7 +18967,9 @@ class TestModelUpdater(unittest.TestCase):
             ownership = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
             ownership.configure(str(Path(temp, "settings.cfg")), {pair_id: (str(final), str(stage))})
             controller._Controller__copy_ownership = ownership
-            controller._Controller__path_pairs_by_id = {pair_id: SimpleNamespace(local_path=str(final))}
+            controller._Controller__path_pairs_by_id = {
+                pair_id: SimpleNamespace(local_path=str(final), remote_path=str(Path(temp, "remote"))),
+            }
             controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
             controller._Controller__path_pair_refresh_generation = 1
             controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
@@ -18973,6 +18979,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller, file, binding, source,
             )
             lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
+            bind_automatic_placement_observation(controller)
             boundary = _AutomaticMoveBoundary(updater, controller, lock, model.get_file(file_id), None)
             try:
                 admission = MoveCopyAdmission(str(payload), str(target / payload.name), str(target),
@@ -19066,6 +19073,7 @@ class TestModelUpdater(unittest.TestCase):
             automatic_move_boundary.copy_private(wait_for_copy)
             return Controller.MoveFromStagingResult.COMPLETED
 
+        bind_automatic_placement_observation(controller)
         blocked_move.__qualname__ = "Controller.__move_from_staging"
         controller._Controller__move_from_staging = blocked_move
         worker_errors = []
@@ -19298,6 +19306,7 @@ class TestModelUpdater(unittest.TestCase):
             automatic_move_boundary.copy_private(wait_for_copy)
             return Controller.MoveFromStagingResult.COMPLETED
 
+        bind_automatic_placement_observation(controller)
         blocked_move.__qualname__ = "Controller.__move_from_staging"
         controller._Controller__move_from_staging = blocked_move
         worker_errors = []
@@ -21389,6 +21398,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
         timed_lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None, controller)
 
+        bind_automatic_placement_observation(controller)
         with timed_lock:
             boundary = _AutomaticMoveBoundary(updater, controller, timed_lock, file, None)
             controller._Controller__local_scan_process.session_token = "replacement-session"

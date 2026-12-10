@@ -1,7 +1,9 @@
 """Seed production completion records for narrow Controller test fixtures."""
 
 from dataclasses import replace
+from functools import partial
 
+from controller import Controller
 from controller.pending_completion_floor import PendingCompletionProgress, PendingCompletionRecord
 
 
@@ -17,6 +19,23 @@ def new_completion_progress(**fields):
     progress = PendingCompletionProgress()
     _seed(progress, None, fields)
     return progress
+
+
+def bind_automatic_placement_observation(controller):
+    """Complete the placement inputs for tests that use a partial Controller."""
+    defaults = {
+        "path_pair_refresh_requested": False, "path_pair_refresh_generation": 0,
+        "path_pair_staging_paths": {}, "legacy_local_path": None, "legacy_remote_path": None, "staging_path": None,
+        "scan_authority_tokens": {"local": {}, "remote": {}},
+        "active_scan_process": None, "local_scan_process": None, "remote_scan_process": None,
+        "progress_publication_epoch": 0, "scan_authority_publication_id": 0,
+    }
+    for field, value in defaults.items():
+        key = "_Controller__" + field
+        if not hasattr(controller, key):
+            setattr(controller, key, value)
+    controller._Controller__get_path_pair = partial(Controller._Controller__get_path_pair, controller)
+    controller._observe_automatic_placement = partial(Controller._observe_automatic_placement, controller)
 
 
 def _read_owner(controller):

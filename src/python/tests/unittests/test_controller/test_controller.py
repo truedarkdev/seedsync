@@ -94,10 +94,13 @@ from web.serialize.serialize_model import SerializeModel
 from transfer import RcloneTransferError
 from ssh import RemoteRemovePermissionError
 from web.handler.controller import ControllerHandler, WebResponseActionCallback
-from tests.pending_completion_fixture import completion_progress_field, new_completion_progress, seed_completion_progress
+from tests.pending_completion_fixture import (
+    bind_automatic_placement_observation, completion_progress_field, new_completion_progress, seed_completion_progress,
+)
 
 
 def _bind_automatic_placement_controls(controller):
+    bind_automatic_placement_observation(controller)
     controller._Controller__command_processes = CommandProcesses(lambda: None, 1)
     controller._Controller__is_explicitly_stopped = lambda *_: False
     controller._placement_command_controls = lambda: Controller._placement_command_controls(controller)
@@ -156,6 +159,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.return_value = set()
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         self.controller._Controller__model_lock = MagicMock()
+        self.controller._Controller__progress_publication_epoch = 0
+        self.controller._Controller__scan_authority_publication_id = 0
+        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
         self.controller._Controller__remote_delete_success_listeners = []
         self.controller._Controller__remote_delete_success_listeners_lock = Lock()
         self.controller._download_starts = DownloadStartLifecycle()
@@ -15474,7 +15480,7 @@ class TestController(unittest.TestCase):
                     raise RuntimeError("reader unavailable after private copy")
                 return None, None
 
-        for reader_case in ("missing", "throws", "invalid", "fresh_throws", "known_absent"):
+        for reader_case in ("missing", "throws", "invalid", "untyped_pair", "fresh_throws", "known_absent"):
             with self.subTest(reader_case=reader_case), tempfile.TemporaryDirectory() as temp_dir:
                 staging_root = os.path.join(temp_dir, "staging")
                 final_root = os.path.join(temp_dir, "final")
@@ -15495,6 +15501,10 @@ class TestController(unittest.TestCase):
                 elif reader_case == "invalid":
                     model = SimpleNamespace(
                         published_file_with_job_identity=MagicMock(return_value=(None,)),
+                    )
+                elif reader_case == "untyped_pair":
+                    model = SimpleNamespace(
+                        published_file_with_job_identity=MagicMock(return_value=[None, None]),
                     )
                 elif reader_case == "fresh_throws":
                     model = FreshReaderFailure()

@@ -6,12 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from common.path_pair import PathPair
 from controller import Controller
+from controller.pending_completion_floor import PendingCompletionProgress
 from controller.placement_boundary import (
     AutomaticPlacementAuthority, AutomaticPublicationGate, PlacementControls, PublishedPlacementSnapshot,
 )
 from controller.placement_commands import AutomaticPlacementScope
-from model import ModelFile
+from model import ActiveProgressOverlay, Model, ModelFile
 
 
 def _scope():
@@ -23,6 +25,50 @@ def _authority(proof=None):
         1, (False, 2), ("selected", "/final", "/remote", "/stage", True), 3,
         (("active", "session"),), (1, "job"), PublishedPlacementSnapshot(True), ("root",), proof,
     )
+
+
+def test_automatic_observation_joins_selected_publication_and_adopted_scan_tokens():
+    controller = Controller.__new__(Controller)
+    pair = PathPair("/remote", "/final", name="Selected", id="selected")
+    controller._Controller__path_pairs_by_id = {pair.id: pair}
+    controller._Controller__path_pair_staging_paths = {pair.id: "/stage"}
+    controller._Controller__path_pair_refresh_requested = False
+    controller._Controller__path_pair_refresh_generation = 2
+    controller._Controller__progress_publication_epoch = 3
+    controller._Controller__scan_authority_publication_id = 4
+    local = SimpleNamespace(session_token="local", generation=5)
+    controller._Controller__local_scan_process = local
+    controller._Controller__remote_scan_process = SimpleNamespace(session_token="remote", generation=6)
+    controller._Controller__active_scan_process = SimpleNamespace(session_token="active", generation=7)
+    tokens = {"local": {pair.id: ("local", 4)}, "remote": {pair.id: ("remote", 5)}}
+    controller._Controller__scan_authority_tokens = tokens
+    controller._Controller__pending_completion_progress = PendingCompletionProgress()
+    model = controller._Controller__model = Model()
+    file = ModelFile("root", False)
+    file.path_pair_id = pair.id
+    assert controller._observe_automatic_placement(file, None).published_snapshot == PublishedPlacementSnapshot(True)
+
+    file.state = ModelFile.State.DOWNLOADING
+    file.is_stoppable = True
+    model.add_file(file)
+    job = (17, "pget")
+    model.publish_active_lftp_root_counters(
+        {file.file_id: ActiveProgressOverlay(100, 1000, None, None)}, {file.file_id: job}, lambda _: True,
+    )
+    original = controller._observe_automatic_placement(file, None)
+    assert original.active_paths == (pair.id, "/final", "/remote", "/stage", True)
+    assert original.published_snapshot.job_identity == job
+    assert original.published_snapshot.file[0] == file.file_id
+
+    local.generation += 1
+    tokens["local"]["peer"] = ("local", local.generation)
+    assert controller._observe_automatic_placement(file, None) == original
+
+    tokens["local"][pair.id] = ("local", local.generation)
+    admitted = controller._observe_automatic_placement(file, None)
+    assert admitted.changes_from(original) == ("scanner_authority",)
+    local.session_token = "new-local"
+    assert controller._observe_automatic_placement(file, None).changes_from(admitted) == ("scanner_authority",)
 
 
 @pytest.mark.parametrize("action, filename, rebound, overlaps", [

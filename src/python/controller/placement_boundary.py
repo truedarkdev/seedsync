@@ -11,6 +11,7 @@ import time
 from typing import Callable, ContextManager, Generic, Iterable, Literal, Optional, Protocol, TypeVar
 
 from common import Constants
+from model import Model, ModelFile
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
@@ -45,11 +46,32 @@ class PlacementControls:
                 or any(scope.overlaps(command) for command in self.deferred))
 
 
+def placement_file_snapshot(file: ModelFile) -> tuple[object, ...]:
+    return (file.file_id, file.name, file.full_path, file.path_pair_id, file.state.name,
+            file.local_size, file.remote_size)
+
+
 @dataclass(frozen=True, slots=True)
 class PublishedPlacementSnapshot:
     known: bool
     job_identity: tuple[int, str] | None = None
     file: tuple[object, ...] | None = None
+
+    @classmethod
+    def observe(cls, model: Model, file_id: str) -> PublishedPlacementSnapshot:
+        try:
+            publication = model.published_file_with_job_identity(file_id)
+            if not isinstance(publication, tuple) or len(publication) != 2:
+                return cls(False)
+            file, job = publication
+            if file is not None and not isinstance(file, ModelFile):
+                return cls(False)
+            if job is not None and (not isinstance(job, tuple) or len(job) != 2 or
+                                    type(job[0]) is not int or not isinstance(job[1], str)):
+                return cls(False)
+            return cls(True, job, placement_file_snapshot(file) if file is not None else None)
+        except Exception:
+            return cls(False)
 
 
 @dataclass(frozen=True, slots=True)

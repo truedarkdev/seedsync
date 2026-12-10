@@ -153,7 +153,7 @@ from .scan.source_settlement import (
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
-from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate, PublishedPlacementSnapshot
+from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
 from .placement_completion import DownloadCompletion, commit_terminal_markers
 from .settled_copy_recovery import CopyRecoverySource
@@ -3332,102 +3332,9 @@ class _AutomaticMoveBoundary:
             scope, file.name, self.__snapshot, refresh_lock, getattr(controller, "_placement_command_controls", None),
         )
 
-    @staticmethod
-    def __file_snapshot(file: object) -> tuple[object, ...]:
-        state = getattr(file, "state", None)
-        state_name = getattr(state, "name", None)
-        return (
-            getattr(file, "file_id", None),
-            getattr(file, "name", None),
-            getattr(file, "full_path", None),
-            getattr(file, "path_pair_id", None),
-            state_name,
-            getattr(file, "local_size", None),
-            getattr(file, "remote_size", None),
-            getattr(file, "modified", None),
-        )
-
     def __capture_authority(self) -> AutomaticPlacementAuthority:
-        controller = self.__controller
-        file_id = self.__file.file_id
-        path_pair_id = self.__file.path_pair_id
-        refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
-        refresh = (None, None) if refresh_lock is None else (
-            getattr(controller, "_Controller__path_pair_refresh_requested", None),
-            getattr(controller, "_Controller__path_pair_refresh_generation", None),
-        )
-
-        pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
-        pair = pairs.get(path_pair_id) if path_pair_id is not None and isinstance(pairs, dict) else None
-        staging_paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
-        selected_staging = staging_paths.get(path_pair_id) \
-            if path_pair_id is not None and isinstance(staging_paths, dict) else None
-        active_paths = (
-            path_pair_id,
-            getattr(pair, "local_path", None) if pair is not None else
-            getattr(controller, "_Controller__legacy_local_path", None),
-            getattr(pair, "remote_path", None) if pair is not None else
-            getattr(controller, "_Controller__legacy_remote_path", None),
-            selected_staging if path_pair_id is not None else
-            getattr(controller, "_Controller__staging_path", None),
-            pair is not None if path_pair_id is not None else True,
-        )
-
-        scanner_authority = []
-        scan_tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
-        for side in ("active", "local", "remote"):
-            process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
-            # A scanner worker's generation advances when scan work starts,
-            # before its result is adopted as authority by this updater.  It
-            # is not a committed lifecycle fence; retain the stable process
-            # session and selected-pair result tokens below.
-            scanner_authority.append((
-                side,
-                getattr(process, "session_token", None),
-            ))
-            if side in ("local", "remote"):
-                tokens = scan_tokens.get(side, {}) if isinstance(scan_tokens, dict) else {}
-                scanner_authority.append((side, tokens.get(path_pair_id) if isinstance(tokens, dict) else None))
-
-        publication = controller._Controller__pending_completion_progress.record(file_id).publication
-        pending_job_identity = getattr(publication, "job_identity", None)
-        independent = _pending_regular_proof_current(controller, file_id, self.__own_fence)
-        if independent is not None:
-            pending_job_identity = (pending_job_identity,
-                getattr(controller, "_Controller__pending_regular_retirements", {}).get(file_id), id(independent),
-                independent.get("source_identity"), independent.get("scan_session"), independent.get("scan_generation"))
-        model = getattr(controller, "_Controller__model", None)
-        published_reader = getattr(model, "published_file_with_job_identity", None)
-        published_snapshot = PublishedPlacementSnapshot(False)
-        if callable(published_reader):
-            try:
-                published = published_reader(file_id)
-                if isinstance(published, tuple) and len(published) == 2:
-                    published_file, published_identity = published
-                    valid_file = published_file is None or isinstance(published_file, ModelFile)
-                    valid_identity = published_identity is None or (
-                        isinstance(published_identity, tuple) and len(published_identity) == 2 and
-                        type(published_identity[0]) is int and isinstance(published_identity[1], str)
-                    )
-                    if valid_file and valid_identity:
-                        published_snapshot = PublishedPlacementSnapshot(
-                            True, published_identity,
-                            self.__file_snapshot(published_file) if published_file is not None else None,
-                        )
-            except Exception:
-                published_snapshot = PublishedPlacementSnapshot(False)
-
-        return AutomaticPlacementAuthority(
-            getattr(controller, "_Controller__progress_publication_epoch", None),
-            refresh,
-            active_paths,
-            getattr(controller, "_Controller__scan_authority_publication_id", None),
-            tuple(scanner_authority),
-            pending_job_identity,
-            published_snapshot,
-            self.__file_snapshot(self.__file),
-            independent,
-        )
+        proof = _pending_regular_proof_current(self.__controller, self.__file.file_id, self.__own_fence)
+        return self.__controller._observe_automatic_placement(self.__file, proof)
 
     def __record(self, phase: str, decision: str, reason: Optional[str] = None,
                  duration_ms: Optional[int] = None,
