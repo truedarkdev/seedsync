@@ -10828,6 +10828,7 @@ class ModelUpdater(_ControllerCoreAccess):
             controller, lftp_statuses, displayed_lftp_statuses,
         )
         retired_queue_dispatches: set[tuple[str, Optional[str], Optional[str]]] = set()
+        retired_final_folder_file_ids: set[str] = set()
         if lftp_status_snapshot_fresh and lftp_status_poll_healthy:
             reconcile_pending_queues = getattr(
                 controller, "_reconcile_pending_queue_dispatches_from_fresh_status", None
@@ -10863,6 +10864,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         controller, "_Controller__malformed_status_only_file_ids", set(),
                     ),
                     poll_correlation=lftp_status_poll_correlation,
+                    retired_final_folder_file_ids=retired_final_folder_file_ids,
                 )
                 if isinstance(reconciled_dispatches, set):
                     retired_queue_dispatches = {
@@ -10883,6 +10885,11 @@ class ModelUpdater(_ControllerCoreAccess):
             confirm_download_starts = getattr(controller, "_confirm_fresh_healthy_download_starts", None)
             if callable(confirm_download_starts):
                 confirm_download_starts(lftp_statuses)
+        if retired_final_folder_file_ids:
+            displayed_lftp_statuses = [
+                status for status in displayed_lftp_statuses
+                if status.file_id not in retired_final_folder_file_ids
+            ]
         # When this same tick also carries both final scan sides, do not keep
         # a synthetic Queue row in front of the newly handed-off completion:
         # it would delay an otherwise exact fast GET by one extra idle update.
@@ -11709,7 +11716,12 @@ class ModelUpdater(_ControllerCoreAccess):
         # Status identities scope active scanner roots.  Publish them to the
         # builder first so a same-tick active result cannot create an unscoped
         # alias beside an already-scoped model root.
-        model_builder.set_lftp_statuses(lftp_statuses)
+        if retired_final_folder_file_ids:
+            model_builder.set_lftp_statuses(
+                lftp_statuses, retired_final_folder_file_ids=retired_final_folder_file_ids,
+            )
+        else:
+            model_builder.set_lftp_statuses(lftp_statuses)
         persisted_display_floors = getattr(controller._Controller__persist, "display_progress_floors", None)
         persisted_floors_setter = getattr(model_builder, "set_persisted_display_progress_floors", None)
         if isinstance(model_builder, ModelBuilder) and isinstance(persisted_display_floors, dict) and \
@@ -12923,6 +12935,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 if len(authoritative_pair_delta_builds) == 1 else None
             pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_PREREQUISITES
             pair_safe = pair_build is not None and pair_build.path_pair_id is not None and \
+                not retired_final_folder_file_ids and \
                 (bool(getattr(controller, "_Controller__startup_recovery_done", False)) or
                  bool(getattr(controller, "_Controller__pending_completion_file_names", set()))) and \
                 callable(pair_authorizer) and callable(pair_adopter)
@@ -13678,7 +13691,8 @@ class ModelUpdater(_ControllerCoreAccess):
                 getattr(controller, "_Controller__pending_completion_file_names", set())
             ) and not bool(getattr(controller, "_Controller__pending_queue_dispatches", {})) and \
             overlay_admission_outcome != "status_identity"
-        full_build_triggered = candidate_lifecycle_triggered or late_older_overlay_reconciliation_required or (
+        full_build_triggered = bool(retired_final_folder_file_ids) or candidate_lifecycle_triggered or \
+            late_older_overlay_reconciliation_required or (
             model_builder.has_changes() and (not progressive_delta_eligible or active_transfer_delta_rejected) and \
             not authoritative_pair_delta_applied and not defer_nonfresh_active_only_inputs and \
             not active_progress_overlay_applied
@@ -13868,7 +13882,7 @@ class ModelUpdater(_ControllerCoreAccess):
         lifecycle_publication_subject_ids: set[str] = set()
         lifecycle_publication_build_kind = "none"
         private_effective_join = None
-        if full_build_triggered and lane is not None and lane.can_start:
+        if full_build_triggered and not retired_final_folder_file_ids and lane is not None and lane.can_start:
             # Scheduling a disjoint render can use a current previously
             # accepted owner census. Numeric projection below and the final
             # paired return still require this tick's genuinely fresh poll.
