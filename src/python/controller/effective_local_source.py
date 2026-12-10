@@ -1,5 +1,6 @@
 """Choose which already-acquired Local evidence supplies a root model."""
 
+from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 from common.breadcrumb_trace import opaque_trace_correlation
@@ -37,6 +38,7 @@ class RetainedSourceEvidence(NamedTuple):
 class EffectiveLocalSelection(NamedTuple):
     source: Literal["local", "active", "split"]
     reason: str
+    retain_for_presentation_only: bool = False
 
 
 def select_effective_local_source(
@@ -49,9 +51,9 @@ def select_effective_local_source(
     if retained.selected_final_over_empty_stage:
         return EffectiveLocalSelection("local", "selected_final_retained_over_empty_staging")
     if retained.retired_final_over_empty_stage:
-        return EffectiveLocalSelection("local", "local_retained_over_empty_active_staging")
+        return EffectiveLocalSelection("local", "local_retained_over_empty_active_staging", True)
     if retained.counterless_mirror_final_over_empty_stage:
-        return EffectiveLocalSelection("local", "local_retained_during_counterless_mirror")
+        return EffectiveLocalSelection("local", "local_retained_during_counterless_mirror", True)
     if retained.remote_indicates_newer is False:
         return EffectiveLocalSelection("local", "local_retained_over_active_staging")
     return EffectiveLocalSelection("active", "active_selected")
@@ -63,23 +65,39 @@ def has_staging_descendant(source: SystemFile) -> bool:
     )
 
 
-def effective_local_covers_completion(remote: SystemFile | None, local: SystemFile | None) -> bool:
-    """Apply collision and staging-extra coverage on a selected Local tree."""
-    def covers(source: SystemFile | None, effective: SystemFile | None, *, root: bool = False) -> bool:
-        if source is None or effective is None or source.is_dir != effective.is_dir or effective.has_staging_collision:
+def effective_local_covers_completion(
+        remote: SystemFile | None, local: SystemFile | None, *, terminal_collision: bool = False,
+        collision_leaf_observer: Callable[[SystemFile, SystemFile, bool], None] | None = None,
+) -> bool:
+    """Check size coverage for ordinary completion or terminal collision classification.
+
+    Terminal collision classification tolerates collision metadata and always
+    requires matching leaves. Ordinary completion rejects collisions and
+    retains the historical root-only aggregate Stage fallback.
+    """
+    def covers(source: SystemFile | None, effective: SystemFile | None,
+               ancestor_has_collision: bool = False, *, root: bool = False) -> bool:
+        if source is None or effective is None or source.is_dir != effective.is_dir or \
+                (not terminal_collision and effective.has_staging_collision):
             return False
         if not source.is_dir:
+            if collision_leaf_observer is not None:
+                try:
+                    collision_leaf_observer(source, effective, ancestor_has_collision or effective.has_staging_collision)
+                except Exception:
+                    pass
             return effective.size >= source.size
         local_children = {child.name: child for child in effective.iter_children()}
         remote_children = {child.name: child for child in source.iter_children()}
         # Some backends report a complete Stage total without a child scan.
         # Such a checkpoint cannot substitute for a nested remote subtree.
-        if root and not local_children and effective.is_staging and effective.size >= source.size:
+        if root and not terminal_collision and not local_children and effective.is_staging and effective.size >= source.size:
             return True
-        if any(child.has_staging_collision or has_staging_descendant(child)
+        if any((not terminal_collision and child.has_staging_collision) or has_staging_descendant(child)
                for name, child in local_children.items() if name not in remote_children):
             return False
-        return all(covers(child, local_children.get(name)) for name, child in remote_children.items())
+        collision = collision_leaf_observer is not None and (ancestor_has_collision or effective.has_staging_collision)
+        return all(covers(child, local_children.get(name), collision) for name, child in remote_children.items())
 
     return covers(remote, local, root=True)
 

@@ -1335,6 +1335,54 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(975, rendered.transferred_size)
         self.assertEqual(97, rendered.download_progress)
 
+    def test_authoritative_pair_coverage_shares_scan_cut_without_presentation_retention(self):
+        pair, name = "pair-a", "release"
+        file_id = ModelFile.build_file_id(name, pair)
+        stamp = 1_700_000_000_000_000_000
+        for mode in ("split", "retained", "counterless", "transient"):
+            with self.subTest(mode=mode):
+                remote = SystemFile(name, 20, True, mtime_ns=stamp + 2_000_000_000)
+                local = SystemFile(name, 20, True, mtime_ns=stamp)
+                active = SystemFile(name, 10 if mode == "split" else 0, True, is_staging=True)
+                for root in (remote, local, active):
+                    root.path_pair_id = pair
+                for leaf in ("final.bin", "payload.bin"):
+                    remote.add_child(SystemFile(leaf, 10, mtime_ns=stamp))
+                    local.add_child(SystemFile(
+                        leaf, 10, is_staging=mode == "split" and leaf == "payload.bin", mtime_ns=stamp,
+                    ))
+                if mode == "split":
+                    active.add_child(SystemFile("payload.bin", 10, is_staging=True, mtime_ns=stamp))
+                builder = ModelBuilder()
+                scheduled_local = [] if mode == "transient" else [local]
+                builder.set_local_files(scheduled_local)
+                builder.set_remote_files([remote])
+                if mode == "transient":
+                    builder.set_transient_final_sources({file_id: local})
+                else:
+                    builder.set_active_files([active])
+                if mode == "counterless":
+                    status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+                    status.path_pair_id = pair
+                    builder.set_lftp_statuses([status])
+                full = builder.build_model().get_file(file_id)
+                self.assertTrue(full.complete_local_coverage)
+                self.assertEqual(mode == "split", builder.has_complete_local_coverage(file_id))
+                candidate = builder.build_authoritative_pair_roots(
+                    pair, scheduled_local, [remote], set(), defer_render=True,
+                )
+                self.assertIsNotNone(candidate)
+                assert candidate is not None
+                merge = ModelBuilder._ModelBuilder__merge_active_split_root
+                with patch.object(ModelBuilder, "_ModelBuilder__merge_active_split_root", wraps=merge) as visits:
+                    builder.render_authoritative_pair_if_current(candidate)
+                self.assertEqual(mode == "split", file_id in candidate.complete_local_coverage_file_ids)
+                self.assertEqual(
+                    SerializeModel._SerializeModel__model_file_to_json_dict(full),
+                    SerializeModel._SerializeModel__model_file_to_json_dict(candidate.model.get_file(file_id)),
+                )
+                self.assertEqual(int(mode == "split"), sum(call.args[0] is local for call in visits.call_args_list))
+
     def test_authoritative_pair_adoption_preserves_later_invalidation(self):
         old = SystemFile("old.bin", 10, False)
         old.path_pair_id = "pair-a"

@@ -115,17 +115,49 @@ def test_source_selection_keeps_split_and_empty_stage_reasons_distinct():
     for evidence in (SplitSourceEvidence(strict_final_leaf=True),
                      SplitSourceEvidence(portable_unshadowed_final=True),
                      SplitSourceEvidence(collision_descendant=True)):
-        assert select_effective_local_source(evidence, local) == ("split", "split_merge")
+        assert select_effective_local_source(evidence, local) == ("split", "split_merge", False)
 
     split = SplitSourceEvidence()
-    assert select_effective_local_source(split, local) == ("local", "local_staging_retained")
+    assert select_effective_local_source(split, local) == ("local", "local_staging_retained", False)
     assert select_effective_local_source(split, RetainedSourceEvidence(
         retired_final_over_empty_stage=True,
-    )) == ("local", "local_retained_over_empty_active_staging")
+    )) == ("local", "local_retained_over_empty_active_staging", True)
+    assert select_effective_local_source(split, RetainedSourceEvidence(
+        counterless_mirror_final_over_empty_stage=True,
+    )) == ("local", "local_retained_during_counterless_mirror", True)
     assert select_effective_local_source(split, RetainedSourceEvidence(
         selected_final_over_empty_stage=True,
-    )) == ("local", "selected_final_retained_over_empty_staging")
-    assert select_effective_local_source(split, RetainedSourceEvidence()) == ("active", "active_selected")
+    )) == ("local", "selected_final_retained_over_empty_staging", False)
+    assert select_effective_local_source(split, RetainedSourceEvidence()) == ("active", "active_selected", False)
+
+
+def test_terminal_collision_coverage_preserves_ordered_leaf_evidence():
+    from controller.effective_local_source import effective_local_covers_completion
+
+    remote = SystemFile("release", 20, True)
+    remote.add_child(SystemFile("first", 100))
+    remote.add_child(SystemFile("second", 10))
+    remote.add_child(SystemFile("first", 10))
+    local = SystemFile("release", 20, True)
+    local.has_staging_collision = True
+    local.add_child(SystemFile("first", 1))
+    local.add_child(SystemFile("second", 10))
+    local.add_child(SystemFile("first", 10))
+    seen = []
+
+    def observe(source, target, collision):
+        seen.append((source.name, source.size, target.size, collision))
+        raise RuntimeError("optional observation failed")
+
+    assert effective_local_covers_completion(
+        remote, local, terminal_collision=True, collision_leaf_observer=observe,
+    )
+    assert seen == [("first", 10, 10, True), ("second", 10, 10, True)]
+    assert not effective_local_covers_completion(remote, local)
+
+    staged = SystemFile("release", 20, True, is_staging=True)
+    assert effective_local_covers_completion(remote, staged)
+    assert not effective_local_covers_completion(remote, staged, terminal_collision=True)
 
 
 def test_single_root_coverage_uses_only_selected_split_source():

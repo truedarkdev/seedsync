@@ -4804,49 +4804,6 @@ class ModelBuilder:
         return result
 
     @staticmethod
-    def __effective_local_tree_covers_remote_leaves_allowing_collision(
-            remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
-            leaf_observer: Optional[Callable[[SystemFile, SystemFile, bool], None]] = None,
-            ancestor_has_collision: bool = False) -> bool:
-        """Prove every remote leaf is locally complete without trusting extras.
-
-        Terminal collision handling intentionally allows collision metadata on
-        matched remote paths, but must not treat a root aggregate as complete
-        when a remote leaf is partial or an unmatched staging branch inflates
-        the byte total.
-        """
-        if remote_file is None or local_file is None or remote_file.is_dir != local_file.is_dir:
-            return False
-        if not remote_file.is_dir:
-            if leaf_observer is not None:
-                try:
-                    leaf_observer(
-                        remote_file, local_file,
-                        ancestor_has_collision or local_file.has_staging_collision,
-                    )
-                except Exception:
-                    pass
-            return local_file.size >= remote_file.size
-
-        remote_children = {child.name: child for child in remote_file.iter_children()}
-        local_children = {child.name: child for child in local_file.iter_children()}
-        if any(
-                child.is_staging or has_staging_descendant(child)
-                for name, child in local_children.items()
-                if name not in remote_children
-        ):
-            return False
-        return all(
-            ModelBuilder.__effective_local_tree_covers_remote_leaves_allowing_collision(
-                remote_child,
-                local_children.get(remote_child.name),
-                leaf_observer,
-                ancestor_has_collision or local_file.has_staging_collision,
-            )
-            for remote_child in remote_children.values()
-        )
-
-    @staticmethod
     def __final_tree_matches_remote(
             remote: SystemFile, local: Optional[SystemFile],
     ) -> bool:
@@ -5005,6 +4962,7 @@ class ModelBuilder:
             private_selection: Optional[dict] = None,
             retain_final_for_model: bool = False,
             only_file_id: Optional[str] = None,
+            completion_active_sources: Optional[dict[str, SystemFile]] = None,
     ) -> Dict[str, SystemFile]:
         if only_file_id is None:
             effective_local_files = self.__local_files()
@@ -5048,6 +5006,8 @@ class ModelBuilder:
                 )
             elif choice.source == "active":
                 effective_local_files[file_id] = active_file
+            elif completion_active_sources is not None and choice.retain_for_presentation_only:
+                completion_active_sources[file_id] = active_file
         return effective_local_files
 
     @staticmethod
@@ -5591,14 +5551,14 @@ class ModelBuilder:
         )
 
         def render(staged: _AuthoritativePairBuild) -> None:
-            staged.model = partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids)
+            staged.model = partial.build_model(
+                diagnostic_target_root_ids=diagnostic_target_root_ids,
+                private_completion_coverage=staged.complete_local_coverage_file_ids,
+            )
             staged.unresolved_staging_collision_file_ids = partial.get_unresolved_staging_collision_file_ids()
             staged.terminalizable_staging_collision_file_ids = partial.get_terminalizable_staging_collision_file_ids()
             staged.recent_live_transfer_snapshots = dict(partial.__recent_live_transfer_snapshots)
             staged.retained_stopped_transfer_snapshots = dict(partial.__retained_stopped_transfer_snapshots)
-            staged.complete_local_coverage_file_ids = {
-                file_id for file_id in selected_root_ids if partial.has_complete_local_coverage(file_id)
-            }
 
         if defer_render:
             pair_build.render = render
@@ -7577,13 +7537,14 @@ class ModelBuilder:
             private_selected_callback: Optional[Callable[[
                 Optional[SystemFile], Optional[SystemFile], Optional[SystemFile], str,
             ], None]] = None,
+            private_completion_coverage: Optional[set[str]] = None,
     ) -> Model:
         local_scan_authority = self.__normalize_current_local_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
             local_scan_scope_tokens,
         )
         if self.__cached_model is not None:
-            if self.__cached_model_local_scan_authority == local_scan_authority:
+            if self.__cached_model_local_scan_authority == local_scan_authority and private_completion_coverage is None:
                 if isinstance(diagnostic_target_root_ids, (tuple, list, set, frozenset)) and \
                         diagnostic_target_root_ids:
                     context = self.__input_witness_context(diagnostic_target_root_ids)
@@ -7618,10 +7579,23 @@ class ModelBuilder:
         private_selection = None
         if private_selected_root_id is not None and private_selected_callback is not None:
             private_selection = {"root_id": private_selected_root_id, "reason": "retained_or_transient"}
+        completion_active_sources = {} if private_completion_coverage is not None else None
         effective_local_files = self.__build_effective_local_files(
             input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
-            retain_final_for_model=True,
+            retain_final_for_model=True, completion_active_sources=completion_active_sources,
         )
+        remote_files = self.__remote_files()
+        if private_completion_coverage is not None:
+            # The pair receipt uses the same scan cut with conservative Local
+            # selection. Presentation-only retention and transient Final
+            # sources must not become lifecycle coverage.
+            assert completion_active_sources is not None
+            private_completion_coverage.update(
+                file_id for file_id, remote in remote_files.items()
+                if effective_local_covers_completion(
+                    remote, completion_active_sources.get(file_id) or effective_local_files.get(file_id),
+                )
+            )
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
         candidate_local_source_origins: dict[str, str] = {}
@@ -7678,10 +7652,10 @@ class ModelBuilder:
                     except Exception:
                         pass
                 leaf_observer = capture_cached_collision_leaf
-            if self.__effective_local_tree_covers_remote_leaves_allowing_collision(
-                    self.__remote_file(file_id), effective_local_files.get(file_id), leaf_observer):
+            if effective_local_covers_completion(
+                    self.__remote_file(file_id), effective_local_files.get(file_id),
+                    terminal_collision=True, collision_leaf_observer=leaf_observer):
                 self.__cached_terminalizable_staging_collision_file_ids.add(file_id)
-        remote_files = self.__remote_files()
         all_file_ids: set[str] = set(effective_local_files).union(remote_files)
         for status_file_id, status in self.__lftp_statuses.items():
             if status_file_id not in all_file_ids and \
