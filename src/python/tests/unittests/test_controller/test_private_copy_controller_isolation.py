@@ -998,7 +998,8 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 )
                 controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
                 controller.process()
-                assert intent.stop_restore is controller._Controller__collision_settlement.settled
+                assert controller._Controller__collision_settlement.claim is claim
+                assert intent.stop_settlement.callbacks is not None
                 assert not stop_results and not cancelled_queue
                 start = time.monotonic()
                 controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, queue_results))
@@ -1231,7 +1232,8 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                     controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
                     controller.process()
                     assert not stop_results and not target_results and not source.exists()
-                    assert controller._Controller__deferred_queue_intents[target_id].stop_restore is settlement.settled
+                    assert controller._Controller__collision_settlement is settlement
+                    assert controller._Controller__deferred_queue_intents[target_id].stop_settlement.callbacks is not None
                 if scenario == "refresh":
                     controller.refresh_path_pairs()
                     controller.process()

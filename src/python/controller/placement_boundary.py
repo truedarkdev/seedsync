@@ -151,24 +151,34 @@ class ChildPublicationBoundary:
         return NativeChildPublishStep.RENAME if submitted else NativeChildPublishStep.RENAME_BUSY
 
     def run_if_scope_current(self, operation: Optional[Callable[[], object]] = None, *,
-                             native_already_renamed: bool = False,
                              additional_scope: PlacementCommandScope | None = None) -> bool:
-        scope = self._fence.scope
         with self._fence.controls() as controls:
-            if (not self._scope_epoch_current()
-                    or (not native_already_renamed and self._batch_authority_current is not None
-                        and not self._batch_authority_current())
-                    or (controls.stopped(scope.root, scope.pair_id) and
-                        (self._stopped_parent_authorized is None or
-                         (not native_already_renamed and not self._stopped_parent_authorized())))
-                    or controls.stopped(scope.child, scope.pair_id) != self._expected_child_stop
-                    or controls.overlaps(scope)
-                    or (additional_scope is not None and controls.overlaps(additional_scope))
-                    or (self._prepared_source_current is not None and not self._prepared_source_current())):
+            if not self._controls_allow_publication(controls, False, additional_scope):
                 return False
             if operation is not None:
                 operation()
             return True
+
+    def native_completion_is_current(self, controls: PlacementControls) -> bool:
+        # A strict rename has no private copy source to prove. Never invoke
+        # a copy filesystem callback while adopting an already moved inode.
+        return (self._prepared_source_current is None
+                and self._controls_allow_publication(controls, native_already_renamed=True))
+
+    def _controls_allow_publication(
+            self, controls: PlacementControls, native_already_renamed: bool,
+            additional_scope: PlacementCommandScope | None = None,
+    ) -> bool:
+        scope = self._fence.scope
+        return (self._scope_epoch_current()
+                and (native_already_renamed or self._batch_authority_current is None or self._batch_authority_current())
+                and (not controls.stopped(scope.root, scope.pair_id)
+                     or (self._stopped_parent_authorized is not None
+                         and (native_already_renamed or self._stopped_parent_authorized())))
+                and controls.stopped(scope.child, scope.pair_id) == self._expected_child_stop
+                and not controls.overlaps(scope)
+                and (additional_scope is None or not controls.overlaps(additional_scope))
+                and (self._prepared_source_current is None or self._prepared_source_current()))
 
 
 @dataclass

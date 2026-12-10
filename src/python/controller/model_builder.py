@@ -1247,9 +1247,6 @@ class ModelBuilder:
             "partial": 0,
             "extra_staging": 0,
             "collision": 0,
-            # Internal-only marker; it is removed before the breadcrumb is
-            # constructed so the public aggregate remains strictly bounded.
-            "_unmatched_collision": 0,
         }
 
         def increment(key: str, amount: int = 1) -> None:
@@ -1263,7 +1260,6 @@ class ModelBuilder:
                 return
             if candidate.has_staging_collision:
                 increment("collision")
-                increment("_unmatched_collision")
             if candidate.is_staging:
                 # Count staging nodes, not only leaves, so an empty staging
                 # directory remains observable as an unmatched extra.
@@ -1358,7 +1354,6 @@ class ModelBuilder:
             counts: dict[str, int],
             type_relations: dict[str, str],
             promotion_reason: Optional[str] = None,
-            unmatched_collision: bool = False,
     ) -> str:
         if decision_kind == "promotion" and not outcome and promotion_reason is not None and \
                 promotion_reason.startswith("queued"):
@@ -1371,10 +1366,8 @@ class ModelBuilder:
             return "local_absent"
         if any(value == "mismatch" for value in type_relations.values()):
             return "type_mismatch"
-        if unmatched_collision:
-            return "unmatched_collision"
         if counts["collision"]:
-            return "collision"
+            return "unmatched_collision"
         if counts["partial"]:
             return "partial"
         if counts["missing"]:
@@ -1398,13 +1391,15 @@ class ModelBuilder:
             local: Optional[SystemFile],
             status: Optional[LftpJobStatus],
             promotion_reason: Optional[str] = None,
-    ) -> None:
-        """Emit one bounded aggregate mixed-root decision when useful."""
+            *, observed_counts: Optional[dict[str, int]] = None,
+    ) -> Optional[dict[str, int]]:
+        """Emit one decision and retain the root's diagnostic-only counts for this render."""
         if not self.__is_mixed_root_trace_enabled():
-            return
+            return observed_counts
         try:
-            counts = self.__mixed_root_coverage_counts(remote, local)
-            unmatched_collision = counts.pop("_unmatched_collision", 0) > 0
+            if observed_counts is None:
+                observed_counts = self.__mixed_root_coverage_counts(remote, local)
+            counts = observed_counts.copy()
             type_relations = self.__mixed_root_type_relations(remote, local, status)
             if decision_kind == "promotion" and not outcome and promotion_reason == "queued":
                 status_state = getattr(status, "state", None) if status is not None else None
@@ -1419,7 +1414,6 @@ class ModelBuilder:
                 counts,
                 type_relations,
                 promotion_reason,
-                unmatched_collision,
             )
             stage = "mixed_root_{}".format(decision_kind)
             correlation = opaque_trace_correlation(file_id)
@@ -1469,12 +1463,12 @@ class ModelBuilder:
             changed_result = previous is not None and not unchanged_retained
             if outcome and not changed_result:
                 self.__remember_trace_signature(signature_key, decision_signature, True)
-                return
+                return observed_counts
 
             breadcrumb = self.__stop_resume_trace_breadcrumb
             if breadcrumb is None or not callable(getattr(breadcrumb, "record", None)):
                 self.__remember_trace_signature(signature_key, decision_signature, True)
-                return
+                return observed_counts
             record_outcome = breadcrumb.record(
                 "model_builder",
                 "mixed_root_decision",
@@ -1498,6 +1492,7 @@ class ModelBuilder:
             )
         except Exception:
             self.logger.debug("Ignoring mixed-root breadcrumb failure", exc_info=True)
+        return observed_counts
 
     def __record_model_presentation_anomaly(self, model_file: ModelFile) -> None:
         """Emit identity-free evidence for a raw/visible or root/child split."""
@@ -7604,8 +7599,10 @@ class ModelBuilder:
                     not self.__has_staging_ambiguity_descendant(
                         local, candidate_final_provenance=True)):
                 candidate_local_source_origins[file_id] = local_origin = "final"
+            # Coverage and promotion observe the same effective Local and Remote sources.
+            mixed_root_counts = None
             if mixed_root_trace_enabled:
-                self.__record_mixed_root_decision(
+                mixed_root_counts = self.__record_mixed_root_decision(
                     file_id,
                     "coverage",
                     model_file.complete_local_coverage,
@@ -7669,6 +7666,8 @@ class ModelBuilder:
                 check_stage_bytes=status is None and not is_stopped and staged_source_covers_completion(remote, local),
             )
             self.__estimate_eta(model_file)
+            mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
+            initial_root_state = model_file.state
             incomplete_children, arbitration_source = self.__check_root_downloaded(
                 file_id,
                 model_file,
@@ -7680,6 +7679,26 @@ class ModelBuilder:
                 arbitration_source,
                 rendered_children,
             )
+            if mixed_root_trace_enabled and initial_root_state in (
+                    ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED,
+            ):
+                promoted = model_file.state == ModelFile.State.DOWNLOADED
+                promotion_reason = None
+                if not promoted:
+                    if is_stopped:
+                        promotion_reason = "explicit_stop"
+                    elif initial_root_state == ModelFile.State.QUEUED:
+                        promotion_reason = "queued"
+                    elif model_file.is_dir and incomplete_children:
+                        promotion_reason = "child_incomplete"
+                    elif initial_root_state == ModelFile.State.DOWNLOADING:
+                        promotion_reason = "completion_unproven"
+                    else:
+                        promotion_reason = "not_eligible"
+                self.__record_mixed_root_decision(
+                    file_id, "promotion", promoted, remote, local, status, promotion_reason,
+                    observed_counts=mixed_root_counts,
+                )
             awaiting_child_placement = (
                 model_file.state == ModelFile.State.DEFAULT and model_file.complete_local_coverage
                 and local_origin == "staging" and remote is not None and remote.is_dir
@@ -8563,8 +8582,6 @@ class ModelBuilder:
         rendered_children: _RenderedChildren,
     ) -> Tuple[bool, str]:
         incomplete_children = False
-        mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
-        initial_root_state = model_file.state
         stage_leaf_bytes_complete = rendered_children.stage_leaf_bytes_complete
         staged_promotion = None
 
@@ -8652,33 +8669,6 @@ class ModelBuilder:
             model_file.download_progress = 100
             model_file.downloading_speed = None
             model_file.eta = None
-
-        if mixed_root_trace_enabled and initial_root_state in (
-                ModelFile.State.DEFAULT,
-                ModelFile.State.DOWNLOADING,
-                ModelFile.State.QUEUED,
-        ):
-            promotion_reason = None
-            if model_file.state != ModelFile.State.DOWNLOADED:
-                if is_stopped:
-                    promotion_reason = "explicit_stop"
-                elif initial_root_state == ModelFile.State.QUEUED:
-                    promotion_reason = "queued"
-                elif model_file.is_dir and incomplete_children:
-                    promotion_reason = "child_incomplete"
-                elif initial_root_state == ModelFile.State.DOWNLOADING:
-                    promotion_reason = "completion_unproven"
-                else:
-                    promotion_reason = "not_eligible"
-            self.__record_mixed_root_decision(
-                file_id,
-                "promotion",
-                model_file.state == ModelFile.State.DOWNLOADED,
-                remote,
-                local,
-                status,
-                promotion_reason,
-            )
 
         return incomplete_children, arbitration_source
 

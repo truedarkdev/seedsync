@@ -39,7 +39,7 @@ from controller.lftp_operation_owner import LftpOperationOwner, lftp_executor_ex
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
-from controller.queue_retry import InitialScanWait
+from controller.queue_retry import DeferredQueueRetirement, InitialScanWait
 from controller.startup_resume import StartupCheckpoint
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -8680,7 +8680,8 @@ class TestController(unittest.TestCase):
                 None, sidecar, file.path_pair_id, None,
             )
             self.assertIsNone(self.controller._Controller__deferred_collision_claim_match(root_intent))
-            self.assertFalse(self.controller._Controller__cancel_matching_deferred_collision_claim(root_intent))
+            self.assertIs(DeferredQueueRetirement.BLOCKED,
+                          self.controller._Controller__cancel_matching_deferred_collision_claim(root_intent))
         finally:
             temp_dir.cleanup()
 
@@ -18944,7 +18945,8 @@ class TestController(unittest.TestCase):
             queued.put(command)
 
         with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
-                          side_effect=lambda intent: intent.command is settled):
+                          side_effect=lambda intent: DeferredQueueRetirement.RETIRED
+                          if intent.command is settled else DeferredQueueRetirement.RESTORING):
             self.controller._Controller__retire_deferred_queues_for_refresh()
 
         self.assertEqual([waiting, retained, peer_stop, replacement], list(queued.queue))
@@ -18966,7 +18968,8 @@ class TestController(unittest.TestCase):
             intents[name] = intent
             self.controller._Controller__command_queue.put(queue_command)
 
-        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim", return_value=True):
+        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
+                          return_value=DeferredQueueRetirement.RETIRED):
             self.controller._Controller__retire_deferred_queues_for_refresh()
 
         self.assertFalse(intents)
@@ -18985,7 +18988,7 @@ class TestController(unittest.TestCase):
             queued.put(command)
 
         with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
-                          side_effect=[True, OSError("restoration unavailable")]):
+                          side_effect=[DeferredQueueRetirement.RETIRED, OSError("restoration unavailable")]):
             with self.assertRaisesRegex(OSError, "restoration unavailable"):
                 self.controller._Controller__retire_deferred_queues_for_refresh()
 
@@ -21463,13 +21466,13 @@ class TestController(unittest.TestCase):
 
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
-            intent = self.controller._Controller__deferred_queue_intents[file.file_id]
             self.controller.queue_command(
                 Controller.Command(Controller.Command.Action.STOP, file.file_id)
             )
             self.controller._Controller__process_commands()
-            if intent.stop_restore is not None:
-                intent.stop_restore.result(timeout=2)
+            cancellation = self.controller._Controller__collision_settlement
+            if cancellation is not None:
+                cancellation.settled.result(timeout=2)
             self.controller._Controller__process_commands()
 
             self.controller._Controller__lftp.queue.assert_not_called()
@@ -21540,8 +21543,8 @@ class TestController(unittest.TestCase):
                 intent = self.controller._Controller__deferred_queue_intents[file.file_id]
                 cancellation = self.controller._Controller__collision_settlement
                 cancellation.attempt.result(timeout=2)
-                self.assertIs(intent.stop_restore, cancellation.settled)
-                self.assertFalse(intent.stop_restore.done())
+                self.assertIs(cancellation.claim, self.controller._Controller__collision_compare_claim)
+                self.assertFalse(cancellation.settled.done())
                 intent.stop_settlement.deadline = 0.0
                 self.controller._Controller__process_commands()
 
@@ -21550,18 +21553,30 @@ class TestController(unittest.TestCase):
             self.assertTrue(self.controller._Controller__deferred_queue_intents[file.file_id].stop_requested)
             self.controller._Controller__lftp.queue.assert_not_called()
 
+            # A later Stop must rejoin actual restoration. A prior receipt
+            # cannot park it once the current claim is ambiguous.
+            retry_callback = MagicMock()
+            retry = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+            retry.add_callback(retry_callback)
+            self.controller.queue_command(retry)
+            with patch.object(self.controller, "_Controller__deferred_collision_claim_match", return_value=None):
+                self.controller._Controller__process_commands()
+            retry_callback.on_failure.assert_called_once_with("Queue stop is waiting for collision cleanup", 409)
+
             # Restoration is now allowed to complete, but the intent remains
             # terminal and only its Queue callback is failed; it is never requeued.
             stop_callback.on_success.assert_not_called()
             cancellation.retry_at = 0.0
             self.controller._Controller__process_commands()
-            intent.stop_restore.result(timeout=2)
+            cancellation.settled.result(timeout=2)
             self.controller._Controller__process_commands()
             self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             self.assertTrue(os.path.exists(staging_leaf))
             self.controller._Controller__lftp.queue.assert_not_called()
             queue_callback.on_failure.assert_called_once()
             stop_callback.on_success.assert_not_called()
+            retry_callback.on_success.assert_not_called()
+            retry_callback.on_failure.assert_called_once()
             self.controller._Controller__shutdown_collision_compare_worker()
 
     @unittest.skipUnless(os.name == "posix", "requires native collision claim identity")
@@ -21588,11 +21603,13 @@ class TestController(unittest.TestCase):
                 stop.add_callback(callback)
                 controller.queue_command(stop)
                 controller._Controller__process_commands()
+                cancellation = controller._Controller__collision_settlement
+                self.assertIs(claim, cancellation.claim)
                 if returned_original:
-                    intent.stop_restore.result(timeout=2)
+                    cancellation.settled.result(timeout=2)
                 else:
-                    controller._Controller__collision_settlement.attempt.result(timeout=2)
-                    self.assertFalse(intent.stop_restore.done())
+                    cancellation.attempt.result(timeout=2)
+                    self.assertFalse(cancellation.settled.done())
                     intent.stop_settlement.deadline = 0.0
                 controller._Controller__process_commands()
                 controller._Controller__lftp.queue.assert_not_called()

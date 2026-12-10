@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, RLock, get_ident
+from threading import Event, RLock, Thread, get_ident
 import time
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -74,6 +74,8 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-final-proof-retirement-local-scan-cross-pair",
     "held-native-payload-same-mount-final-proof-retirement-post-handoff",
     "held-native-payload-same-mount-final-proof-retirement-post-handoff-cross-pair",
+    "held-native-payload-same-mount-final-proof-retirement-effects-submission",
+    "held-native-payload-same-mount-final-proof-retirement-handoff-sync-retry",
     "held-native-payload-same-mount-final-proof-retirement-post-handoff-changed",
     "held-native-payload-same-mount-final-proof-retirement-final-local",
     "held-native-payload-same-mount-final-proof-retirement-final-local-cross-pair",
@@ -147,7 +149,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         handoff_superseded = handoff_stop or handoff_refresh
         resume_stop = resume_retirement and not (resume_native_commit or handoff_stop) and case.endswith("-stop")
         changed_handoff = resume_retirement and case.endswith("-retirement-handoff-changed")
-        hold_before_handoff = changed_handoff or handoff_superseded
+        reject_effects = resume_retirement and case.endswith("-effects-submission")
+        retry_handoff_sync = resume_retirement and case.endswith("-handoff-sync-retry")
+        hold_before_handoff = changed_handoff or handoff_superseded or reject_effects or retry_handoff_sync
         resume_changed = resume_retirement and not (changed_handoff or "-post-handoff" in case) and case.endswith("-changed")
         resume_refresh = resume_retirement and not handoff_refresh and case.endswith("-refresh")
         resume_endpoint = resume_retirement and case.endswith("-endpoint")
@@ -399,7 +403,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     command.retry_move_census_deadline = time.monotonic() - 0.1
                 elif case == "deadline-while-held":
                     command.retry_move_census_deadline = time.monotonic() + 0.25
-                if renewing_remote:
+                if renewing_remote or reject_effects or retry_handoff_sync:
                     payload_commands.append(command)
                     command.add_callback(SimpleNamespace(
                         on_success=lambda: payload_outcomes.append(200),
@@ -853,14 +857,45 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         return digest
 
                     journal_patch = patch.object(retirement_journal, "source_tree_snapshot", arrive_before_owned_rename)
+                effects_rejected = Event()
+                native_start = Thread.start
+
+                def reject_first_effects(thread):
+                    if (thread.name == "SeedSyncNativeChild" and not effects_rejected.is_set()
+                            and directory_cleanup.is_set()
+                            and file_id in getattr(controller, "_Controller__current_process_final_publication_file_ids", set())):
+                        effects_rejected.set()
+                        raise RuntimeError("fixture placement thread capacity")
+                    return native_start(thread)
+
+                config_sync_rejected = Event()
+                native_sync_directory = retirement_journal.sync_directory
+
+                def fail_one_config_sync(path, **kwargs):
+                    if path == str(config) and not config_sync_rejected.is_set() and handoff_entered.is_set():
+                        frame = sys._getframe(1)
+                        while frame is not None:
+                            if frame.f_code is handoff.__code__:
+                                assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+                                assert not stage.exists() and final.stat().st_ino == original_inode
+                                assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+                                config_sync_rejected.set()
+                                raise OSError(errno.EIO, "one post-unlink directory sync failure")
+                            frame = frame.f_back
+                    return native_sync_directory(path, **kwargs)
+
                 hold_handoff = nullcontext()
                 commit_hook = nullcontext()
+                if reject_effects:
+                    commit_hook = patch.object(Thread, "start", reject_first_effects)
+                elif retry_handoff_sync:
+                    commit_hook = patch.object(retirement_journal, "sync_directory", fail_one_config_sync)
                 if resume_native_commit:
                     hold_native = patch.object(os, "lstat", hold_prepublication_final_stat)
                     if native_commit_busy or native_commit_busy_stale or native_commit_stop:
-                        try_native_commit = controller._Controller__try_native_directory_commit
+                        try_native_commit = controller._Controller__try_native_publication_commit
                         commit_hook = patch.object(
-                            controller, "_Controller__try_native_directory_commit", observe_native_commit,
+                            controller, "_Controller__try_native_publication_commit", observe_native_commit,
                         )
                 elif hold_before_handoff:
                     hold_native = nullcontext()
@@ -1248,6 +1283,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             response = _settle_request(retry, controller.process)
                     else:
                         response = _settle_request(retry, turn)
+                    if reject_effects:
+                        assert effects_rejected.is_set()
+                        assert (response.status_code, payload_outcomes) == (200, [200])
+                    if retry_handoff_sync:
+                        assert config_sync_rejected.is_set()
+                        assert (response.status_code, payload_outcomes) == (500, [500])
                     if intent_stop or intent_refresh:
                         recovery = controller._Controller__native_children
                         cleanup_deadline = time.monotonic() + 2
@@ -1263,7 +1304,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         while recovery.find(file_id) is not None and time.monotonic() < cleanup_deadline:
                             controller.process()
                             time.sleep(0.005)
-                        assert directory_cleanup.is_set() and recovery.find(file_id) is None
+                        assert recovery.find(file_id) is None
+                        assert directory_cleanup.is_set() is not retry_handoff_sync
                         assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
                     if handoff_superseded:
                         projected = controller.has_current_process_final_publication(controller._Controller__model.get_file(file_id))
@@ -1386,7 +1428,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 move.assert_called_once_with(name, pair)
             else:
                 move.assert_not_called()
-        success = peer_alias or long_payload or (post_handoff and not changed_post_handoff) or final_local or case in (
+        success = (peer_alias or long_payload or (post_handoff and not changed_post_handoff) or final_local
+                   or reject_effects or retry_handoff_sync or case in (
             "empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner", "verified-staged",
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
             "held-native-payload-artifact-proof",
@@ -1411,7 +1454,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",
             "held-native-payload-final-tree-no-legacy-claims",
-        )
+        ))
         if force_fallback or same_mount_fallback:
             assert fallback_attempts == [str(final)]
         if mismatch_receipt:
@@ -1421,7 +1464,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert fallback_observations == [True]
         if case in ("shutdown-while-held", "held-native-payload-shutdown", "held-native-payload-final-sync-shutdown", "held-native-payload-final-tree-shutdown"):
             assert (response.status_code, response.text) == (503, "Move retry outcome unavailable during shutdown")
-        elif changed_handoff or changed_post_handoff:
+        elif changed_handoff or changed_post_handoff or retry_handoff_sync:
             assert (response.status_code, response.text) == (500, "Final move failed")
         elif long_payload:
             assert (response.status_code, response.text) == (504, "Operation timed out")

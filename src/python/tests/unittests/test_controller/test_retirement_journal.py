@@ -26,6 +26,54 @@ def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):
     assert journal.names(str(settings), max_entries=1) is None
 
 
+@pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux retirement")
+@pytest.mark.parametrize("change", [None, "successor", "parent"])
+def test_native_handoff_sync_resumes_only_in_the_proved_directory(tmp_path, monkeypatch, change):
+    config, stage, final = (tmp_path / name for name in ("config", "stage", "final"))
+    for directory in (config, stage, final):
+        directory.mkdir()
+    source, destination = stage / "fixture.bin", final / "fixture.bin"
+    source.write_bytes(b"fixture data")
+    original = source.stat()
+    marker = config / journal.native_marker_name('["pair","root"]', '["pair","root/fixture.bin"]')
+    binding = journal.NativeRenameBinding(str(marker), ["fixture"], str(source), str(destination), (str(stage), str(final)))
+    binding.prepare(original)
+    source.rename(destination)
+    receipt = binding.settle_pending()
+    assert isinstance(receipt, journal.NativeRenameReceipt)
+
+    def rejected_sync(path, **kwargs):
+        assert path == str(config) and not marker.exists()
+        raise OSError(errno.EIO, "post-unlink journal sync failure")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(journal, "sync_directory", rejected_sync)
+        with pytest.raises(journal.NativeHandoffSyncError) as captured:
+            binding.handoff(receipt)
+    assert captured.value.errno == errno.EIO
+    assert not marker.exists()
+    pending = captured.value.pending
+    if change == "successor":
+        journal.write(str(marker), receipt.record)
+        successor = marker.stat()
+        with pytest.raises(OSError) as refusal:
+            pending.sync()
+        assert refusal.value.errno == errno.EAGAIN
+        assert journal.read(str(marker)) == receipt.record and os.path.samestat(successor, marker.stat())
+    elif change == "parent":
+        config.rename(tmp_path / "retained-config")
+        config.mkdir()
+        with pytest.raises(OSError) as refusal:
+            pending.sync()
+        assert refusal.value.errno == errno.ESTALE
+        assert not marker.exists()
+    else:
+        pending.sync()
+        assert not marker.exists()
+    assert not source.exists() and os.path.samestat(original, destination.stat())
+    assert destination.read_bytes() == b"fixture data"
+
+
 @pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux directory retirement")
 @pytest.mark.parametrize("change", [None, "before-handoff", "late-metadata", "late-name", "late-mount", "other-marker"])
 def test_native_directory_retires_only_after_publication_is_accepted(tmp_path, monkeypatch, change):

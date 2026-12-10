@@ -483,9 +483,9 @@ def test_native_attempt_retry_and_overlap_use_the_exact_live_owner(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native journal and directory sync")
-@pytest.mark.parametrize("change", [None, "symlink-parent", "configured-root", "leaf", "marker", "runtime", "missing-config"])
+@pytest.mark.parametrize("change", [None, "regular", "symlink-parent", "configured-root", "leaf", "marker", "runtime", "missing-config"])
 def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp_path, change):
-    child = "folder/leaf.bin" if change == "symlink-parent" else "folder"
+    child = "folder/leaf.bin" if change in ("regular", "symlink-parent") else "folder"
     scope = NativeChildScope("pair-a", child)
     stage, final = tmp_path / "stage", tmp_path / "final"
     source, destination = stage / child, final / child
@@ -537,18 +537,37 @@ def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp
                 assert step is NativeChildStep.RETRY
             else:
                 assert step is NativeChildStep.VERIFIED
-                assert attempt.placement.receipt_is_current() is (change is None)
-            if change is None:
                 ready.clear()
-                attempt.placement.handoff(lane, directory_publication_accepted=True)
+                attempt.placement.publish_verified(lane, lambda: NativeChildStep.PUBLISHED)
+                assert ready.wait(2)
+                assert attempt.recovery_step(runtime, refreshing=False) is (
+                    NativeChildStep.PUBLISHED if change in (None, "regular") else NativeChildStep.RETRY
+                )
+            if change in (None, "regular"):
+                effects = []
+
+                def launch_effects():
+                    effects.append("notified")
+
+                attempt.placement.complete_handoff(lane, launch_effects)
+                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.PUBLISHED
+                assert retirement_journal.read(binding.path) == settled
+                ready.clear()
+                attempt.placement.handoff(lane)
                 assert ready.wait(2)
                 assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.HANDED_OFF
                 assert retirement_journal.read(binding.path) is None
-                effects = Event()
+
                 ready.clear()
-                attempt.placement.complete_handoff(lane, effects.set)
+                with patch("controller.private_move_copy.Thread.start", side_effect=RuntimeError("test capacity")):
+                    attempt.placement.complete_handoff(lane, launch_effects)
+                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.HANDED_OFF
+                assert effects == []
+                attempt.placement.complete_handoff(lane, launch_effects)
                 assert ready.wait(2)
                 assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.COMPLETED
-                assert effects.is_set()
+                attempt.placement.complete_handoff(lane, launch_effects)
+                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.COMPLETED
+                assert effects == ["notified"]
     finally:
         owner.close()

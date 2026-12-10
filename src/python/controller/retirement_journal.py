@@ -604,6 +604,24 @@ class PreparedNativeRename:
 
 
 @dataclass(frozen=True)
+class PendingNativeHandoffSync:
+    marker: str
+    directory: str
+    identity: tuple[int, ...]
+
+    def sync(self) -> None:
+        if os.path.realpath(os.path.dirname(self.marker)) != self.directory or path_exists(self.marker):
+            raise OSError(errno.EAGAIN, "native retirement journal location changed", self.marker)
+        sync_directory(self.directory, identity=list(self.identity))
+
+
+class NativeHandoffSyncError(OSError):
+    def __init__(self, pending: PendingNativeHandoffSync, error: OSError) -> None:
+        super().__init__(error.errno, error.strerror, pending.directory)
+        self.pending = pending
+
+
+@dataclass(frozen=True)
 class NativeRenameBinding:
     """The stable child paths behind one descriptor-anchored native rename."""
 
@@ -779,8 +797,22 @@ class NativeRenameBinding:
                 or (self.directory and not directory_publication_accepted)
                 or receipt.binding != self or receipt.record != record or not receipt.is_current()):
             raise OSError(errno.EAGAIN, "native retirement handoff is not proved", self.path)
-        os.unlink(self.path)
-        sync_directory(os.path.dirname(self.path))
+        directory = os.path.realpath(os.path.dirname(self.path))
+        name = os.path.basename(self.path)
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            marker = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if file_stamp(marker) != file_stamp(receipt.marker):
+                raise OSError(errno.EAGAIN, "native retirement receipt changed before unlink", self.path)
+            pending = PendingNativeHandoffSync(self.path, directory, tuple(_journal_identity(os.fstat(descriptor))))
+            os.unlink(name, dir_fd=descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            pending.sync()
+        except OSError as error:
+            # Only the worker that removed this exact receipt may retry its sync.
+            raise NativeHandoffSyncError(pending, error) from error
 
 
 @dataclass(frozen=True)

@@ -150,6 +150,12 @@ class DeferredQueueWaiter(Enum):
     ALREADY_REJECTED = auto()
 
 
+class DeferredQueueRetirement(Enum):
+    RETIRED = auto()
+    RESTORING = auto()
+    BLOCKED = auto()
+
+
 @dataclass(kw_only=True)
 class DeferredQueueState:
     """One attempt's transitions without scanners, callbacks or physical claims."""

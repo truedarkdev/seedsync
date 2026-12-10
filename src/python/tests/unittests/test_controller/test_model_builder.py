@@ -12684,7 +12684,10 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local_root])
         collector = self.__enable_mixed_root_trace()
 
-        model = self.model_builder.build_model()
+        count_coverage = self.model_builder._ModelBuilder__mixed_root_coverage_counts
+        with patch.object(self.model_builder, "_ModelBuilder__mixed_root_coverage_counts", wraps=count_coverage) as count:
+            model = self.model_builder.build_model()
+        count.assert_called_once_with(remote_root, local_root)
 
         entries = [
             entry for entry in self.__trace_entries(collector, include_root_decisions=True)
@@ -12702,6 +12705,8 @@ class TestModelBuilder(unittest.TestCase):
             entry for entry in entries
             if entry["details"]["decision_kind"] == "coverage"
         )
+        promotion = next(entry for entry in entries if entry["details"]["decision_kind"] == "promotion")
+        self.assertEqual(coverage["details"]["counts"], promotion["details"]["counts"])
         self.assertEqual("partial", coverage["details"]["reason"])
         self.assertEqual(1, coverage["details"]["counts"]["partial"])
         self.assertEqual(1, len([

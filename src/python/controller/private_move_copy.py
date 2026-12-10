@@ -157,7 +157,7 @@ class PrivateMoveCopy:
             return (*self._failures, target) if target is not None else tuple(self._failures)
 
     def run_native_child(self, target: str, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
-        """Use the existing bounded placement slot without allocating scratch."""
+        """Return a future only once the bounded native placement slot starts work."""
         with self._lock:
             if self._closing or self._copy is not None or self._native_child is not None:
                 return None
@@ -179,7 +179,7 @@ class PrivateMoveCopy:
                 thread.start()
             except (OSError, RuntimeError):
                 self._native_child = None
-                future.set_exception(OSError(errno.EAGAIN, "native child placement lane unavailable"))
+                return None
             except BaseException:
                 self._native_child = None
                 raise

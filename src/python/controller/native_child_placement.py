@@ -17,7 +17,9 @@ from model import ModelFile
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
-from .retirement_journal import NativeRenameBinding, NativeRenameReceipt, PreparedNativeRename
+from .retirement_journal import (
+    NativeHandoffSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeHandoffSync, PreparedNativeRename,
+)
 from .scan.scanner_process import ScannerProcess, force_scan_with_caller
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
@@ -75,8 +77,9 @@ class NativeChildPlacement:
         self.paths: tuple[str, str, str, str] | None = None
         self._verification: Future[NativeRenameReceipt | Literal[False] | None] | None = None
         self._receipt: NativeRenameReceipt | None = None
-        self._publication: Future[NativeChildStep] | NativeChildStep | None = None
-        self._handoff: Future[NativeChildStep] | None = None
+        self._publication: Future[NativeChildStep] | None = None
+        self._published_step: NativeChildStep | None = None
+        self._handoff_sync: PendingNativeHandoffSync | None = None
 
     @property
     def custody_paths(self) -> tuple[str, str]:
@@ -98,27 +101,19 @@ class NativeChildPlacement:
                 raise
         if self.prepared is not None:
             return NativeChildStep.PREPARED
-        if self._handoff is not None:
-            if not self._handoff.done():
-                return NativeChildStep.WAITING
-            finished, self._handoff = self._handoff, None
-            step = finished.result()
-            if step is NativeChildStep.HANDED_OFF:
-                # Keep the checked handoff until the same lane takes the effects.
-                self._handoff = finished
-            return step
-        if self._publication is NativeChildStep.PUBLISHED:
-            return NativeChildStep.PUBLISHED
-        if isinstance(self._publication, Future):
+        if self._publication is not None:
             if not self._publication.done():
                 return NativeChildStep.WAITING
             finished, self._publication = self._publication, None
             outcome = finished.result()
-            if outcome is NativeChildStep.PUBLISHED:
-                self._publication = outcome
+            if outcome in (NativeChildStep.PUBLISHED, NativeChildStep.HANDED_OFF,
+                           NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.COMPLETED):
+                self._published_step = outcome
             elif outcome is NativeChildStep.RETRY:
                 self._receipt = None
             return outcome
+        if self._published_step is not None:
+            return self._published_step
         if self._verification is not None:
             if not self._verification.done():
                 return NativeChildStep.WAITING
@@ -173,8 +168,8 @@ class NativeChildPlacement:
     def has_rename_permit(self) -> bool:
         return self._rename is not None
 
-    def directory_commit_harvested(self) -> bool:
-        return self._publication is NativeChildStep.PUBLISHED
+    def publication_commit_harvested(self) -> bool:
+        return self._published_step is not None
 
     def permits_detached_rename(self) -> bool:
         return not self._inline_rename and self.prepared is not None and self.prepared.record is not None
@@ -200,14 +195,11 @@ class NativeChildPlacement:
         self._rename = lane.run_native_child(publish)
         return self._rename is not None
 
-    def harvest_rename(self) -> NativeChildRenameResult | None:
+    def harvest_rename(self) -> NativeChildRenameResult:
         finished, self._rename = self._rename, None
         assert finished is not None
         try:
             result = finished.result()
-        except OSError:
-            # A rejected lane launch never ran the typed native operation.
-            return None
         except Exception as error:
             return NativeChildRenameResult(True, error=error.with_traceback(None))
         self._inline_rename = not result.layout_proven
@@ -278,53 +270,57 @@ class NativeChildPlacement:
 
         self._verification = lane.run_native_child(verify_bound_receipt)
 
-    def receipt_is_current(self) -> bool:
-        if self._receipt is not None and self._receipt.is_current():
-            return True
-        self._receipt = None
-        return False
-
     @property
     def verified_receipt(self) -> NativeRenameReceipt:
         assert self._receipt is not None
         return self._receipt
 
-    def publish_directory(self, lane: MoveCopyAttempt, commit: Callable[[], NativeChildStep]) -> None:
+    def _submit_publication(
+            self, lane: MoveCopyAttempt, prior: NativeChildStep | None, operation: Callable[[], NativeChildStep],
+    ) -> None:
+        # Keep the last accepted phase even if scheduling or work fails.
+        if self._publication is None and self._published_step is prior:
+            self._publication = lane.run_native_child(operation)
+
+    def publish_verified(self, lane: MoveCopyAttempt, commit: Callable[[], NativeChildStep]) -> None:
         receipt = self._receipt
-        if receipt is None or self._publication is not None:
+        if receipt is None:
             return
 
         def verify_and_commit() -> NativeChildStep:
             return commit() if receipt.is_current() else NativeChildStep.RETRY
 
-        publication = lane.run_native_child(verify_and_commit)
-        if publication is not None:
-            self._publication = publication
+        self._submit_publication(lane, None, verify_and_commit)
 
-    def handoff(self, lane: MoveCopyAttempt, *, directory_publication_accepted: bool = False) -> None:
+    def handoff(self, lane: MoveCopyAttempt) -> None:
         receipt = self._receipt
         assert receipt is not None
 
         def finish_handoff() -> NativeChildStep:
-            self.binding.handoff(receipt, directory_publication_accepted=directory_publication_accepted)
-            if directory_publication_accepted:
+            if self._handoff_sync is None:
                 try:
-                    if not receipt.final_is_current():
-                        return NativeChildStep.HANDOFF_UNCONFIRMED
-                except OSError:
+                    self.binding.handoff(receipt, directory_publication_accepted=self.binding.directory)
+                except NativeHandoffSyncError as error:
+                    self._handoff_sync = error.pending
+                    raise
+            else:
+                self._handoff_sync.sync()
+                self._handoff_sync = None
+            try:
+                if not receipt.final_is_current():
                     return NativeChildStep.HANDOFF_UNCONFIRMED
-                return NativeChildStep.HANDED_OFF
-            return NativeChildStep.COMPLETED
+            except OSError:
+                return NativeChildStep.HANDOFF_UNCONFIRMED
+            return NativeChildStep.HANDED_OFF
 
-        self._handoff = lane.run_native_child(finish_handoff)
+        self._submit_publication(lane, NativeChildStep.PUBLISHED, finish_handoff)
 
     def complete_handoff(self, lane: MoveCopyAttempt, effects: Callable[[], None]) -> None:
         def finish() -> NativeChildStep:
             effects()
             return NativeChildStep.COMPLETED
 
-        if (completed := lane.run_native_child(finish)) is not None:
-            self._handoff = completed
+        self._submit_publication(lane, NativeChildStep.HANDED_OFF, finish)
 
 
 @dataclass(frozen=True)
@@ -451,11 +447,12 @@ class NativeChildAttempt(Generic[_Authority]):
     retry_at: float = 0.0
     directory_command: Controller.Command | None = None
     resume_retirement_handled: bool = False
-    directory_publication_effects: Callable[[], None] | None = None
-    directory_projection_due: bool = False
-    directory_publication_confirmed: bool = False
+    publication_effects: Callable[[], None] | None = None
+    publication_projection_due: bool = False
+    publication_confirmed: bool = False
     directory_admission_current: Callable[[], bool] | None = None
-    directory_commit_current: Callable[[], bool] | None = None
+    provisional_child_download: bool = False
+    publication_commit_current: Callable[[], bool] | None = None
     _directory_command_lock: Lock = field(default_factory=Lock, repr=False)
 
     def take_directory_command(self) -> Controller.Command | None:
@@ -486,7 +483,7 @@ class NativeChildAttempt(Generic[_Authority]):
         move = self.placement
         step = move.poll()
         if step in (NativeChildStep.HANDED_OFF, NativeChildStep.HANDOFF_UNCONFIRMED,
-                    NativeChildStep.COMPLETED) and self.scope.directory:
+                    NativeChildStep.COMPLETED):
             if refreshing or not runtime.matches_receipt(self.scope, move.binding):
                 return (NativeChildStep.UNTOUCHED if step is NativeChildStep.COMPLETED
                         else NativeChildStep.HANDOFF_SUPERSEDED)
@@ -642,8 +639,8 @@ class NativeChildRecovery(Generic[_Authority]):
         # Once the controller has harvested the provisional commit, a
         # refresh can supersede projection while its journal I/O settles.
         return any(attempt.placement.has_rename_permit() or (
-                       attempt.directory_commit_current is not None
-                       and not attempt.placement.directory_commit_harvested()
+                       attempt.publication_commit_current is not None
+                       and not attempt.placement.publication_commit_harvested()
                    ) for attempt in self._attempts.values())
 
     def retained_preparations(self, pair_id: str) -> int:
@@ -653,9 +650,9 @@ class NativeChildRecovery(Generic[_Authority]):
     def has_attempts(self) -> bool:
         return bool(self._attempts)
 
-    def unconfirmed_directories(self) -> set[str]:
+    def unconfirmed_files(self) -> set[str]:
         return {file_id for file_id, attempt in self._attempts.items()
-                if attempt.scope.directory and not attempt.directory_publication_confirmed}
+                if not attempt.publication_confirmed}
 
     def overlaps(self, source: str, final: str, ignore: NativeChildPlacement | None = None) -> bool:
         if not self._attempts:
