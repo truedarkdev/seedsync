@@ -193,6 +193,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__last_lftp_statuses = []
         self.controller._Controller__next_lftp_status_poll_at = None
         self.controller._Controller__lftp_idle_status_authoritative = False
+        self.controller._Controller__lftp_status_poll_retry_active = False
         self.controller._Controller__lftp_status_poll_retry_seconds = 1
         self.controller._Controller__lftp_status_cache_expires_at = None
         self.controller._Controller__lftp_status_cache_max_age_seconds = 3

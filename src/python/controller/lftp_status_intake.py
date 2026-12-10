@@ -1,8 +1,9 @@
 """Decide which LFTP status observation an updater tick can use."""
 
 from datetime import datetime, timedelta
-from typing import Literal, NamedTuple, Sequence
+from typing import Callable, Literal, NamedTuple, Sequence
 
+from lftp import LftpError, LftpJobStatusParserError
 from lftp.job_status import LftpJobStatus
 
 
@@ -16,7 +17,6 @@ _PollReason = Literal[
 _ObservationKind = Literal[
     "not_due", "inflight", "healthy", "unhealthy", "incomplete_membership", "error", "legacy_stop",
 ]
-_IntakeAction = Literal["keep", "wait", "accept", "retry_status", "retry_error"]
 
 # Running owners use a fixed-rate cadence anchored at the adopted poll.
 _ACTIVE_POLL_INTERVAL = timedelta(milliseconds=100)
@@ -50,15 +50,58 @@ class LftpStatusObservation(NamedTuple):
     kind: _ObservationKind
     polled_rows: list[LftpJobStatus] | None = None
     completed: bool = False
+    finished_at: datetime | None = None
     error: Exception | None = None
-    legacy_healthy: bool = True
+
+
+def observe_status_poll(
+        read_snapshot: Callable[[], tuple[list[LftpJobStatus], bool] | None],
+        clock: Callable[[], datetime], *,
+        verify_native_empty: Callable[[list[LftpJobStatus]], bool] | None = None,
+) -> LftpStatusObservation:
+    snapshot = None
+    rows = None
+    try:
+        snapshot = read_snapshot()
+        if snapshot is None:
+            return LftpStatusObservation("inflight")
+        rows, healthy = snapshot
+        if not healthy:
+            kind = "unhealthy"
+        elif not rows and verify_native_empty is not None and verify_native_empty(rows) is not True:
+            kind = "incomplete_membership"
+        else:
+            kind = "healthy"
+        return LftpStatusObservation(kind, rows, True, clock())
+    except StopIteration:
+        return LftpStatusObservation("legacy_stop", rows, snapshot is not None)
+    except (LftpError, LftpJobStatusParserError) as error:
+        return LftpStatusObservation("error", rows, snapshot is not None, error=error)
+
+
+class LftpStatusCachePolicy(NamedTuple):
+    rows: list[LftpJobStatus] | None
+    idle_authoritative: bool
+    retry_active: bool
+    expires_at: datetime | None
+    max_age_seconds: int
+    retry_seconds: int
+    repeat_from_healthy_cache: bool
+
+
+class LftpStatusCacheUpdate(NamedTuple):
+    idle_authoritative: bool
+    retry_active: bool | None
+    next_poll_at: datetime | None
+    expires_at: datetime | None = None
+    retry_delay: timedelta | None = None
 
 
 class LftpStatusIntake(NamedTuple):
     source: LftpStatusSource
-    action: _IntakeAction
     rows: list[LftpJobStatus]
     observation: LftpStatusObservation
+    cache_update: LftpStatusCacheUpdate | None = None
 
     @property
     def fresh(self) -> bool:
@@ -66,13 +109,11 @@ class LftpStatusIntake(NamedTuple):
 
     @property
     def healthy(self) -> bool:
-        if self.observation.kind == "legacy_stop":
-            return self.observation.legacy_healthy
         return self.source in ("fresh_healthy", "cached_idle", "cached_retry")
 
     @property
     def fresh_healthy(self) -> bool:
-        return self.source == "fresh_healthy" and self.healthy
+        return self.source == "fresh_healthy"
 
     @property
     def accepted_snapshot(self) -> bool:
@@ -80,25 +121,47 @@ class LftpStatusIntake(NamedTuple):
 
 
 def select_status_intake(
-        observation: LftpStatusObservation, cached: list[LftpJobStatus] | None, *, idle_authoritative: bool,
+        observation: LftpStatusObservation, cache: LftpStatusCachePolicy,
 ) -> LftpStatusIntake:
     kind = observation.kind
+    cached = cache.rows
     rows = observation.polled_rows if observation.polled_rows is not None else []
     if kind == "not_due":
-        source = "cached_retry" if cached else "cached_idle" if idle_authoritative else "retry_empty"
-        return LftpStatusIntake(source, "keep", cached if cached else [], observation)
+        source = "cached_retry" if cached else "cached_idle" if cache.idle_authoritative else "retry_empty"
+        return LftpStatusIntake(source, cached or [], observation)
     if kind == "inflight":
         # Select the source before the updater filters explicitly stopped rows.
-        return LftpStatusIntake("cached_inflight" if cached else "inflight_empty", "wait", list(cached or ()), observation)
-    if kind == "healthy":
-        return LftpStatusIntake("fresh_healthy", "accept", rows, observation)
+        return LftpStatusIntake(
+            "cached_inflight" if cached else "inflight_empty", list(cached or ()), observation,
+            LftpStatusCacheUpdate(False, None, None),
+        )
     if kind == "legacy_stop":
-        return LftpStatusIntake("fresh_healthy", "keep", rows, observation)
+        return LftpStatusIntake("fresh_healthy", rows, observation)
+
+    finished_at = observation.finished_at
+    assert finished_at is not None
+    if kind == "healthy":
+        return LftpStatusIntake(
+            "fresh_healthy", rows, observation,
+            LftpStatusCacheUpdate(not rows, False, accepted_status_poll_deadline(finished_at, rows),
+                                  finished_at + timedelta(seconds=cache.max_age_seconds)),
+        )
+
     if kind == "error":
-        return LftpStatusIntake("cached_error" if cached else "error_empty", "retry_error",
-                                cached if cached else [], observation)
-    source = "cached_unhealthy" if cached else "fresh_unhealthy" if rows else "unhealthy_empty"
-    return LftpStatusIntake(source, "retry_status", cached if cached else rows, observation)
+        source, rows = ("cached_error" if cached else "error_empty"), cached or []
+    else:
+        source = "cached_unhealthy" if cached else "fresh_unhealthy" if rows else "unhealthy_empty"
+        rows = cached or rows
+    retry = status_retry_delay(
+        finished_at, cache.retry_seconds,
+        alive_until=cache.expires_at if kind != "error" else None,
+        cached=cached or (), retry_active=cache.retry_active,
+        repeat_from_healthy_cache=cache.repeat_from_healthy_cache,
+    )
+    expires_at = finished_at + timedelta(seconds=cache.max_age_seconds) if source == "fresh_unhealthy" else None
+    return LftpStatusIntake(
+        source, rows, observation, LftpStatusCacheUpdate(False, True, finished_at + retry, expires_at, retry),
+    )
 
 
 def accepted_status_poll_deadline(finished_at: datetime, rows: Sequence[LftpJobStatus]) -> datetime | None:

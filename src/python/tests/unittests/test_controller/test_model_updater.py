@@ -150,6 +150,15 @@ def _load_breadcrumb_spool_capture_modules():
     return capture, observer, restore
 
 
+class _SynchronousStatusController(SimpleNamespace):
+    def _get_lftp_status_snapshot(self):
+        backend = self._Controller__lftp
+        return list(backend.status() or []), bool(getattr(backend, "last_status_poll_healthy", True))
+
+    def _has_current_complete_lftp_membership(self, statuses):
+        return False
+
+
 class TestModelUpdater(unittest.TestCase):
     def test_malformed_first_marker_during_inflight_uses_prior_fresh_witness(self):
         from controller.scan import ActiveScanner
@@ -6641,7 +6650,7 @@ class TestModelUpdater(unittest.TestCase):
             latest_remote_scan_error=None,
             latest_local_scan_time=None,
         )
-        controller = SimpleNamespace(
+        controller = _SynchronousStatusController(
             _Controller__persist=persist,
             _Controller__model_builder=model_builder,
             _Controller__model=model,
@@ -6676,6 +6685,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
             _Controller__next_lftp_status_poll_at=None,
+            _Controller__lftp_idle_status_authoritative=False,
             _Controller__lftp_status_poll_retry_seconds=1,
             _Controller__lftp_status_cache_expires_at=None,
             _Controller__lftp_status_cache_max_age_seconds=3,
@@ -20715,7 +20725,7 @@ class TestModelUpdater(unittest.TestCase):
             files=[remote_root],
         )
 
-        controller = SimpleNamespace(
+        controller = _SynchronousStatusController(
             _Controller__persist=SimpleNamespace(
                 downloaded_file_names=set(),
                 resume_source_identities={},
@@ -20758,6 +20768,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
             _Controller__next_lftp_status_poll_at=None,
+            _Controller__lftp_idle_status_authoritative=False,
             _Controller__lftp_status_poll_retry_seconds=1,
             _Controller__lftp_status_cache_expires_at=None,
             _Controller__lftp_status_cache_max_age_seconds=3,
@@ -20828,7 +20839,7 @@ class TestModelUpdater(unittest.TestCase):
             pending_extract_ids.difference_update(extract_ids)
             self.assertEqual(set(), validation_ids)
 
-        controller = SimpleNamespace(
+        controller = _SynchronousStatusController(
             _Controller__persist=SimpleNamespace(
                 downloaded_file_names=set(),
                 resume_source_identities={},
@@ -20865,6 +20876,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
             _Controller__next_lftp_status_poll_at=None,
+            _Controller__lftp_idle_status_authoritative=False,
             _Controller__lftp_status_poll_retry_seconds=1,
             _Controller__lftp_status_cache_expires_at=None,
             _Controller__lftp_status_cache_max_age_seconds=3,
