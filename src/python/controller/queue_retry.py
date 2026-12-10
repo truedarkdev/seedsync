@@ -39,26 +39,38 @@ class RescanRefusal:
     token: ScanToken | None
 
 
-def fresh_rescan_acknowledgements(
-        baselines: tuple[ScanToken, ScanToken], tokens: dict, pair_id: PairId, *,
+@dataclass(frozen=True, slots=True)
+class ScopedRescanDecision:
+    local: ScanToken | None
+    remote: ScanToken | None
+    refusal: RescanRefusal | None
+    pair_refusal: RescanRefusal | None
+
+
+def decide_scoped_rescan(
+        baselines: tuple[ScanToken, ScanToken], receipts: tuple[object, object], *,
         selected_root: bool, remote_process: ScanToken | None = None,
-) -> dict[ScanSide, ScanToken] | RescanRefusal:
-    """Apply the receipt fence before any scanner lock or dispatch reservation."""
-    fresh: dict[ScanSide, ScanToken] = {}
-    sides: tuple[ScanSide, ScanSide] = ("local", "remote")
-    for side, baseline in zip(sides, baselines, strict=True):
-        acknowledged = scoped_rescan_ack(tokens, side, pair_id)
-        state, token = classify_rescan_ack(acknowledged, baseline)
-        if side == "remote" and selected_root and (
-                remote_process is None or remote_process[0] != baseline[0] or remote_process[1] < baseline[1]
-                or token_parts(acknowledged)[0] != remote_process[0]):
-            return RescanRefusal("remote_process_mismatch", side, state, token)
-        if state == "newer" and token is not None:
-            fresh[side] = token
-        elif side != "local" or not selected_root:
-            reason = side + ("_run_mismatch" if state == "run_mismatch" else "_ack_" + state)
-            return RescanRefusal(reason, side, state, token)
-    return fresh
+) -> ScopedRescanDecision:
+    """Classify one receipt set for both selected-root and ordinary pair readiness."""
+    local_state, local = classify_rescan_ack(receipts[0], baselines[0])
+    remote_state, remote = classify_rescan_ack(receipts[1], baselines[1])
+
+    def refusal(side: ScanSide, state: str, token: ScanToken | None) -> RescanRefusal | None:
+        if state == "newer":
+            return None
+        suffix = "_run_mismatch" if state == "run_mismatch" else "_ack_" + state
+        return RescanRefusal(side + suffix, side, state, token)
+
+    remote_refusal = refusal("remote", remote_state, remote)
+    pair_refusal = refusal("local", local_state, local) or remote_refusal
+    preferred_refusal = pair_refusal
+    if selected_root:
+        preferred_refusal = remote_refusal
+        if (remote_process is None or remote_process[0] != baselines[1][0] or remote_process[1] < baselines[1][1]
+                or token_parts(receipts[1])[0] != remote_process[0]):
+            preferred_refusal = RescanRefusal("remote_process_mismatch", "remote", remote_state, remote)
+    return ScopedRescanDecision(local if local_state == "newer" else None, remote if remote_state == "newer" else None,
+                                preferred_refusal, pair_refusal)
 
 
 class InitialScanWait(Enum):
@@ -224,6 +236,28 @@ class DeferredQueueState:
             return False
         self.rescan_requested = False
         return True
+
+    def initial_rescan_failure(self, local: tuple[object, object], remote: tuple[object, object]) -> str | None:
+        failure = self.rescan_failure_reason
+        if failure is not None and not is_recoverable_initial_local_failure(failure):
+            return failure
+        for side, (session, generation), baseline in zip(("local", "remote"), (local, remote),
+                                                        read_rescan_baselines(self.rescan_generations), strict=True):
+            if baseline is None or type(session) is not str:
+                continue
+            if session and session != baseline[0]:
+                return f"initial_{side}_scan_session_changed"
+            if session == baseline[0] and type(generation) is int and generation < self.joined_rescan_tokens.get(side, baseline)[1]:
+                return f"initial_{side}_scan_generation_reset"
+        return failure
+
+    def initial_rescan_turn(self, handoff: InitialScanHandoff | None, timeout: float) -> InitialScanHandoff | InitialScanWait:
+        ready = handoff is not None and not handoff.pair_fallback
+        wait = self.initial_scan_deadline.wait(timeout, ready=ready)
+        if handoff is not None and (
+                wait is InitialScanWait.READY or (wait is InitialScanWait.PENDING and not self.joined_rescan_tokens)):
+            return handoff
+        return wait
 
     def accept_initial_handoff(self, handoff: InitialScanHandoff) -> bool:
         """Return whether dispatch still needs the exact joined scanner fence."""

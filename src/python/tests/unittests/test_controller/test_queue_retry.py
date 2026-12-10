@@ -1,7 +1,8 @@
 from controller import queue_retry
 from controller.queue_retry import (
     DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait, RescanRefusal,
-    classify_rescan_ack, fresh_rescan_acknowledgements, read_rescan_baselines,
+    ScopedRescanDecision, classify_rescan_ack, decide_scoped_rescan, is_recoverable_initial_local_failure,
+    read_rescan_baselines, scoped_rescan_ack,
 )
 
 
@@ -18,29 +19,35 @@ def test_rescan_fence_requires_exact_pair_receipts_and_current_remote_for_select
     baselines = (("local", 4), ("remote", 7))
     receipts = {"local": {"a": ("local", 4), "b": ("local", 9)}, "remote": {"a": ("remote", 8)}}
 
-    assert fresh_rescan_acknowledgements(baselines, receipts, "a", selected_root=False) == (
-        RescanRefusal("local_ack_equal", "local", "equal", ("local", 4))
-    )
+    def captured(pair):
+        return scoped_rescan_ack(receipts, "local", pair), scoped_rescan_ack(receipts, "remote", pair)
+
+    first = captured("a")
     receipts["local"]["a"] = ("local", 5)
-    assert fresh_rescan_acknowledgements(baselines, receipts, "a", selected_root=False) == {
-        "local": ("local", 5), "remote": ("remote", 8),
-    }
+    equal = RescanRefusal("local_ack_equal", "local", "equal", ("local", 4))
+    assert decide_scoped_rescan(baselines, first, selected_root=False) == ScopedRescanDecision(
+        None, ("remote", 8), equal, equal,
+    )
+    assert decide_scoped_rescan(baselines, captured("a"), selected_root=False) == ScopedRescanDecision(
+        ("local", 5), ("remote", 8), None, None,
+    )
+    fallback = decide_scoped_rescan(baselines, captured("a"), selected_root=True, remote_process=("other", 8))
+    assert fallback.pair_refusal is None and fallback.refusal.reason == "remote_process_mismatch"
 
     receipts["local"].pop("a")
-    assert fresh_rescan_acknowledgements(
-        baselines, receipts, "a", selected_root=True, remote_process=("remote", 7),
-    ) == {"remote": ("remote", 8)}
+    selected = decide_scoped_rescan(baselines, captured("a"), selected_root=True, remote_process=("remote", 7))
+    assert selected.refusal is None and selected.pair_refusal.reason == "local_ack_missing"
     for process in (None, ("remote", 6), ("new-remote", 70)):
-        assert fresh_rescan_acknowledgements(
-            baselines, receipts, "a", selected_root=True, remote_process=process,
-        ) == RescanRefusal("remote_process_mismatch", "remote", "newer", ("remote", 8))
-    assert fresh_rescan_acknowledgements(
-        baselines, receipts, "b", selected_root=True, remote_process=("remote", 7),
-    ) == RescanRefusal("remote_process_mismatch", "remote", "missing", None)
+        assert decide_scoped_rescan(
+            baselines, captured("a"), selected_root=True, remote_process=process,
+        ).refusal == RescanRefusal("remote_process_mismatch", "remote", "newer", ("remote", 8))
+    assert decide_scoped_rescan(
+        baselines, captured("b"), selected_root=True, remote_process=("remote", 7),
+    ).refusal == RescanRefusal("remote_process_mismatch", "remote", "missing", None)
     receipts["remote"]["a"] = ("remote", True)
-    assert fresh_rescan_acknowledgements(
-        baselines, receipts, "a", selected_root=True, remote_process=("remote", 7),
-    ) == RescanRefusal("remote_ack_invalid", "remote", "invalid", None)
+    assert decide_scoped_rescan(
+        baselines, captured("a"), selected_root=True, remote_process=("remote", 7),
+    ).refusal == RescanRefusal("remote_ack_invalid", "remote", "invalid", None)
 
 
 def test_rescan_fence_retains_legacy_tokens_and_rejects_malformed_receipts():
@@ -49,13 +56,47 @@ def test_rescan_fence_retains_legacy_tokens_and_rejects_malformed_receipts():
     assert read_rescan_baselines((("local", False), ("remote", 0))) == (None, ("remote", 0))
     assert read_rescan_baselines([("local", 4), ("remote", 0)]) == (None, None)
     receipts = {"local": {None: ("", 0)}, "remote": {None: ("", 1)}}
-    assert fresh_rescan_acknowledgements(baselines, receipts, None, selected_root=False) == {
-        "local": ("", 0), "remote": ("", 1),
-    }
+    local = scoped_rescan_ack(receipts, "local", None)
+    assert decide_scoped_rescan(baselines, (local, scoped_rescan_ack(receipts, "remote", None)), selected_root=False) == (
+        ScopedRescanDecision(("", 0), ("", 1), None, None)
+    )
     receipts["remote"] = [("", 1)]
-    assert fresh_rescan_acknowledgements(baselines, receipts, None, selected_root=False) == (
+    assert decide_scoped_rescan(baselines, (local, scoped_rescan_ack(receipts, "remote", None)), selected_root=False).refusal == (
         RescanRefusal("remote_ack_missing", "remote", "missing", None)
     )
+
+
+def test_initial_scan_turn_preserves_preferred_and_fallback_deadline_priority(monkeypatch):
+    now = 15.0
+    monkeypatch.setattr(queue_retry.time, "monotonic", lambda: now)
+    attempt = DeferredQueueState()
+    attempt.initial_scan_deadline.start(2.0, hard_at=17.1)
+    fallback = InitialScanHandoff(False, pair_fallback=True)
+    preferred = InitialScanHandoff(True)
+    assert attempt.initial_rescan_turn(fallback, 2.0) is fallback
+    attempt.joined_rescan_tokens["local"] = ("local", 6)
+    assert attempt.initial_rescan_turn(fallback, 2.0) is InitialScanWait.PENDING
+    attempt.joined_rescan_tokens.clear()
+    now = 17.0
+    assert attempt.initial_rescan_turn(preferred, 2.0) is preferred
+    assert attempt.initial_rescan_turn(fallback, 2.0) is InitialScanWait.GRACE
+    now = 17.1
+    assert attempt.initial_rescan_turn(preferred, 2.0) is InitialScanWait.EXPIRED
+
+
+def test_initial_rescan_failure_checks_current_sessions_and_joined_generation():
+    recoverable = "initial_local_scan_recoverable_failed"
+    attempt = DeferredQueueState(
+        rescan_generations=(("local", 4), ("remote", 7)),
+        joined_rescan_tokens={"local": ("local", 6)},
+        rescan_failure_reason=recoverable,
+    )
+    local, remote = ("local", 6), ("remote", 8)
+    assert is_recoverable_initial_local_failure(attempt.initial_rescan_failure(local, remote))
+    assert attempt.initial_rescan_failure(local, ("replacement", None)) == "initial_remote_scan_session_changed"
+    assert attempt.initial_rescan_failure(("local", 5), remote) == "initial_local_scan_generation_reset"
+    attempt.rescan_failure_reason = "initial_remote_scan_failed"
+    assert attempt.initial_rescan_failure(("local", 5), remote) == "initial_remote_scan_failed"
 
 
 def test_initial_scan_deadline_reuses_the_budget_and_allows_one_grace_turn(monkeypatch):

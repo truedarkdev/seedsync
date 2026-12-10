@@ -39,7 +39,7 @@ from controller.lftp_operation_owner import LftpOperationOwner, lftp_executor_ex
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
-from controller.queue_retry import DeferredQueueRetirement, InitialScanWait
+from controller.queue_retry import DeferredQueueRetirement, InitialScanHandoff, InitialScanWait
 from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -18571,8 +18571,8 @@ class TestController(unittest.TestCase):
         intent = controller._Controller__deferred_queue_intents[file.file_id]
         self.assertFalse(intent.joined_rescan_tokens)
 
-        ready = controller._Controller__queue_scoped_rescan_ready
-        with patch.object(controller, "_Controller__queue_scoped_rescan_ready", wraps=ready) as check:
+        ready = controller._Controller__queue_scoped_rescan_handoff
+        with patch.object(controller, "_Controller__queue_scoped_rescan_handoff", wraps=ready) as check:
             controller._Controller__process_commands()
         self.assertEqual([False], [call.kwargs.get("allow_recoverable_local_root_proof", False)
                                   for call in check.call_args_list])
@@ -18580,13 +18580,13 @@ class TestController(unittest.TestCase):
         controller._Controller__lftp.queue.assert_not_called()
         callback.on_success.assert_not_called()
 
-        # A selected-root inspection is a different authority path. The
-        # ordinary pair fence still gets its own check when that path waits.
+        # Both outcomes come from the same observation when selected-root proof is eligible.
         with patch.object(controller, "_Controller__queue_missing_root_token", return_value=("local-test-session", 1)), \
-                patch.object(controller, "_Controller__queue_scoped_rescan_ready", wraps=ready) as check:
+                patch.object(controller, "_Controller__queue_scoped_rescan_handoff", wraps=ready) as check:
             controller._Controller__process_commands()
-        self.assertEqual([True, False], [call.kwargs.get("allow_recoverable_local_root_proof", False)
-                                        for call in check.call_args_list])
+        check.assert_called_once()
+        self.assertTrue(check.call_args.kwargs["allow_recoverable_local_root_proof"])
+        self.assertTrue(check.call_args.kwargs["allow_pair_fallback"])
         self.assertIs(intent, controller._Controller__deferred_queue_intents[file.file_id])
 
         self._release_manual_directory_scan_readiness_fixture(file)
@@ -20171,7 +20171,7 @@ class TestController(unittest.TestCase):
             (local_process.session_token, 2),
             self.controller._Controller__scan_authority_tokens["local"].get(other_pair_id),
         )
-        self.assertTrue(self.controller._Controller__queue_scoped_rescan_ready(intent))
+        self.assertTrue(self.controller._Controller__queue_scoped_rescan_handoff(intent))
 
         # A newer receipt for a sibling cannot stand in for the selected pair.
         # Alter the exact accepted result after real ScannerProcess intake and
@@ -20179,7 +20179,7 @@ class TestController(unittest.TestCase):
         tokens = self.controller._Controller__scan_authority_tokens["remote"]
         accepted = tokens.pop(pair_id)
         tokens[other_pair_id] = accepted
-        check_ready = self.controller._Controller__queue_scoped_rescan_ready
+        check_ready = self.controller._Controller__queue_scoped_rescan_handoff
         for token, state, generation in (
                 (None, "missing", None),
                 ((accepted[0], True), "invalid", None),
@@ -20390,7 +20390,7 @@ class TestController(unittest.TestCase):
         self.controller._record_path_pair_reconciliation({pair_id}, {pair_id})
         self.controller._record_path_pair_scan_tokens(local_result, remote_result)
 
-        self.assertTrue(self.controller._Controller__queue_scoped_rescan_ready(intent))
+        self.assertTrue(self.controller._Controller__queue_scoped_rescan_handoff(intent))
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
         self.controller._Controller__lftp.queue.assert_not_called()
         callback.on_success.assert_not_called()
@@ -20501,7 +20501,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__deferred_queue_intents[file.file_id] = intent
 
-        self.assertFalse(self.controller._Controller__queue_scoped_rescan_ready(intent))
+        self.assertFalse(self.controller._Controller__queue_scoped_rescan_handoff(intent))
         self.controller._Controller__process_commands()
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
@@ -21402,7 +21402,7 @@ class TestController(unittest.TestCase):
         proof = MagicMock(return_value=True)
         self.controller._Controller__has_fresh_local_root_scan_proof = proof
 
-        self.assertFalse(self.controller._Controller__queue_scoped_rescan_ready(
+        self.assertFalse(self.controller._Controller__queue_scoped_rescan_handoff(
             intent, file, allow_recoverable_local_root_proof=True,
         ))
         proof.assert_not_called()
@@ -24012,7 +24012,7 @@ class TestController(unittest.TestCase):
             with patch.object(
                     self.controller, "_Controller__has_fresh_local_root_scan_proof",
                     side_effect=proof_reader), patch.object(
-                        self.controller, "_Controller__queue_scoped_rescan_ready", return_value=False,
+                        self.controller, "_Controller__queue_scoped_rescan_handoff", return_value=None,
                     ):
                 for now in (100.0, 109.0, 110.0):
                     with patch("controller.controller.time.monotonic", return_value=now):
@@ -24302,8 +24302,8 @@ class TestController(unittest.TestCase):
         # escape into ordinary collision preflight.
         intent.rescan_failure_reason = "initial_local_scan_recoverable_failed"
         self.controller._Controller__has_fresh_local_root_scan_proof = lambda *_args: True
-        self.controller._Controller__queue_scoped_rescan_ready = lambda _intent, _file, **kwargs: \
-            kwargs.get("allow_recoverable_local_root_proof") is True
+        self.controller._Controller__queue_scoped_rescan_handoff = lambda _intent, _file, **kwargs: \
+            InitialScanHandoff(True) if kwargs.get("allow_recoverable_local_root_proof") else None
         self.controller._Controller__record_authority_handoff_breadcrumb = lambda *_args, **_kwargs: None
         self.controller._Controller__prepare_deferred_queue_retries()
         self.assertIs(command, self.controller._Controller__command_queue.get_nowait())
@@ -29809,8 +29809,8 @@ class TestController(unittest.TestCase):
             ),
         )
         self.controller.is_path_pair_reconciled = MagicMock(return_value=True)
-        self.assertTrue(self.controller._Controller__queue_scoped_rescan_ready(intent))
-        self.assertTrue(self.controller._Controller__queue_scoped_rescan_ready(intent))
+        self.assertTrue(self.controller._Controller__queue_scoped_rescan_handoff(intent))
+        self.assertTrue(self.controller._Controller__queue_scoped_rescan_handoff(intent))
         self.controller._record_authority_handoff_publication({
             "final": True,
             "full": True,
