@@ -20,7 +20,9 @@ from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ActiveProgressOverlay, ModelError, ModelFile, Model
 from controller import placement_publication
 from controller import Controller, ModelBuilder
-from controller.effective_local_source import matches_exact_remote_leaf, merge_split_local_tree
+from controller.effective_local_source import (
+    inspect_split_source_presence, matches_exact_remote_leaf, merge_split_local_tree, prove_split_source,
+)
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from controller.model_builder import (
     _RecentLiveTransferSnapshot, _TransferState,
@@ -5646,9 +5648,9 @@ class TestModelBuilder(unittest.TestCase):
         builder.set_local_files([final_root])
         builder.set_active_files([active_root])
 
-        self.assertFalse(ModelBuilder._ModelBuilder__split_root_leaf_proof(
-            final_root, remote_root,
-        ).strict_final)
+        self.assertFalse(prove_split_source(
+            final_root, remote_root, None, inspect_split_source_presence(final_root),
+        ).strict_final_leaf)
         self.assertEqual(("final.bin",), builder.get_trusted_final_leaf_paths(file_id))
         input_witness = {"priority_roots": {file_id}}
         effective_root = builder._ModelBuilder__build_effective_local_files(input_witness)[file_id]
@@ -5812,9 +5814,9 @@ class TestModelBuilder(unittest.TestCase):
             file_id, local_scan_session="scan-session-a", local_scan_generation=17,
             reconciled_remote_path_pair_ids={pair_id},
         ))
-        self.assertFalse(ModelBuilder._ModelBuilder__split_root_leaf_proof(
-            local_root, remote_root,
-        ).strict_final)
+        self.assertFalse(prove_split_source(
+            local_root, remote_root, None, inspect_split_source_presence(local_root),
+        ).strict_final_leaf)
 
         for changed_context in (
                 {},
@@ -10671,19 +10673,21 @@ class TestModelBuilder(unittest.TestCase):
         pair_id = "pair-a"
         file_id = ModelFile.build_file_id("release", pair_id)
         epoch = 1_700_000_000_000_000_000
-        for case in ("known_final", "excluded_final", "changed_excluded_final", "wrong_exclusion",
+        retained_size, remaining = 9_728, 32_768
+        remote_size = retained_size + remaining
+        for case in ("known_final", "excluded_final", "changed_excluded_final", "changed_remote", "wrong_exclusion",
                      "deleted_final", "unknown_local", "explicit_stop", "reported_zero", "nonempty_stage"):
             with self.subTest(case=case):
                 builder = ModelBuilder()
-                remote = SystemFile("release", 100, True, mtime_ns=epoch + 2_000_000_000)
-                final = SystemFile("release", 20, True, mtime_ns=epoch)
+                remote = SystemFile("release", remote_size, True, mtime_ns=epoch + 2_000_000_000)
+                final = SystemFile("release", retained_size, True, mtime_ns=epoch)
                 active = SystemFile("release", 0, True, is_staging=True, mtime_ns=epoch)
                 for root in (remote, final, active):
                     root.path_pair_id = pair_id
-                remote.add_child(SystemFile("retained.bin", 20, False, mtime_ns=epoch))
-                remote.add_child(SystemFile("active.bin", 80, False, mtime_ns=epoch))
+                remote.add_child(SystemFile("retained.bin", retained_size, False, mtime_ns=epoch))
+                remote.add_child(SystemFile("active.bin", remaining, False, mtime_ns=epoch))
                 final.add_child(SystemFile(
-                    "retained.bin", 20, False,
+                    "retained.bin", retained_size, False,
                     mtime_ns=epoch - 1_000_000_000 if case == "changed_excluded_final" else epoch,
                 ))
                 if case == "nonempty_stage":
@@ -10692,6 +10696,7 @@ class TestModelBuilder(unittest.TestCase):
                 exclusions = {
                     "excluded_final": frozenset({r"^retained\.bin$"}),
                     "changed_excluded_final": frozenset({r"^retained\.bin$"}),
+                    "changed_remote": frozenset({r"^retained\.bin$"}),
                     "wrong_exclusion": frozenset({r"^active\.bin$"}),
                 }.get(case, frozenset())
                 status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
@@ -10701,25 +10706,32 @@ class TestModelBuilder(unittest.TestCase):
                 builder.set_local_files([final])
                 builder.set_lftp_statuses([status])
                 before = builder.build_model().published_file(file_id)
-                self.assertEqual((20, 20), (before.local_size, before.transferred_size))
+                self.assertEqual((retained_size, retained_size), (before.local_size, before.transferred_size))
 
                 if case == "deleted_final":
                     builder.set_local_files([])
+                if case == "changed_remote":
+                    replacement = remote.copy([
+                        SystemFile("retained.bin", retained_size, False, mtime_ns=epoch + 2_000_000_000),
+                        SystemFile("active.bin", remaining, False, mtime_ns=epoch),
+                    ])
+                    builder.set_remote_files([replacement])
                 if case == "unknown_local":
                     builder.set_unknown_local_path_pair_ids({pair_id})
                 if case == "explicit_stop":
                     builder.set_stopped_files({file_id})
                 if case == "reported_zero":
-                    status.total_transfer_state = LftpJobStatus.TransferState(0, 100, 0, None, None)
+                    status.total_transfer_state = LftpJobStatus.TransferState(0, remote_size, 0, None, None)
                     builder.set_lftp_statuses([status])
                 builder.set_active_files([active])
-                expected = 20 if case in {"known_final", "excluded_final"} else 0
+                expected = retained_size if case in {"known_final", "excluded_final"} else 0
                 partial = builder.build_active_transfer_roots({file_id}).model.published_file(file_id)
                 full = builder.build_model().published_file(file_id)
                 self.assertEqual(expected, partial.local_size)
                 self.assertEqual(expected, full.local_size)
                 self.assertFalse(partial.complete_local_coverage or full.complete_local_coverage)
-                if case in {"known_final", "excluded_final", "changed_excluded_final", "wrong_exclusion"}:
+                if case in {"known_final", "excluded_final", "changed_excluded_final", "changed_remote",
+                            "wrong_exclusion"}:
                     self.assertEqual(ModelFile.State.DOWNLOADING, partial.state)
                     self.assertEqual(expected, partial.transferred_size)
                     self.assertEqual(expected, full.transferred_size)

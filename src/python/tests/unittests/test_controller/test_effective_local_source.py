@@ -174,13 +174,13 @@ def test_source_selection_keeps_split_and_empty_stage_reasons_distinct():
     split = SplitSourceEvidence()
     assert select_effective_local_source(split, local) == ("local", "local_staging_retained", False)
     assert select_effective_local_source(split, RetainedSourceEvidence(
-        retired_final_over_empty_stage=True,
+        empty_stage_retention="retired",
     )) == ("local", "local_retained_over_empty_active_staging", True)
     assert select_effective_local_source(split, RetainedSourceEvidence(
-        counterless_mirror_final_over_empty_stage=True,
+        empty_stage_retention="counterless_mirror",
     )) == ("local", "local_retained_during_counterless_mirror", True)
     assert select_effective_local_source(split, RetainedSourceEvidence(
-        selected_final_over_empty_stage=True,
+        empty_stage_retention="selected",
     )) == ("local", "selected_final_retained_over_empty_staging", False)
     assert select_effective_local_source(split, RetainedSourceEvidence()) == ("active", "active_selected", False)
 

@@ -59,9 +59,10 @@ from .child_transfer_projection import (
     RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
 )
 from .effective_local_source import (
-    EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
-    effective_local_covers_completion, has_staging_descendant, inspect_split_source_presence,
-    matches_exact_remote_leaf, merge_split_local_tree, select_effective_local_source,
+    EffectiveLocalObservations, RetainedSourceEvidence, SplitSourceEvidence,
+    effective_local_covers_completion, has_staging_collision_descendant, has_staging_descendant,
+    inspect_split_source_presence, merge_split_local_tree, prove_split_source,
+    select_effective_local_source,
     staged_source_covers_completion,
 )
 from .extract import ExtractStatus, Extract
@@ -3277,7 +3278,7 @@ class ModelBuilder:
         local_file = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
         if local_file is None:
             return False
-        return self.__has_staging_collision_descendant(local_file)
+        return has_staging_collision_descendant(local_file)
 
     def get_unresolved_staging_collision_file_ids(self) -> set[str]:
         """Return a copy of collision roots computed for the cached model."""
@@ -4523,13 +4524,6 @@ class ModelBuilder:
             ModelBuilder.__mark_active_tree_staging(child)
 
     @staticmethod
-    def __has_staging_collision_descendant(system_file: SystemFile) -> bool:
-        return system_file.has_staging_collision or any(
-            ModelBuilder.__has_staging_collision_descendant(child)
-            for child in system_file.iter_children()
-        )
-
-    @staticmethod
     def __classify_rendered_local_origin(root: SystemFile) -> tuple[str, bool]:
         """Read staging origin and collision together for a rendered Local tree."""
         staging = False
@@ -4543,41 +4537,6 @@ class ModelBuilder:
             if source.has_children:
                 pending.extend(source.iter_children())
         return ("staging" if staging else "final"), False
-
-    @staticmethod
-    def __split_root_leaf_proof(
-            existing: SystemFile, remote: Optional[SystemFile], active: Optional[SystemFile] = None, *,
-            allow_portable: bool = False, observations: Optional[EffectiveLocalObservations] = None,
-    ) -> SplitLeafProof:
-        portable_unshadowed_final = False
-
-        def visit(local: SystemFile, source: Optional[SystemFile], stage: Optional[SystemFile],
-                  active_type_conflict: bool = False) -> bool:
-            nonlocal portable_unshadowed_final
-            if source is None or local.is_dir != source.is_dir:
-                return False
-            active_type_conflict = active_type_conflict or (stage is not None and stage.is_dir != local.is_dir)
-            if not local.is_dir:
-                strict = ModelBuilder.__is_authoritative_local_file(local) and matches_exact_remote_leaf(source, local)
-                if observations is not None:
-                    try:
-                        observations.split_leaf(source, local, strict)
-                    except Exception:
-                        pass
-                if allow_portable and stage is None and not active_type_conflict and not local.status_sidecar_ready:
-                    portable_unshadowed_final = portable_unshadowed_final or \
-                        ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(source, local)
-                return strict
-            source_children = {child.name: child for child in source.iter_children()}
-            active_children = {child.name: child for child in stage.iter_children()} \
-                if allow_portable and stage is not None and not active_type_conflict else {}
-            return any(
-                visit(child, source_children.get(child.name), active_children.get(child.name), active_type_conflict)
-                for child in local.iter_children()
-            )
-
-        strict_final = visit(existing, remote, active)
-        return SplitLeafProof(strict_final, portable_unshadowed_final)
 
     @staticmethod
     def __directory_leaves_cover_remote_for_presentation(
@@ -4645,8 +4604,7 @@ class ModelBuilder:
         """Use a selected scan when unrelated local failures leave the pair unknown."""
         pair_id = local.path_pair_id
         if (
-            pair_id not in self.__unknown_local_path_pair_ids
-            or not local.is_dir or not remote.is_dir or remote.size <= 0
+            not remote.is_dir or remote.size <= 0
             or file_id in self.__lftp_statuses or file_id in self.__current_child_directories
             or self.__is_stopped_file(file_id, remote, local)
             or not self.__is_empty_staging_directory_tree(active)
@@ -4719,7 +4677,9 @@ class ModelBuilder:
             authority: Optional[_LocalScanAuthority], observations: Optional[EffectiveLocalObservations],
     ) -> SplitSourceEvidence:
         presence = inspect_split_source_presence(existing)
-        if not presence.staging_descendant and not presence.collision_descendant:
+        # A known collision already requires a merge. Only a selected
+        # witness can still use the separate Final-leaf proof on that route.
+        if not presence.staging_descendant and (not presence.collision_descendant or observations is None):
             return presence
         pair_id = self.__file_id_path_pair_id(file_id)
         allow_portable = pair_id not in self.__unknown_local_path_pair_ids
@@ -4728,14 +4688,8 @@ class ModelBuilder:
             allow_portable = pair_id in reconciled_remote_ids and self.has_current_local_root_scan_proof(
                 file_id, session, generation, expected_source=existing,
             )
-        proof = self.__split_root_leaf_proof(
-            existing, remote, active, allow_portable=allow_portable, observations=observations,
-        )
-        collision = presence.collision_descendant
-        if not proof.strict_final and collision is None:
-            collision = self.__has_staging_collision_descendant(existing)
-        return SplitSourceEvidence(
-            presence.staging_descendant, collision, proof.strict_final, proof.portable_unshadowed_final,
+        return prove_split_source(
+            existing, remote, active, presence, allow_portable=allow_portable, observations=observations,
         )
 
     def __effective_local_retained_evidence(
@@ -4753,36 +4707,36 @@ class ModelBuilder:
         evidence = RetainedSourceEvidence(
             local_authoritative=authoritative, local_size_ge_active=True, remote_indicates_newer=remote_newer,
         )
-        if not remote_newer or split.staging_descendant is not False or split.collision_descendant is not False:
+        if not remote_newer or split.staging_descendant is not False or split.collision_descendant is not False or \
+                not existing.is_dir:
+            return evidence
+
+        pair_id = existing.path_pair_id
+        if pair_id in self.__unknown_local_path_pair_ids:
+            if remote is not None and self.__selected_final_over_empty_stage(file_id, existing, remote, active, authority):
+                return evidence._replace(empty_stage_retention="selected")
             return evidence
 
         # An empty Active Stage root cannot revoke current Final custody.
         # The model can retain the admitted Local source while MIRROR has no
         # counters, just as it can after the job retires.
-        keep_admitted_final = retain_final_for_model and (
-            existing.is_dir and existing.size > 0 and active.is_dir and active.size == 0
-            and next(active.iter_children(), None) is None
-            and existing.path_pair_id is not None
-            and existing.path_pair_id not in self.__unknown_local_path_pair_ids
-            and not self.__is_stopped_file(file_id, remote, existing)
-        )
+        if not (retain_final_for_model and pair_id is not None and existing.size > 0 and
+                active.is_dir and active.size == 0 and next(active.iter_children(), None) is None) or \
+                self.__is_stopped_file(file_id, remote, existing):
+            return evidence
         status = self.__lftp_statuses.get(file_id)
-        retired_final = keep_admitted_final and status is None
-        counterless_mirror = keep_admitted_final and status is not None and (
-            status.file_id == file_id and status.path_pair_id == existing.path_pair_id
+        if status is None:
+            return evidence._replace(empty_stage_retention="retired")
+        if (
+            status.file_id == file_id and status.path_pair_id == pair_id
             and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
             and status.total_transfer_state.size_local is None and status.total_transfer_state.percent_local is None
             and (not status.mirror_exclusion_patterns or bool(self.__running_mirror_final_bytes(
                 file_id, remote, status, verify_counterless=True,
             )))
-        )
-        selected_final = remote is not None and self.__selected_final_over_empty_stage(
-            file_id, existing, remote, active, authority,
-        )
-        return evidence._replace(
-            retired_final_over_empty_stage=retired_final, selected_final_over_empty_stage=selected_final,
-            counterless_mirror_final_over_empty_stage=counterless_mirror,
-        )
+        ):
+            return evidence._replace(empty_stage_retention="counterless_mirror")
+        return evidence
 
     def __build_effective_local_files(
             self, input_witness: Optional[dict] = None, *,
@@ -4823,10 +4777,7 @@ class ModelBuilder:
             ) if existing is not None and not split.requires_merge else RetainedSourceEvidence()
             choice = select_effective_local_source(split, retained)
             if observations is not None:
-                if retained.selected_final_over_empty_stage:
-                    observations.selection(file_id, choice.reason)
-                else:
-                    observations.selection(file_id, choice.reason, split, retained)
+                observations.selection(file_id, choice.reason, split, retained)
             if choice.source == "split":
                 assert existing is not None
                 effective_local_files[file_id] = merge_split_local_tree(

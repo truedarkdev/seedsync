@@ -9,11 +9,6 @@ from system import SystemFile
 from .final_leaf_inventory import matches_portable_final_identity
 
 
-class SplitLeafProof(NamedTuple):
-    strict_final: bool
-    portable_unshadowed_final: bool
-
-
 class SplitSourceEvidence(NamedTuple):
     staging_descendant: bool | None = None
     collision_descendant: bool | None = None
@@ -30,9 +25,7 @@ class RetainedSourceEvidence(NamedTuple):
     local_authoritative: bool | None = None
     local_size_ge_active: bool | None = None
     remote_indicates_newer: bool | None = None
-    retired_final_over_empty_stage: bool = False
-    selected_final_over_empty_stage: bool = False
-    counterless_mirror_final_over_empty_stage: bool = False
+    empty_stage_retention: Literal["selected", "retired", "counterless_mirror"] | None = None
 
 
 class EffectiveLocalSelection(NamedTuple):
@@ -48,11 +41,11 @@ def select_effective_local_source(
         return EffectiveLocalSelection("split", "split_merge")
     if retained.local_staging:
         return EffectiveLocalSelection("local", "local_staging_retained")
-    if retained.selected_final_over_empty_stage:
+    if retained.empty_stage_retention == "selected":
         return EffectiveLocalSelection("local", "selected_final_retained_over_empty_staging")
-    if retained.retired_final_over_empty_stage:
+    if retained.empty_stage_retention == "retired":
         return EffectiveLocalSelection("local", "local_retained_over_empty_active_staging", True)
-    if retained.counterless_mirror_final_over_empty_stage:
+    if retained.empty_stage_retention == "counterless_mirror":
         return EffectiveLocalSelection("local", "local_retained_during_counterless_mirror", True)
     if retained.remote_indicates_newer is False:
         return EffectiveLocalSelection("local", "local_retained_over_active_staging")
@@ -62,6 +55,12 @@ def select_effective_local_source(
 def has_staging_descendant(source: SystemFile) -> bool:
     return getattr(source, "is_staging", False) or any(
         has_staging_descendant(child) for child in source.iter_children()
+    )
+
+
+def has_staging_collision_descendant(source: SystemFile) -> bool:
+    return source.has_staging_collision or any(
+        has_staging_collision_descendant(child) for child in source.iter_children()
     )
 
 
@@ -89,6 +88,42 @@ def matches_exact_remote_leaf(remote: SystemFile, other: SystemFile) -> bool:
     remote_mtime, other_mtime = remote.mtime_ns, other.mtime_ns
     return not remote.is_dir and not other.is_dir and remote.size == other.size and \
         type(remote_mtime) is int and type(other_mtime) is int and remote_mtime == other_mtime
+
+
+def prove_split_source(
+        existing: SystemFile, remote: SystemFile, active: SystemFile | None, presence: SplitSourceEvidence, *,
+        allow_portable: bool = False, observations: "EffectiveLocalObservations | None" = None,
+) -> SplitSourceEvidence:
+    """Complete an eligible split observation using the caller's portable authority."""
+    portable_unshadowed_final = False
+
+    def visit(local: SystemFile, source: SystemFile | None, stage: SystemFile | None,
+              active_type_conflict: bool = False) -> bool:
+        nonlocal portable_unshadowed_final
+        if source is None or local.is_dir != source.is_dir:
+            return False
+        active_type_conflict = active_type_conflict or (stage is not None and stage.is_dir != local.is_dir)
+        if not local.is_dir:
+            strict = not local.is_staging and not local.has_staging_collision and matches_exact_remote_leaf(source, local)
+            if observations is not None:
+                try:
+                    observations.split_leaf(source, local, strict)
+                except Exception:
+                    pass
+            if allow_portable and stage is None and not active_type_conflict and not local.status_sidecar_ready:
+                portable_unshadowed_final = portable_unshadowed_final or matches_portable_final_identity(source, local)
+            return strict
+        source_children = {child.name: child for child in source.iter_children()}
+        active_children = {child.name: child for child in stage.iter_children()} \
+            if allow_portable and stage is not None and not active_type_conflict else {}
+        return any(visit(child, source_children.get(child.name), active_children.get(child.name), active_type_conflict)
+                   for child in local.iter_children())
+
+    strict_final = visit(existing, remote, active)
+    collision = presence.collision_descendant
+    if not strict_final and collision is None:
+        collision = has_staging_collision_descendant(existing)
+    return SplitSourceEvidence(presence.staging_descendant, collision, strict_final, portable_unshadowed_final)
 
 
 def merge_split_local_tree(
@@ -214,6 +249,10 @@ class EffectiveLocalObservations:
         selected = witness.setdefault("selection_by_root", {})
         if len(selected) >= witness.get("root_row_limit", 4) and file_id not in selected:
             return
+        if retained.empty_stage_retention == "selected":
+            # This route reports selected-scan authority rather than the
+            # ordinary retained-source guards.
+            split, retained = SplitSourceEvidence(), RetainedSourceEvidence()
         selected[file_id] = {
             "selection_reason": reason,
             "selection_guards": {
