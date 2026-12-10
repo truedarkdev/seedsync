@@ -16,6 +16,9 @@ from typing import Generic, TypeVar
 from common import Constants
 from system import SystemFile
 
+from .placement_artifacts import is_lftp_artifact
+from .retirement_journal import SourceTreeDigest, SourceTreeWitness
+
 
 class RootProofKind(Enum):
     FINAL_ONLY = "final_only"
@@ -35,9 +38,18 @@ def _path_stamp(path: str) -> tuple[int, ...] | None:
 
 
 @dataclass(frozen=True)
+class RetryStageCopy:
+    """A complete Stage witness and the separate Final mount's bound parent."""
+
+    witness: SourceTreeWitness
+    final_parent: os.stat_result
+
+
+@dataclass(frozen=True)
 class RootProof:
     kind: RootProofKind
     boundaries: tuple[tuple[str, tuple[int, ...] | None], ...]
+    stage_copy: RetryStageCopy | None = None
 
     def is_current(self) -> bool:
         """Check just the selected roots and absent custody markers at settlement."""
@@ -51,6 +63,18 @@ class RootProof:
         if self.kind is not RootProofKind.STAGED or not self.boundaries or self.boundaries[0] != (path, None):
             return None
         return RootProof(self.kind, ((path, _stamp(identity)), *self.boundaries[1:]))
+
+
+def _mount_id(descriptor: int) -> int | None:
+    """Distinguish Linux mounts even when they share st_dev."""
+    try:
+        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii") as info:
+            for line in info:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 @dataclass(frozen=True)
@@ -102,6 +126,9 @@ def inspect_completed_root(
     files_seen = 0
     staged_files = 0
     final_directories_missing = False
+    stage_witness: SourceTreeDigest | None = None
+    copy_parent: os.stat_result | None = None
+    clean_stage = True
 
     def reserve_entry() -> bool:
         nonlocal entries_left
@@ -116,12 +143,16 @@ def inspect_completed_root(
         except FileNotFoundError:
             return None
 
-    def inspect(expected: SystemFile, final_fd: int | None, staging_fd: int | None, depth: int) -> bool:
-        nonlocal files_seen, staged_files, final_directories_missing
+    def inspect(expected: SystemFile, final_fd: int | None, staging_fd: int | None,
+                depth: int, relative: str, stage_witness: SourceTreeDigest | None) -> bool:
+        nonlocal files_seen, staged_files, final_directories_missing, clean_stage
         if depth >= max_depth or time.monotonic() >= deadline:
             return False
         final_before = _stamp(os.fstat(final_fd)) if final_fd is not None else None
-        staged_before = _stamp(os.fstat(staging_fd)) if staging_fd is not None else None
+        staged_info = os.fstat(staging_fd) if staging_fd is not None else None
+        staged_before = _stamp(staged_info) if staged_info is not None else None
+        if stage_witness is not None and staged_info is not None:
+            stage_witness.record(relative, staged_info)
         final_directories_missing |= final_fd is None
         children = {}
         for child in expected.iter_children():
@@ -139,7 +170,13 @@ def inspect_completed_root(
                     ):
                         return False
                     staged_names.add(entry.name)
-        for name, child in children.items():
+        def remote_leaf_exists(name: str) -> bool:
+            child = children.get(name)
+            return child is not None and not child.is_dir
+
+        for name in sorted(children) if stage_witness is not None else children:
+            child = children[name]
+            child_relative = os.path.join(relative, name)
             if time.monotonic() >= deadline:
                 return False
             final_entry = stat_entry(name, final_fd)
@@ -155,6 +192,9 @@ def inspect_completed_root(
                     return False
                 files_seen += 1
                 staged_files += staged_entry is not None
+                if stage_witness is not None and staged_entry is not None:
+                    clean_stage &= not is_lftp_artifact(name, remote_leaf_exists)
+                    stage_witness.record(child_relative, staged_entry)
                 continue
             final_child = None
             staging_child = None
@@ -163,7 +203,7 @@ def inspect_completed_root(
                     final_child = os.open(name, flags, dir_fd=final_fd)
                 if staged_entry is not None:
                     staging_child = os.open(name, flags, dir_fd=staging_fd)
-                if not inspect(child, final_child, staging_child, depth + 1):
+                if not inspect(child, final_child, staging_child, depth + 1, child_relative, stage_witness):
                     return False
             finally:
                 if staging_child is not None:
@@ -184,7 +224,17 @@ def inspect_completed_root(
             staging_fd = open_parent(target.staging_root, [target.name], False)
             if staging_fd is None:
                 return None
-        if not inspect(target.remote, final_fd, staging_fd, 0) or not files_seen:
+            if final_fd is None:
+                final_parent = open_parent(target.final_root, [], False)
+                if final_parent is not None:
+                    try:
+                        stage_mount, final_mount = _mount_id(staging_fd), _mount_id(final_parent)
+                        if stage_mount is not None and final_mount is not None and stage_mount != final_mount:
+                            copy_parent = os.fstat(final_parent)
+                            stage_witness = SourceTreeDigest()
+                    finally:
+                        os.close(final_parent)
+        if not inspect(target.remote, final_fd, staging_fd, 0, ".", stage_witness) or not files_seen:
             return None
         if not staged_files and final_directories_missing:
             return None
@@ -193,6 +243,8 @@ def inspect_completed_root(
             tuple((path, _stamp(os.fstat(fd)) if fd is not None else None)
                   for path, fd in ((final, final_fd), (staging, staging_fd)))
             + tuple((path, None) for path in absent),
+            RetryStageCopy(stage_witness.witness(os.fstat(staging_fd)), copy_parent)
+            if stage_witness is not None and copy_parent is not None and clean_stage else None,
         )
         return receipt if receipt.is_current() else None
     finally:

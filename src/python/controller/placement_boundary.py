@@ -16,7 +16,7 @@ from .placement_commands import PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
 from .placement_publication import MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep
 from .private_move_copy import PreparedMoveCopy
-from .retry_root_proof import RootProof, RootProofAuthority
+from .retry_root_proof import RetryStageCopy, RootProof, RootProofAuthority
 from .storage_geometry import retry_root_logical_scopes
 
 
@@ -224,6 +224,13 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
 
     def copy_lane_idle(self) -> bool:
         return self._copy is not None and self._copy.idle()
+
+    def captured_stage_copy(self, source: str, dest: str) -> RetryStageCopy | None:
+        receipt = self.command.retry_root_result
+        if (receipt is None or receipt[0] is not self.authority or receipt[1] is None or
+                self._copy_paths != (source, dest)):
+            return None
+        return receipt[1].stage_copy
 
     def prepare_copy(self, admission: MoveCopyAdmission,
                      copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:

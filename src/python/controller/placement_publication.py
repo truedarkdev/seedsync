@@ -26,6 +26,7 @@ from .placement_namespace import (
 from .retirement_journal import PreparedNativeRename
 from .placement_observation import _MoveMutationTracker, publication_clock, publication_elapsed, publication_timing
 from .private_move_copy import PreparedMoveCopy
+from .retry_root_proof import RetryStageCopy
 from .storage_geometry import linux_mountinfo_roots, move_path_parts, path_is_within
 
 
@@ -1309,6 +1310,7 @@ def publish_staging_no_replace(
         prepared_native: PreparedNativeRename | None = None,
         rejected_native: OSError | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
+        captured_stage: RetryStageCopy | None = None,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1337,6 +1339,10 @@ def publish_staging_no_replace(
         stat.S_ISDIR(source_kind) or stat.S_ISREG(source_kind)
     ) and callable(private_copy_root) else None
     copy_owner = cast(PreparedCopyBoundary, automatic_move_boundary) if isinstance(prepared_root, str) else None
+    if captured_stage is not None and (copy_owner is None or rejected_native is not None or
+                                       file_stamp(source_stat) != file_stamp(captured_stage.witness.root_stat) or
+                                       not same_path_identity(prepared_root, captured_stage.final_parent)):
+        raise MovePublicationDeferred()
     journal_eligible = retirement is not None and (
         source_kind is None or stat.S_ISREG(source_kind) or stat.S_ISDIR(source_kind)
     )
@@ -1364,8 +1370,10 @@ def publish_staging_no_replace(
                             operation=operation, side=side)
 
     try:
-        use_private_route = copy_owner is not None and (copy_owner.owns_prepared_copy(src, dst) is True or
-                                                       source_stat.st_dev != os.stat(destination_parent).st_dev)
+        use_private_route = captured_stage is not None or (
+            copy_owner is not None and (copy_owner.owns_prepared_copy(src, dst) is True or
+                                        source_stat.st_dev != os.stat(destination_parent).st_dev)
+        )
     except OSError as error:
         observe("publish", error)
         raise
@@ -1406,7 +1414,7 @@ def publish_staging_no_replace(
             return
 
     observe("reserve_start", operation="reserve", side="destination_parent")
-    stage_witness = retirement_journal.source_tree_witness(src)
+    stage_witness = captured_stage.witness if captured_stage is not None else retirement_journal.source_tree_witness(src)
     source_stat = stage_witness.root_stat
     temporary_root: Optional[str] = None
     prepared_copy: Optional[PreparedMoveCopy] = None
@@ -1477,7 +1485,8 @@ def publish_staging_no_replace(
     try:
         try:
             if copy_owner is not None:
-                admission = MoveCopyAdmission(src, dst, prepared_root, stage_witness, os.lstat(prepared_root))
+                parent = captured_stage.final_parent if captured_stage is not None else os.lstat(prepared_root)
+                admission = MoveCopyAdmission(src, dst, prepared_root, stage_witness, parent)
                 copy_file = copy_regular_file_to_temporary
                 if stat.S_ISDIR(source_stat.st_mode):
                     reject_nested_mounts_or_reparse_points(src)

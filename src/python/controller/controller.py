@@ -7962,10 +7962,10 @@ class Controller:
                         self.__start_retired_empty_retry_merge(src, dst, mutation_tracker, retired_collision)
                 ):
                     return Controller.MoveFromStagingResult.DEFERRED
-            # A published copy already proved the exact pre-publication Stage
-            # tree. Native directory Retry workers prove artifacts in their own
-            # Stage traversal. Leaves and the unowned fallback stay here.
-            if pending_final is None and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id):
+            # A captured copy witness is checked again by the publisher before
+            # visibility. Native renames and unowned fallbacks need this probe.
+            if (pending_final is None and (manual_move is None or manual_move.captured_stage_copy(src, dst) is None)
+                    and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id)):
                 self.logger.warning(
                     "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
                     name, staging_path, final_path,
@@ -9519,6 +9519,8 @@ class Controller:
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
             submit_native_rename=automatic_move_boundary.submit_native_rename
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
+            captured_stage=automatic_move_boundary.captured_stage_copy(src, dst)
+            if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
         )
 
     @staticmethod

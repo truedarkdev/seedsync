@@ -44,6 +44,7 @@ def _settle_request(request, turn):
     "pending-child", "owner-during-inspection", "unrelated-owner", "staged-payload", "staged-link", "unknown-dir", "sidecar",
     "verified-staged", "mismatched-staged", "expired-command", "inspection-bound",
     "missing-final", "stale-final", "unreconciled-source", "held-native-proof", "held-native-payload",
+    "held-native-payload-artifact-proof", "held-native-payload-late-artifact",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
     "held-native-payload-final-sync", "held-native-payload-final-sync-stop",
     "held-native-payload-final-sync-replaced", "held-native-payload-final-sync-rewritten",
@@ -84,6 +85,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         remote_root = Path(fixture.temp_dir) / "source-root"
         stage_root = final_root / "incomplete" if case == "held-native-proof" else Path(fixture.temp_dir) / "stage-root"
         held_payload = case.startswith("held-native-payload")
+        held_artifact = case == "held-native-payload-artifact-proof"
         held_final_sync = case.startswith("held-native-payload-final-sync")
         held_final_tree = case.startswith("held-native-payload-final-tree")
         check_stage_witnesses = case == "held-native-payload-final-tree-stage-witnesses"
@@ -97,7 +99,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         aliased_payload = case == "held-native-payload-path-alias"
         long_payload = case == "held-native-payload-admitted-long"
         renewing_remote = long_payload or case == "held-native-payload-remote-changed"
-        peer_progress = check_stage_retry or check_stage_witnesses or no_legacy_claims or case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest",
+        peer_progress = held_artifact or check_stage_retry or check_stage_witnesses or no_legacy_claims or case in ("held-native-proof", "held-native-payload", "held-native-payload-manifest",
                                  "held-native-payload-final-sync", "held-native-payload-final-tree")
         held_operation = (held_payload and not aliased_payload) or case == "held-native-proof"
         if held_payload:
@@ -136,6 +138,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 top_level = root / "top-level.bin"
                 top_level.write_bytes(b"another root entry")
                 os.utime(top_level, ns=(1_700_000_000_000_000_000,) * 2)
+            if held_artifact:
+                # This is an exact Remote payload, despite its filename.
+                named_payload = root / "volume/one.bin.lftp"
+                named_payload.write_bytes(b"ordinary .lftp payload")
+                os.utime(named_payload, ns=(1_700_000_000_000_000_000,) * 2)
         local_extra = final / "historical"
         if not held_payload:
             local_extra.mkdir()
@@ -150,10 +157,6 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             peer = remote_root / "Peer transfer"
             peer.mkdir()
             (peer / "transfer.bin").write_bytes(b"x" * 100)
-        if check_stage_retry:
-            next_peer = remote_root / "Next peer"
-            next_peer.mkdir()
-            (next_peer / "transfer.bin").write_bytes(b"y" * 100)
         peer_alias = case.startswith("peer-")
         if peer_alias or case == "held-native-proof":
             peer_stage, peer_final = (Path(fixture.temp_dir) / name for name in ("peer-stage", "peer-final"))
@@ -374,19 +377,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         if check_stage_retry:
             stage_manifest = placement_publication.publication_tree_manifest
             scans = []
-            duplicate_entered, release_duplicate = Event(), Event()
-            duplicate_manifest_thread = None
 
             def observed_stage_manifest(path):
-                nonlocal duplicate_manifest_thread
                 if Path(os.path.realpath(path)) == stage:
                     scans.append(time.monotonic())
-                    if len(scans) == 2:
-                        duplicate_manifest_thread = get_ident()
-                        try:
-                            return stage_manifest(path)
-                        finally:
-                            duplicate_manifest_thread = None
                 return stage_manifest(path)
 
             stage_manifest_hook = patch.object(placement_publication, "publication_tree_manifest", observed_stage_manifest)
@@ -433,7 +427,17 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                     return fsync(descriptor)
 
                 def held_scandir(path):
-                    if held_final_tree:
+                    if held_artifact and not entered.is_set():
+                        frame = sys._getframe(1)
+                        legacy = frame.f_code.co_name == "visit" and frame.f_back.f_code.co_name in (
+                            "__source_has_lftp_temp_artifact", "visit",
+                        )
+                        captured = frame.f_code.co_name == "inspect" and frame.f_locals.get("stage_witness") is not None
+                        resolved = Path(os.path.realpath(f"/proc/self/fd/{path}" if isinstance(path, int) else path))
+                        if resolved == stage / "volume" and (legacy or captured):
+                            entered.set()
+                            assert release.wait(5), "native Stage artifact proof barrier expired"
+                    elif held_final_tree:
                         resolved = None if isinstance(path, int) else Path(os.path.realpath(path))
                         if no_legacy_claims and resolved == config and not entered.is_set():
                             frame = sys._getframe(1)
@@ -456,9 +460,6 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         if isinstance(path, int):
                             return scandir(path)
                         resolved = Path(os.path.realpath(path))
-                        if check_stage_retry and duplicate_manifest_thread == get_ident() and resolved == stage:
-                            duplicate_entered.set()
-                            assert release_duplicate.wait(5), "native retry Stage scandir barrier expired"
                         if resolved.name == "payload" and resolved.parent.parent == final_root and \
                                 resolved.parent.name.startswith(".seedsync-publish-"):
                             entered.set()
@@ -499,7 +500,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                     if case == "held-native-payload-final-tree-after-proof" else nullcontext()
                 if held_final_sync:
                     hold_native = patch.object(os, "fsync", held_final_parent_sync)
-                elif held_payload and not (held_manifest or held_final_tree):
+                elif held_payload and not (held_artifact or held_manifest or held_final_tree):
                     hold_native = patch.object(shutil, "copyfile", held_copyfile)
                 else:
                     hold_native = patch.object(os, "scandir", held_scandir)
@@ -518,7 +519,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             if work.done():
                                 work.result()
                             assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
-                        if (held_manifest or final_published) and peer_progress:
+                        if (held_artifact or held_manifest or final_published) and peer_progress:
                             peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({
                                 "file_id": ModelFile.build_file_id(peer.name, pair),
                             })
@@ -542,6 +543,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                                     assert not queue.done(), "peer Queue settled during the old owner-thread fsync"
                                 phase = "tree verification" if held_final_tree else "parent fsync"
                                 pytest.fail(f"held native Final {phase} still owns the controller turn with peer Queue pending")
+                        elif held_artifact:
+                            try:
+                                work.result(timeout=0.5)
+                            except TimeoutError:
+                                assert not queue.done(), "peer Queue settled during the legacy artifact traversal"
+                                for lock in (controller._Controller__work_state_lock, persist._ControllerPersist__lock):
+                                    assert not lock.acquire(blocking=False), "legacy walk released a shared lock"
+                                print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
+                                pytest.fail("native Stage artifact proof still owns the controller turn with peer Queue pending")
                         else:
                             work.result(timeout=0.5)
                         assert not retry.done(), "Retry Move replied before its physical proof"
@@ -581,6 +591,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         elif case == "held-native-payload-final-sync-stage-artifact":
                             original = stage.stat()
                             (stage / "volume/one.bin.lftp-pget-status").write_bytes(b"new partial")
+                            assert stage.stat().st_ctime_ns == original.st_ctime_ns
+                            before = tuple(map(topology, observed_roots))
+                        elif case == "held-native-payload-late-artifact":
+                            original = stage.stat()
+                            (stage / "volume/one.bin.lftp").write_bytes(b"new partial")
                             assert stage.stat().st_ctime_ns == original.st_ctime_ns
                             before = tuple(map(topology, observed_roots))
                         elif case == "held-native-payload-replaced-source":
@@ -631,7 +646,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             assert not payload_outcomes and not release.is_set()
                         if peer_progress:
                             peer_id = ModelFile.build_file_id(peer.name, pair)
-                            if not (held_manifest or final_published):
+                            if not (held_artifact or held_manifest or final_published):
                                 peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({"file_id": peer_id})
                                 dequeued.clear()
                                 started_at = time.monotonic()
@@ -646,6 +661,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                                 assert file_id not in persist.final_move_succeeded_file_names
                             versions, progress_ms = [], []
                             for transferred in (15, 35, 60):
+                                if held_artifact:
+                                    peer_stage = stage_root / peer.name / "transfer.bin"
+                                    peer_stage.parent.mkdir(exist_ok=True)
+                                    peer_stage.write_bytes(b"x" * transferred)
+                                    assert peer_stage.stat().st_size == transferred
                                 job = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
                                                     peer.name, "", remote_path=str(peer), local_path=str(stage_root))
                                 job.path_pair_id = pair
@@ -674,44 +694,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
                     finally:
                         release.set()
-                    if check_stage_retry:
-                        duplicate_queue = None
-                        deadline = time.monotonic() + 2.0
-                        try:
-                            while not retry.done() and not duplicate_entered.is_set():
-                                work = processing.submit(controller.process)
-                                while not work.done() and not duplicate_entered.wait(0.005):
-                                    assert time.monotonic() < deadline, "prepared Retry Move did not reach publication"
-                                if work.done():
-                                    work.result()
-                                assert time.monotonic() < deadline, "prepared Retry Move did not settle"
-                            if duplicate_entered.is_set():
-                                assert stage.is_dir() and not final.exists()
-                                peer_id = ModelFile.build_file_id(next_peer.name, pair)
-                                peer_url = "/server/command/queue/Next%20peer?" + urlencode({"file_id": peer_id})
-                                dequeued.clear()
-                                duplicate_queue = requests.submit(app.post, peer_url, expect_errors=True)
-                                assert dequeued.wait(1), "peer Queue did not enqueue during the duplicate Stage walk"
-                                for lock in (controller._Controller__work_state_lock, persist._ControllerPersist__lock):
-                                    acquired = lock.acquire(blocking=False)
-                                    if acquired:
-                                        lock.release()
-                                    assert not acquired, "duplicate Stage walk did not hold the expected lock"
-                                assert not duplicate_queue.done(), "peer Queue retired before the held walk returned"
-                                held_ms = (time.monotonic() - scans[1]) * 1000
-                                print(f"duplicate Stage walk delayed an admitted Queue for {held_ms:.1f} ms before release")
-                        finally:
-                            release_duplicate.set()
-                        if duplicate_queue is not None:
-                            work.result(timeout=2)
-                            assert _settle_request(duplicate_queue, controller.process).status_code == 200
                     response = _settle_request(retry, controller.process)
                     if check_stage_witnesses:
                         print(f"prepared Stage witness scandir observations: {witness_reads}")
-                        assert [path for path, _ in witness_reads] == [".", "volume"] * 2, \
-                            "prepared Stage admission repeated the same native witness walk"
+                        assert not witness_reads, "prepared Stage admission rebuilt the already captured witness"
                     if check_stage_retry:
-                        assert len(scans) == 1, "prepared Retry Move repeated the unused native Stage manifest"
+                        assert not scans, "known cross-mount Retry Move built an unused native Stage manifest"
                     if long_payload:
                         settlement_deadline = time.monotonic() + 2.0
                         while not payload_outcomes and time.monotonic() < settlement_deadline:
@@ -780,6 +768,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         success = peer_alias or long_payload or case in (
             "empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner", "verified-staged",
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
+            "held-native-payload-artifact-proof",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",
@@ -830,6 +819,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             assert not stage.exists()
             assert (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert (final / "volume/two.bin").read_bytes() == b"two.bin"
+            if held_artifact:
+                assert (final / "volume/one.bin.lftp").read_bytes() == b"ordinary .lftp payload"
             if force_fallback:
                 assert (final / "top-level.bin").read_bytes() == b"another root entry"
             assert file_id in persist.final_move_succeeded_file_names
@@ -848,6 +839,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 assert before == tuple(map(topology, observed_roots))
             assert persist.downloaded_timestamps[file_id] == existing_time
             assert file_id not in persist.final_move_succeeded_file_names
+            if case == "held-native-payload-late-artifact":
+                assert not final.exists() and (stage / "volume/one.bin.lftp").read_bytes() == b"new partial"
         assert persist.stopped_file_names == {file_id, sibling_id}
         assert persist.move_failure_counts == ({sibling_id: count} if success else {file_id: count, sibling_id: count})
         assert file_id in persist.downloaded_file_names
