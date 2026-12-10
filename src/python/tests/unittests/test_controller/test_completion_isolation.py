@@ -200,6 +200,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     harness=_ControllerFixture(); harness.setUp(); controller=harness.controller
     fixture=_UpdaterFixture()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller.__dict__.update(fixture.__dict__)
+    retained = controller._final_presentation_sources
     controller._Controller__updater = ModelUpdater(controller)
     for attr in ('_Controller__move_from_staging','_reserve_move_attempt','_release_move_attempt',
                  '_record_download_completion', '_mark_successful_final_move_handoff',
@@ -468,7 +469,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             ModelUpdater(controller).update()
             if case in ("source_recovery", "source_recovery_metadata_failure"):
                 assert claim_failure and (final/name).exists() and not (stage/name).exists()
-                assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                assert file_id not in retained
                 intake["hold"] = False
                 release.set(); release_early.set(); assert first_done.wait(10)
                 ModelUpdater(controller).update()
@@ -487,10 +488,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     assert publication_receipts and publication_receipts[-1][1].get("recovered") is True
                     receipt, _, published = publication_receipts[-1]
                     assert os.path.samestat(published, final_stat) and published.st_mode == final_stat.st_mode
-                    assert controller._Controller__transient_final_sources[file_id] is receipt
+                    assert retained.get(file_id) is receipt
                 else:
                     assert not publication_receipts
-                    assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                    assert file_id not in retained
                 assert final_stat.st_size == 10 and (final/name).read_bytes() == b'0123456789'
                 assert not (stage/name).exists()
                 rows = [json.loads(line) for path in capture.glob('status-join-*.jsonl')
@@ -575,12 +576,11 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 assert before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
                 before_state=controller._Controller__model.get_file(file_id).state.name
                 if source_case:
-                    retained = getattr(controller, "_Controller__transient_final_sources", {})
                     if case in ("source_metadata_failure", "source_postmove_config", "source_postmove_lifecycle"):
                         assert file_id not in retained
                     else:
                         assert file_id in retained
-                        assert publication_receipts and retained[file_id] is publication_receipts[-1][0]
+                        assert publication_receipts and retained.get(file_id) is publication_receipts[-1][0]
                         published = publication_receipts[-1][2]
                         assert os.path.samestat(published, before_stat)
                         assert (published.st_mode, published.st_size, published.st_mtime_ns) == (
@@ -610,7 +610,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         assert replacement_process.session_token != process.session_token
                         controller._Controller__local_scan_process=replacement_process
                         ModelUpdater(controller).update()
-                        assert file_id in controller._Controller__transient_final_sources
+                        assert file_id in retained
                         assert file_id in builder._ModelBuilder__transient_final_sources
                         current=controller._Controller__model.get_file(file_id)
                         assert current.state == ModelFile.State.DOWNLOADED and current.local_size == 10
@@ -619,10 +619,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             release.set(); release_early.set()
                             replacement_process.start()
                             deadline=time.monotonic()+10
-                            while time.monotonic()<deadline and file_id in controller._Controller__transient_final_sources:
+                            while time.monotonic()<deadline and file_id in retained:
                                 ModelUpdater(controller).update()
                                 time.sleep(0.02)
-                            assert file_id not in controller._Controller__transient_final_sources
+                            assert file_id not in retained
                             assert controller._Controller__model.get_file(file_id).local_size is None
                             replacement_process.terminate(); replacement_process.join(10)
                             controller._Controller__local_scan_process=process
@@ -665,7 +665,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         else:
                             assert accumulator.begin_root_invalidation(pair, name, process.generation) is not None
                             ModelUpdater(controller).update()
-                        assert file_id not in controller._Controller__transient_final_sources
+                        assert file_id not in retained
                         assert file_id not in builder._ModelBuilder__transient_final_sources
                         if case == "source_delete": assert not (final/name).exists()
                         else: assert (final/name).stat().st_ino == before_stat.st_ino
@@ -709,7 +709,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         ModelUpdater(controller).update()
                         assert controller._Controller__model.get_file(file_id).local_size == 3
                     else:
-                        assert file_id in controller._Controller__transient_final_sources
+                        assert file_id in retained
                     release.set()
                 if source_case and case != "source_direct_missing":
                     if case == "source_replaced":
@@ -727,7 +727,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     actual=builder._ModelBuilder__local_files_by_pair.get(pair, {}).get(file_id)
                     expected_size = 3 if case in ("source_replaced", "source_partial_final") else 10
                     assert actual is not None and not actual.is_staging and actual.size == expected_size
-                    assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                    assert file_id not in retained
                     rendered=controller._Controller__model.get_file(file_id)
                     assert rendered.local_size == expected_size
                     if case not in ("source_replaced", "source_partial_final"): assert rendered.state == ModelFile.State.DOWNLOADED
@@ -747,7 +747,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 assert missing_state in ("DEFAULT", "DELETED") and missing_file.local_size is None
                 assert pair in controller._Controller__reconciled_local_path_pair_ids
                 assert not fences.get((pair, name))
-                if source_case: assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
+                if source_case: assert file_id not in retained
                 print("FRESH_MISSING_FINAL",json.dumps({"pair":pair,"state":missing_state,
                       "old_generation":old_generation,"scan_events":scan_events,
                       "fence_after":str(fences.get((pair,name)))}))

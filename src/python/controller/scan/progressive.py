@@ -667,7 +667,7 @@ class _ProgressiveScanAccumulator:
             scan_marker_session_reset: bool = False,
             root_shape_trace_enabled: bool = False,
             terminal_observer: Optional[Callable] = None,
-            publication_observer: Optional[Callable] = None,
+            authoritative_pair_observer: Optional[Callable[[Optional[str], object, set[str]], None]] = None,
     ) -> Optional[ScannerResult]:
         self.__last_touched_keys = set()
         self.__last_committed_changed_keys.clear()
@@ -935,8 +935,8 @@ class _ProgressiveScanAccumulator:
                         terminal_observer(event, pair_id, "admitted", protected_root_names)
                     except Exception:
                         pass
-                if publication_observer is not None:
-                    publication_observer(event, pair_id, protected_root_names)
+                if authoritative_pair_observer is not None and healthy_post_move_snapshot:
+                    authoritative_pair_observer(pair_id, started_at, protected_root_names)
                 if scan is None or generation > previous_generation:
                     previous = dict(self.__committed_by_pair.get(pair_id, {}))
                     scan = self.__scans[pair_id] = _PairScan(generation, previous)

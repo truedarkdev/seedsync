@@ -1,4 +1,4 @@
-"""Retain an already published terminal folder across stale Local input."""
+"""Retain Final presentation evidence across stale Local input."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -7,9 +7,91 @@ from typing import AbstractSet, Callable, Optional, Protocol
 from model import ModelFile
 from system import SystemFile
 
-from .placement_completion import MoveBinding, MovePublicationScope
+from .placement_completion import FinalPublicationReceipt, MoveBinding, MovePublicationScope
+from .scan.authority import datetime_strictly_after
 
 CurrentMoveBinding = Callable[[str, Optional[str]], Optional[MoveBinding]]
+
+
+class FinalPresentationSources:
+    """Own transient receipts and project their sources into the model builder."""
+
+    def __init__(
+        self, publish: Callable[[dict[str, SystemFile]], None],
+        current_binding: Callable[[str, Optional[str], bool], Optional[MoveBinding]],
+        compatible_fence: Callable[[FinalPublicationReceipt], bool],
+    ) -> None:
+        self.__receipts: dict[str, FinalPublicationReceipt] = {}
+        self.__projection_pending = False
+        self.__publish = publish
+        self.__current_binding = current_binding
+        self.__compatible_fence = compatible_fence
+
+    def __bool__(self) -> bool:
+        return bool(self.__receipts)
+
+    def __contains__(self, file_id: str) -> bool:
+        return file_id in self.__receipts
+
+    def get(self, file_id: str) -> Optional[FinalPublicationReceipt]:
+        return self.__receipts.get(file_id)
+
+    def file_ids(self) -> tuple[str, ...]:
+        return tuple(self.__receipts)
+
+    def record(self, file_id: str, receipt: FinalPublicationReceipt) -> None:
+        self.__receipts[file_id] = receipt
+        # A successful move hands off its source before the terminal markers publish.
+        self.__reconcile(require_published=False)
+
+    def discard(self, file_id: str) -> None:
+        if self.__receipts.pop(file_id, None) is not None:
+            self.__project()
+
+    def synchronize(self) -> None:
+        if self.__receipts or self.__projection_pending:
+            self.__reconcile()
+
+    def transfer_takeover(self, file_ids: AbstractSet[str], unscoped_names: AbstractSet[str]) -> None:
+        if self.__receipts:
+            self.__remove(lambda file_id, receipt: file_id in file_ids or receipt.source.name in unscoped_names)
+            self.__reconcile()
+
+    def retire_after_local_scan(
+        self, pair_id: Optional[str], started_at: object, protected: AbstractSet[str],
+    ) -> None:
+        if self.__remove(lambda _, receipt: (
+            receipt.scope.fence.pair_id == pair_id and receipt.source.name not in protected
+            and datetime_strictly_after(started_at, receipt.completed_at) is True
+        )):
+            self.__reconcile()
+
+    def __remove(self, predicate: Callable[[str, FinalPublicationReceipt], bool]) -> bool:
+        obsolete = [file_id for file_id, receipt in self.__receipts.items() if predicate(file_id, receipt)]
+        for file_id in obsolete:
+            del self.__receipts[file_id]
+        return bool(obsolete)
+
+    def __reconcile(self, *, require_published: bool = True) -> None:
+        def obsolete(file_id: str, receipt: FinalPublicationReceipt) -> bool:
+            binding = receipt.scope.binding
+            return (type(binding.lifecycle_epoch) is not int or type(binding.refresh_generation) is not int
+                    or not isinstance(binding.final_root, str) or not binding.final_root
+                    or not isinstance(binding.staging_root, str) or not binding.staging_root
+                    or self.__current_binding(file_id, receipt.scope.fence.pair_id, require_published) != binding
+                    or not self.__compatible_fence(receipt))
+
+        self.__remove(obsolete)
+        self.__project()
+
+    def __project(self) -> None:
+        self.__projection_pending = True
+        try:
+            self.__publish({file_id: receipt.source for file_id, receipt in self.__receipts.items()})
+        except Exception:
+            # Presentation is optional. Retry on the next model turn.
+            return
+        self.__projection_pending = False
 
 
 class LocalMoveScans(Protocol):

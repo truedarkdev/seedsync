@@ -160,6 +160,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.final_move_succeeded_file_names = set()
         self.controller._Controller__model = MagicMock()
         self.controller._Controller__model_builder = MagicMock()
+        self.controller._final_presentation_sources = controller._Controller__make_final_presentation_sources()
         self.controller._Controller__model_builder.has_changes.return_value = False
         self.controller._Controller__model_builder.has_complete_local_coverage.return_value = True
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False

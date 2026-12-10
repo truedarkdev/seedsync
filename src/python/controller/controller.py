@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from weakref import ref
 from threading import Condition, Event, Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
 from queue import Queue
@@ -33,6 +34,7 @@ from .scan.authority import (
 )
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
 from .scan.intake import current_pair_scan_cohort, scan_session_token
+from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, directory_merge, retirement_journal
 from .collision_claim import CollisionClaim
@@ -65,7 +67,8 @@ from .placement_boundary import (
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
     PlacementControls as _PlacementControls, PlacementFence as _PlacementFence,
 )
-from .placement_completion import DownloadCompletion, commit_terminal_markers
+from .final_folder_presentation import FinalPresentationSources
+from .placement_completion import DownloadCompletion, FinalPublicationReceipt, MoveBinding, commit_terminal_markers
 from .settled_copy_recovery import CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, SettledCopyRecovery
 from .placement_commands import (
     PlacementCommand, PlacementCommandScope, ScopedOwnerOverlap, command_affects_transfer_paths, retry_paths_overlap,
@@ -132,7 +135,7 @@ from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _ChildPlacementSource, _private_terminal_target, _private_terminal_emit,
-    _private_status_join_incomplete,
+    _private_status_join_incomplete, _current_final_presentation_binding,
 )
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .final_leaf_inventory import FinalLeafInventory
@@ -1671,6 +1674,7 @@ class Controller:
 
         # Model builder
         self.__model_builder = ModelBuilder(publish_rendered_roots=False)
+        self._final_presentation_sources = self.__make_final_presentation_sources()
         self.__model_builder.set_base_logger(self.logger)
         self.__model_builder.set_performance_diagnostics(
             getattr(self.__context, "performance_diagnostics", None)
@@ -4245,6 +4249,30 @@ class Controller:
             snapshots, lambda file_id: epochs.get(file_id, 0), counterless_base_file_ids=snapshots.keys(),
         )
 
+    def __make_final_presentation_sources(self) -> FinalPresentationSources:
+        controller_ref = ref(self)
+
+        def publish(sources: dict[str, SystemFile]) -> None:
+            controller = controller_ref()
+            if controller is not None:
+                controller.__model_builder.set_transient_final_sources(sources)
+
+        def current_binding(file_id: str, pair_id: Optional[str], require_published: bool) -> Optional[MoveBinding]:
+            controller = controller_ref()
+            if controller is None:
+                return None
+            return _current_final_presentation_binding(controller, file_id, pair_id, require_published)
+
+        def compatible_fence(receipt: FinalPublicationReceipt) -> bool:
+            scans = getattr(controller_ref(), "_Controller__progressive_local_scan_state", None)
+            # A scanner replacement or root scan can release the fence
+            # before an authoritative post-completion pair result is adopted.
+            return not isinstance(scans, _ProgressiveScanAccumulator) or scans.awaits_post_move_scan(
+                *receipt.scope.fence, receipt.completed_at, allow_released=True,
+            )
+
+        return FinalPresentationSources(publish, current_binding, compatible_fence)
+
     def __advance_transfer_lifecycle(
             self, file_id: str, *, explicit_stop: bool = False, queued_file: Optional[ModelFile] = None,
     ) -> None:
@@ -4253,15 +4281,9 @@ class Controller:
             owner.discard(file_id)
         getattr(self, "_Controller__pending_regular_retirements", {}).pop(file_id, None)
         getattr(self, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
-        retained = getattr(self, "_Controller__transient_final_sources", None)
-        if isinstance(retained, dict) and file_id in retained:
-            retained.pop(file_id, None)
-            setter = getattr(getattr(self, "_Controller__model_builder", None), "set_transient_final_sources", None)
-            if callable(setter):
-                try:
-                    setter({key: receipt.source for key, receipt in retained.items()})
-                except Exception:
-                    pass
+        final_sources = getattr(self, "_final_presentation_sources", None)
+        if final_sources:
+            final_sources.discard(file_id)
         # Revoke the target immediately. Only an independently witnessed
         # peer may retain its last published counter.
         self.__persist.display_progress_floors.pop(file_id, None)
@@ -10425,8 +10447,9 @@ class Controller:
                 not self.__has_current_lftp_ownership_census():
             return None
         busy = self.__path_pair_busy_file_ids_locked(pair_id)
+        final_sources = getattr(self, "_final_presentation_sources", None)
         for file_ids in (self.__deferred_queue_intents, self.__accepted_child_resumes,
-                         getattr(self, "_Controller__transient_final_sources", {}), self.__move_retry_due):
+                         final_sources.file_ids() if final_sources else (), self.__move_retry_due):
             busy.update(file_id for file_id in file_ids if self.__file_id_targets_path_pair(file_id, pair_id))
         for file_id in self.__lftp_owner.non_status_file_ids():
             if file_id is None:

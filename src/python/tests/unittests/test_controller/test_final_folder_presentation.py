@@ -1,9 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timedelta
+from weakref import ref
 
 import pytest
 
-from controller.final_folder_presentation import FinalFolderPresentationHolds
-from controller.placement_completion import MoveBinding, MoveFence, MovePublicationScope
+from controller.controller import Controller
+from controller.final_folder_presentation import FinalFolderPresentationHolds, FinalPresentationSources
+from controller.placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
 from model import ModelFile
 from system import SystemFile
 
@@ -13,6 +15,120 @@ PAIR_ID = "selected"
 FENCE = MoveFence(PAIR_ID, ROOT_NAME, 4, 17)
 BINDING = MoveBinding(2, 7, "/final", "/stage")
 STAMP = datetime(2026, 1, 1)
+
+
+@pytest.fixture
+def final_sources():
+    projected = {}
+    published = set()
+    bindings = {}
+    incompatible = set()
+
+    def publish(sources):
+        projected.clear()
+        projected.update(sources)
+
+    def current_binding(file_id, pair_id, require_published):
+        return bindings.get((file_id, pair_id)) if not require_published or file_id in published else None
+
+    owner = FinalPresentationSources(publish, current_binding, lambda receipt: receipt.scope.fence not in incompatible)
+
+    def record(pair, name=ROOT_NAME):
+        file_id = ModelFile.build_file_id(name, pair)
+        bindings[file_id, pair] = BINDING
+        receipt = FinalPublicationReceipt(
+            MovePublicationScope(MoveFence(pair, name, 4, 17), BINDING), SystemFile(name, 10), STAMP,
+        )
+        owner.record(file_id, receipt)
+        return file_id, receipt
+
+    return owner, record, projected, published, bindings, incompatible
+
+
+def test_final_source_handoff_requires_markers_on_reconcile_and_honors_scope(final_sources):
+    owner, record, projected, published, bindings, incompatible = final_sources
+    own_id, own = record(PAIR_ID)
+    peer_id, peer = record("peer")
+    assert projected == {own_id: own.source, peer_id: peer.source}
+    published.add(peer_id)
+    owner.synchronize()
+    assert projected == {peer_id: peer.source} and owner.file_ids() == (peer_id,)
+
+    own_id, own = record(PAIR_ID)
+    published.add(own_id)
+    bindings[own_id, PAIR_ID] = BINDING._replace(refresh_generation=9)
+    owner.synchronize()
+    assert projected == {peer_id: peer.source}
+    incompatible.add(peer.scope.fence)
+    owner.synchronize()
+    assert not projected and not owner
+
+
+def test_final_source_retires_only_on_newer_unprotected_local_pair(final_sources):
+    owner, record, projected, published, _, _ = final_sources
+    own_id, own = record(PAIR_ID)
+    peer_id, peer = record("peer")
+    published.update((own_id, peer_id))
+
+    later = STAMP + timedelta(seconds=1)
+    owner.retire_after_local_scan(PAIR_ID, STAMP, set())
+    owner.retire_after_local_scan(PAIR_ID, later, {ROOT_NAME})
+    owner.retire_after_local_scan("unrelated", later, set())
+    assert projected == {own_id: own.source, peer_id: peer.source}
+    owner.retire_after_local_scan(PAIR_ID, later, set())
+    assert projected == {peer_id: peer.source}
+
+
+def test_final_source_scoped_takeover_and_lifecycle_discard_keep_peer_sources(final_sources):
+    owner, record, projected, published, _, _ = final_sources
+    own_id, _ = record(PAIR_ID)
+    peer_id, peer = record("peer")
+    other_id, other = record(PAIR_ID, "another")
+    published.update((own_id, peer_id, other_id))
+
+    owner.transfer_takeover({own_id}, set())
+    assert projected == {peer_id: peer.source, other_id: other.source}
+    owner.discard(other_id)
+    assert projected == {peer_id: peer.source}
+    owner.transfer_takeover(set(), {ROOT_NAME})
+    assert not owner and not projected
+
+
+def test_final_source_retries_projection_of_last_removed_receipt():
+    file_id = ModelFile.build_file_id(ROOT_NAME, PAIR_ID)
+    receipt = FinalPublicationReceipt(MovePublicationScope(FENCE, BINDING), SystemFile(ROOT_NAME, 10), STAMP)
+    projected = {}
+    fail = False
+
+    def publish(sources):
+        if fail:
+            raise RuntimeError("model projection unavailable")
+        projected.clear()
+        projected.update(sources)
+
+    owner = FinalPresentationSources(publish, lambda *_: BINDING, lambda _: True)
+    owner.record(file_id, receipt)
+    fail = True
+    owner.discard(file_id)
+    for _ in range(3):
+        owner.synchronize()
+    assert not owner and projected == {file_id: receipt.source}
+
+    fail = False
+    owner.synchronize()
+    assert not projected
+
+
+def test_final_source_owner_can_outlive_controller_without_retaining_it():
+    controller = Controller.__new__(Controller)
+    observed = ref(controller)
+    owner = controller._Controller__make_final_presentation_sources()
+    del controller
+    assert observed() is None
+
+    receipt = FinalPublicationReceipt(MovePublicationScope(FENCE, BINDING), SystemFile(ROOT_NAME, 10), STAMP)
+    owner.record(ModelFile.build_file_id(ROOT_NAME, PAIR_ID), receipt)
+    assert not owner
 
 
 class LocalScanEvidence:

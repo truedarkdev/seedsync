@@ -1427,39 +1427,6 @@ def _pending_regular_proof_current(
     return proof
 
 
-def _sync_transient_final_sources(controller: object, *, require_published: bool = True) -> None:
-    """Keep optional final presentation sources inside their exact lifecycle."""
-    records = getattr(controller, "_Controller__transient_final_sources", None)
-    builder = getattr(controller, "_Controller__model_builder", None)
-    setter = getattr(builder, "set_transient_final_sources", None)
-    if not isinstance(records, dict) or not callable(setter):
-        return
-    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-    current_publications = getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
-    persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
-    for file_id, receipt in tuple(records.items()):
-        fence = receipt.scope.fence
-        binding = receipt.scope.binding
-        # A later scan may release the fence before its pair snapshot is
-        # adopted.  Retain until a post-completion authoritative full result;
-        # a scanner session replacement alone is not physical invalidation.
-        if (require_published and (
-            not isinstance(current_publications, set) or not isinstance(persisted, set)
-            or file_id not in current_publications or file_id not in persisted
-        )) or (
-            type(binding.lifecycle_epoch) is not int or type(binding.refresh_generation) is not int
-            or not isinstance(binding.final_root, str) or not binding.final_root
-            or not isinstance(binding.staging_root, str) or not binding.staging_root
-            or getattr(controller, "_Controller__path_pair_refresh_requested", False)
-            or _move_publication_binding(controller, file_id, fence.pair_id) != binding
-        ) or (
-            isinstance(accumulator, _ProgressiveScanAccumulator)
-            and not accumulator.awaits_post_move_scan(*fence, receipt.completed_at, allow_released=True)
-        ):
-            records.pop(file_id, None)
-    setter({file_id: receipt.source for file_id, receipt in records.items()})
-
-
 @dataclass
 class _MalformedStatusRecheck:
     """Observation-only continuation for one previously accepted LFTP job."""
@@ -3284,6 +3251,19 @@ def _move_publication_binding(controller: object, file_id: str, pair_id: Optiona
     )
 
 
+def _current_final_presentation_binding(
+    controller: object, file_id: str, pair_id: Optional[str], require_published: bool = True,
+) -> Optional[MoveBinding]:
+    if getattr(controller, "_Controller__path_pair_refresh_requested", False):
+        return None
+    if require_published:
+        current = getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
+        persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
+        if not isinstance(current, set) or not isinstance(persisted, set) or file_id not in current or file_id not in persisted:
+            return None
+    return _move_publication_binding(controller, file_id, pair_id)
+
+
 def _copy_publication_source(file: object) -> tuple[object, ...]:
     return getattr(file, "remote_size", None), getattr(file, "remote_modified_timestamp", None)
 
@@ -3871,24 +3851,7 @@ def _drain_progressive_scan_updates(
         except Exception:
             if terminal_selected is not None:
                 _private_status_join_incomplete(controller, terminal_selected[0], "terminal_scan_event")
-    def resolve_final_publications(event: ScannerResult, pair_id: object, protected: set[str]) -> None:
-        if side != "local" or event.failed:
-            return
-        records = getattr(controller, "_Controller__transient_final_sources", None)
-        if not isinstance(records, dict) or not records:
-            return
-        started = getattr(event, "scan_started_at", None)
-        full = bool(event.is_full_snapshot) and pair_id in event.full_snapshot_path_pair_ids and \
-            pair_id in event.completed_path_pair_ids and pair_id not in event.unknown_path_pair_ids
-        removed = False
-        for file_id, receipt in tuple(records.items()):
-            if receipt.scope.fence.pair_id != pair_id or receipt.source.name in protected or \
-                    _datetime_strictly_after(started, receipt.completed_at) is not True:
-                continue
-            if full:
-                records.pop(file_id, None); removed = True
-        if removed:
-            _sync_transient_final_sources(controller)
+    final_sources = getattr(controller, "_final_presentation_sources", None)
 
     result = accumulator.apply(
         events,
@@ -3897,7 +3860,7 @@ def _drain_progressive_scan_updates(
         scan_marker_session_reset=session_changed,
         root_shape_trace_enabled=root_shape_trace_enabled,
         terminal_observer=terminal_observer if terminal_selected is not None else None,
-        publication_observer=resolve_final_publications if side == "local" else None,
+        authoritative_pair_observer=final_sources.retire_after_local_scan if side == "local" and final_sources else None,
     )
     # Stage digests after applying queued authority. The scanner retains these
     # hints across admissions, so an idle tick has nothing to republish.
@@ -4210,12 +4173,7 @@ class ModelUpdater(_ControllerCoreAccess):
         self.__active_progress_trace = ActiveProgressTrace(self.__scan_pair_join_emitter)
 
     def _completed_folder_move_binding(self, file_id: str, pair_id: Optional[str]) -> Optional[MoveBinding]:
-        controller = self._controller
-        if (file_id in controller._Controller__current_process_final_publication_file_ids
-                and file_id in controller._Controller__persist.final_move_succeeded_file_names
-                and not getattr(controller, "_Controller__path_pair_refresh_requested", False)):
-            return _move_publication_binding(controller, file_id, pair_id)
-        return None
+        return _current_final_presentation_binding(self._controller, file_id, pair_id)
 
     @staticmethod
     def _current_pair_scan_token(process: ScannerProcess, pair_id: str, token: object) -> bool:
@@ -5619,17 +5577,14 @@ class ModelUpdater(_ControllerCoreAccess):
         controller = self._controller
         if not isinstance(statuses, (list, tuple)):
             statuses = tuple(statuses)
-        retained = getattr(controller, "_Controller__transient_final_sources", None)
-        if isinstance(retained, dict):
+        final_sources = getattr(controller, "_final_presentation_sources", None)
+        if final_sources:
             owners = [status for status in statuses
                       if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)]
             exact_ids = {getattr(status, "file_id", None) for status in owners}
             unscoped_names = {getattr(status, "name", None) for status in owners
                               if getattr(status, "path_pair_id", None) is None}
-            for file_id, receipt in tuple(retained.items()):
-                if file_id in exact_ids or receipt.source.name in unscoped_names:
-                    retained.pop(file_id, None)
-            _sync_transient_final_sources(controller)
+            final_sources.transfer_takeover(exact_ids, unscoped_names)
         retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
         if isinstance(retirements, dict):
             for status in statuses:
@@ -6903,7 +6858,9 @@ class ModelUpdater(_ControllerCoreAccess):
         controller._Controller__progressive_remote_scan_session_changed = False
 
         stage_timer.switch(DURATION_MODEL_UPDATE_SCAN_INTAKE)
-        _sync_transient_final_sources(controller)
+        final_sources = getattr(controller, "_final_presentation_sources", None)
+        if final_sources is not None:
+            final_sources.synchronize()
         latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
         latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
         if self.__final_folder_presentations and self.__final_folder_presentations.retire(
@@ -11260,12 +11217,8 @@ class ModelUpdater(_ControllerCoreAccess):
                         if move_result == controller.MoveFromStagingResult.COMPLETED and boundary is not None:
                             try:
                                 receipt = boundary.final_publication
-                                if receipt is not None:
-                                    retained = getattr(controller, "_Controller__transient_final_sources", None)
-                                    if not isinstance(retained, dict):
-                                        retained = controller._Controller__transient_final_sources = {}
-                                    retained[file.file_id] = receipt
-                                    _sync_transient_final_sources(controller, require_published=False)
+                                if receipt is not None and final_sources is not None:
+                                    final_sources.record(file.file_id, receipt)
                             except Exception:
                                 # Presentation metadata is optional after a successful move.
                                 pass
