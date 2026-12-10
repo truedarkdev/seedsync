@@ -8597,7 +8597,8 @@ class TestModelUpdater(unittest.TestCase):
     def test_completed_pair_final_replaces_only_that_pair_without_global_build(self):
         old = SystemFile("old.bin", 10, False)
         old.path_pair_id = "pair-a"
-        idle = SystemFile("idle.bin", 20, False)
+        # The held peer has the same basename as the new selected root.
+        idle = SystemFile("new.bin", 20, False)
         idle.path_pair_id = "pair-b"
         builder = ModelBuilder()
         builder.set_local_files([old, idle])
@@ -8606,9 +8607,10 @@ class TestModelUpdater(unittest.TestCase):
         # retaining the same overlay makes candidate reuse provable.
         builder.set_unknown_local_path_pair_ids({"pair-b"})
         old_id = ModelFile.build_file_id("old.bin", "pair-a")
+        idle_id = ModelFile.build_file_id(idle.name, idle.path_pair_id)
         builder.set_downloaded_timestamps({old_id: 1760000010.0})
         live_model = builder.build_model()
-        idle_before = live_model.get_file(ModelFile.build_file_id("idle.bin", "pair-b"))
+        idle_before = live_model.get_file(idle_id)
         before_version = live_model.version
         before_pair_a_scope_version = live_model.scope_version("pair-a")
         before_pair_b_scope_version = live_model.scope_version("pair-b")
@@ -8653,18 +8655,18 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIn(ModelFile.build_file_id("new.bin", "pair-a"), selected_diagnostic_ids)
 
         self.assertEqual(
-            {ModelFile.build_file_id("new.bin", "pair-a"), ModelFile.build_file_id("idle.bin", "pair-b")},
+            {ModelFile.build_file_id("new.bin", "pair-a"), idle_id},
             live_model.get_file_ids(),
         )
         self.assertEqual(1, len(identity_refresh_snapshots))
         self.assertEqual(
             {
                 (ModelFile.build_file_id("new.bin", "pair-a"), "new.bin", "pair-a"),
-                (ModelFile.build_file_id("idle.bin", "pair-b"), "idle.bin", "pair-b"),
+                (idle_id, "new.bin", "pair-b"),
             },
             set(identity_refresh_snapshots[-1]),
         )
-        self.assertIs(idle_before, live_model.get_file(ModelFile.build_file_id("idle.bin", "pair-b")))
+        self.assertIs(idle_before, live_model.get_file(idle_id))
         self.assertEqual(before_overlay_generation, live_model.downloaded_timestamp_overlay_generation)
         # The selected pair replaces one root (remove + add), while the
         # metadata synchronization itself must not create extra versions or
@@ -10185,6 +10187,65 @@ class TestModelUpdater(unittest.TestCase):
                 updater.update()
             self.assertIs(intake_error, raised.exception)
             request_rebuild.assert_not_called()
+        self.assertFalse(builder.has_changes())
+
+    def test_pair_identity_refresh_failure_keeps_adopted_sources_until_retry(self):
+        pair_id = "pair-a"
+        old = SystemFile("old.bin", 10, False)
+        old.path_pair_id = pair_id
+        successor = SystemFile("new.bin", 30, False)
+        successor.path_pair_id = pair_id
+        builder = ModelBuilder()
+        builder.set_local_files([old])
+        builder.set_remote_files([old])
+        live_model = builder.build_model()
+        def final():
+            return ScannerResult(
+                datetime.now(), [copy(successor)], scanned_path_pair_ids={pair_id},
+                is_progress=True, completed_path_pair_ids={pair_id}, is_scan_final=True,
+                is_full_snapshot=True, full_snapshot_path_pair_ids={pair_id},
+            )
+
+        controller, _ = self._make_progressive_update_controller(
+            final(), local_scan=final(), model_builder=builder, model=live_model,
+        )
+        controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
+        updater = ModelUpdater(controller)
+        successor_id = ModelFile.build_file_id(successor.name, pair_id)
+        refresh_failure = RuntimeError("command identity refresh failed")
+        attempted = []
+
+        def fail_identity_refresh():
+            self.assertEqual({successor_id}, live_model.get_file_ids())
+            self.assertEqual(1, live_model.tree_file_count)
+            self.assertEqual(30, builder.get_remote_source_root(successor_id).size)
+            self.assertFalse(builder.has_changes())
+            attempted.append("refresh")
+            raise refresh_failure
+
+        source_fallback = builder.commit_authoritative_pair_sources_for_full_rebuild
+
+        def observe_source_fallback(pair_build):
+            accepted = source_fallback(pair_build)
+            self.assertIs(accepted, False)
+            attempted.append("fallback")
+            return accepted
+
+        controller._refresh_model_file_command_identities_locked = fail_identity_refresh
+        with patch.object(builder, "commit_authoritative_pair_sources_for_full_rebuild", observe_source_fallback):
+            with self.assertRaises(RuntimeError) as error:
+                updater.update()
+        self.assertIs(error.exception, refresh_failure)
+        self.assertEqual(["refresh", "fallback"], attempted)
+        self.assertTrue(builder.has_changes())
+        self.assertEqual({successor_id}, live_model.get_file_ids())
+        self.assertEqual(30, builder.get_local_source_root(successor_id).size)
+        for side in ("remote", "local", "active"):
+            getattr(controller, f"_Controller__{side}_scan_process").pop_latest_result.return_value = None
+        controller._refresh_model_file_command_identities_locked = MagicMock()
+        updater.update()
+        controller._refresh_model_file_command_identities_locked.assert_called_once_with()
+        self.assertEqual({successor_id}, live_model.get_file_ids())
         self.assertFalse(builder.has_changes())
 
     def test_pair_candidate_waits_for_startup_recovery(self):

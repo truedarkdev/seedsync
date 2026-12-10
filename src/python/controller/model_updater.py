@@ -118,7 +118,7 @@ from .lftp_status_intake import (
 from .completion_retirement import (
     CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
 )
-from .model_builder import ModelBuilder
+from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .pending_completion_floor import (
     PendingCompletionProgress,
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -8639,10 +8639,8 @@ class ModelUpdater(_ControllerCoreAccess):
         # Update model builder state.
         pair_source_adoptions: dict[Optional[str], PairSourceAdoption] = {}
 
-        authoritative_pair_delta_builds: list[object] = []
+        staged_pair_build: Optional[_AuthoritativePairBuild] = None
         defer_pair_render = False
-        authoritative_pair_delta_staged_count = 0
-        authoritative_pair_fallback_required = False
         authoritative_pair_fallback_reason: Optional[str] = None
         added_local_source_pair = None
         local_source_render_waiting = False
@@ -8901,70 +8899,53 @@ class ModelUpdater(_ControllerCoreAccess):
                         type(model_builder), "render_authoritative_pair_if_current", None
                     ))
                     if scoped_final_pair_ids and pair_delta_capable and callable(pair_delta_builder):
-                        for pair_id in scoped_final_pair_ids:
-                            try:
-                                pair_local_sources = [
-                                    file for file in joint_local_files if file.path_pair_id == pair_id
-                                ]
-                                pair_remote_sources = [
-                                    file for file in joint_remote_files if file.path_pair_id == pair_id
-                                ]
-                                pair_target_ids = {
-                                    ModelFile.build_file_id(name, target_pair)
-                                    for name, target_pair, _ in controller._Controller__pending_completion_file_names
-                                    if target_pair == pair_id
-                                }
-                                pair_target_ids.update(
-                                    ModelFile.build_file_id(file.name, pair_id)
-                                    for file in pair_local_sources + pair_remote_sources
-                                )
-                                pair_diagnostic_ids = diagnostic_target_root_ids(pair_target_ids)
-                                pair_build_kwargs = {"diagnostic_target_root_ids": pair_diagnostic_ids} \
-                                    if pair_diagnostic_ids else {}
-                                if defer_pair_render:
-                                    pair_build_kwargs["defer_render"] = True
-                                pair_build = pair_delta_builder(
-                                    pair_id,
-                                    pair_local_sources,
-                                    pair_remote_sources,
-                                    joint_unknown_local_ids,
-                                    **pair_build_kwargs,
-                                )
-                            except Exception:
-                                pair_build = None
-                            if pair_build is None:
-                                authoritative_pair_delta_builds = []
-                                authoritative_pair_fallback_required = True
-                                authoritative_pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION
-                                break
-                            authoritative_pair_delta_builds.append(pair_build)
-                    if authoritative_pair_fallback_required:
-                        pair_fallback_replacer = getattr(
-                            model_builder, "replace_completed_pair_sources_for_full_rebuild", None
-                        )
-                        if callable(pair_fallback_replacer):
-                            for pair_id in scoped_final_pair_ids or set():
-                                pair_fallback_replacer(
-                                    pair_id,
-                                    [file for file in joint_local_files if file.path_pair_id == pair_id],
-                                    [file for file in joint_remote_files if file.path_pair_id == pair_id],
-                                    joint_unknown_local_ids,
-                                )
-                            progressive_source_buckets_adopted = True
-                        else:
-                            # A legacy builder cannot preserve pair buckets;
-                            # retain its established whole-source adapter.
-                            _run_local_root_proof_writer(
-                                controller, model_builder, "set_local_files", "progressive_pair_fallback",
-                                lambda: model_builder.set_local_files(joint_local_files),
-                                target_ids=lambda: diagnostic_target_root_ids(
-                                    (ModelFile.build_file_id(file.name, file.path_pair_id) for file in joint_local_files),
-                                    root_proof=True,
-                                ),
+                        # Scoped reconciliation above is admitted only for a singleton final.
+                        pair_id, = scoped_final_pair_ids
+                        pair_local_sources = [file for file in joint_local_files if file.path_pair_id == pair_id]
+                        pair_remote_sources = [file for file in joint_remote_files if file.path_pair_id == pair_id]
+                        try:
+                            pair_target_ids = {
+                                ModelFile.build_file_id(name, target_pair)
+                                for name, target_pair, _ in controller._Controller__pending_completion_file_names
+                                if target_pair == pair_id
+                            }
+                            pair_target_ids.update(
+                                ModelFile.build_file_id(file.name, pair_id)
+                                for file in pair_local_sources + pair_remote_sources
                             )
-                            model_builder.set_remote_files(joint_remote_files)
+                            pair_diagnostic_ids = diagnostic_target_root_ids(pair_target_ids)
+                            pair_build_kwargs = {"diagnostic_target_root_ids": pair_diagnostic_ids} \
+                                if pair_diagnostic_ids else {}
+                            if defer_pair_render:
+                                pair_build_kwargs["defer_render"] = True
+                            staged_pair_build = pair_delta_builder(
+                                pair_id, pair_local_sources, pair_remote_sources, joint_unknown_local_ids,
+                                **pair_build_kwargs,
+                            )
+                        except Exception:
+                            staged_pair_build = None
+                        if staged_pair_build is None:
+                            authoritative_pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION
+                            pair_fallback_replacer = getattr(
+                                model_builder, "replace_completed_pair_sources_for_full_rebuild", None,
+                            )
+                            if callable(pair_fallback_replacer):
+                                pair_fallback_replacer(
+                                    pair_id, pair_local_sources, pair_remote_sources, joint_unknown_local_ids,
+                                )
+                            else:
+                                # A legacy builder retains its whole-source adapter.
+                                _run_local_root_proof_writer(
+                                    controller, model_builder, "set_local_files", "progressive_pair_fallback",
+                                    lambda: model_builder.set_local_files(joint_local_files),
+                                    target_ids=lambda: diagnostic_target_root_ids(
+                                        (ModelFile.build_file_id(file.name, file.path_pair_id) for file in joint_local_files),
+                                        root_proof=True,
+                                    ),
+                                )
+                                model_builder.set_remote_files(joint_remote_files)
                             progressive_source_buckets_adopted = True
-                    elif not authoritative_pair_delta_builds:
+                    else:
                         _run_local_root_proof_writer(
                             controller, model_builder, "set_local_files", "progressive_joint_no_delta",
                             lambda: model_builder.set_local_files(joint_local_files),
@@ -9959,15 +9940,12 @@ class ModelUpdater(_ControllerCoreAccess):
                 committer_available=callable(pair_fallback_committer),
             )
 
-        authoritative_pair_delta_staged_count = len(authoritative_pair_delta_builds)
-        if authoritative_pair_delta_builds:
-            # The staged transaction is intentionally one non-legacy pair.
-            # Retain the ordinary full build while startup recovery still
-            # needs to inspect any enabled pair.
-            pair_build = authoritative_pair_delta_builds[0] \
-                if len(authoritative_pair_delta_builds) == 1 else None
+        authoritative_pair_delta_staged_count = int(staged_pair_build is not None)
+        if staged_pair_build is not None:
+            # Until startup recovery has inspected enabled pairs, use the normal full build.
+            pair_build = staged_pair_build
             pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_PREREQUISITES
-            pair_safe = pair_build is not None and pair_build.path_pair_id is not None and \
+            pair_safe = pair_build.path_pair_id is not None and \
                 not retired_final_folder_file_ids and \
                 (bool(getattr(controller, "_Controller__startup_recovery_done", False)) or
                  bool(getattr(controller, "_Controller__pending_completion_file_names", set()))) and \
@@ -10022,27 +10000,19 @@ class ModelUpdater(_ControllerCoreAccess):
                 authoritative_pair_fallback_reason = pair_fallback_reason
                 source_commit_accepted: Optional[bool] = None
                 if callable(pair_fallback_committer):
-                    fallback_commits_accepted = True
-                    for staged_pair_build in authoritative_pair_delta_builds:
-                        commit_result = pair_fallback_committer(staged_pair_build)
-                        if commit_result is False:
-                            fallback_commits_accepted = False
-                    # The fallback commits the staged pair's current local
-                    # and remote buckets. Its normal return is therefore the
-                    # same authority-adoption boundary as the fast path.
-                    progressive_source_buckets_adopted = fallback_commits_accepted
-                    source_commit_accepted = fallback_commits_accepted
+                    # The fallback adopts the exact staged pair's source buckets.
+                    source_commit_accepted = pair_fallback_committer(pair_build) is not False
+                    progressive_source_buckets_adopted = source_commit_accepted
                 else:
                     model_builder.request_rebuild()
                 record_candidate_attribution(
                     COUNTER_CANDIDATE_PAIR_FALLBACK,
                     "candidate_pair_fallback",
                     pair_fallback_reason,
-                    staged_pair_count=len(authoritative_pair_delta_builds),
+                    staged_pair_count=authoritative_pair_delta_staged_count,
                     committer_available=callable(pair_fallback_committer),
                     source_commit_accepted=source_commit_accepted,
                 )
-                authoritative_pair_delta_builds = []
 
         # A live transfer status is the only input that can safely repaint an
         # already-visible root without walking the rest of the model.  The
@@ -10513,7 +10483,7 @@ class ModelUpdater(_ControllerCoreAccess):
         full_build_triggered = bool(retired_final_folder_file_ids) or candidate_lifecycle_triggered or \
             late_older_overlay_reconciliation_required or (
             model_builder.has_changes() and (not progressive_delta_eligible or active_transfer_delta_rejected) and \
-            not authoritative_pair_delta_applied and not defer_nonfresh_active_only_inputs and \
+            not defer_nonfresh_active_only_inputs and \
             not active_progress_overlay_applied
         )
         selected_pending = _private_terminal_target()
@@ -10771,22 +10741,6 @@ class ModelUpdater(_ControllerCoreAccess):
             lifecycle_publication_build_kind = (
                 "authoritative_pair_candidate" if candidate_lifecycle_triggered else "full_build"
             )
-            def synchronize_applied_model_overlay_generation() -> None:
-                """Keep live model metadata aligned with an accepted candidate.
-
-                The timestamp overlay generation is render metadata, not a
-                model mutation version.  Copy it only at the candidate
-                adoption boundary so active-delta authorization can compare
-                the same overlay without advancing global or scoped versions.
-                """
-                generation = getattr(new_model, "downloaded_timestamp_overlay_generation", None)
-                setter = getattr(model, "set_downloaded_timestamp_overlay_generation", None)
-                if type(generation) is int and generation >= 0 and callable(setter):
-                    with _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_REBASE,
-                    ):
-                        setter(generation)
-
             def apply_model_replacement(
                     operation: Callable[[], object], *, reservation_file: Optional[ModelFile] = None,
             ) -> object:
@@ -10862,6 +10816,31 @@ class ModelUpdater(_ControllerCoreAccess):
                         diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR,
                 ):
                     apply_model_replacement(lambda: model.clear_active_progress_overlays())
+
+            def adopt_rendered_model(pair_build: Optional[_AuthoritativePairBuild] = None) -> None:
+                nonlocal authoritative_pair_delta_applied, progressive_source_buckets_adopted
+                clear_overlays_for_replacement()
+                model.set_tree_file_count(new_model.tree_file_count)
+                if pair_build is None:
+                    model_builder.adopt_applied_model(new_model, model, applied_builder_invalidation_tokens)
+                else:
+                    pair_adopter(model, pair_build, applied_builder_invalidation_tokens)
+
+                # The timestamp overlay generation is render metadata. Copy it
+                # at adoption without advancing any live publication version.
+                generation = getattr(new_model, "downloaded_timestamp_overlay_generation", None)
+                setter = getattr(model, "set_downloaded_timestamp_overlay_generation", None)
+                if type(generation) is int and generation >= 0 and callable(setter):
+                    with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_REBASE):
+                        setter(generation)
+                if pair_build is None:
+                    self.__complete_publication_retry()
+                else:
+                    authoritative_pair_delta_applied = progressive_source_buckets_adopted = True
+                refresh = getattr(controller, "_refresh_model_file_command_identities_locked", None)
+                if callable(refresh):
+                    with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH):
+                        refresh()
 
             # A small set of completion side effects is applied directly to
             # the model objects from this build.  If those setters invalidate
@@ -12847,25 +12826,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_PAIR_ADOPTION,
                     ):
-                        clear_overlays_for_replacement()
-                        controller._Controller__model.set_tree_file_count(new_model.tree_file_count)
-                        pair_adopter(
-                            controller._Controller__model,
-                            authoritative_pair_build,
-                            applied_builder_invalidation_tokens,
-                        )
-                        synchronize_applied_model_overlay_generation()
-                        authoritative_pair_delta_applied = True
-                        progressive_source_buckets_adopted = True
-                        refresh_identities = getattr(
-                            controller, "_refresh_model_file_command_identities_locked", None
-                        )
-                        if callable(refresh_identities):
-                            with _ModelUpdateDurationSpan(
-                                    diagnostics,
-                                    DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH,
-                            ):
-                                refresh_identities()
+                        adopt_rendered_model(authoritative_pair_build)
                 except Exception:
                     retire_deferred_rejected_overlay()
                     raise
@@ -12930,24 +12891,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 ), _ModelUpdateDurationSpan(
                         diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_FULL_ADOPTION,
                 ):
-                    clear_overlays_for_replacement()
-                    controller._Controller__model.set_tree_file_count(new_model.tree_file_count)
-                    model_builder.adopt_applied_model(
-                        new_model,
-                        controller._Controller__model,
-                        applied_builder_invalidation_tokens,
-                    )
-                    synchronize_applied_model_overlay_generation()
-                    self.__complete_publication_retry()
-                    refresh_identities = getattr(
-                        controller, "_refresh_model_file_command_identities_locked", None
-                    )
-                    if callable(refresh_identities):
-                        with _ModelUpdateDurationSpan(
-                                diagnostics,
-                                DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH,
-                        ):
-                            refresh_identities()
+                    adopt_rendered_model()
             except Exception:
                 retire_deferred_rejected_overlay()
                 raise
@@ -13396,7 +13340,7 @@ class ModelUpdater(_ControllerCoreAccess):
             comparison_proven_count = len(
                 final_comparison_proven_ids("local") | final_comparison_proven_ids("remote")
             )
-            pair_delta_fallback = bool(authoritative_pair_fallback_required or authoritative_pair_fallback_reason)
+            pair_delta_fallback = authoritative_pair_fallback_reason is not None
             settled = SettledScanPublication.decide(
                 SettledScanFacts(
                     progressive=progressive_mode,
