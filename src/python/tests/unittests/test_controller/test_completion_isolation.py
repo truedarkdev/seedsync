@@ -23,6 +23,7 @@ from system import SystemFile
 from system.scanner import SystemScanner
 from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _UpdaterFixture
 from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
+from tests.pending_completion_fixture import completion_progress_field
 
 
 def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_path):
@@ -349,7 +350,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 lftp_status_poll_authoritative=True,lftp_status_snapshot_fresh=True,lftp_status_poll_healthy=True,
                 lftp_status_source='fresh_healthy')
             assert (name,pair,None) in controller._Controller__pending_completion_file_names
-            assert file_id not in controller._Controller__pending_completion_publications
+            assert file_id not in completion_progress_field(controller, 'publications')
             # Keep the full local scanner blocked on the earlier sibling:
             # the selected root has not been observed by that scanner.
             ModelUpdater(controller).update()

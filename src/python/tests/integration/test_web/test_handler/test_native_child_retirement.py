@@ -30,6 +30,7 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 )
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
+from tests.pending_completion_fixture import seed_completion_progress
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native rename and /proc descriptors")
@@ -314,9 +315,9 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                             assert response.status_code == 409
                             assert "awaiting durable settlement" in response.text
                         controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
-                        controller._Controller__pending_completion_publications[target_id] = _PendingCompletionPublication(
+                        seed_completion_progress(controller, target_id, publications=_PendingCompletionPublication(
                             ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
-                        )
+                        ))
                         assert _settle_request(http.submit(command, "stop", ROOT, target_id), controller.process).status_code == 200
                         assert controller._Controller__is_explicitly_stopped(ROOT, PAIR)
                     elif control == "refresh":
@@ -583,9 +584,9 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                     # existing retired-job Stop route with an exact owned receipt.
                     assert _settle_request(http.submit(post_stop), controller.process).status_code == 409
                     controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
-                    controller._Controller__pending_completion_publications[target_id] = _PendingCompletionPublication(
+                    seed_completion_progress(controller, target_id, publications=_PendingCompletionPublication(
                         ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
-                    )
+                    ))
                     assert _settle_request(http.submit(post_stop), controller.process).status_code == 200
                     assert controller._Controller__is_explicitly_stopped(ROOT, PAIR)
                 elif control == "post-rename-refresh":
@@ -1039,9 +1040,9 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
                         "HTTP_AUTHORIZATION": "Bearer " + web_fixture.integration_admin_secret,
                     })
                     controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
-                    controller._Controller__pending_completion_publications[ROOT_ID] = _PendingCompletionPublication(
+                    seed_completion_progress(controller, ROOT_ID, publications=_PendingCompletionPublication(
                         ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
-                    )
+                    ))
                     with ThreadPoolExecutor(max_workers=1) as network:
                         request = network.submit(app.post, f"/server/command/stop/{ROOT}?{urlencode({'file_id': ROOT_ID})}",
                                                  expect_errors=True)

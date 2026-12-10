@@ -21,6 +21,7 @@ from tests.integration.test_web.test_handler.test_retry_move_finalized_root impo
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller, _status
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
+from tests.pending_completion_fixture import seed_completion_progress
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native v4 rename and journal recovery")
@@ -162,9 +163,9 @@ def test_held_native_inventory_read_does_not_block_independent_stage_growth(tmp_
                     assert remove.status_code == 409 and "awaiting durable settlement" in remove.text
                 if control == "stop":
                     controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
-                    controller._Controller__pending_completion_publications[target] = _PendingCompletionPublication(
+                    seed_completion_progress(controller, target, publications=_PendingCompletionPublication(
                         ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
-                    )
+                    ))
                     stop = _settle_request(requests.submit(command, "stop", ROOT, target), controller.process)
                     assert stop.status_code == 200 and controller._Controller__is_explicitly_stopped(ROOT, PAIR)
                 assert not release.is_set() and _inode_hash(final_child) == exact

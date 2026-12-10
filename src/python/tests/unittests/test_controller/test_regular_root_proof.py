@@ -14,6 +14,7 @@ from model.model import ActiveProgressOverlay
 from system import SystemFile
 from system.scanner import SystemScanner
 from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _Fixture
+from tests.pending_completion_fixture import completion_progress_field, seed_completion_progress
 
 
 def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
@@ -72,7 +73,7 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
                 lftp_status_poll_authoritative=True, lftp_status_snapshot_fresh=True,
                 lftp_status_poll_healthy=True, lftp_status_source='fresh_healthy',
             )
-            publication = controller._Controller__pending_completion_publications[file_id]
+            publication = completion_progress_field(controller, 'publications')[file_id]
             assert publication.job_identity == identity and isinstance(publication.retired_at, datetime)
             release_early.set()
             assert entered.get(timeout=10) == 'late'
@@ -130,10 +131,10 @@ def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
         controller._Controller__prev_downloading_file_names = set()
         controller._Controller__pending_completion_file_names = {(name, pair, None)}
         identity = (1, 'pget')
-        controller._Controller__pending_completion_progress_floor_identities = {
-            file_id: (2, 'pget') if case == 'changed_identity' else identity}
-        controller._Controller__pending_completion_publications = {
-            file_id: _PendingCompletionPublication(ActiveProgressOverlay(100, 10, None, None), identity, retired_at)}
+        seed_completion_progress(controller, floor_identities={
+            file_id: (2, 'pget') if case == 'changed_identity' else identity})
+        seed_completion_progress(controller, publications={
+            file_id: _PendingCompletionPublication(ActiveProgressOverlay(100, 10, None, None), identity, retired_at)})
         controller._Controller__is_explicitly_stopped = MagicMock(return_value=case == 'stop')
         if case == 'active':
             status = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, name, '')
@@ -247,10 +248,10 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
     controller._Controller__prev_downloading_file_names = set()
     controller._Controller__pending_completion_file_names = {(name, pair, None)}
     identity = (1, 'pget')
-    controller._Controller__pending_completion_progress_floor_identities = {file_id: identity}
-    controller._Controller__pending_completion_publications = {
+    seed_completion_progress(controller, floor_identities={file_id: identity})
+    seed_completion_progress(controller, publications={
         file_id: _PendingCompletionPublication(ActiveProgressOverlay(100, 10, None, None),
-                                               identity, datetime.now() - timedelta(seconds=2))}
+                                               identity, datetime.now() - timedelta(seconds=2))})
     scanner = LocalScanner(str(final), use_temp_file=False, staging_path=str(staging), path_pair_id=pair)
     process = ScannerProcess(scanner, interval_in_ms=1, verbose=False)
     controller._Controller__local_scan_process = process

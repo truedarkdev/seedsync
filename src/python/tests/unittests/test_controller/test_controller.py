@@ -88,6 +88,7 @@ from web.serialize.serialize_model import SerializeModel
 from transfer import RcloneTransferError
 from ssh import RemoteRemovePermissionError
 from web.handler.controller import ControllerHandler, WebResponseActionCallback
+from tests.pending_completion_fixture import completion_progress_field, new_completion_progress, seed_completion_progress
 
 
 class TestController(unittest.TestCase):
@@ -104,6 +105,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_extracting_file_names = []
         self.controller._Controller__prev_downloading_file_names = set()
         self.controller._Controller__pending_completion_file_names = set()
+        self.controller._Controller__pending_completion_progress = new_completion_progress()
         self.controller._Controller__move_retry_due = {}
         self.controller._Controller__move_attempt_reservations = {}
         self.controller._Controller__move_attempt_lock = Lock()
@@ -7214,14 +7216,14 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__pending_completion_file_names = {completion_entry}
-        self.controller._Controller__pending_completion_progress_floors = {
+        seed_completion_progress(self.controller, counters={
             completion_file_id: (100, 1000),
-        }
-        self.controller._Controller__pending_completion_publications = {
+        })
+        seed_completion_progress(self.controller, publications={
             completion_file_id: _PendingCompletionPublication(
                 ActiveProgressOverlay(100, 1000, None, None), (7, "pget"),
             ),
-        }
+        })
         diff_models.return_value = [
             SimpleNamespace(
                 change=ModelDiff.Change.UPDATED,
@@ -7394,15 +7396,15 @@ class TestController(unittest.TestCase):
     def test_update_model_prunes_floor_cache_after_pending_identity_is_removed(self):
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
         self.controller._Controller__pending_completion_file_names = set()
-        self.controller._Controller__pending_completion_progress_floors = {
+        seed_completion_progress(self.controller, counters={
             completion_file_id: (99, 990),
-        }
+        })
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__model_builder.has_changes.return_value = False
 
         self.controller._Controller__update_model()
 
-        self.assertEqual({}, self.controller._Controller__pending_completion_progress_floors)
+        self.assertEqual({}, completion_progress_field(self.controller, 'counters'))
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models")
     def test_direct_download_move_failure_seeds_floor_for_next_move_failed_update(self, diff_models):
@@ -7484,7 +7486,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__update_model()
         self.assertEqual(
             (99, 990),
-            self.controller._Controller__pending_completion_progress_floors[completion_file_id],
+            completion_progress_field(self.controller, 'counters')[completion_file_id],
         )
         self.controller._Controller__update_model()
 
@@ -7520,7 +7522,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(990, update.transferred_size)
         self.assertEqual(
             (99, 990),
-            self.controller._Controller__pending_completion_progress_floors[completion_file_id],
+            completion_progress_field(self.controller, 'counters')[completion_file_id],
         )
         self.assertEqual(
             {completion_file_id},
@@ -10638,18 +10640,18 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_completion_file_names = {
             (file.name, file.path_pair_id, file.path_pair_name),
         }
-        self.controller._Controller__pending_completion_progress_floors = {
+        seed_completion_progress(self.controller, counters={
             file.file_id: (100, 1000),
-        }
-        self.controller._Controller__pending_completion_progress_floor_identities = {
+        })
+        seed_completion_progress(self.controller, floor_identities={
             file.file_id: identity,
-        }
-        self.controller._Controller__pending_completion_progress_floor_overlay_ids = {file.file_id}
-        self.controller._Controller__pending_completion_publications = {
+        })
+        seed_completion_progress(self.controller, overlay_ids={file.file_id})
+        seed_completion_progress(self.controller, publications={
             file.file_id: _PendingCompletionPublication(
                 ActiveProgressOverlay(100, 1000, None, None), identity,
             ),
-        }
+        })
 
     def test_pending_completion_row_queue_starts_new_lifecycle(self):
         file = ModelFile("pending-recovery", False)
@@ -10661,7 +10663,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'publications'))
         self.assertNotIn((file.name, None, None), self.controller._Controller__pending_completion_file_names)
 
     def test_pending_regular_peer_completion_requires_current_exhaustive_nonoverlapping_ownership(self):
@@ -10770,7 +10772,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.kill.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'publications'))
         callback.on_success.assert_called_once_with()
 
     def test_pending_completion_row_delete_consumes_after_confirmed_delete(self):
@@ -10785,9 +10787,9 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
         queue_delete.assert_called_once()
-        self.assertIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
         self.controller._Controller__complete_delete_local_lifecycle(file.file_id, None, file.name)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'publications'))
         self.assertNotIn((file.name, None, None), self.controller._Controller__pending_completion_file_names)
 
     def test_confirmed_delete_clears_pending_completion_lifecycle_without_publication(self):
@@ -10801,9 +10803,9 @@ class TestController(unittest.TestCase):
             (file.name, file.path_pair_id, file.path_pair_name),
         }
         self.controller._Controller__pending_completion_authority_rebuild_ids = {file.file_id}
-        self.controller._Controller__pending_completion_progress_floors = {file.file_id: (100, 1000)}
-        self.controller._Controller__pending_completion_progress_floor_overlay_ids = {file.file_id}
-        self.controller._Controller__pending_completion_publications = {}
+        seed_completion_progress(self.controller, counters={file.file_id: (100, 1000)})
+        seed_completion_progress(self.controller, overlay_ids={file.file_id})
+        seed_completion_progress(self.controller, publications={})
 
         with patch.object(self.controller._Controller__command_processes, "launch") as queue_delete:
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
@@ -10813,8 +10815,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__complete_delete_local_lifecycle(file.file_id, None, file.name)
         self.assertNotIn((file.name, None, None), self.controller._Controller__pending_completion_file_names)
         self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_authority_rebuild_ids)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_progress_floors)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_progress_floor_overlay_ids)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'counters'))
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'overlay_ids'))
 
     def test_confirmed_delete_invalidates_only_existing_canonical_ancestor_contexts(self):
         pair_id = "pair-a"
@@ -10827,24 +10829,24 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_completion_file_names = {
             ("ExampleRoot", pair_id, "pair"),
         }
-        self.controller._Controller__pending_completion_progress_floors = {
+        seed_completion_progress(self.controller, counters={
             root_id: (100, 4100),
             sibling_root_id: (100, 2000),
             other_pair_root_id: (100, 3000),
-        }
-        self.controller._Controller__pending_completion_progress_floor_identities = {
+        })
+        seed_completion_progress(self.controller, floor_identities={
             root_id: identity,
             sibling_root_id: (19, "MIRROR"),
             other_pair_root_id: (20, "MIRROR"),
-        }
-        self.controller._Controller__pending_completion_progress_floor_overlay_ids = {
+        })
+        seed_completion_progress(self.controller, overlay_ids={
             root_id, sibling_root_id, other_pair_root_id,
-        }
-        self.controller._Controller__pending_completion_publications = {
+        })
+        seed_completion_progress(self.controller, publications={
             root_id: _PendingCompletionPublication(
                 ActiveProgressOverlay(100, 4100, None, None), identity,
             ),
-        }
+        })
         model = Model()
         model._Model__published_file_job_identities[root_id] = identity
         self.controller._Controller__model = model
@@ -10854,13 +10856,13 @@ class TestController(unittest.TestCase):
         )
 
         self.assertEqual(1, count)
-        self.assertNotIn(root_id, self.controller._Controller__pending_completion_progress_floors)
-        self.assertIsNone(self.controller._Controller__pending_completion_progress_floor_identities[root_id])
-        self.assertNotIn(root_id, self.controller._Controller__pending_completion_progress_floor_overlay_ids)
-        self.assertNotIn(root_id, self.controller._Controller__pending_completion_publications)
+        self.assertNotIn(root_id, completion_progress_field(self.controller, 'counters'))
+        self.assertIsNone(completion_progress_field(self.controller, 'floor_identities')[root_id])
+        self.assertNotIn(root_id, completion_progress_field(self.controller, 'overlay_ids'))
+        self.assertNotIn(root_id, completion_progress_field(self.controller, 'publications'))
         self.assertNotIn(root_id, model._Model__published_file_job_identities)
-        self.assertIn(sibling_root_id, self.controller._Controller__pending_completion_progress_floors)
-        self.assertIn(other_pair_root_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertIn(sibling_root_id, completion_progress_field(self.controller, 'counters'))
+        self.assertIn(other_pair_root_id, completion_progress_field(self.controller, 'counters'))
         self.assertEqual({("ExampleRoot", pair_id, "pair")}, self.controller._Controller__pending_completion_file_names)
 
     def test_confirmed_delete_ancestor_invalidation_preserves_newer_published_identity(self):
@@ -10870,8 +10872,8 @@ class TestController(unittest.TestCase):
         root_id = ModelFile.build_file_id("ExampleRoot", pair_id)
         old_identity = (17, "MIRROR")
         fresh_identity = (18, "PGET")
-        self.controller._Controller__pending_completion_progress_floors = {root_id: (100, 4100)}
-        self.controller._Controller__pending_completion_progress_floor_identities = {root_id: old_identity}
+        seed_completion_progress(self.controller, counters={root_id: (100, 4100)})
+        seed_completion_progress(self.controller, floor_identities={root_id: old_identity})
         model = Model()
         model._Model__published_file_job_identities[root_id] = fresh_identity
         fresh_overlay = ActiveProgressOverlay(100, 4100, None, None)
@@ -10893,31 +10895,31 @@ class TestController(unittest.TestCase):
         file_id = ModelFile.build_file_id(file_path, None)
         root_id = "ExampleRoot"
         # An invalidation tombstone alone is not a retained context or a new action.
-        self.controller._Controller__pending_completion_progress_floor_identities = {root_id: None}
+        seed_completion_progress(self.controller, floor_identities={root_id: None})
 
         count = self.controller._Controller__complete_delete_local_lifecycle(
             file_id, None, "target.bin", file_path,
         )
 
         self.assertEqual(0, count)
-        self.assertIsNone(self.controller._Controller__pending_completion_progress_floor_identities[root_id])
+        self.assertIsNone(completion_progress_field(self.controller, 'floor_identities')[root_id])
 
     def test_metadata_only_delete_cleanup_without_path_keeps_ancestor_context(self):
         pair_id = "pair-a"
         root_id = ModelFile.build_file_id("ExampleRoot", pair_id)
         leaf_id = ModelFile.build_file_id(os.path.join("ExampleRoot", "target.bin"), pair_id)
-        self.controller._Controller__pending_completion_progress_floors = {root_id: (100, 4100)}
-        self.controller._Controller__pending_completion_progress_floor_identities = {
+        seed_completion_progress(self.controller, counters={root_id: (100, 4100)})
+        seed_completion_progress(self.controller, floor_identities={
             root_id: (17, "MIRROR"),
-        }
+        })
 
         count = self.controller._Controller__complete_delete_local_lifecycle(
             leaf_id, pair_id, "target.bin",
         )
 
         self.assertEqual(0, count)
-        self.assertIn(root_id, self.controller._Controller__pending_completion_progress_floors)
-        self.assertEqual((17, "MIRROR"), self.controller._Controller__pending_completion_progress_floor_identities[root_id])
+        self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
+        self.assertEqual((17, "MIRROR"), completion_progress_field(self.controller, 'floor_identities')[root_id])
 
     def test_real_delete_local_cleanup_invalidates_retired_parent_floor_before_rebuild(self):
         pair_id = "test-pair"
@@ -10963,7 +10965,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_status_poll_healthy = True
 
         ModelUpdater(self.controller).update()
-        self.assertIn(root_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
         target = next(
             child for child in self.controller._Controller__model.get_file(root_id).get_children()
             if child.name == "target.iso"
@@ -10986,7 +10988,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(os.path.exists(target_path))
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
-        self.assertNotIn(root_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertNotIn(root_id, completion_progress_field(self.controller, 'counters'))
         finished = next(
             entry for entry in trace.snapshot()["entries"]
             if entry["message"] == "command_finished" and
@@ -11019,10 +11021,10 @@ class TestController(unittest.TestCase):
         file_path = os.path.join("ExampleRoot", file.name)
         self.assertEqual(file_path, file.full_path)
         root_id = ModelFile.build_file_id("ExampleRoot", pair_id)
-        self.controller._Controller__pending_completion_progress_floors = {root_id: (100, 4100)}
-        self.controller._Controller__pending_completion_progress_floor_identities = {
+        seed_completion_progress(self.controller, counters={root_id: (100, 4100)})
+        seed_completion_progress(self.controller, floor_identities={
             root_id: (17, "MIRROR"),
-        }
+        })
         failed_process = MagicMock()
         failed_process.is_alive.return_value = False
         failed_process.propagate_exception.side_effect = RuntimeError("delete failed")
@@ -11040,8 +11042,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__cleanup_commands()
 
         callback.on_failure.assert_called_once()
-        self.assertIn(root_id, self.controller._Controller__pending_completion_progress_floors)
-        self.assertEqual((17, "MIRROR"), self.controller._Controller__pending_completion_progress_floor_identities[root_id])
+        self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
+        self.assertEqual((17, "MIRROR"), completion_progress_field(self.controller, 'floor_identities')[root_id])
         self.assertEqual(0, self.controller._Controller__invalidate_pending_completion_ancestor_contexts(
             None, pair_id,
         ))
@@ -11067,7 +11069,7 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_called_once_with(
             "Local deletion is still pending; Queue was rejected", 409,
         )
-        self.assertIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
         self._set_command_processes([])
         self.controller._Controller__complete_delete_local_lifecycle(file.file_id, None, file.name)
@@ -11103,7 +11105,7 @@ class TestController(unittest.TestCase):
             "Local deletion is still pending; Queue was rejected", 409,
         )
         self.controller._Controller__lftp.queue.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
     def test_pending_completion_delete_local_blocks_stop_until_failure_cleanup(self):
         file = ModelFile("pending-recovery", False)
@@ -11131,7 +11133,7 @@ class TestController(unittest.TestCase):
             "Local deletion is still pending; Stop was rejected", 409,
         )
         self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
-        self.assertIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
         self.controller._Controller__cleanup_commands()
 
@@ -11140,7 +11142,7 @@ class TestController(unittest.TestCase):
             "Failed to delete local file 'pending-recovery'", 500,
         )
         self.assertEqual([], list(self.controller._Controller__command_processes))
-        self.assertIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
         self.controller._Controller__lftp_idle_status_authoritative = True
         self.controller._Controller__private_status_census_snapshot = (
@@ -11150,7 +11152,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_publications)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'publications'))
         self.controller._Controller__lftp.kill.assert_not_called()
 
     def test_queue_then_delete_local_same_drain_rejects_delete(self):
@@ -12352,9 +12354,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_completion_file_names = {
             (file.name, file.path_pair_id, "lftp")
         }
-        self.controller._Controller__pending_completion_progress_floors = {
+        seed_completion_progress(self.controller, counters={
             file.file_id: (10, 10)
-        }
+        })
         self.controller._Controller__successful_final_move_handoff_file_ids = {file.file_id}
         self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
@@ -12394,7 +12396,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({file.file_id: 123.0}, self.controller._Controller__persist.downloaded_timestamps)
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
-        self.assertEqual({}, self.controller._Controller__pending_completion_progress_floors)
+        self.assertEqual({}, completion_progress_field(self.controller, 'counters'))
         self.assertEqual(set(), self.controller._Controller__successful_final_move_handoff_file_ids)
         self.assertEqual("fresh_after_delete", self.controller._Controller__download_start_state[file.file_id].state)
         self.controller._Controller__model.get_file.return_value = file
@@ -14785,9 +14787,9 @@ class TestController(unittest.TestCase):
                 process.session_token = session
                 process.generation = 0
             self.controller._Controller__model = Model()
-            self.controller._Controller__pending_completion_publications = {
+            seed_completion_progress(self.controller, publications={
                 ModelFile.build_file_id("sample", None): SimpleNamespace(job_identity=(1, "job")),
-            }
+            })
             self.controller._Controller__updater._record_completion_gate_breadcrumb.reset_mock()
             file = SimpleNamespace(
                 file_id=ModelFile.build_file_id("sample", None), name="sample", full_path="sample",
@@ -14974,7 +14976,7 @@ class TestController(unittest.TestCase):
                     _Controller__active_scan_process=SimpleNamespace(session_token="active-session"),
                     _Controller__local_scan_process=SimpleNamespace(session_token="local-session"),
                     _Controller__remote_scan_process=SimpleNamespace(session_token="remote-session"),
-                    _Controller__pending_completion_publications={},
+                    _Controller__pending_completion_progress=new_completion_progress(publications={}),
                     _Controller__model=Model(),
                     _Controller__command_flow_lock=Lock(),
                     _Controller__command_queue=Queue(),
@@ -15152,9 +15154,9 @@ class TestController(unittest.TestCase):
                     process.session_token = session
                     process.generation = 0
                 self.controller._Controller__model = Model()
-                self.controller._Controller__pending_completion_publications = {
+                seed_completion_progress(self.controller, publications={
                     ModelFile.build_file_id("sample", None): SimpleNamespace(job_identity=(1, "job")),
-                }
+                })
                 self.controller._Controller__updater._record_completion_gate_breadcrumb.reset_mock()
                 file_id = ModelFile.build_file_id("sample", None)
                 file = SimpleNamespace(
@@ -15190,8 +15192,7 @@ class TestController(unittest.TestCase):
                             "local-session", 1,
                         )
                     elif race_case == "publication":
-                        self.controller._Controller__pending_completion_publications[file_id] = \
-                            SimpleNamespace(job_identity=(2, "replacement"))
+                        seed_completion_progress(self.controller, file_id, publications=SimpleNamespace(job_identity=(2, "replacement")))
                     return copied
 
                 with patch.object(
@@ -15263,7 +15264,7 @@ class TestController(unittest.TestCase):
             _Controller__staging_path="staging",
             _Controller__progress_publication_epoch=1,
             _Controller__scan_authority_publication_id=2,
-            _Controller__pending_completion_publications={},
+            _Controller__pending_completion_progress=new_completion_progress(publications={}),
             _Controller__model=Model(),
             _Controller__command_flow_lock=Lock(),
             _Controller__command_queue=command_queue,
@@ -15364,7 +15365,7 @@ class TestController(unittest.TestCase):
                     _Controller__staging_path=staging_root,
                     _Controller__progress_publication_epoch=1,
                     _Controller__scan_authority_publication_id=2,
-                    _Controller__pending_completion_publications={},
+                    _Controller__pending_completion_progress=new_completion_progress(publications={}),
                     _Controller__model=model,
                     _Controller__model_lock=model_lock,
                     _Controller__command_flow_lock=Lock(),
@@ -24439,9 +24440,9 @@ class TestController(unittest.TestCase):
 
     def test_manual_retry_move_success_clears_terminal_marker(self):
         file, command, callback = self._prepare_terminal_move_command(path_pair_id="movies")
-        self.controller._Controller__pending_completion_progress_floors = {
+        seed_completion_progress(self.controller, counters={
             file.file_id: (99, 99),
-        }
+        })
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
@@ -24455,7 +24456,7 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, self.controller._Controller__persist.final_move_succeeded_file_names)
         self.assertIn(file.file_id, self.controller._Controller__persist.downloaded_timestamps)
         self.assertIn(file.file_id, self.controller._Controller__successful_final_move_handoff_file_ids)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'counters'))
         self.controller._Controller__model_builder.record_lifecycle_completion_arbitration.assert_called_once_with(
             file.file_id, "completed", True,
         )
@@ -24514,9 +24515,9 @@ class TestController(unittest.TestCase):
             (file.name, file.path_pair_id, file.path_pair_name)
         }
         self.controller._Controller__pending_completion_authority_rebuild_ids = {file.file_id}
-        self.controller._Controller__pending_completion_progress_floors = {file.file_id: (100, 1000)}
-        self.controller._Controller__pending_completion_progress_floor_overlay_ids = {file.file_id}
-        self.controller._Controller__pending_completion_publications = {}
+        seed_completion_progress(self.controller, counters={file.file_id: (100, 1000)})
+        seed_completion_progress(self.controller, overlay_ids={file.file_id})
+        seed_completion_progress(self.controller, publications={})
         self.controller._Controller__move_retry_due[file.file_id] = datetime.now() + timedelta(seconds=30)
         self.controller._Controller__deferred_move_file_ids.add(file.file_id)
         self.controller._Controller__move_attempt_reservations[file.file_id] = object()
@@ -24535,8 +24536,8 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, self.controller._Controller__move_attempt_reservations)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_authority_rebuild_ids)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_progress_floors)
-        self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_progress_floor_overlay_ids)
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'counters'))
+        self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'overlay_ids'))
         self.assertNotIn(file.file_id, self.controller._Controller__persist.final_move_succeeded_file_names)
         self.controller._Controller__model_builder.set_move_failed_files.assert_called()
 
@@ -24880,7 +24881,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
         self.controller._Controller__successful_final_move_handoff_file_ids = set()
-        self.controller._Controller__pending_completion_progress_floors = {}
+        seed_completion_progress(self.controller, counters={})
         pending_entry = ("release", None, None)
         self.controller._Controller__pending_completion_file_names = {pending_entry}
 
@@ -24915,7 +24916,7 @@ class TestController(unittest.TestCase):
         self.assertIsNone(terminal_release.download_progress)
         self.assertIsNone(terminal_release.downloading_speed)
         self.assertIsNone(terminal_release.eta)
-        self.assertNotIn(release.file_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertNotIn(release.file_id, completion_progress_field(self.controller, 'counters'))
 
         ModelUpdater(self.controller).update()
 
@@ -24956,7 +24957,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
         self.controller._Controller__successful_final_move_handoff_file_ids = set()
-        self.controller._Controller__pending_completion_progress_floors = {}
+        seed_completion_progress(self.controller, counters={})
         pending_entry = ("release", None, None)
         self.controller._Controller__pending_completion_file_names = {pending_entry}
 
@@ -24979,7 +24980,7 @@ class TestController(unittest.TestCase):
         self.assertIsNone(terminal_release.download_progress)
         self.assertIsNone(terminal_release.downloading_speed)
         self.assertIsNone(terminal_release.eta)
-        self.assertNotIn(release.file_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertNotIn(release.file_id, completion_progress_field(self.controller, 'counters'))
 
         ModelUpdater(self.controller).update()
 
@@ -25011,7 +25012,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_status_poll_healthy = False
         self.controller._Controller__successful_final_move_handoff_file_ids = set()
         release_id = ModelFile.build_file_id("release", None)
-        self.controller._Controller__pending_completion_progress_floors = {release_id: (99, 10)}
+        seed_completion_progress(self.controller, counters={release_id: (99, 10)})
 
         ModelUpdater(self.controller).update()
 
@@ -25029,7 +25030,7 @@ class TestController(unittest.TestCase):
         self.assertIsNone(terminal_release.download_progress)
         self.assertIsNone(terminal_release.downloading_speed)
         self.assertIsNone(terminal_release.eta)
-        self.assertNotIn(release_id, self.controller._Controller__pending_completion_progress_floors)
+        self.assertNotIn(release_id, completion_progress_field(self.controller, 'counters'))
         self.assertIn(("release", None, None), self.controller._Controller__pending_completion_file_names)
 
         ModelUpdater(self.controller).update()
@@ -25059,7 +25060,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__successful_final_move_handoff_file_ids = set()
-        self.controller._Controller__pending_completion_progress_floors = {}
+        seed_completion_progress(self.controller, counters={})
         self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
 
         with patch.object(builder, "build_model", wraps=builder.build_model) as build_model:

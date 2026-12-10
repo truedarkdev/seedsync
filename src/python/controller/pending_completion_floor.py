@@ -1,6 +1,6 @@
 """Bind pending completion provenance and project its admitted progress floor."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Literal, NamedTuple
 
@@ -37,21 +37,109 @@ class PendingFloorProvenance(NamedTuple):
     committed: bool
 
 
-def pending_floor_provenance(floor_entry: object, publication: object) -> PendingFloorProvenance:
-    receipt = publication if isinstance(publication, PendingCompletionPublication) else None
-    publication_identity = completion_job_identity(receipt.job_identity) if receipt else None
-    floor_identity = completion_job_identity(floor_entry)
-    # A stored floor entry owns retirement provenance, including a tombstone
-    # or an invalid legacy entry. Only an absent entry falls back to the receipt.
-    identity = publication_identity if floor_entry is _MISSING else floor_identity
-    invalidated = floor_entry is None
-    return PendingFloorProvenance(
-        identity, floor_identity, receipt, invalidated, publication_identity is not None and not invalidated,
-    )
+@dataclass(frozen=True)
+class PendingCompletionRecord:
+    counters: _Counters | None = None
+    floor_identity: object = _MISSING
+    overlay_sourced: bool = False
+    publication: PendingCompletionPublication | None = None
+
+    @property
+    def has_floor_identity(self) -> bool:
+        return self.floor_identity is not _MISSING
+
+    @property
+    def invalidated(self) -> bool:
+        return self.floor_identity is None
+
+    @property
+    def has_ancestor_context(self) -> bool:
+        return self.counters is not None or self.overlay_sourced or self.publication is not None or (
+            self.has_floor_identity and not self.invalidated
+        )
+
+    def provenance(self) -> PendingFloorProvenance:
+        receipt = self.publication if isinstance(self.publication, PendingCompletionPublication) else None
+        publication_identity = completion_job_identity(receipt.job_identity) if receipt else None
+        floor_identity = completion_job_identity(self.floor_identity)
+        # A present identity field owns retirement provenance, even when it
+        # is a tombstone or is invalid. Only absence can use the receipt.
+        identity = floor_identity if self.has_floor_identity else publication_identity
+        return PendingFloorProvenance(
+            identity, floor_identity, receipt, self.invalidated,
+            publication_identity is not None and not self.invalidated,
+        )
 
 
-def pending_floor_entry(identities: object, file_id: str) -> object:
-    return identities.get(file_id, _MISSING) if isinstance(identities, dict) else _MISSING
+_EMPTY_RECORD = PendingCompletionRecord()
+_REPLACED_RECORD = PendingCompletionRecord(floor_identity=None)
+
+
+class PendingCompletionProgress:
+    """Own transient counters and provenance for each canonical pending file."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, PendingCompletionRecord] = {}
+
+    def record(self, file_id: str) -> PendingCompletionRecord:
+        return self._records.get(file_id, _EMPTY_RECORD)
+
+    def register(
+            self, file_id: str, counters: _Counters, *, identity: _JobIdentity | None, overlay_sourced: bool,
+    ) -> None:
+        prior = self.record(file_id)
+        merged = merge_pending_completion_counters(prior.counters, counters)
+        publication = prior.publication
+        if overlay_sourced and identity is not None:
+            publication = PendingCompletionPublication(
+                ActiveProgressOverlay(*merged, None, None), identity, datetime.now(),
+            )
+        self._records[file_id] = PendingCompletionRecord(
+            merged, prior.floor_identity if identity is None else identity,
+            prior.overlay_sourced or overlay_sourced, publication,
+        )
+
+    def remember(self, file_id: str, counters: _Counters, *, overlay_sourced: bool) -> None:
+        prior = self.record(file_id)
+        if prior.invalidated:
+            return
+        merged = merge_pending_completion_counters(prior.counters, counters)
+        publication = prior.publication
+        if overlay_sourced and prior.has_floor_identity:
+            retired_at = publication.retired_at if isinstance(publication, PendingCompletionPublication) else datetime.now()
+            publication = PendingCompletionPublication(
+                ActiveProgressOverlay(*merged, None, None), prior.floor_identity, retired_at,
+            )
+        self._records[file_id] = replace(
+            prior, counters=merged, overlay_sourced=prior.overlay_sourced or overlay_sourced,
+            publication=publication,
+        )
+
+    def clear(self, file_id: str, *, invalidate: bool = False) -> _JobIdentity | None:
+        prior = self._records.pop(file_id, _EMPTY_RECORD)
+        if invalidate:
+            self._records[file_id] = _REPLACED_RECORD
+        return prior.provenance().identity
+
+    def clear_completed_presentation(self, file_id: str) -> None:
+        """Consume the display after native placement. Prune residual fields on update."""
+        if file_id in self._records:
+            retained = replace(self._records[file_id], counters=None, publication=None)
+            if retained == _EMPTY_RECORD:
+                del self._records[file_id]
+            else:
+                self._records[file_id] = retained
+
+    def prune(self, pending_file_ids: set[str]) -> None:
+        for file_id, record in tuple(self._records.items()):
+            if file_id not in pending_file_ids:
+                del self._records[file_id]
+            elif record.publication is not None and not isinstance(record.publication, PendingCompletionPublication):
+                self._records[file_id] = replace(record, publication=None)
+
+    def has_detached_effects(self) -> bool:
+        return any(record.counters is not None or record.has_floor_identity or record.publication is not None
+                   for record in self._records.values())
 
 
 class PendingFloorEvidence(NamedTuple):

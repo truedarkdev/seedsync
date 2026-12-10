@@ -117,6 +117,7 @@ from .model_updater import (
 )
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .model_builder import ModelBuilder, QueueStagingLeaf
+from .pending_completion_floor import PendingCompletionProgress
 from .memory_monitor import ControllerMemoryMonitor
 from .ownership_census import (
     OwnershipRoot, build_ownership_census, disabled_ownership_census,
@@ -991,8 +992,7 @@ class Controller:
     __prev_downloading_file_names: set[tuple[str, Optional[str], Optional[str]]]
     __pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
     __pending_completion_authority_rebuild_ids: set[str]
-    __pending_completion_progress_floors: dict[str, tuple[Optional[int], Optional[int]]]
-    __pending_completion_publications: dict[str, object]
+    __pending_completion_progress: PendingCompletionProgress
     __move_retry_due: dict[str, datetime]
     __move_attempt_reservations: dict[str, object]
     __deferred_move_file_ids: set[str]
@@ -1032,8 +1032,7 @@ class Controller:
     _Controller__prev_downloading_file_names: set[tuple[str, Optional[str], Optional[str]]]
     _Controller__pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
     _Controller__pending_completion_authority_rebuild_ids: set[str]
-    _Controller__pending_completion_progress_floors: dict[str, tuple[Optional[int], Optional[int]]]
-    _Controller__pending_completion_publications: dict[str, object]
+    _Controller__pending_completion_progress: PendingCompletionProgress
     _Controller__move_retry_due: dict[str, datetime]
     _Controller__move_attempt_lock: Lock
     __copy_ownership: Optional[MoveCopyOwnership] = None
@@ -1544,8 +1543,7 @@ class Controller:
         self.__pending_completion_authority_rebuild_ids = set()
         self.__active_scan_lftp_roots_awaiting = set()
         self.__active_scan_lftp_roots_seen = set()
-        self.__pending_completion_progress_floors = {}
-        self.__pending_completion_publications = {}
+        self.__pending_completion_progress = PendingCompletionProgress()
         self.__collision_compare_lock = Lock()
         self.__collision_compare_executor = None
         self.__collision_compare_future = None
@@ -1814,8 +1812,7 @@ class Controller:
         self.__prev_downloading_file_names = set()
         self.__pending_completion_file_names = set()
         self.__pending_completion_authority_rebuild_ids = set()
-        self.__pending_completion_progress_floors = {}
-        self.__pending_completion_publications = {}
+        self.__pending_completion_progress = PendingCompletionProgress()
         self.__shutdown_collision_compare_worker()
         self.__collision_compare_epoch = getattr(self, "_Controller__collision_compare_epoch", 0) + 1
         self.__collision_compare_lock = Lock()
@@ -10665,14 +10662,7 @@ class Controller:
             if ModelFile.build_file_id(entry[0], entry[1]) != file.file_id
         }
         getattr(self, "_Controller__pending_completion_authority_rebuild_ids", set()).discard(file.file_id)
-        getattr(self, "_Controller__pending_completion_progress_floors", {}).pop(
-            file.file_id,
-            None,
-        )
-        getattr(self, "_Controller__pending_completion_publications", {}).pop(
-            file.file_id,
-            None,
-        )
+        self.__pending_completion_progress.clear_completed_presentation(file.file_id)
         self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
         self._sync_final_move_succeeded_files_to_model()
         record_completion_arbitration = getattr(
@@ -10737,22 +10727,11 @@ class Controller:
         """Invalidate only retained pending contexts for strict canonical ancestors."""
         if not isinstance(file_path, str) or not file_path:
             return 0
-        floors = getattr(self, "_Controller__pending_completion_progress_floors", {})
-        identities = getattr(self, "_Controller__pending_completion_progress_floor_identities", {})
-        overlays = getattr(self, "_Controller__pending_completion_progress_floor_overlay_ids", set())
-        publications = getattr(self, "_Controller__pending_completion_publications", {})
-        if not isinstance(floors, dict) or not isinstance(identities, dict) or \
-                not isinstance(overlays, set) or not isinstance(publications, dict):
-            return 0
-
         invalidated = 0
         ancestor_path = os.path.dirname(file_path)
         while ancestor_path and ancestor_path != file_path:
             ancestor_id = ModelFile.build_file_id(ancestor_path, path_pair_id)
-            has_context = ancestor_id in floors or \
-                identities.get(ancestor_id) is not None or \
-                ancestor_id in overlays or ancestor_id in publications
-            if has_context:
+            if self.__pending_completion_progress.record(ancestor_id).has_ancestor_context:
                 ModelUpdater._invalidate_pending_completion_progress_floor(self, ancestor_id)
                 invalidated += 1
             file_path, ancestor_path = ancestor_path, os.path.dirname(ancestor_path)
@@ -10763,10 +10742,8 @@ class Controller:
         if not isinstance(file_id, str):
             return False
         pending = getattr(self, "_Controller__pending_completion_file_names", set())
-        publications = getattr(self, "_Controller__pending_completion_publications", {})
-        return isinstance(pending, set) and isinstance(publications, dict) and \
-            any(ModelFile.build_file_id(entry[0], entry[1]) == file_id for entry in pending) and \
-            file_id in publications
+        return isinstance(pending, set) and self.__pending_completion_progress.record(file_id).publication is not None and \
+            any(ModelFile.build_file_id(entry[0], entry[1]) == file_id for entry in pending)
 
     def __consume_pending_completion_transaction(self, file_id: str) -> bool:
         """Clear exact retired-job lifecycle state at an explicit reset boundary."""
