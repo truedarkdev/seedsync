@@ -3,6 +3,8 @@ import errno
 import json
 import os
 import stat
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 from threading import Event
@@ -309,6 +311,39 @@ class TestRetirementRecovery(unittest.TestCase):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                      self.controller._Controller__move_from_staging("item"))
                 self.assertTrue(claim.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "claim-free inventory reuse is Linux-only")
+    def test_existing_directory_merge_reuses_unchanged_claim_free_inventory(self):
+        for late_entry in (False, True):
+            with self.subTest(late_entry=late_entry), tempfile.TemporaryDirectory() as root:
+                source, destination = self.configure(root)
+                source.mkdir()
+                destination.mkdir()
+                (source / "first").write_bytes(b"first staged bytes")
+                (destination / "untouched").write_bytes(b"existing Final bytes")
+                stage_reads = 0
+                native_scandir = os.scandir
+
+                @contextmanager
+                def observe_stage(path):
+                    nonlocal stage_reads
+                    stage_reads += 1
+                    with native_scandir(path) as entries:
+                        yield entries
+                    if late_entry and stage_reads == 2:
+                        (source / "late").write_bytes(b"new staged bytes")
+
+                with patch.object(os, "scandir", side_effect=lambda path: observe_stage(path)
+                                  if path == str(source) else native_scandir(path)):
+                    self.assertTrue(self.controller._Controller__merge_staging_directory_no_replace(
+                        str(source), str(destination),
+                    ))
+                self.assertEqual(3 if late_entry else 2, stage_reads)
+                self.assertFalse(source.exists())
+                self.assertEqual(b"first staged bytes", (destination / "first").read_bytes())
+                self.assertEqual(b"existing Final bytes", (destination / "untouched").read_bytes())
+                if late_entry:
+                    self.assertEqual(b"new staged bytes", (destination / "late").read_bytes())
 
     @patch.object(placement_publication, "rename_owned_directory", return_value=OSError(errno.EXDEV, "forced copy"))
     def test_planned_claim_crash_cannot_admit_recursive_deletion_on_restart(self, _directory_alternate):

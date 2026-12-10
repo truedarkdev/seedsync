@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pexpect
 
-from controller import collision_claim, placement_publication
+from controller import collision_claim, directory_merge, placement_publication
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
@@ -55,6 +55,7 @@ from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
     _CollisionSettlement, _LftpOperation, _LftpQueueResult,
     _MoveMutationOutcome, _MoveMutationTracker,
+    _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
 )
 from controller.persist_keys import KEY_SEP, persist_key
@@ -17058,12 +17059,10 @@ class TestController(unittest.TestCase):
                         Path(sidecar).write_bytes(payload)
                     if occupy_original:
                         Path(os.path.join(directory, "movie.mkv")).write_bytes(b"newer")
-                    retained, overflow = self.controller._Controller__recover_collision_claims(directory, owner)
-                    self.assertFalse(overflow)
-                    self.assertIn(claim, retained)
+                    children = self._recover_merge_children(directory, owner)
+                    self.assertEqual(("movie.mkv",) if occupy_original else (), children)
                     self.assertTrue(os.path.exists(claim))
                     if payload is not None:
-                        self.assertIn(sidecar, retained)
                         self.assertTrue(os.path.exists(sidecar))
 
     def test_recovery_retains_unpaired_exact_token_sidecar_without_publishing_it(self):
@@ -17071,10 +17070,13 @@ class TestController(unittest.TestCase):
             sidecar = os.path.join(temp_dir, ".seedsync-retire-" + "c" * 48 + ".json")
             collision_claim.write_sidecar(sidecar, "movie.mkv", "movies")
 
-            retained, overflow = self.controller._Controller__recover_collision_claims(temp_dir, "movies")
-            self.assertFalse(overflow)
-            self.assertEqual({sidecar}, retained)
+            self.assertEqual((), self._recover_merge_children(temp_dir, "movies"))
             self.assertTrue(os.path.exists(sidecar))
+
+    def _recover_merge_children(self, source, owner):
+        return directory_merge.recover_and_list_children(
+            source, owner, None, None, self.controller.logger, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT,
+        )
 
     def test_collision_claim_sidecar_read_rejects_descriptor_identity_race(self):
         payload = b'{"original_basename":"movie.mkv","path_pair_id":null,"version":1}'
@@ -17163,10 +17165,9 @@ class TestController(unittest.TestCase):
         stream = StreamingEntries(entries)
         with patch("controller.controller.os.scandir", return_value=stream), \
                 patch.object(placement_publication, "rename_no_replace") as rename:
-            retained, overflow = self.controller._Controller__recover_collision_claims("source", None)
+            children = self._recover_merge_children("source", None)
 
-        self.assertEqual(set(), retained)
-        self.assertTrue(overflow)
+        self.assertIsNone(children)
         self.assertEqual(129, stream.next_calls)
         rename.assert_not_called()
 
@@ -17249,9 +17250,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(claimed + ".json"))
             self.assertIs(future_sentinel, self.controller._Controller__collision_compare_future)
             self.assertIs(claim_sentinel, self.controller._Controller__collision_compare_claim)
-            retained, overflow = self.controller._Controller__recover_collision_claims(temp_dir, "movies")
-            self.assertFalse(overflow)
-            self.assertEqual(set(), retained)
+            self.assertEqual((os.path.basename(original),), self._recover_merge_children(temp_dir, "movies"))
             self.assertEqual(b"old-generation", Path(original).read_bytes())
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(claimed + ".json"))
@@ -20712,9 +20711,10 @@ class TestController(unittest.TestCase):
                         with self.assertRaises(OSError):
                             collision_claim.restore_source(claimed, str(source), sidecar, None)
                     self.assertTrue(os.path.samestat(os.lstat(source), os.lstat(claimed)))
-                    retained, overflow = self.controller._Controller__recover_collision_claims(str(source.parent), None)
-                    self.assertFalse(overflow)
-                    self.assertEqual(set(), retained)
+                    self.assertEqual(
+                        (source.name, "partial.bin", "partial.bin.lftp-pget-status"),
+                        self._recover_merge_children(str(source.parent), None),
+                    )
                     self.assertFalse(Path(claimed).exists())
                     self.assertFalse(Path(sidecar).exists())
                     self.assertTrue(os.path.samestat(claim_stat, os.lstat(source)))
@@ -25858,7 +25858,7 @@ class TestController(unittest.TestCase):
         temp_dir, release, command, callback, source_tree, source_leaf, _ = \
             self._prepare_collision_retry_disk()
         try:
-            original_recover = self.controller._Controller__recover_collision_claims
+            original_recover = directory_merge.recover_and_list_children
             removed = False
 
             def recover_then_remove(*args, **kwargs):
@@ -25870,8 +25870,8 @@ class TestController(unittest.TestCase):
                 return result
 
             with patch.object(
-                    self.controller,
-                    "_Controller__recover_collision_claims",
+                    directory_merge,
+                    "recover_and_list_children",
                     side_effect=recover_then_remove,
             ):
                 self.controller.queue_command(command)

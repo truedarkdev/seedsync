@@ -34,7 +34,7 @@ from .scan.authority import (
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
 from .scan.intake import current_pair_scan_cohort
 from .scan.publication import stamp_scan_authority_snapshot
-from . import collision_claim, retirement_journal
+from . import collision_claim, directory_merge, retirement_journal
 from .collision_claim import CollisionClaim
 from .scan import (
     ScannerProcess,
@@ -7549,33 +7549,7 @@ class Controller:
             return None
         return staging_path, final_path, src, dst
 
-    @staticmethod
-    def __safe_existing_directory(path: str) -> bool:
-        try:
-            path_stat = os.lstat(path)
-        except OSError:
-            return False
-        return stat.S_ISDIR(path_stat.st_mode) and not stat.S_ISLNK(path_stat.st_mode)
-
-    @staticmethod
-    def __safe_merge_child(parent: str, child_name: str) -> Optional[str]:
-        """Build one contained child path without following parent links."""
-        separators = {os.sep}
-        if os.altsep:
-            separators.add(os.altsep)
-        if not child_name or child_name in (".", "..") or any(
-                separator in child_name for separator in separators):
-            return None
-        try:
-            candidate = os.path.normpath(os.path.join(parent, child_name))
-            if os.path.normcase(os.path.commonpath([os.path.abspath(parent), candidate])) != \
-                    os.path.normcase(os.path.abspath(parent)):
-                return None
-            if not Controller.__safe_existing_directory(parent):
-                return None
-            return candidate
-        except (OSError, ValueError):
-            return None
+    __safe_existing_directory = staticmethod(directory_merge.safe_existing_directory)
 
     __staging_collision_is_verified_equivalent = staticmethod(equivalent_leaf)
 
@@ -7602,8 +7576,6 @@ class Controller:
         if defer_merge_sync and self.__collision_lane_idle() and \
                 getattr(self, "_Controller__collision_settlement", None) is None:
             merge_sync = placement_publication.MergedDirectorySync.bind(src, dst)
-        owner_file_id = mutation_tracker.file_id if mutation_tracker is not None and \
-            isinstance(mutation_tracker.file_id, str) else None
         placement_publication.reject_nested_mounts_or_reparse_points(src)
         scratch_reader = getattr(automatic_move_boundary, "active_scratch_directory", None)
         scratch = scratch_reader() if callable(scratch_reader) else None
@@ -7621,30 +7593,20 @@ class Controller:
             return False
         elif settled_claim == "failed":
             raise OSError(errno.EAGAIN, "collision claim could not be safely restored")
-        if required_collision_sources is not None and any(
-                path_is_within(path, src) and not os.path.lexists(path)
-                for path in required_collision_sources
-        ):
+        if directory_merge.has_required_source(required_collision_sources, src, missing=True):
             return False
         children = merge_resume.get(src) if merge_resume is not None else None
         if children is None:
             active_claim = getattr(self, "_Controller__collision_compare_claim", None)
-            active_claimed_path = active_claim.private if active_claim is not None else None
-            private_claim_artifacts, recovery_overflow = self.__recover_collision_claims(
-                src, path_pair_id, active_claimed_path, mutation_tracker,
+            children = directory_merge.recover_and_list_children(
+                src, path_pair_id, active_claim, mutation_tracker, self.logger,
+                claim_limit=_COLLISION_CLAIM_SCAN_LIMIT,
             )
-            if recovery_overflow:
-                # The bounded recovery did not account for every private path.
+            if children is None:
                 return False
-            if active_claim is not None and path_is_within(active_claim.private, src):
-                private_claim_artifacts.add(active_claim.private)
-                if active_claim.sidecar is not None:
-                    private_claim_artifacts.add(active_claim.sidecar)
-            with os.scandir(src) as entries:
-                children = tuple(sorted(entry.name for entry in entries if entry.path not in private_claim_artifacts))
         for index, name in enumerate(children):
-            source_child = self.__safe_merge_child(src, name)
-            destination_child = self.__safe_merge_child(dst, name)
+            source_child = directory_merge.safe_merge_child(src, name)
+            destination_child = directory_merge.safe_merge_child(dst, name)
             if source_child is None or destination_child is None:
                 raise OSError(errno.ELOOP, "directory merge child escapes root", name)
             active_claim = getattr(self, "_Controller__collision_compare_claim", None)
@@ -7656,11 +7618,7 @@ class Controller:
             except FileNotFoundError:
                 # A source can be atomically claimed or externally replaced
                 # after scandir; never act on the stale directory entry.
-                if required_collision_sources is not None and any(
-                        os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(source_child))
-                        or path_is_within(path, source_child)
-                        for path in required_collision_sources
-                ):
+                if directory_merge.has_required_source(required_collision_sources, source_child):
                     return False
                 continue
             try:
@@ -7684,10 +7642,7 @@ class Controller:
                     return replace(nested_merge, remaining_children=(
                         *nested_merge.remaining_children, (src, children[resume_at:]),
                     ))
-                if required_collision_sources is not None and not nested_merge and any(
-                        path_is_within(path, source_child)
-                        for path in required_collision_sources
-                ):
+                if not nested_merge and directory_merge.has_required_source(required_collision_sources, source_child):
                     return False
                 continue
             if self.__staging_collision_is_verified_equivalent(source_stat, destination_stat):
@@ -7713,19 +7668,10 @@ class Controller:
         # descriptor-level equal claim settlement above; keeping any path here
         # prevents an external disappearance between scandir and rmdir from
         # being mistaken for successful collision recovery.
-        if required_collision_sources is not None and any(
-                path_is_within(path, src)
-                for path in required_collision_sources
-        ):
+        if directory_merge.has_required_source(required_collision_sources, src):
             return False
-        try:
-            os.rmdir(src)
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-        except OSError as error:
-            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                return False
-            raise
+        if not directory_merge.remove_empty_stage(src, mutation_tracker):
+            return False
         if merge_sync is not None and self.__collision_lane_idle():
             return merge_sync
         placement_publication.sync_directory_if_supported(os.path.dirname(src))
@@ -8684,79 +8630,6 @@ class Controller:
                 self.logger.info("Removed empty retired staging claim '%s' after completed publication", result.path)
             elif result.error is not None:
                 self.logger.warning("Retained private source cleanup claim '%s': %s", result.path, result.error)
-
-    def __recover_collision_claims(
-            self, source_directory: str, path_pair_id: Optional[str],
-            active_claimed_path: Optional[str] = None,
-            mutation_tracker: Optional[_MoveMutationTracker] = None) -> tuple[set[str], bool]:
-        """Recover only complete, owned private claims before merge traversal.
-
-        A claim name alone is deliberately never enough to infer a public name.
-        Invalid, foreign, or unpaired metadata is retained and excluded from
-        publication; exact-token sidecars are reserved private artifacts too.
-        """
-        artifacts: set[str] = set()
-        claims: dict[str, str] = {}
-        sidecars: dict[str, str] = {}
-        with os.scandir(source_directory) as entries:
-            for entry in entries:
-                claim_match = re.fullmatch(r"\.seedsync-retire-([0-9a-f]{48})", entry.name)
-                sidecar_match = re.fullmatch(r"\.seedsync-retire-([0-9a-f]{48})\.json", entry.name)
-                if claim_match is None and sidecar_match is None:
-                    continue
-                # Do not materialize or sort a directory merely to discover an
-                # overflow. The first exact-token artifact past the configured
-                # cap retains the whole directory before any claim can publish.
-                if len(claims) + len(sidecars) >= _COLLISION_CLAIM_SCAN_LIMIT:
-                    self.logger.warning(
-                        "Too many private collision claim artifacts in '%s'; retaining them", source_directory,
-                    )
-                    return artifacts, True
-                if claim_match:
-                    claims[claim_match.group(1)] = entry.path
-                else:
-                    assert sidecar_match is not None
-                    sidecars[sidecar_match.group(1)] = entry.path
-        for token in sorted(set(claims) | set(sidecars)):
-            claim = claims.get(token)
-            sidecar = sidecars.get(token)
-            if claim is not None and claim == active_claimed_path:
-                artifacts.add(claim)
-                if sidecar:
-                    artifacts.add(sidecar)
-                continue
-            metadata = collision_claim.read_sidecar(sidecar) if sidecar else None
-            if claim is None:
-                self.logger.warning("Retaining unpaired private collision sidecar '%s'", sidecar)
-                artifacts.add(cast(str, sidecar))
-                continue
-            try:
-                if not stat.S_ISREG(os.lstat(claim).st_mode):
-                    raise OSError(errno.EINVAL, "claim is not a regular file")
-            except OSError:
-                self.logger.warning("Retaining unsafe private collision claim '%s'", claim)
-                artifacts.add(claim)
-                if sidecar:
-                    artifacts.add(sidecar)
-                continue
-            if metadata is None:
-                self.logger.warning("Retaining private collision claim '%s' without valid ownership sidecar", claim)
-                artifacts.add(claim)
-                if sidecar:
-                    artifacts.add(sidecar)
-                continue
-            original_basename, owner = metadata
-            original = self.__safe_merge_child(source_directory, original_basename)
-            if original is None or owner != path_pair_id:
-                self.logger.warning("Retaining private collision claim '%s' with foreign or unsafe ownership", claim)
-                artifacts.update((claim, cast(str, sidecar)))
-                continue
-            try:
-                collision_claim.restore_and_clear(original, claim, sidecar, owner, mutation_tracker)
-            except OSError as error:
-                self.logger.warning("Retaining private collision claim '%s': restore failed: %s", claim, error)
-                artifacts.update((claim, cast(str, sidecar)))
-        return artifacts, False
 
     def __claim_and_compare_collision_leaf(
             self, source: str, destination: str, path_pair_id: Optional[str] = None,
