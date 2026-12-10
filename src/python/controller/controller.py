@@ -101,6 +101,7 @@ from .startup_resume import (
     file_resume_permission, file_resume_queue_options,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
+from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents, lftp_executor_exception_family,
 )
@@ -6269,14 +6270,10 @@ class Controller:
         if startup_validation_error is not None:
             self.logger.warning("Rejecting command because controller startup config is incomplete: %s",
                                 startup_validation_error)
-            for callback_index, callback in enumerate(command.callbacks):
-                self.__record_queue_callback_trace(command, callback_index, "failure", 400)
-                callback.on_failure(startup_validation_error, 400)
+            CommandReply(startup_validation_error, 400).notify(command, self.__record_queue_callback_trace)
             return
-        if self.__path_pair_runtime_error is not None:
-            for callback_index, callback in enumerate(command.callbacks):
-                self.__record_queue_callback_trace(command, callback_index, "failure", 503)
-                callback.on_failure(self.__path_pair_runtime_error, 503)
+        if (runtime_error := self.__path_pair_runtime_error) is not None:
+            CommandReply(runtime_error, 503).notify(command, self.__record_queue_callback_trace)
             return
         work_lock = getattr(self, "_Controller__work_state_lock", None)
         command_lock = getattr(self, "_Controller__command_flow_lock", None)
@@ -6297,9 +6294,7 @@ class Controller:
             except (TypeError, ValueError, json.JSONDecodeError):
                 pass
         if self.__path_pair_relocation_reserved(path_pair_id):
-            for callback_index, callback in enumerate(command.callbacks):
-                self.__record_queue_callback_trace(command, callback_index, "failure", 409)
-                callback.on_failure("Path pair relocation is in progress", 409)
+            CommandReply("Path pair relocation is in progress", 409).notify(command, self.__record_queue_callback_trace)
             return
         admission = None
         queue_size = None
@@ -6401,8 +6396,7 @@ class Controller:
         self.__record_command_breadcrumb(
             command=command, message="command_failed", details=details, event_type="failure",
         )
-        for callback in command.callbacks:
-            callback.on_failure(error, 429)
+        CommandReply(error, 429).notify(command)
 
     def __get_model_files(self) -> List[ModelFile]:
         diagnostics = getattr(self.__context, "performance_diagnostics", None)
@@ -7215,9 +7209,7 @@ class Controller:
         return lock
 
     def __reject_busy_command(self, command: "Controller.Command") -> None:
-        for callback_index, callback in enumerate(command.callbacks):
-            self.__record_queue_callback_trace(command, callback_index, "failure", 503)
-            callback.on_failure("Controller is busy", 503)
+        CommandReply("Controller is busy", 503).notify(command, self.__record_queue_callback_trace)
 
     @contextmanager
     def __command_admission_lock(self, command: "Controller.Command"):
@@ -13221,8 +13213,7 @@ class Controller:
             self.__complete_delete_local_lifecycle(file_id, file.path_pair_id, file.name)
             with self.__command_state_lock():
                 self.__command_processes.admissions.release(command)
-            for callback in command.callbacks:
-                callback.on_success()
+            CommandReply().notify(command)
             self.__record_command_breadcrumb(
                 command=command, message="command_finished",
                 details={"command": "DELETE_LOCAL", "mode": plan.mode.value, "lifecycle_phase": "dispatch",
@@ -13927,23 +13918,10 @@ class Controller:
                 intents = self.__deferred_queue_intents_map()
                 if intents.get(intent.file_id) is intent:
                     intents.pop(intent.file_id)
-            self.__record_command_breadcrumb(
-                command=_command,
-                message="command_failed",
-                details={
-                    "command": getattr(_command.action, "name", str(_command.action)),
-                    "message": _msg,
-                    "error_code": _error_code,
-                    "file_name": _file.name if _file is not None else _command.filename,
-                    "lifecycle_phase": "dispatch",
-                    **({"retry_move_admission_reason": retry_move_reason} if retry_move_reason else {}),
-                },
-                event_type="failure",
-                file=_file,
+            CommandReply(_msg, _error_code).publish_dispatch(
+                _command, _file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+                retry_move_reason=retry_move_reason,
             )
-            for _callback_index, _callback in enumerate(_command.callbacks):
-                self.__record_queue_callback_trace(_command, _callback_index, "failure", _error_code)
-                _callback.on_failure(_msg, _error_code)
 
         deferred_commands: list[Controller.Command] = []
         # Queue commands are drained before the next model refresh. Retain
@@ -14015,11 +13993,7 @@ class Controller:
                 self.__record_command_breadcrumb(
                     command=command,
                     message="command_dequeued",
-                    details={
-                        "command": getattr(command.action, "name", str(command.action)),
-                        "file_name": command.filename,
-                        "queue_size": self.__safe_command_queue_size(),
-                    },
+                    details=command_dequeued_details(command, None, self.__safe_command_queue_size()),
                 )
                 _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                 continue
@@ -14038,12 +14012,7 @@ class Controller:
             self.__record_command_breadcrumb(
                 command=command,
                 message="command_dequeued",
-                details={
-                    "command": getattr(command.action, "name", str(command.action)),
-                    "file_name": file.name,
-                    "queue_size": self.__safe_command_queue_size(),
-                    "origin": getattr(command, "origin", "manual"),
-                },
+                details=command_dequeued_details(command, file, self.__safe_command_queue_size()),
                 file=file,
             )
             if self.__path_pair_runtime_error is not None:
@@ -14463,23 +14432,12 @@ class Controller:
                 self.__process_delete_remote(command, file, deferred_commands, _notify_failure)
                 continue
 
-            # If we get here, it was a success
+            # Only commands accepted in this drain reach the direct reply.
             if command.action == Controller.Command.Action.QUEUE:
                 self.__validate_worker.control_process.clear(file.file_id)
-            if not self.__is_delete_command_action(command.action):
-                for callback_index, callback in enumerate(command.callbacks):
-                    self.__record_queue_callback_trace(command, callback_index, "success")
-                    callback.on_success()
-                self.__record_command_breadcrumb(
-                    command=command,
-                    message="command_finished",
-                    details={
-                        "command": getattr(command.action, "name", str(command.action)),
-                        "lifecycle_phase": "dispatch",
-                        "completion": "accepted",
-                        },
-                        file=file,
-                    )
+            CommandReply().publish_dispatch(
+                command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+            )
 
         self.__requeue_deferred_commands(deferred_commands)
 

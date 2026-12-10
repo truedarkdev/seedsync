@@ -1,0 +1,69 @@
+"""Deliver direct command replies and their ordered dispatch observations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Protocol
+
+if TYPE_CHECKING:
+    from model import ModelFile
+    from .controller import Controller
+
+
+class CommandRecorder(Protocol):
+    def __call__(self, command: Controller.Command, message: str, details: dict[str, object],
+                 event_type: str = "state_transition", file: ModelFile | None = None) -> None: ...
+
+
+@dataclass(frozen=True)
+class CommandReply:
+    error: str | None = None
+    status: int = 0
+
+    def notify(self, command: Controller.Command,
+               trace: Callable[[Controller.Command, int, str, int], None] | None = None) -> None:
+        """Deliver each direct waiter in order, preserving the caller's live list."""
+        outcome = "success" if self.error is None else "failure"
+        for index, callback in enumerate(command.callbacks):
+            if trace is not None:
+                trace(command, index, outcome, self.status)
+            if self.error is None:
+                callback.on_success()
+            else:
+                callback.on_failure(self.error, self.status)
+
+    def publish_dispatch(
+            self, command: Controller.Command, file: ModelFile | None,
+            record: CommandRecorder, trace: Callable[[Controller.Command, int, str, int], None], *,
+            retry_move_reason: str | None = None,
+    ) -> None:
+        if self.error is None:
+            self.notify(command, trace)
+            record(command=command, message="command_finished", file=file,
+                   details={"command": getattr(command.action, "name", str(command.action)),
+                            "lifecycle_phase": "dispatch", "completion": "accepted"})
+            return
+        details: dict[str, object] = {
+            "command": getattr(command.action, "name", str(command.action)),
+            "message": self.error,
+            "error_code": self.status,
+            "file_name": file.name if file is not None else command.filename,
+            "lifecycle_phase": "dispatch",
+        }
+        if retry_move_reason:
+            details["retry_move_admission_reason"] = retry_move_reason
+        record(command=command, message="command_failed", details=details, event_type="failure", file=file)
+        self.notify(command, trace)
+
+
+def command_dequeued_details(
+        command: Controller.Command, file: ModelFile | None, queue_size: int | None,
+) -> dict[str, object]:
+    details: dict[str, object] = {
+        "command": getattr(command.action, "name", str(command.action)),
+        "file_name": file.name if file is not None else command.filename,
+        "queue_size": queue_size,
+    }
+    if file is not None:
+        details["origin"] = getattr(command, "origin", "manual")
+    return details
