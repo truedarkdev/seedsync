@@ -35,7 +35,7 @@ from controller.model_updater import (
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
 )
 from controller.extract import ExtractRequest, ExtractStatus
-from controller.lftp_operation_owner import LftpOperationOwner, lftp_executor_exception_family
+from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, lftp_executor_exception_family
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_admission import QueueCollisionObservation
@@ -225,8 +225,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_status_poll_retry_seconds = 1
         self.controller._Controller__lftp_status_cache_expires_at = None
         self.controller._Controller__lftp_status_cache_max_age_seconds = 3
-        self.controller._Controller__lftp_status_future_correlation = None
-        self.controller._Controller__lftp_status_future_publication_epoch = None
         self.controller._Controller__startup_recovery_done = False
         self.controller._Controller__startup_recovered_path_pair_ids = set()
         self.controller._Controller__startup_recovery_owners = {}
@@ -856,7 +854,7 @@ class TestController(unittest.TestCase):
                 with self.subTest(case=name):
                     controller._Controller__next_lftp_status_poll_at = anchor + timedelta(milliseconds=remaining_ms)
                     controller._Controller__lftp.backend_name = backend
-                    controller._Controller__lftp_owner._status_future = future
+                    controller._Controller__lftp_owner._status = LftpStatusPoll(future)
                     controller._Controller__lftp_status_poll_retry_active = retry
                     controller._Controller__lftp_reconfigure_requested = reconfigure
                     self.assertEqual(expected, controller.next_process_delay_seconds())
@@ -922,7 +920,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
         pending_status = Future()
-        self.controller._Controller__lftp_owner._status_future = pending_status
+        self.controller._Controller__lftp_owner._status = LftpStatusPoll(pending_status)
 
         self.assertTrue(self.controller.has_active_runtime_work())
         self.assertEqual(
@@ -935,14 +933,14 @@ class TestController(unittest.TestCase):
         )
 
         pending_status.set_result(([], True))
-        self.controller._Controller__lftp_owner._status_future = None
+        self.controller._Controller__lftp_owner.discard_status()
 
     def test_pending_async_lftp_operations_keep_bounded_scheduler_cadence(self):
         self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__collision_compare_future = None
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
-        self.controller._Controller__lftp_owner._status_future = None
+        self.controller._Controller__lftp_owner.discard_status()
         self.controller._Controller__lftp_idle_status_authoritative = False
         self.controller._Controller__next_lftp_status_poll_at = None
 
@@ -1269,7 +1267,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         stale_status = TrackingFuture()
         stale_status.set_result(([], True))
-        self.controller._Controller__lftp_owner._status_future = stale_status
+        self.controller._Controller__lftp_owner._status = LftpStatusPoll(stale_status)
         self.controller._Controller__lftp.status.return_value = []
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
@@ -1365,8 +1363,7 @@ class TestController(unittest.TestCase):
         controller._Controller__uses_async_lftp_owner = MagicMock(return_value=True)
         before = Future()
         before.set_result(([], True))
-        controller._Controller__lftp_owner._status_future = before
-        controller._Controller__lftp_status_future_publication_epoch = 0
+        controller._Controller__lftp_owner._status = LftpStatusPoll(before, epoch=0)
 
         def reconfigure_as_status_finishes():
             controller.request_lftp_reconfigure()
@@ -1473,7 +1470,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         failed_future = Future()
         failed_future.set_exception(RuntimeError("status worker failed"))
-        self.controller._Controller__lftp_owner._status_future = failed_future
+        self.controller._Controller__lftp_owner._status = LftpStatusPoll(failed_future)
 
         snapshot = self.controller._get_lftp_status_snapshot()
 
@@ -4188,7 +4185,7 @@ class TestController(unittest.TestCase):
         listener = MagicMock()
         model.add_listener(listener)
         status = Future()
-        controller._Controller__lftp_owner._status_future = status
+        controller._Controller__lftp_owner._status = LftpStatusPoll(status)
         publication_epoch = 4
         controller._Controller__progress_publication_epoch = publication_epoch
 
@@ -9697,7 +9694,7 @@ class TestController(unittest.TestCase):
                 owner._Controller__lftp_owner._operations = [
                     _LftpOperation("queue", Future(), root.file_id, sequence),
                 ] if case == "queue_future" else []
-                owner._Controller__lftp_owner._status_future = Future() if case == "status_future" else None
+                owner._Controller__lftp_owner._status = LftpStatusPoll(Future()) if case == "status_future" else None
                 remote = source
                 if case in ("equivalent_remote", "remote_changed", "remote_uncommitted"):
                     remote = SystemFile(root.name, 11 if case == "remote_changed" else source.size, True)
@@ -10892,7 +10889,7 @@ class TestController(unittest.TestCase):
                     datetime.now() + timedelta(seconds=-1 if case == "expired" else 60)
                 )
                 controller._Controller__lftp_status_poll_retry_active = case == "retry"
-                controller._Controller__lftp_owner._status_future = Future() if case == "inflight" else None
+                controller._Controller__lftp_owner._status = LftpStatusPoll(Future()) if case == "inflight" else None
                 controller._Controller__path_pair_refresh_requested = case == "scope_refresh"
                 controller._Controller__path_pairs_by_id["peer-pair"].local_path = str(
                     first_root if case == "shared_final" else peer_root
@@ -26683,7 +26680,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         stale_status = TrackingFuture()
         stale_status.set_result(([], True))
-        self.controller._Controller__lftp_owner._status_future = stale_status
+        self.controller._Controller__lftp_owner._status = LftpStatusPoll(stale_status)
         self.controller._Controller__lftp_idle_status_authoritative = True
         self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(minutes=1)
         queued = threading.Event()

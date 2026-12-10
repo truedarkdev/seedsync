@@ -19,15 +19,19 @@ def test_replacing_a_running_status_receipt_keeps_transport_order():
     owner = LftpOperationOwner(lambda: None)
     trace = LftpExecutionTrace()
     try:
-        assert owner.submit(LftpCommand("status", held_status), trace)
+        assert owner.submit(LftpCommand("status", held_status), trace, status_binding=(3, "old"))
         assert admitted.wait(3)
         previous = owner.status_future
         assert owner.status_state() == "pending"
+        assert owner.completed_status() is None
+        assert owner.status_correlation == "old"
         assert not owner.submit(LftpCommand("status", lambda: None), trace)
         owner.discard_status(cancel=True)
+        assert owner.status_correlation is None
         assert not previous.cancelled()
         assert owner.submit(LftpCommand("queue", lambda: sent.append("queue"), "file", 7), trace)
-        assert owner.submit(LftpCommand("status", lambda: sent.append("current status")), trace)
+        assert owner.submit(LftpCommand("status", lambda: sent.append("current status")), trace,
+                            status_binding=(4, "current"))
         current = owner.status_future
 
         release.set()
@@ -35,9 +39,32 @@ def test_replacing_a_running_status_receipt_keeps_transport_order():
         assert current.result(timeout=3) is None
         assert sent == ["old status", "queue", "current status"]
         assert owner.status_future is current and owner.status_state() == "done"
+        completed = owner.completed_status()
+        assert completed.future is current and completed.correlation == "current"
+        assert owner.take_status(completed, 4) == "accepted"
+        assert owner.take_status(completed, 4) == "retired"
+        assert owner.status_future is None and owner.status_correlation is None
         assert next(owner.operations()).operation_sequence == 7
     finally:
         release.set()
+        owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
+
+
+def test_completed_status_from_an_older_epoch_cannot_be_taken_again():
+    owner = LftpOperationOwner(lambda: None)
+    try:
+        trace = LftpExecutionTrace()
+        assert owner.submit(LftpCommand("status", lambda: "stale"), trace, status_binding=(7, "stale"))
+        owner.status_future.result(timeout=3)
+        completed = owner.completed_status()
+        assert owner.take_status(completed, 8) == "epoch_rejected"
+
+        assert owner.submit(LftpCommand("status", lambda: "current"), trace, status_binding=(8, "current"))
+        assert owner.take_status(completed, 8) == "retired"
+        assert owner.status_correlation == "current"
+        owner.status_future.result(timeout=3)
+        assert owner.take_status(owner.completed_status(), 8) == "accepted"
+    finally:
         owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
 
 

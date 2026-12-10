@@ -148,7 +148,8 @@ class ActiveProgressTrace:
             input_poll = poll
         tick = {"source": source, "fresh": fresh, "healthy": healthy, "poll": poll,
                 "poll_census": census,
-                "inflight_poll": _poll(getattr(controller, "_Controller__lftp_status_future_correlation", None)),
+                "inflight_poll": _poll(getattr(getattr(controller, "_Controller__lftp_owner", None),
+                                               "status_correlation", None)),
                 "input_poll": input_poll, "epoch": epoch,
                 "input_age_ms": age,
                 "input_age_band": "unknown" if age is None else "over_30s" if age >= 30_000

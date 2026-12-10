@@ -31,7 +31,7 @@ from controller.active_progress_publication import (
 )
 from controller.controller import DeferredQueueIntent, _LftpOperation, PendingQueueDispatch
 from controller.extract import ExtractCompletedResult
-from controller.lftp_operation_owner import LftpOperationOwner
+from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, LftpStatusResult
 from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from controller.model_builder import _RecentLiveTransferSnapshot
@@ -156,6 +156,7 @@ class _SynchronousStatusController(SimpleNamespace):
     _clear_move_retry_state = Controller._clear_move_retry_state
     _reset_move_retry_rebuild_gate = Controller._reset_move_retry_rebuild_gate
     _discard_pending_completion_admission = Controller._discard_pending_completion_admission
+    _Controller__clear_lftp_status_authority = Controller._Controller__clear_lftp_status_authority
 
     def __init__(self, **attributes):
         super().__init__(**attributes)
@@ -7048,7 +7049,7 @@ class TestModelUpdater(unittest.TestCase):
                     future.set_exception(error)
 
         status_future = Future()
-        controller._Controller__lftp_owner._status_future = status_future
+        controller._Controller__lftp_owner._status = LftpStatusPoll(status_future)
         controller._Controller__uses_async_lftp_owner = MagicMock(return_value=True)
         controller._Controller__lftp_owner._executor = DeferredStatusExecutor()
         controller._Controller__submit_lftp_operation = (
@@ -7078,7 +7079,7 @@ class TestModelUpdater(unittest.TestCase):
         # completes.  The real status-snapshot seam consumes that old result;
         # this mirrors the controller's post-poll scheduler bookkeeping.
         controller._Controller__pending_queues.admit(file_id, dispatch)
-        status_future.set_result(([], True))
+        status_future.set_result(LftpStatusResult([], True))
         self.assertEqual(([], True), controller._get_lftp_status_snapshot())
         controller._Controller__last_lftp_statuses = []
         # The direct Controller test owns the Queue submission boundary. This
@@ -9533,7 +9534,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
             controller._Controller__deferred_queue_intents = {}
             controller._Controller__accepted_child_resumes = {}
-            controller._Controller__lftp_owner._status_future = None
+            controller._Controller__lftp_owner.discard_status()
             controller._Controller__lftp_owner._operations = []
             controller._Controller__file_id_targets_path_pair = Controller._Controller__file_id_targets_path_pair
             controller._Controller__local_scan_process = local
@@ -12424,7 +12425,7 @@ class TestModelUpdater(unittest.TestCase):
         pending_queue_future = Future()
         done_queue_future = Future()
         done_queue_future.set_result(True)
-        controller._Controller__lftp_owner._status_future = pending_status_future
+        controller._Controller__lftp_owner._status = LftpStatusPoll(pending_status_future)
         controller._Controller__pending_queues._pending = {
             "private-file-id": PendingQueueDispatch(0.0, "private-name"),
         }
@@ -12446,11 +12447,11 @@ class TestModelUpdater(unittest.TestCase):
             pending_context,
         )
 
-        pending_status_future.set_result(([], True))
+        pending_status_future.set_result(LftpStatusResult([], True))
         done_context = controller._lftp_status_authority_context(True)
         self.assertEqual("done", done_context["status_future_state"])
 
-        controller._Controller__lftp_owner._status_future = None
+        controller._Controller__lftp_owner.discard_status()
         controller._Controller__pending_queues._pending = {}
         controller._Controller__lftp_owner._operations = []
         idle_context = controller._lftp_status_authority_context(False)
@@ -12470,7 +12471,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__work_state_lock = RLock()
         controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         controller._Controller__pending_queues = QueueDispatchRegistry()
-        controller._Controller__lftp_owner._status_future = None
+        controller._Controller__lftp_owner.discard_status()
         controller._Controller__pending_queues._pending = {
             "private-file-{}".format(index): PendingQueueDispatch(0.0, "private-name-{}".format(index))
             for index in range(40)
@@ -16869,11 +16870,11 @@ class TestModelUpdater(unittest.TestCase):
                     Controller._has_current_complete_lftp_membership.__get__(controller, Controller)
                 )
 
-                def submit_status(operation_type, operation):
+                def submit_status(operation_type, operation, *, status_binding):
                     self.assertEqual("status", operation_type)
                     result = Future()
                     result.set_result(operation())
-                    controller._Controller__lftp_owner._status_future = result
+                    controller._Controller__lftp_owner._status = LftpStatusPoll(result, *status_binding)
                     return True
 
                 controller._Controller__submit_lftp_operation = submit_status
@@ -23150,13 +23151,14 @@ class TestModelUpdater(unittest.TestCase):
                             if diagnostic == "fault" else patch.object(trace, "record", wraps=trace.record):
                         result = backend.status(trace_poll_correlation="lftp-poll:0123456789abcdef")
                     # Bind health to the completed poll tuple, rather than later backend metadata.
-                    snapshot = (list(result or []), backend.last_status_poll_healthy)
+                    snapshot = LftpStatusResult(list(result or []), backend.last_status_poll_healthy)
                     self.assertEqual("partial_queue", backend.last_status_parse_outcome)
                     backend._Lftp__last_status_poll_healthy = True
                     future = Future(); future.set_result(snapshot)
                     controller._Controller__uses_async_lftp_owner = MagicMock(return_value=True)
-                    controller._Controller__lftp_owner._status_future = future
-                    controller._Controller__lftp_status_future_publication_epoch = controller._Controller__progress_publication_epoch
+                    controller._Controller__lftp_owner._status = LftpStatusPoll(
+                        future, epoch=controller._Controller__progress_publication_epoch,
+                    )
                     controller._Controller__next_lftp_status_poll_at = None
                     ModelUpdater(controller).update()
                     published = controller._Controller__model.get_file("sample.bin")

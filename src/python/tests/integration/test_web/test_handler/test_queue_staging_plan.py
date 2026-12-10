@@ -14,6 +14,7 @@ import pytest
 
 from controller import Controller
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
+from controller.lftp_operation_owner import LftpStatusPoll
 from controller.placement_commands import PlacementCommandScope
 from controller.queue_admission import StagingQueueGuard
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
@@ -171,7 +172,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 if case == "retry-expired":
                     command.queue_deadline_monotonic = time.monotonic() - 1
                 status_future = controller._Controller__lftp_owner._executor.submit(lambda: "peer work completed")
-                controller._Controller__lftp_owner._status_future = status_future
+                controller._Controller__lftp_owner._status = LftpStatusPoll(status_future)
                 with controller._Controller__work_state_lock:
                     controller._Controller__drain_lftp_operations()
                     if case == "retry-expired":

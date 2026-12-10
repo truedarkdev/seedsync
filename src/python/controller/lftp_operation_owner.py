@@ -6,11 +6,12 @@ from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecu
 from dataclasses import dataclass
 from logging import Logger
 from time import monotonic_ns
-from typing import TYPE_CHECKING, Callable, Iterator, Literal
+from typing import TYPE_CHECKING, Callable, Iterator, Literal, NamedTuple
 
 import pexpect
 
-from lftp import LftpError, LftpJobStatusParserError
+from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
+from lftp.job_status_parser import LftpRunningRowProvenance
 
 from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
 
@@ -46,6 +47,53 @@ def _emit(callback: Callable[..., None], *args: object, **kwargs: object) -> Non
         callback(*args, **kwargs)
     except Exception:
         pass
+
+
+class LftpStatusResult(NamedTuple):
+    statuses: list[LftpJobStatus]
+    healthy: bool
+    complete: bool = False
+    rows: tuple = ()
+    positive: bool = False
+
+
+def poll_lftp_status(backend, *, private_census: bool, command_correlation: str | None,
+                     observe: Callable[..., None] | None) -> LftpStatusResult:
+    """Capture status and positive/membership evidence in the same transport turn."""
+    if observe is not None:
+        _emit(observe, "status_start")
+    try:
+        kwargs = {"trace_poll_correlation": command_correlation} if command_correlation is not None else {}
+        complete = positive = False
+        if private_census and isinstance(backend, Lftp):
+            statuses, healthy, complete = backend._status_with_private_census(settle_timed_out_reply=True, **kwargs)
+            positive = backend._running_row_provenance(statuses) is LftpRunningRowProvenance.UNAMBIGUOUS
+        else:
+            statuses = backend.status(**kwargs) if isinstance(backend, Lftp) else backend.status()
+            healthy = bool(getattr(backend, "last_status_poll_healthy", True))
+        rows = ()
+        if complete or positive:
+            try:
+                rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
+                              status.local_path, status.type, status.state, status.job_correlation)
+                             for status in statuses)
+            except Exception:
+                complete = positive = False
+        result = LftpStatusResult(list(statuses or []), healthy, complete, rows, positive)
+    except Exception:
+        if private_census and observe is not None:
+            _emit(observe, "status_finish", {"outcome": "exception"})
+        raise
+    if observe is not None:
+        _emit(observe, "status_finish")
+    return result
+
+
+@dataclass(frozen=True)
+class LftpStatusPoll:
+    future: Future[object]
+    epoch: int | None = None
+    correlation: str | None = None
 
 
 def lftp_executor_exception_family(error: object) -> str:
@@ -116,7 +164,7 @@ class LftpOperationOwner:
         self._closing = False
         self._shutdown_started = False
         self._operations: list[LftpOperation] = []
-        self._status_future: Future[object] | None = None
+        self._status: LftpStatusPoll | None = None
 
     @property
     def closing(self) -> bool:
@@ -143,8 +191,9 @@ class LftpOperationOwner:
         if self._executor is None and not self.closing:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedsync-lftp")
 
-    def submit(self, command: LftpCommand, trace: LftpExecutionTrace) -> bool:
-        if self.closing or (command.action == "status" and self._status_future is not None):
+    def submit(self, command: LftpCommand, trace: LftpExecutionTrace, *,
+               status_binding: tuple[int, str | None] | None = None) -> bool:
+        if self.closing or (command.action == "status" and self._status is not None):
             return False
         self.start()
         executor = self._executor
@@ -208,7 +257,7 @@ class LftpOperationOwner:
         except RuntimeError:
             return False
         if command.action == "status":
-            self._status_future = future
+            self._status = LftpStatusPoll(future) if status_binding is None else LftpStatusPoll(future, *status_binding)
         else:
             self._operations.append(LftpOperation(
                 command.action, future, file_id=command.file_id, operation_sequence=command.sequence,
@@ -219,16 +268,33 @@ class LftpOperationOwner:
         return True
 
     def discard_status(self, *, cancel: bool = False) -> None:
-        future, self._status_future = self._status_future, None
-        if cancel and future is not None:
-            future.cancel()
+        poll, self._status = self._status, None
+        if cancel and poll is not None:
+            poll.future.cancel()
+
+    def completed_status(self) -> LftpStatusPoll | None:
+        poll = self._status
+        return poll if poll is not None and poll.future.done() else None
+
+    def take_status(self, completed: LftpStatusPoll, epoch: int) -> Literal["accepted", "retired", "epoch_rejected"]:
+        """Consume only the completed receipt still owned at the publication fence."""
+        if completed is not self._status:
+            return "retired"
+        self._status = None
+        return "accepted" if completed.epoch in (None, epoch) else "epoch_rejected"
 
     @property
     def status_future(self) -> Future[object] | None:
-        return self._status_future
+        poll = self._status
+        return poll.future if poll is not None else None
+
+    @property
+    def status_correlation(self) -> str | None:
+        poll = self._status
+        return poll.correlation if poll is not None else None
 
     def status_state(self) -> Literal["none", "pending", "done"]:
-        future = self._status_future
+        future = self.status_future
         if future is None:
             return "none"
         try:

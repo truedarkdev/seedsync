@@ -14,7 +14,7 @@ from common.breadcrumb_trace import BreadcrumbDurableSpool
 from controller.command_cleanup import CommandProcesses
 from controller import Controller
 from controller.controller_persist import ControllerPersist
-from controller.lftp_operation_owner import LftpOperationOwner
+from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from lftp import LftpJobStatus
 from web.auth_store import ApiKeyStore
@@ -188,7 +188,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertEqual("status_cache_expired_or_missing", stale["reason"])
 
         controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
-        controller._Controller__lftp_owner._status_future = Future()
+        controller._Controller__lftp_owner._status = LftpStatusPoll(Future())
         inflight = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertFalse(inflight["known"])
         self.assertEqual("status_poll_inflight_or_unharvested", inflight["reason"])
@@ -215,9 +215,9 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertTrue(idle["known"])
         self.assertEqual((0, 0), (idle["queued"], idle["running"]))
 
-        controller._Controller__lftp_owner._status_future = Future()
+        controller._Controller__lftp_owner._status = LftpStatusPoll(Future())
         self.assertEqual("status_poll_inflight_or_unharvested", status()["reason"])
-        controller._Controller__lftp_owner._status_future = None
+        controller._Controller__lftp_owner.discard_status()
 
         controller._Controller__progress_publication_epoch = 8
         self.assertEqual("status_membership_incomplete", status()["reason"])

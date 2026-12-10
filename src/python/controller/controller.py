@@ -126,7 +126,8 @@ from .startup_resume import (
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
-    LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents, lftp_executor_exception_family,
+    LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents,
+    lftp_executor_exception_family, poll_lftp_status,
 )
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
@@ -177,7 +178,6 @@ from .model_query import (
 )
 from model.model import ModelFileCommandIdentity
 from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
-from lftp.job_status_parser import LftpRunningRowProvenance
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist, FolderIntentWrite
 from .model_summary import (
@@ -1548,8 +1548,6 @@ class Controller:
         self.__startup_failed = False
         self.__lftp_reconfigure_lock = Lock()
         self.__lftp_reconfigure_requested = False
-        self.__lftp_status_future_correlation: Optional[str] = None
-        self.__lftp_status_future_publication_epoch: Optional[int] = None
 
     def __init__(self,
                  context: Context,
@@ -1814,7 +1812,6 @@ class Controller:
         # intentionally ephemeral and never participates in transfer state.
         self.__lftp_status_poll_correlation = None
         self.__accepted_child_resumes: dict[str, PendingQueueDispatch] = {}
-        self.__lftp_status_future_correlation = None
 
         # Keep track of active command processes
         self.__startup_recovery_done = False
@@ -2019,6 +2016,7 @@ class Controller:
             diagnostic_admission_attempted: bool = False,
             stop_poll_correlation: Optional[str] = None,
             stop: Optional[StopSettlement] = None,
+            *, status_binding: tuple[int, str | None] | None = None,
     ) -> bool:
         if action == "queue" and diagnostic_recorder is None and not diagnostic_admission_attempted:
             diagnostic_recorder = self.__incoming_recovery_flow_recorder(
@@ -2124,6 +2122,7 @@ class Controller:
                 correlation, observer, events.submitted if events is not None else None,
                 partial(events.worker_terminal, "cancelled") if events is not None and action == "queue" else None,
             ),
+            status_binding=status_binding,
         )
         if accepted and action == "queue":
             self.__invalidate_lftp_status_for_queue()
@@ -2133,7 +2132,6 @@ class Controller:
         # Let any old poll finish in PTY order, but use a poll submitted behind
         # this Queue to observe its lifecycle.
         self.__lftp_owner.discard_status()
-        self.__lftp_status_future_correlation = None
         self.__lftp_status_poll_correlation = None
         self.__next_lftp_status_poll_at = None
         self.__lftp_idle_status_authoritative = False
@@ -3127,171 +3125,115 @@ class Controller:
         self.__lftp_status_poll_correlation = None
         return correlation if isinstance(correlation, str) and correlation else None
 
+    def __publish_lftp_status_snapshot(
+            self, statuses: list[LftpJobStatus], healthy: bool, correlation: str | None,
+            disposition: str = "accepted",
+    ) -> tuple[list[LftpJobStatus], bool]:
+        if disposition == "accepted":
+            issue = getattr(self.__lftp, "last_transfer_issue", None)
+            if isinstance(issue, TransferIssue):
+                status = self.__context.status.controller
+                if status.latest_transfer_issue != issue:
+                    status.latest_transfer_issue = issue
+            self.__status_diagnostic_snapshot = {
+                "statuses": statuses, "poll": correlation,
+                "membership_census": getattr(self, "_Controller__private_status_census_snapshot", None),
+                "accepted_monotonic_ns": time.monotonic_ns(),
+                "epoch": getattr(self, "_Controller__progress_publication_epoch", None),
+            }
+        try:
+            from lftp.lftp import _record_lftp_status_poll_breadcrumb, _lftp_trace_count_bucket
+            observation = getattr(self.__lftp, "_last_status_diagnostic_input", {})
+            observation = observation if isinstance(observation, dict) else {}
+            input_known = observation.get("poll_correlation") == correlation
+            input_phase = observation.get("input_phase") if input_known else "unknown"
+            parser_outcome = observation.get("parser_outcome") if input_known else "not_attempted"
+            trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
+            if not _breadcrumb_effectively_enabled(trace, "transfer.lftp.status", "info" if healthy else "warning"):
+                return statuses, healthy
+            signature = (healthy, _lftp_trace_count_bucket(len(statuses)), input_phase, parser_outcome, disposition)
+            if signature != getattr(self, "_Controller__status_snapshot_witness_signature", None):
+                _record_lftp_status_poll_breadcrumb(
+                    trace,
+                    correlation, "snapshot", process_alive=None, status_count=len(statuses), healthy=healthy,
+                    input_phase=input_phase, parser_outcome=parser_outcome, snapshot_disposition=disposition,
+                )
+                self.__status_snapshot_witness_signature = signature
+        except Exception:
+            pass
+        return statuses, healthy
+
     def _get_lftp_status_snapshot(self) -> Optional[tuple[list[LftpJobStatus], bool]]:
-        """Return a completed snapshot, or None while the one PTY poll is in flight."""
-        def completed_snapshot(statuses, healthy, correlation, disposition="accepted"):
-            if disposition == "accepted":
-                issue = getattr(self.__lftp, "last_transfer_issue", None)
-                if isinstance(issue, TransferIssue):
-                    status = self.__context.status.controller
-                    if status.latest_transfer_issue != issue:
-                        status.latest_transfer_issue = issue
-            # Read immutable diagnostic scalars inside this completion; never a later poll's state.
-            if disposition == "accepted":
-                self.__status_diagnostic_snapshot = {
-                    "statuses": statuses, "poll": correlation,
-                    "membership_census": getattr(self, "_Controller__private_status_census_snapshot", None),
-                    "accepted_monotonic_ns": time.monotonic_ns(),
-                    "epoch": getattr(self, "_Controller__progress_publication_epoch", None),
-                }
+        """Publish one completed poll, or leave the active poll to the transport owner."""
+        asynchronous = self.__uses_async_lftp_owner()
+        if not asynchronous or self.__lftp_owner.status_future is None:
+            self.__private_status_census_snapshot = None
+            if not asynchronous:
+                self.__positive_status_rows = None
+            correlation = None
             try:
-                from lftp.lftp import _record_lftp_status_poll_breadcrumb, _lftp_trace_count_bucket
-                observation = getattr(self.__lftp, "_last_status_diagnostic_input", {})
-                observation = observation if isinstance(observation, dict) else {}
-                input_known = observation.get("poll_correlation") == correlation
-                input_phase = observation.get("input_phase") if input_known else "unknown"
-                parser_outcome = observation.get("parser_outcome") if input_known else "not_attempted"
-                trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
-                if not _breadcrumb_effectively_enabled(trace, "transfer.lftp.status", "info" if healthy else "warning"):
-                    return (statuses, healthy)
-                signature = (healthy, _lftp_trace_count_bucket(len(statuses)), input_phase, parser_outcome, disposition)
-                if signature != getattr(self, "_Controller__status_snapshot_witness_signature", None):
-                    _record_lftp_status_poll_breadcrumb(
-                        getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None),
-                        correlation, "snapshot", process_alive=None, status_count=len(statuses), healthy=healthy,
-                        input_phase=input_phase, parser_outcome=parser_outcome, snapshot_disposition=disposition,
-                    )
-                    self.__status_snapshot_witness_signature = signature
+                begin = getattr(self, "_Controller__begin_lftp_status_poll_lineage", None)
+                if callable(begin):
+                    correlation = begin()
+            except Exception:
+                self.__lftp_status_poll_correlation = None
+            observe = None
+            record = getattr(self, "_Controller__record_lftp_status_poll_lineage", None)
+            if isinstance(correlation, str) and callable(record):
+                observe = partial(record, correlation)
+                try:
+                    observe("status_submit")
+                except Exception:
+                    pass
+            command_correlation = None
+            try:
+                trace_enabled = getattr(self, "_Controller__lftp_status_poll_command_trace_enabled", None)
+                if isinstance(correlation, str) and callable(trace_enabled) and trace_enabled():
+                    command_correlation = correlation
             except Exception:
                 pass
-            return (statuses, healthy)
-
-        begin_lineage = getattr(self, "_Controller__begin_lftp_status_poll_lineage", None)
-        record_lineage = getattr(self, "_Controller__record_lftp_status_poll_lineage", None)
-        if not self.__uses_async_lftp_owner():
-            self.__private_status_census_snapshot = None
-            self.__positive_status_rows = None
-            if callable(begin_lineage):
-                correlation = begin_lineage()
-            else:
-                correlation = None
-            if callable(record_lineage):
-                record_lineage(correlation, "status_submit")
+            poll = partial(poll_lftp_status, self.__lftp, private_census=asynchronous,
+                           command_correlation=command_correlation, observe=observe)
+            if asynchronous:
+                with self.__model_lock:
+                    epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
+                if not self.__submit_lftp_operation("status", poll, status_binding=(epoch, correlation)):
+                    self.__lftp_status_poll_correlation = None
+                return None
             try:
-                if callable(record_lineage):
-                    record_lineage(correlation, "status_start")
-                if isinstance(self.__lftp, Lftp):
-                    status_kwargs: dict[str, object] = {}
-                    if isinstance(correlation, str) and self.__lftp_status_poll_command_trace_enabled():
-                        status_kwargs["trace_poll_correlation"] = correlation
-                    statuses = self.__lftp.status(**status_kwargs)
-                else:
-                    statuses = self.__lftp.status()
-                if callable(record_lineage):
-                    record_lineage(correlation, "status_finish")
+                result = poll()
             except Exception:
-                # A failed synchronous poll has no completed snapshot for the
-                # updater to consume, so do not let its lineage leak into a
-                # later cached tick.
                 self.__lftp_status_poll_correlation = None
                 raise
-            return completed_snapshot(list(statuses or []), bool(getattr(self.__lftp, "last_status_poll_healthy", True)), correlation)
-        future = self.__lftp_owner.status_future
-        if future is None:
-            self.__private_status_census_snapshot = None
-            if callable(begin_lineage):
-                correlation = begin_lineage()
-            else:
-                correlation = None
-            if callable(record_lineage):
-                record_lineage(correlation, "status_submit")
-            # Narrow controller fixtures bind this snapshot seam without the
-            # diagnostic helper.  Missing instrumentation must retain the
-            # legacy, argument-free status poll rather than failing a poll.
-            trace_enabled = getattr(
-                self, "_Controller__lftp_status_poll_command_trace_enabled", None,
-            )
-            command_trace_enabled = bool(trace_enabled()) if callable(trace_enabled) else False
-            def poll() -> tuple[list[LftpJobStatus], bool, bool, tuple, bool]:
-                if callable(record_lineage):
-                    record_lineage(correlation, "status_start")
-                try:
-                    positive = False
-                    if isinstance(self.__lftp, Lftp):
-                        status_kwargs: dict[str, object] = {}
-                        if isinstance(correlation, str) and command_trace_enabled:
-                            status_kwargs["trace_poll_correlation"] = correlation
-                        statuses, healthy, census = self.__lftp._status_with_private_census(
-                            settle_timed_out_reply=True, **status_kwargs,
-                        )
-                        positive = (statuses is not None and
-                                    self.__lftp._running_row_provenance(statuses) is
-                                    LftpRunningRowProvenance.UNAMBIGUOUS)
-                    else:
-                        statuses = self.__lftp.status()
-                        healthy = bool(getattr(self.__lftp, "last_status_poll_healthy", True))
-                        census = False
-                    rows = ()
-                    if census or positive:
-                        try:
-                            rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
-                                          status.local_path, status.type, status.state,
-                                          status.job_correlation) for status in statuses)
-                        except Exception:
-                            census = positive = False
-                    if callable(record_lineage):
-                        record_lineage(correlation, "status_finish")
-                    return (list(statuses or []), healthy, census, rows, positive)
-                except Exception:
-                    if callable(record_lineage):
-                        record_lineage(correlation, "status_finish", {"outcome": "exception"})
-                    raise
-            with self.__model_lock:
-                submission_epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
-            if not self.__submit_lftp_operation("status", poll):
-                self.__lftp_status_poll_correlation = None
-                return None
-            self.__lftp_status_future_correlation = correlation if isinstance(correlation, str) else None
-            self.__lftp_status_future_publication_epoch = submission_epoch
-            return None
-        if not future.done():
+            return Controller.__publish_lftp_status_snapshot(self, result.statuses, result.healthy, correlation)
+
+        completed = self.__lftp_owner.completed_status()
+        if completed is None:
             return None
         with self.__model_lock:
-            if future is not self.__lftp_owner.status_future:
-                return None
-            self.__lftp_owner.discard_status()
-            completed_correlation = getattr(self, "_Controller__lftp_status_future_correlation", None)
-            self.__lftp_status_future_correlation = None
-            submitted_epoch = getattr(self, "_Controller__lftp_status_future_publication_epoch", None)
-            self.__lftp_status_future_publication_epoch = None
-            if submitted_epoch is None:
-                submitted_epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
-            epoch_matches = submitted_epoch == getattr(self, "_Controller__progress_publication_epoch", 0)
-        if not epoch_matches:
-            self.__private_status_census_snapshot = None
-            self.__positive_status_rows = None
-            intents = getattr(self, "_Controller__accepted_child_resumes", None)
-            if isinstance(intents, dict):
-                intents.clear()
-            completed_snapshot([], False, completed_correlation, "epoch_rejected")
+            epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
+            disposition = self.__lftp_owner.take_status(completed, epoch)
+        if disposition == "retired":
+            return None
+        correlation = completed.correlation
+        if disposition == "epoch_rejected":
+            self.__clear_lftp_status_authority()
+            Controller.__publish_lftp_status_snapshot(self, [], False, correlation, disposition)
             self.__lftp_status_poll_correlation = None
             return None
-        if completed_correlation != getattr(self, "_Controller__lftp_status_poll_correlation", None):
-            # The reference may have been retired by Queue/reconfigure. The
-            # snapshot remains useful, but it must not consume a newer token.
+        if correlation != getattr(self, "_Controller__lftp_status_poll_correlation", None):
+            # A retired diagnostic token must not attribute another poll's rows.
             self.__lftp_status_poll_correlation = None
         try:
-            result = future.result()
-            complete = len(result) in (4, 5) and result[2] is True
-            self.__private_status_census_snapshot = (
-                result[3] if complete else (), result[1], complete, submitted_epoch, completed_correlation,
-            )
+            result = completed.future.result()
+            census = result.rows if result.complete else ()
+            self.__private_status_census_snapshot = (census, result.healthy, result.complete, epoch, correlation)
             self.__positive_status_rows = (
-                _PositiveStatusRows(result[0], result[3], submitted_epoch)
-                if len(result) == 5 and result[1] is True and result[4] is True else None
+                _PositiveStatusRows(result.statuses, result.rows, epoch)
+                if result.healthy is True and result.positive is True else None
             )
             try:
-                self.__observe_child_resume_census(result[0], result[1], complete)
+                self.__observe_child_resume_census(result.statuses, result.healthy, result.complete)
             except Exception:
                 # Receipt bookkeeping is optional and must not suppress Stop settlement.
                 intents = getattr(self, "_Controller__accepted_child_resumes", None)
@@ -3299,24 +3241,22 @@ class Controller:
                     intents.clear()
                 self.logger.warning("Unable to update child receipt from status census", exc_info=True)
             try:
-                self.__settle_stops_from_snapshot(
-                    self.__private_status_census_snapshot[0], result[1], submitted_epoch,
-                    self.__private_status_census_snapshot[2],
-                )
+                self.__settle_stops_from_snapshot(census, result.healthy, epoch, result.complete)
             except Exception:
                 self.logger.warning("Unable to settle Stop from status census", exc_info=True)
-            return completed_snapshot(result[0], result[1], completed_correlation)
+            return Controller.__publish_lftp_status_snapshot(self, result.statuses, result.healthy, correlation)
         except Exception as exc:
-            self.__private_status_census_snapshot = None
-            self.__positive_status_rows = None
-            intents = getattr(self, "_Controller__accepted_child_resumes", None)
-            if isinstance(intents, dict):
-                intents.clear()
-            # A worker-side status exception must become an unhealthy poll,
-            # not an exception escaping the controller loop.  The updater
-            # applies its normal bounded retry cadence to this snapshot.
+            self.__clear_lftp_status_authority()
+            # The updater applies its normal bounded retry cadence to worker failure.
             self.logger.warning("Asynchronous lftp status poll failed: %s", exc)
-            return (list(getattr(self, "_Controller__last_lftp_statuses", None) or []), False)
+            return list(getattr(self, "_Controller__last_lftp_statuses", None) or []), False
+
+    def __clear_lftp_status_authority(self) -> None:
+        self.__private_status_census_snapshot = None
+        self.__positive_status_rows = None
+        intents = getattr(self, "_Controller__accepted_child_resumes", None)
+        if isinstance(intents, dict):
+            intents.clear()
 
     def _lftp_status_future_state(self) -> str:
         return self.__lftp_owner.status_state()
@@ -4348,8 +4288,6 @@ class Controller:
         self.__private_status_census_snapshot = None
         self.__positive_status_rows = None
         self.__lftp_owner.discard_status(cancel=True)
-        self.__lftp_status_future_correlation = None
-        self.__lftp_status_future_publication_epoch = None
         self.__lftp_status_poll_correlation = None
 
     def _record_path_pair_reconciliation(
