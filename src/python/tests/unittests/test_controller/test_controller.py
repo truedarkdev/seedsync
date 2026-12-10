@@ -6289,6 +6289,34 @@ class TestController(unittest.TestCase):
             callback.on_failure.assert_called_once_with("Command outcome unavailable during shutdown", 503)
             callback.on_success.assert_not_called()
 
+    def test_folder_write_handoff_requeues_parked_commands_when_a_terminal_stop_reply_raises(self):
+        controller = self.controller
+        pending = controller._Controller__pending_folder_queue_writes
+        commands = controller._Controller__command_queue
+        parked = []
+        for pair_id in ("pair-a", "pair-b"):
+            file = ModelFile("same-name", True)
+            file.path_pair_id = pair_id
+            stop = controller.Command(controller.Command.Action.STOP, file.file_id)
+            owner = _PendingFolderIntentWrite(
+                _FolderStop(stop, file, StopRoute.TRANSFER, None, False, None, False, None), Future(),
+            )
+            owner.future.cancel()
+            pending[file.file_id] = owner
+            queue = controller.Command(controller.Command.Action.QUEUE, file.file_id)
+            owner.waiters.append(queue)
+            parked.append(queue)
+        later = controller.Command(controller.Command.Action.STOP, parked[0].filename)
+        commands.put(later)
+        fail = MagicMock(side_effect=[None, RuntimeError("Stop reply disconnected")])
+
+        with self.assertRaisesRegex(RuntimeError, "Stop reply disconnected"):
+            controller._Controller__resume_folder_queue_launches(set(), set(), fail)
+
+        self.assertFalse(pending)
+        self.assertEqual([*parked, later], [commands.get_nowait() for _ in range(3)])
+        self.assertEqual([command.filename for command in parked], [call.args[0].filename for call in fail.call_args_list])
+
     def test_process_commands_stop_rejects_downloads_without_status_sidecar(self):
         model_builder = ModelBuilder()
         model_builder.set_remote_files([SystemFile("example", 100, False)])
@@ -18447,7 +18475,9 @@ class TestController(unittest.TestCase):
                 persist.folder_resume_intents[same_name_peer] = peer_identity
                 controller._Controller__persist = persist
                 controller._Controller__persist_controller_state = MagicMock()
-                controller._Controller__folder_resume_identity = MagicMock(return_value=identity)
+                controller._Controller__saved_folder_source = MagicMock(
+                    return_value=SimpleNamespace(identity_for_current_roots=lambda: identity),
+                )
                 backend = controller._Controller__lftp
                 backend.queue.return_value = False
                 if outcome == "executor_unavailable":

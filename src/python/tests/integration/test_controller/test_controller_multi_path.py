@@ -436,7 +436,9 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertIsNotNone(source)
                 self.assertIs(guard.remote_root, source.source)
                 self.assertEqual(selected_id, source.file_id)
-                self.assertEqual(dispatch.folder_resume_intent[0], source.source_digest)
+                roots = source.root_identities()
+                self.assertIsNotNone(roots)
+                self.assertEqual(dispatch.folder_resume_intent, source.identity(roots))
                 submitted.append((dispatch, guard, dispatch.folder_resume_intent))
                 controller._release_move_attempt(child_id, reservation)
                 if destination.exists():

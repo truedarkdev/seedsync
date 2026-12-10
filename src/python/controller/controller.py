@@ -557,15 +557,16 @@ class _PendingFolderIntentWrite:
     cleanup: Future[None] | None = None
     retire_previous: bool = False
 
+    def park(self, command: Controller.Command) -> bool:
+        if isinstance(self.launch, _NativeFolderRetirement) and command.action is not Controller.Command.Action.STOP:
+            return False
+        if command is not getattr(self.launch, "command", None):
+            self.waiters.append(command)
+        return True
 
-@dataclass(frozen=True)
-class _FolderQueueSource:
-    file_id: str
-    path_pair_id: str | None
-    source: SystemFile
-    source_digest: str
-    paths: tuple[str, str, str | None]
-    endpoint: tuple[object, ...]
+    def take_waiters(self) -> list[Controller.Command]:
+        waiters, self.waiters = self.waiters, []
+        return waiters
 
 
 @dataclass(frozen=True)
@@ -579,7 +580,9 @@ class _StagingQueueScanWait:
 
 @dataclass(frozen=True)
 class _FolderQueueAuthority:
-    source: _FolderQueueSource
+    source: SavedFolderSource
+    path_pair_id: str | None
+    source_digest: str
     exclusions: tuple[list[str], list[ExactPathExclusion]]
     check_staging: bool
 
@@ -589,7 +592,8 @@ class _AcceptedGuardedFolderQueue:
     command: Controller.Command
     file: ModelFile
     dispatch: PendingQueueDispatch
-    source: _FolderQueueSource
+    source: SavedFolderSource
+    source_digest: str
     leaves: tuple[QueueStagingLeaf, ...]
 
 
@@ -2967,8 +2971,8 @@ class Controller:
                     dispatch.folder_resume_intent = None
             elif self.__persist.folder_resume_intents.get(file_id) != identity:
                 source = dispatch.folder_restart_source
-                if source is not None and self.__folder_queue_source_current(source) is not None:
-                    accepted = _AcceptedGuardedFolderQueue(guarded.command, guarded.file, dispatch, source, guarded.leaves)
+                if source is not None and self.__folder_queue_source_current(source, dispatch.path_pair_id, identity[0]) is not None:
+                    accepted = _AcceptedGuardedFolderQueue(guarded.command, guarded.file, dispatch, source, identity[0], guarded.leaves)
                     with self.__work_state_lock:
                         saving = self.__schedule_folder_write(
                             accepted, target, FolderIntentWrite(file_id, identity),
@@ -11279,8 +11283,7 @@ class Controller:
         if source is None:
             source = self.__model_builder.get_remote_source_root(file.file_id)
         candidate = self.__saved_folder_source(file, source)
-        roots = candidate.root_identities() if candidate is not None and candidate.paths() is not None else None
-        return candidate.identity(roots) if roots is not None else None
+        return candidate.identity_for_current_roots() if candidate is not None else None
 
     def __saved_folder_source(self, file: ModelFile, source: SystemFile | None) -> SavedFolderSource | None:
         if (not isinstance(self.__lftp, Lftp) or not file.is_dir or file.full_path != file.name
@@ -13576,39 +13579,30 @@ class Controller:
         guarded = isinstance(guard, StagingQueueGuard)
         try:
             source = self.__model_builder.get_remote_source_root(file.file_id)
-            if source is None or (guarded and source is not guard.remote_root):
+            if guarded and source is not guard.remote_root:
                 return False
-            identity = self.__folder_resume_identity(file, source)
+            binding = self.__saved_folder_source(file, source)
+            if binding is None or (identity := binding.identity_for_current_roots()) is None:
+                return False
         except (OSError, ValueError, TypeError):
             return False
-        if identity is None:
-            return False
         target = getattr(self, "_Controller__persist_controller_path", None)
-        if guarded or self.__persist.folder_resume_intents.get(file.file_id) == identity or (
-                target is None and self.__write_folder_resume_intent(file.file_id, identity)
-        ):
+        if guarded or self.__persist.folder_resume_intents.get(file.file_id) == identity:
             dispatch.folder_resume_intent = identity
-            if not guarded:
-                return False
+            if guarded and target is not None:
+                dispatch.folder_restart_source = binding
+            return False
         if target is None:
-            return False
-        paths = self.__folder_queue_paths(file.path_pair_id)
-        if paths is None:
-            return False
-        restart = _FolderQueueSource(
-            file.file_id, file.path_pair_id, source, identity[0], paths, self.__folder_queue_endpoint(),
-        )
-        if guarded:
-            # The accepted native result owns the eventual write; Stage guard
-            # checks are already bound and need no copy to carry persistence.
-            dispatch.folder_restart_source = restart
-            return False
-        if not self.__schedule_folder_write(launch, target, FolderIntentWrite(file.file_id, identity)):
+            if self.__write_folder_resume_intent(file.file_id, identity):
+                dispatch.folder_resume_intent = identity
             return False
         dispatch.folder_queue_authority = _FolderQueueAuthority(
-            restart, partition_transfer_exclusions(launch.exclude_patterns),
+            binding, file.path_pair_id, identity[0], partition_transfer_exclusions(launch.exclude_patterns),
             launch.asynchronous and file.path_pair_id is not None and not launch.stopped_marked,
         )
+        if not self.__schedule_folder_write(launch, target, FolderIntentWrite(file.file_id, identity)):
+            dispatch.folder_queue_authority = None
+            return False
         # A persistence reservation is a scoped fence, not a transfer receipt.
         self.__pending_queues.retire(file.file_id, dispatch)
         return True
@@ -13667,21 +13661,14 @@ class Controller:
             return self.__schedule_folder_write(_StopRestore(operation, completion), target, edit)
 
     def __accepted_guarded_stage_has_custody(self, launch: _AcceptedGuardedFolderQueue) -> bool:
-        _, final, staging = launch.source.paths
-        return staging is not None and self.__queue_staging_plan_has_custody(
-            staging, final, launch.file.name, launch.leaves,
+        return self.__queue_staging_plan_has_custody(
+            launch.source.stage_root, launch.source.final_root, launch.file.name, launch.leaves,
         )
 
     def __wait_for_overlapping_folder_queue(self, command: Command, file: ModelFile) -> bool:
         folder_id = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
         owner = self.__pending_folder_queue_writes.get(folder_id)
-        if owner is None:
-            return False
-        if isinstance(owner.launch, _NativeFolderRetirement) and command.action is not Controller.Command.Action.STOP:
-            return False
-        if command is not getattr(owner.launch, "command", None):
-            owner.waiters.append(command)
-        return True
+        return owner is not None and owner.park(command)
 
     def __folder_queue_paths(self, pair_id: str | None) -> tuple[str, str, str | None] | None:
         pair = self.__get_path_pair(pair_id)
@@ -13695,26 +13682,29 @@ class Controller:
         cfg = self.__context.config.lftp
         return cfg.protocol, cfg.remote_address, cfg.remote_port, cfg.remote_username, cfg.use_temp_file
 
-    def __folder_queue_source_current(self, expected: _FolderQueueSource) -> ModelFile | None:
-        source = self.__model_builder.get_remote_source_root(expected.file_id)
-        if (source is None or self.__folder_queue_paths(expected.path_pair_id) != expected.paths
-                or self.__folder_queue_endpoint() != expected.endpoint):
+    def __folder_queue_source_current(
+            self, binding: SavedFolderSource, pair_id: str | None, source_digest: str,
+    ) -> ModelFile | None:
+        source = self.__model_builder.get_remote_source_root(binding.file_id)
+        if (source is None or self.__folder_queue_paths(pair_id) !=
+                (binding.remote_path, binding.final_root, binding.stage_root)
+                or self.__folder_queue_endpoint() != binding.endpoint):
             return None
-        if source is not expected.source:
-            accepted = self.__progressive_remote_scan_state.accepted_root_source(expected.path_pair_id, source.name)
+        if source is not binding.source:
+            accepted = self.__progressive_remote_scan_state.accepted_root_source(pair_id, source.name)
             digest = accepted[1] if accepted is not None and accepted[0] is source else None
             if digest is None:
                 digest = stream_root_fingerprint(source)
-            if digest != expected.source_digest:
+            if digest != source_digest:
                 return None
         try:
-            file = self.__model.get_file(expected.file_id)
+            file = self.__model.get_file(binding.file_id)
         except ModelError:
             return None
         return file if file.is_dir and file.remote_has_transferable_content else None
 
     def __folder_queue_plan_current(self, authority: _FolderQueueAuthority) -> bool:
-        file = self.__folder_queue_source_current(authority.source)
+        file = self.__folder_queue_source_current(authority.source, authority.path_pair_id, authority.source_digest)
         if file is None:
             return False
         proof = self.__current_local_root_scan_proof(file)
@@ -13756,7 +13746,7 @@ class Controller:
                 (launch.route is not StopRoute.DEFERRED_QUEUE or
                  self.__deferred_queue_intents.get(launch.file.file_id) is launch.deferred)
         if isinstance(launch, _AcceptedGuardedFolderQueue):
-            file = self.__folder_queue_source_current(launch.source)
+            file = self.__folder_queue_source_current(launch.source, launch.dispatch.path_pair_id, launch.source_digest)
             return custody and file is not None and file.state != ModelFile.State.DOWNLOADED
         authority = launch.dispatch.folder_queue_authority
         assert authority is not None
@@ -13846,44 +13836,46 @@ class Controller:
         if not pending:
             return
         waiters = []
-        for file_id, owner in tuple(pending.items()):
-            result = self.__resolve_folder_write(file_id, owner)
-            if result is None:
-                continue
-            launch = owner.launch
-            failure = result.failure(launch)
-            drain_file_ids.add(file_id)
-            del pending[file_id]
-            if isinstance(launch, _NativeFolderRetirement):
-                launch.attempt.resume_retirement_handled = failure is None
-                if result is _FolderWriteResult.JOINED:
-                    self.__retire_startup_folder_presentation(file_id)
+        try:
+            for file_id, owner in tuple(pending.items()):
+                result = self.__resolve_folder_write(file_id, owner)
+                if result is None:
+                    continue
+                launch = owner.launch
+                failure = result.failure(launch)
+                drain_file_ids.add(file_id)
+                del pending[file_id]
+                waiters.extend(owner.take_waiters())
+                if isinstance(launch, _NativeFolderRetirement):
+                    launch.attempt.resume_retirement_handled = failure is None
+                    if result is _FolderWriteResult.JOINED:
+                        self.__retire_startup_folder_presentation(file_id)
+                    elif failure is not None:
+                        self.__reply_to_native_directory(launch.attempt, CommandReply(*failure))
+                elif isinstance(launch, _StopRestore):
+                    operation = launch.operation
+                    self.__settle_stop_callbacks(operation, False, *launch.completion.stop_failure(operation.future.cancelled()))
+                elif isinstance(launch, _FolderStop):
+                    if result is not _FolderWriteResult.JOINED:
+                        fail(launch.command, *(failure or _FOLDER_WRITE_FAILED), launch.file)
+                    else:
+                        self.__retire_startup_folder_presentation(file_id)
+                        joined = replace(launch, durable=True, folder_resume=None if owner.retire_previous else launch.folder_resume)
+                        self.__finish_stop_launch(joined, self.__pending_queues, stopped_queue_ids, fail)
+                elif isinstance(launch, _AcceptedGuardedFolderQueue):
+                    self.__reply_to_accepted_guarded_queue(launch.command, launch.file)
                 elif failure is not None:
-                    self.__reply_to_native_directory(launch.attempt, CommandReply(*failure))
-            elif isinstance(launch, _StopRestore):
-                operation = launch.operation
-                self.__settle_stop_callbacks(operation, False, *launch.completion.stop_failure(operation.future.cancelled()))
-            elif isinstance(launch, _FolderStop):
-                if result is not _FolderWriteResult.JOINED:
-                    fail(launch.command, *(failure or _FOLDER_WRITE_FAILED), launch.file)
+                    self.__retire_deferred_queue_intent(file_id, "folder_queue_superseded")
+                    fail(launch.command, *failure, launch.file)
                 else:
-                    self.__retire_startup_folder_presentation(file_id)
-                    joined = replace(launch, durable=True, folder_resume=None if owner.retire_previous else launch.folder_resume)
-                    self.__finish_stop_launch(joined, self.__pending_queues, stopped_queue_ids, fail)
-            elif isinstance(launch, _AcceptedGuardedFolderQueue):
-                self.__reply_to_accepted_guarded_queue(launch.command, launch.file)
-            elif failure is not None:
-                self.__retire_deferred_queue_intent(file_id, "folder_queue_superseded")
-                fail(launch.command, *failure, launch.file)
-            else:
-                launch.dispatch.accepted_at_monotonic = time.monotonic()
-                self.__pending_queues.admit(file_id, launch.dispatch)
-                self.__finish_queue_launch(launch, stopped_queue_ids, fail)
-            waiters.extend(owner.waiters)
-        if waiters:
-            with self.__command_queue.not_empty:
-                self.__command_queue.queue.extendleft(reversed(waiters))
-                self.__command_queue.not_empty.notify_all()
+                    launch.dispatch.accepted_at_monotonic = time.monotonic()
+                    self.__pending_queues.admit(file_id, launch.dispatch)
+                    self.__finish_queue_launch(launch, stopped_queue_ids, fail)
+        finally:
+            if waiters:
+                with self.__command_queue.not_empty:
+                    self.__command_queue.queue.extendleft(reversed(waiters))
+                    self.__command_queue.not_empty.notify_all()
 
     def __close_folder_queue_writes(self) -> None:
         writer = getattr(self, "_Controller__folder_queue_writer", None)
@@ -13903,7 +13895,7 @@ class Controller:
         for file_id, owner in owners:
             result = self.__resolve_folder_write(file_id, owner, closing=True)
             assert result is not None
-            commands = owner.waiters
+            commands = owner.take_waiters()
             if isinstance(owner.launch, _StopRestore):
                 self.__settle_stop_callbacks(owner.launch.operation, False, "Stop outcome unavailable during shutdown", 503)
             elif isinstance(owner.launch, _AcceptedGuardedFolderQueue):

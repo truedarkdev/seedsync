@@ -17,11 +17,11 @@ from .queue_status_reconciliation import (
 if TYPE_CHECKING:
     from system import SystemFile
 
-    from .controller import _FolderQueueAuthority, _FolderQueueSource
+    from .controller import _FolderQueueAuthority
     from .controller_persist import FolderIntentWrite
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .lftp_operation_settlement import LftpOperation
-    from .startup_resume import FolderResumeProgress, VerifiedSavedFolderProgress
+    from .startup_resume import FolderResumeProgress, SavedFolderSource, VerifiedSavedFolderProgress
 
 
 @dataclass
@@ -54,7 +54,7 @@ class PendingQueueDispatch:
     queue_guard: QueueGuard | None = None
     status_lifecycle_recorded: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None
-    folder_restart_source: _FolderQueueSource | None = None
+    folder_restart_source: SavedFolderSource | None = None
     folder_queue_authority: _FolderQueueAuthority | None = None
     folder_queue_receipt: FolderIntentWrite | None = None
     folder_resume_before_write: tuple[str, str] | None = None

@@ -285,6 +285,10 @@ class SavedFolderSource:
                    [root[:2] for root in roots])
         return stream_root_fingerprint(self.source), hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
 
+    def identity_for_current_roots(self) -> tuple[str, str] | None:
+        roots = self.root_identities() if self.paths() is not None else None
+        return self.identity(roots) if roots is not None else None
+
 
 @dataclass(frozen=True)
 class SavedFolderRequest:
