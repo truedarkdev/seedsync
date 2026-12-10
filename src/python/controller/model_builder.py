@@ -7985,7 +7985,11 @@ class ModelBuilder:
             child_ancestors = (_model_file_id,) + _ancestor_file_ids
             _remote_children: dict[str, SystemFile] = {sf.name: sf for sf in _remote.iter_children()} if _remote else {}
             _local_children: dict[str, SystemFile] = {sf.name: sf for sf in _local.iter_children()} if _local else {}
-            for _child_name in set(_remote_children).union(_local_children):
+            child_names = set(_remote_children).union(_local_children)
+            # The union establishes ordinary string equality on a fresh parent.
+            # Other name types still use ModelFile's existing equality check.
+            verified_unique = _model_file.child_count == 0 and all(type(name) is str for name in child_names)
+            for _child_name in child_names:
                 _remote_child = _remote_children.get(_child_name)
                 _local_child = _local_children.get(_child_name)
                 source = _remote_child or _local_child
@@ -7999,7 +8003,7 @@ class ModelBuilder:
                 self.__apply_path_pair_metadata(_child_model_file, pair_id, pair_name)
 
                 # add it to the parent right away so we can access the full path
-                _model_file.add_child(_child_model_file)
+                _model_file.add_child(_child_model_file, _verified_unique=verified_unique)
                 # ActiveScanner can report one recovery PGET leaf as a
                 # canonical root-relative SystemFile. Once this traversal has
                 # established the exact remote child identity, use that

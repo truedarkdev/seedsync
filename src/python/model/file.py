@@ -617,12 +617,13 @@ class ModelFile:
     def file_id(self) -> str:
         return ModelFile.build_file_id(self.full_path, self.path_pair_id)
 
-    def add_child(self, child_file: "ModelFile") -> None:
+    def add_child(self, child_file: "ModelFile", *, _verified_unique: bool = False) -> None:
+        """Attach a child in order. The renderer may supply its sibling-name proof."""
         if not self.is_dir:
             raise TypeError("Cannot add child to a non-directory")
         if child_file is self:
             raise ValueError("Cannot add parent as a child")
-        if child_file.name in (f.name for f in self.__children or ()):
+        if not _verified_unique and child_file.name in (f.name for f in self.__children or ()):
             raise ValueError("Cannot add child more than once")
         if self.__children is None:
             self.__children = []

@@ -64,6 +64,47 @@ from common.performance_diagnostics import (
 
 
 class TestModelBuilder(unittest.TestCase):
+    def test_child_render_keeps_existing_equality_for_nonstandard_string_names(self):
+        class NamedWithHash(str):
+            def __new__(cls, name, key):
+                value = super().__new__(cls, name)
+                value.key = key
+                return value
+
+            def __hash__(self):
+                return self.key
+
+        root = SystemFile("selected", 2, True)
+        root.path_pair_id = "pair-a"
+        root.add_child(SystemFile(NamedWithHash("same.bin", 11), 1))
+        root.add_child(SystemFile(NamedWithHash("same.bin", 22), 1))
+        self.model_builder.set_remote_files([root])
+
+        with self.assertRaisesRegex(ValueError, "Cannot add child more than once"):
+            self.model_builder.build_model()
+
+    def test_child_render_retains_union_order_and_links(self):
+        pair_id = "pair-a"
+        remote_names, local_names = ["z.bin", "shared.bin", "a.bin"], ["shared.bin", "local.bin"]
+        remote = SystemFile("selected", len(remote_names), True)
+        local = SystemFile(remote.name, len(local_names), True)
+        for root, names in ((remote, remote_names), (local, local_names)):
+            root.path_pair_id = pair_id
+            for name in names:
+                root.add_child(SystemFile(name, 1))
+        self.model_builder.set_remote_files([remote])
+        self.model_builder.set_local_files([local])
+        root_id = ModelFile.build_file_id(remote.name, pair_id)
+        root = self.model_builder.build_model().get_file(root_id)
+
+        children = root.get_children()
+        self.assertEqual(list(set(dict.fromkeys(remote_names)).union(dict.fromkeys(local_names))),
+                         [child.name for child in children])
+        self.assertTrue(all(child.parent is root and child.file_id ==
+                            ModelFile.build_file_id(os.path.join(root.name, child.name), pair_id) for child in children))
+        with self.assertRaisesRegex(ValueError, "Cannot add child more than once"):
+            root.add_child(ModelFile("shared.bin", False))
+
     @unittest.skipIf(os.name == "nt", "Requires native durable file acknowledgement")
     def test_input_arbitration_witness_retains_actual_build_call_and_fill(self):
         with tempfile.TemporaryDirectory() as path:
