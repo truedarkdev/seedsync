@@ -57,6 +57,48 @@ def test_direct_reply_preserves_live_waiter_order_and_exception():
     assert calls == [("busy", 503), ("busy", 503)]
 
 
+@pytest.mark.parametrize("reply", [CommandReply(), CommandReply("busy", 503)])
+def test_owned_queue_reply_delivers_remaining_waiters_when_callbacks_and_observers_raise(reply):
+    command = Controller.Command(Controller.Command.Action.QUEUE, "release")
+    calls = []
+
+    def broken_callback(*_args):
+        calls.append("first")
+        raise RuntimeError("disconnected Queue waiter")
+
+    def next_callback(*args):
+        calls.append(args)
+
+    def broken_trace(traced_command, index, outcome, status):
+        assert traced_command is command
+        calls.append(("trace", index, outcome, status))
+        raise RuntimeError("Queue trace sink unavailable")
+
+    def broken_report():
+        calls.append("reported")
+        raise RuntimeError("Queue warning sink unavailable")
+
+    command.callbacks.extend((SimpleNamespace(on_success=broken_callback, on_failure=broken_callback),
+                              SimpleNamespace(on_success=next_callback, on_failure=next_callback)))
+    reply.notify(command, broken_trace, callback_failed=broken_report)
+
+    outcome = "success" if reply.error is None else "failure"
+    reply_args = () if reply.error is None else (reply.error, reply.status)
+    assert calls == [("trace", 0, outcome, reply.status), "first", "reported",
+                     ("trace", 1, outcome, reply.status), reply_args]
+
+
+def test_direct_reply_preserves_trace_exception_before_callback():
+    command = Controller.Command(Controller.Command.Action.EXTRACT, "bundle.zip")
+
+    def broken_trace(*_args):
+        raise RuntimeError("trace error")
+
+    command.callbacks.append(SimpleNamespace(on_success=lambda: pytest.fail("callback must not run")))
+    with pytest.raises(RuntimeError, match="trace error"):
+        CommandReply().notify(command, broken_trace)
+
+
 def test_dequeued_details_keep_canonical_name_only_when_resolved():
     file = ModelFile("release", False)
     file.path_pair_id = "pair-a"

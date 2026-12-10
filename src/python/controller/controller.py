@@ -543,7 +543,8 @@ class _QueueLaunch:
     asynchronous: bool
     stopped_marked: bool
     new_lifecycle: bool
-    transport: _QueueTransportAdmission
+    folder_resume_progress: SavedFolderProof | None
+    collision: QueueCollisionObservation
     exclude_patterns: str | Iterable[str | ExactPathExclusion]
     startup_final: FinalLeafInventory | None = None
 
@@ -2988,12 +2989,10 @@ class Controller:
             command=command, message="command_finished", file=file,
             details={"command": "QUEUE", "lifecycle_phase": "dispatch", "completion": "accepted"},
         )
-        for index, callback in enumerate(command.callbacks):
-            self.__record_queue_callback_trace(command, index, "success")
-            try:
-                callback.on_success()
-            except Exception:
-                self.logger.warning("Guarded Queue callback failed", exc_info=True)
+        CommandReply().notify(command, self.__record_queue_callback_trace, callback_failed=self.__queue_callback_failed)
+
+    def __queue_callback_failed(self) -> None:
+        self.logger.warning("Queue callback failed", exc_info=True)
 
     def __retain_lftp_child_resume(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         try:
@@ -11918,15 +11917,9 @@ class Controller:
             self, command: "Controller.Command", reason: str, error_code: int = 409,
     ) -> None:
         """Deliver one terminal Queue failure to each callback on a command."""
-        callbacks = list(command.callbacks)
-        for callback_index, callback in enumerate(callbacks):
-            self.__record_queue_callback_trace(command, callback_index, "failure", error_code)
-            try:
-                callback.on_failure("Queue preflight cancelled: {}".format(reason), error_code)
-            except Exception:
-                # A client callback must not prevent claim settlement or the
-                # remaining deferred waiters from being notified.
-                pass
+        CommandReply(f"Queue preflight cancelled: {reason}", error_code).notify(
+            command, self.__record_queue_callback_trace, callback_failed=self.__queue_callback_failed,
+        )
 
     def __notify_deferred_queue_failure(
             self, intent: DeferredQueueIntent, reason: str, error_code: int = 409,
@@ -13920,6 +13913,7 @@ class Controller:
             for command in commands:
                 CommandReply("Command outcome unavailable during shutdown", 503).notify(
                     command, self.__record_queue_callback_trace,
+                    callback_failed=self.__queue_callback_failed if command.action is Controller.Command.Action.QUEUE else None,
                 )
 
     def __reject_queue_launch(
@@ -13947,7 +13941,7 @@ class Controller:
             self, launch: _QueueLaunch, stopped_queue_ids: set[str],
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> None:
-        command, file, dispatch, transport = launch.command, launch.file, launch.dispatch, launch.transport
+        command, file, dispatch = launch.command, launch.file, launch.dispatch
         sequence = dispatch.operation_sequence
         exclusions = bool(launch.exclude_patterns)
         origin = "auto_queue" if command.origin == "auto_queue" else "manual"
@@ -13959,12 +13953,12 @@ class Controller:
             "dispatch_mode": "async" if launch.asynchronous else "sync",
             "operation_sequence_present": type(sequence) is int,
             "explicit_stop": launch.stopped_marked,
-            "collision_observation": transport.collision.state,
-            "collision_unresolved": transport.collision.unresolved,
-            "collision_terminalizable": transport.collision.terminalizable,
+            "collision_observation": launch.collision.state,
+            "collision_unresolved": launch.collision.unresolved,
+            "collision_terminalizable": launch.collision.terminalizable,
             "exclusions_present": exclusions,
         })
-        if (resume := transport.folder_resume_progress) is not None:
+        if (resume := launch.folder_resume_progress) is not None:
             dispatch.startup_folder_recovery = True
             glob_exclusions, exact_exclusions = partition_transfer_exclusions(launch.exclude_patterns)
             if not glob_exclusions:
@@ -13982,18 +13976,19 @@ class Controller:
             return
         self.__record_queue_submission(file.file_id, sequence, submission, exclusions=exclusions,
                                        stopped_marked=launch.stopped_marked)
-        if dispatch.queue_guard is not None:
-            self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
-            return
-        stopped_queue_ids.discard(file.file_id)
-        if transport.folder_resume_progress is not None:
-            self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
-            if not launch.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
-                self.__model_builder.set_startup_folder_progress(
-                    file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
-                )
-        self.__publish_accepted_queue(file, command, sequence, launch.stopped_marked, launch.new_lifecycle)
+        guarded = dispatch.queue_guard is not None
+        if not guarded:
+            stopped_queue_ids.discard(file.file_id)
+            if launch.folder_resume_progress is not None:
+                self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
+                if not launch.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
+                    self.__model_builder.set_startup_folder_progress(
+                        file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
+                    )
+            self.__publish_accepted_queue(file, command, sequence, launch.stopped_marked, launch.new_lifecycle)
         self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
+        if guarded:
+            return
         self.__trace_queue_admission(file, origin, "dispatched", "preflight_clear", dispatch_attempted=True)
         self.__record_command_breadcrumb(
             command=command, message="command_dispatched", file=file,
@@ -14005,6 +14000,7 @@ class Controller:
         self.__validate_worker.control_process.clear(file.file_id)
         CommandReply().publish_dispatch(
             command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+            callback_failed=self.__queue_callback_failed,
         )
 
     def __settle_idempotent_queue(
@@ -14487,7 +14483,8 @@ class Controller:
                                     json.dumps(retry_move_authority, sort_keys=True, separators=(",", ":")))
             else:
                 self.logger.warning("Command failed. %s [retry_move_admission=%s]", _msg, retry_move_reason)
-            if _command.action == Controller.Command.Action.QUEUE:
+            is_queue = _command.action is Controller.Command.Action.QUEUE
+            if is_queue:
                 queue_file_id = _file.file_id if _file is not None else _command.filename
                 deferred_intent = self.__deferred_queue_intents.get(queue_file_id)
                 if deferred_intent is not None and deferred_intent.command is _command and \
@@ -14507,6 +14504,7 @@ class Controller:
             CommandReply(_msg, _error_code).publish_dispatch(
                 _command, _file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
                 retry_move_reason=retry_move_reason,
+                callback_failed=self.__queue_callback_failed if is_queue else None,
             )
 
         deferred_commands: list[Controller.Command] = []
@@ -14950,7 +14948,8 @@ class Controller:
                 ) if asynchronous else None
                 invoke = queue_lftp if submit is None else submit
                 launch = _QueueLaunch(command, file, dispatch, invoke, asynchronous, stopped_marked,
-                                      is_new_transfer_lifecycle, transport, exclude_patterns, startup_final)
+                                      is_new_transfer_lifecycle, transport.folder_resume_progress,
+                                      transport.collision, exclude_patterns, startup_final)
                 if self.__prepare_folder_queue_launch(launch):
                     continue
                 self.__finish_queue_launch(launch, stopped_queue_lifecycle_ids, _notify_failure)

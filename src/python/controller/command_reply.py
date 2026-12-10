@@ -21,24 +21,39 @@ class CommandReply:
     status: int = 0
 
     def notify(self, command: Controller.Command,
-               trace: Callable[[Controller.Command, int, str, int], None] | None = None) -> None:
-        """Deliver each direct waiter in order, preserving the caller's live list."""
+               trace: Callable[[Controller.Command, int, str, int], None] | None = None, *,
+               callback_failed: Callable[[], None] | None = None) -> None:
+        """Deliver in order, isolating the captured waiters when requested by their owner."""
         outcome = "success" if self.error is None else "failure"
-        for index, callback in enumerate(command.callbacks):
+        callbacks = command.callbacks if callback_failed is None else tuple(command.callbacks)
+        for index, callback in enumerate(callbacks):
             if trace is not None:
-                trace(command, index, outcome, self.status)
-            if self.error is None:
-                callback.on_success()
-            else:
-                callback.on_failure(self.error, self.status)
+                try:
+                    trace(command, index, outcome, self.status)
+                except Exception:
+                    if callback_failed is None:
+                        raise
+            try:
+                if self.error is None:
+                    callback.on_success()
+                else:
+                    callback.on_failure(self.error, self.status)
+            except Exception:
+                if callback_failed is None:
+                    raise
+                try:
+                    callback_failed()
+                except Exception:
+                    pass
 
     def publish_dispatch(
             self, command: Controller.Command, file: ModelFile | None,
             record: CommandRecorder, trace: Callable[[Controller.Command, int, str, int], None], *,
             retry_move_reason: str | None = None,
+            callback_failed: Callable[[], None] | None = None,
     ) -> None:
         if self.error is None:
-            self.notify(command, trace)
+            self.notify(command, trace, callback_failed=callback_failed)
             record(command=command, message="command_finished", file=file,
                    details={"command": getattr(command.action, "name", str(command.action)),
                             "lifecycle_phase": "dispatch", "completion": "accepted"})
@@ -53,7 +68,7 @@ class CommandReply:
         if retry_move_reason:
             details["retry_move_admission_reason"] = retry_move_reason
         record(command=command, message="command_failed", details=details, event_type="failure", file=file)
-        self.notify(command, trace)
+        self.notify(command, trace, callback_failed=callback_failed)
 
 
 def command_dequeued_details(
