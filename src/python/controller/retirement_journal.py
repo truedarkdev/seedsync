@@ -472,24 +472,11 @@ class PreparedCopyRecovery:
     def _observe_final(
             self, max_entries: int | None, *, stream_large: bool,
     ) -> tuple[bool, list[tuple[str, tuple[int, ...]]] | None]:
-        limit = max_entries
-        if stream_large:
-            assert max_entries is not None
-            limit = min(max_entries, MAX_COPY_RECOVERY_PENDING_ENTRIES)
-        observed = [] if limit is not None else None
-        try:
-            snapshot = source_tree_snapshot(self.destination, max_entries=limit, observed=observed)
-        except _CopyRecoveryTreeLimit:
-            if not stream_large or limit == max_entries:
-                raise
-        else:
-            return snapshot.hex() == self.record["final_snapshot"], observed
-        # Existing small proofs retain exact stamps. Larger trees reuse the
-        # legacy sorted digest and repeat the walk for late verification.
-        observed = None
+        limit = MAX_COPY_RECOVERY_PENDING_ENTRIES if stream_large else None
+        observed = [] if max_entries is not None else None
         snapshot = source_tree_snapshot(self.destination, max_entries=max_entries,
-                                        max_pending_entries=MAX_COPY_RECOVERY_PENDING_ENTRIES)
-        return snapshot.hex() == self.record["final_snapshot"], observed
+                                        max_pending_entries=limit, observed=observed, max_observations=limit)
+        return snapshot.hex() == self.record["final_snapshot"], observed or None
 
     def _observations_are_current(self, observed: list[tuple[str, tuple[int, ...]]] | None, max_entries: int) -> bool:
         if observed is not None:
@@ -1228,13 +1215,19 @@ def source_tree_snapshot(
         path: str, ignore_root_ctime: bool = False, *, max_entries: int | None = None,
         max_pending_entries: int | None = None,
         observed: list[tuple[str, tuple[int, ...]]] | None = None,
+        max_observations: int | None = None,
 ) -> bytes:
-    """Return stable, no-follow source evidence before source deletion."""
+    """Return the no-follow digest, clearing optional stamps if their budget is exceeded."""
     digest = hashlib.sha256()
 
     def record(relative: str, info: os.stat_result, target: str | None) -> None:
+        nonlocal observed
         if observed is not None:
-            observed.append((path if relative == "." else os.path.join(path, relative), file_stamp(info)))
+            if max_observations is not None and len(observed) >= max_observations:
+                observed.clear()
+                observed = None
+            else:
+                observed.append((path if relative == "." else os.path.join(path, relative), file_stamp(info)))
         digest.update(retirement_entry(relative, info, target, ignore_root_ctime=ignore_root_ctime))
 
     _read_source_tree(path, record, max_entries=max_entries, max_pending_entries=max_pending_entries)

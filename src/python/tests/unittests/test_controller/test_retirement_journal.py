@@ -54,6 +54,12 @@ def test_retirement_tree_snapshot_preserves_sorted_depth_first_digest(tmp_path):
     assert journal.source_tree_snapshot(path, max_pending_entries=4) == expected.digest()
     with pytest.raises(journal._CopyRecoveryTreeLimit):
         journal.source_tree_snapshot(path, max_pending_entries=3)
+    observed = []
+    assert journal.source_tree_snapshot(path, observed=observed, max_observations=len(relative_paths)) == expected.digest()
+    assert [os.path.relpath(entry, path) for entry, _ in observed] == [os.path.normpath(name) for name in relative_paths]
+    observed = []
+    assert journal.source_tree_snapshot(path, observed=observed, max_observations=len(relative_paths) - 1) == expected.digest()
+    assert not observed
     assert journal.source_tree_witness(path).snapshot == expected.digest()
 
 
