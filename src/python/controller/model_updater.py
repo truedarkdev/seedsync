@@ -10063,6 +10063,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 and new_file.is_dir and new_file.state == ModelFile.State.DEFAULT
                 and not new_file.complete_local_coverage and not new_file.explicitly_stopped
                 and new_file.remote_present and old_file.remote_present
+                and (new_file.path_pair_id, new_file.name) not in progressive_remote_delta_keys
                 and new_file.remote_size == old_file.remote_size
                 and new_file.remote_modified_timestamp == old_file.remote_modified_timestamp
                 and new_file.file_id in controller._Controller__current_process_final_publication_file_ids
@@ -12800,8 +12801,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             progressive_delta_applied = True
                         else:
                             old_file = model.get_file(file_id)
-                            if ((new_file.path_pair_id, new_file.name) not in progressive_remote_delta_keys
-                                    and keep_completed_folder(old_file, new_file)):
+                            if keep_completed_folder(old_file, new_file):
                                 continue
                             floor_disposition = "not_called"
                             floor = controller._Controller__pending_completion_progress_floors.get(
