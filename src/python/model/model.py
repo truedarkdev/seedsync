@@ -118,8 +118,7 @@ class Model:
         self.__authoritative_replacement_protected_progress: Set[str] = set()
         self.__authoritative_replacement_continuing_mirrors: Dict[str, tuple[int, str]] = {}
         self.__suppress_active_progress_clear = 0
-        self.__legacy_overlay_correction_file_ids: Set[str] = set()
-        self.__legacy_overlay_correction_old_files: Dict[str, ModelFile] = {}
+        self.__pending_legacy_overlay_corrections: Dict[str, ModelFile] = {}
         # Transport must not combine a queued base ModelFile with whichever
         # live overlay happens to exist when an SSE writer eventually runs.
         # Keep the effective root record materialized at the same mutation
@@ -830,20 +829,27 @@ class Model:
             self, file_id: str, file: Optional[ModelFile],
     ) -> None:
         """Correct only a queued retained-overlay lifecycle replacement."""
-        if file_id not in self.__legacy_overlay_correction_file_ids:
-            return
         # A later healthy status can replace the live overlay before the
         # replacement lifecycle settles.  That is still active progress, not
         # the terminal/base correction the queued legacy record requires.
         if file_id in self.__active_progress_overlays:
             return
-        self.__legacy_overlay_correction_file_ids.discard(file_id)
-        old_file = self.__legacy_overlay_correction_old_files.pop(file_id, None)
+        old_file = self.__pending_legacy_overlay_corrections.pop(file_id, None)
+        if old_file is not None and file is not None:
+            self.__notify_legacy_publication_change(old_file, self.__full_effective_file(file))
+
+    def __publish_overlay_change(
+            self, file_id: str, file: Optional[ModelFile], *, caller: str,
+            publication_context: Optional[dict[str, object]] = None,
+    ) -> None:
+        """Publish the committed projection before notifying either listener."""
         if file is None:
+            self.__notify_legacy_overlay_correction_if_needed(file_id, None)
             return
-        self.__notify_legacy_publication_change(
-            old_file, self.__full_effective_file(file),
-        )
+        self.__refresh_published_file(file, caller=caller, publication_context=publication_context)
+        global_version, scope_version = self.__advance_version(file)
+        self.__notify_legacy_overlay_correction_if_needed(file_id, file)
+        self.__notify_versioned_change(file, global_version, scope_version)
 
     def notify_summary_changed(self) -> None:
         """Wake compact-summary listeners without inventing a file mutation.
@@ -958,8 +964,7 @@ class Model:
             self.__active_progress_overlays.pop(file_id, None)
             self.__active_progress_overlay_job_identities.pop(file_id, None)
             self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
-            self.__legacy_overlay_correction_file_ids.discard(file_id)
-            self.__legacy_overlay_correction_old_files.pop(file_id, None)
+            self.__pending_legacy_overlay_corrections.pop(file_id, None)
         self.__suppress_active_progress_clear += 1
         try:
             return operation()
@@ -988,8 +993,7 @@ class Model:
                 self.__notify_versioned_change(file, global_version, scope_version)
             for file_id, old_file in retained_before.items():
                 if file_id in self.__active_progress_overlays and file_id in self.__files_by_id:
-                    self.__legacy_overlay_correction_file_ids.add(file_id)
-                    self.__legacy_overlay_correction_old_files[file_id] = old_file
+                    self.__pending_legacy_overlay_corrections[file_id] = old_file
             for file_id in retired_file_ids:
                 self.__retiring_progress_overlay_job_identities.pop(file_id, None)
 
@@ -1137,10 +1141,7 @@ class Model:
             if refreshed == overlay:
                 continue
             self.__active_progress_overlays[file_id] = refreshed
-            self.__refresh_published_file(file, caller="apply_authoritative_root_replacement")
-            global_version, scope_version = self.__advance_version(file)
-            self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-            self.__notify_versioned_change(file, global_version, scope_version)
+            self.__publish_overlay_change(file_id, file, caller="apply_authoritative_root_replacement")
         return result
 
     @staticmethod
@@ -1232,18 +1233,10 @@ class Model:
         self.__active_progress_overlay_job_identities = {}
         self.__active_progress_overlay_lifecycle_epochs = {}
         for file_id in sorted(removed_file_ids):
-            file = self.__files_by_id.get(file_id)
-            if file is None:
-                self.__notify_legacy_overlay_correction_if_needed(file_id, None)
-                continue
-            old_published = self.__published_files_by_id.get(file_id)
-            published = self.__refresh_published_file(
-                file, caller="clear_active_progress_overlays",
+            self.__publish_overlay_change(
+                file_id, self.__files_by_id.get(file_id), caller="clear_active_progress_overlays",
                 publication_context=publication_context if file_id == publication_file_id else None,
             )
-            global_version, scope_version = self.__advance_version(file)
-            self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-            self.__notify_versioned_change(file, global_version, scope_version)
 
     def withdraw_folder_progress_for_stop(self, file_id: str, lifecycle_epoch: int) -> None:
         """Revoke a running folder's overlay without republishing its old base."""
@@ -1263,8 +1256,7 @@ class Model:
         self.clear_published_file_job_identity_if_matches(file_id, owner)
         # Scoped readers can still read the last committed projection. The
         # normal stopped-row mutation will replace it with current scan evidence.
-        self.__legacy_overlay_correction_file_ids.discard(file_id)
-        self.__legacy_overlay_correction_old_files.pop(file_id, None)
+        self.__pending_legacy_overlay_corrections.pop(file_id, None)
 
     def clear_active_progress_overlays_except(self, preserved_file_ids: Set[str]) -> set[str]:
         """Clear only live projections outside one protected root set.
@@ -1283,15 +1275,9 @@ class Model:
             self.__active_progress_overlay_job_identities.pop(file_id, None)
             self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
         for file_id in sorted(removed_file_ids):
-            file = self.__files_by_id.get(file_id)
-            if file is None:
-                self.__notify_legacy_overlay_correction_if_needed(file_id, None)
-                continue
-            old_published = self.__published_files_by_id.get(file_id)
-            published = self.__refresh_published_file(file, caller="clear_active_progress_overlays_except")
-            global_version, scope_version = self.__advance_version(file)
-            self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-            self.__notify_versioned_change(file, global_version, scope_version)
+            self.__publish_overlay_change(
+                file_id, self.__files_by_id.get(file_id), caller="clear_active_progress_overlays_except",
+            )
         return removed_file_ids
 
     def restore_active_progress_overlays(
@@ -1332,15 +1318,9 @@ class Model:
             for file_id in normalized if file_id in self.__active_progress_overlay_lifecycle_epochs
         }
         for file_id in sorted(changed):
-            file = self.__files_by_id.get(file_id)
-            if file is None:
-                self.__notify_legacy_overlay_correction_if_needed(file_id, None)
-                continue
-            old_published = self.__published_files_by_id.get(file_id)
-            published = self.__refresh_published_file(file, caller="restore_active_progress_overlays")
-            global_version, scope_version = self.__advance_version(file)
-            self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-            self.__notify_versioned_change(file, global_version, scope_version)
+            self.__publish_overlay_change(
+                file_id, self.__files_by_id.get(file_id), caller="restore_active_progress_overlays",
+            )
         return changed
 
     def clear_active_progress_overlay_if_job_identity_matches(
@@ -1359,17 +1339,9 @@ class Model:
         self.__active_progress_overlays.pop(file_id, None)
         self.__active_progress_overlay_job_identities.pop(file_id, None)
         self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
-        file = self.__files_by_id.get(file_id)
-        if file is None:
-            self.__notify_legacy_overlay_correction_if_needed(file_id, None)
-            return True
-        old_published = self.__published_files_by_id.get(file_id)
-        published = self.__refresh_published_file(
-            file, caller="clear_active_progress_overlay_if_job_identity_matches",
+        self.__publish_overlay_change(
+            file_id, self.__files_by_id.get(file_id), caller="clear_active_progress_overlay_if_job_identity_matches",
         )
-        global_version, scope_version = self.__advance_version(file)
-        self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-        self.__notify_versioned_change(file, global_version, scope_version)
         return True
 
     def replace_active_progress_overlays(
@@ -1395,12 +1367,9 @@ class Model:
         self.__active_progress_overlay_job_identities = {}
         self.__active_progress_overlay_lifecycle_epochs = {}
         for file_id in sorted(changed):
-            file = self.__files_by_id[file_id]
-            old_published = self.__published_files_by_id.get(file_id)
-            published = self.__refresh_published_file(file, caller="replace_active_progress_overlays")
-            global_version, scope_version = self.__advance_version(file)
-            self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-            self.__notify_versioned_change(file, global_version, scope_version)
+            self.__publish_overlay_change(
+                file_id, self.__files_by_id[file_id], caller="replace_active_progress_overlays",
+            )
         return changed
 
     def publish_active_lftp_root_counters(
@@ -1503,15 +1472,9 @@ class Model:
                     next_epochs[file_id] = epoch
         self.__active_progress_overlay_lifecycle_epochs = next_epochs
         for file_id in sorted(changed):
-            file = self.__files_by_id.get(file_id)
-            if file is None:
-                self.__notify_legacy_overlay_correction_if_needed(file_id, None)
-                continue
-            old_published = self.__published_files_by_id.get(file_id)
-            published = self.__refresh_published_file(file, caller="publish_active_lftp_root_counters")
-            global_version, scope_version = self.__advance_version(file)
-            self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-            self.__notify_versioned_change(file, global_version, scope_version)
+            self.__publish_overlay_change(
+                file_id, self.__files_by_id.get(file_id), caller="publish_active_lftp_root_counters",
+            )
         return changed, "accepted"
 
     def set_base_logger(self, base_logger: logging.Logger) -> None:
@@ -1624,8 +1587,7 @@ class Model:
         self.__active_progress_overlays.pop(file_id, None)
         self.__active_progress_overlay_job_identities.pop(file_id, None)
         self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
-        self.__legacy_overlay_correction_file_ids.discard(file_id)
-        self.__legacy_overlay_correction_old_files.pop(file_id, None)
+        self.__pending_legacy_overlay_corrections.pop(file_id, None)
         global_version, scope_version = self.__advance_version(file)
         with self.__listeners_lock:
             listeners = list(self.__listeners)
