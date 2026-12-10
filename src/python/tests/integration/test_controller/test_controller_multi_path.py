@@ -203,6 +203,72 @@ class TestControllerMultiPath(unittest.TestCase):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
 
+    def test_authenticated_queue_reports_overdue_persistent_state_before_release(self):
+        name, leaf, size = "persist-fenced-folder", "part.bin", 256 * 1024
+        first, peer = self.movies_pair_id, self.tv_pair_id
+        for parent in (self.remote_movies, self.remote_tv):
+            folder = Path(parent, name)
+            folder.mkdir()
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(parent)
+        self._start_controller()
+        controller, persist = self.controller, self.controller_persist
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (first, peer)),
+                            "Both path pairs must reconcile before Queue")
+        app = self._authenticated_delete_app()
+        ingress = controller._Controller__command_queue
+        first_enqueued = Event()
+
+        def action(pair):
+            query = urlencode({"file_id": ModelFile.build_file_id(name, pair), "path_pair_id": pair})
+            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+
+        put = ingress.put
+
+        def observe_enqueue(command):
+            put(command)
+            first_enqueued.set()
+
+        def probe_transaction():
+            with persist.try_state_transaction() as acquired:
+                return acquired
+
+        with ThreadPoolExecutor(max_workers=3) as pool, self.assertLogs(controller.logger, level="INFO") as logs:
+            with persist.state_transaction(), patch.object(ingress, "put", observe_enqueue):
+                held_since = time.monotonic()
+                request = pool.submit(action, first)
+                self.assertTrue(first_enqueued.wait(1))
+                process = pool.submit(controller.process)
+                self.assertFalse(pool.submit(probe_transaction).result(timeout=1))
+                time.sleep(max(0, held_since + 1.15 - time.monotonic()))
+                self.assertFalse(process.done())
+                self.assertFalse(request.done())
+                self.assertFalse(controller._Controller__work_state_lock.overdue_for_caller())
+                rejected = pool.submit(action, peer)
+                try:
+                    busy = rejected.result(timeout=0.5)
+                except TimeoutError:
+                    busy = None
+                held_logs = [row.getMessage() for row in logs.records if "lock=persist_state " in row.getMessage()]
+            process.result(timeout=5)
+            self._process_until(lambda: request.done() and rejected.done(), "Commands did not settle after release")
+            self.assertEqual(200, request.result().status_int)
+            self.assertIsNotNone(busy, "Disjoint authenticated Queue waited for the held persistent state lock")
+            self.assertEqual((503, "Controller is busy"), (busy.status_int, busy.text))
+            self.assertEqual(1, sum("exceeded hold limit" in row for row in held_logs))
+            self.assertTrue(any("contention" in row and "wait_site=Controller.process:" in row and
+                                "owner_site=TestControllerMultiPath.test_authenticated_queue_reports_overdue_" in row
+                                for row in held_logs), held_logs)
+            self.assertTrue(any("contention" in row and "probe_transaction:" in row for row in held_logs), held_logs)
+            retry = pool.submit(action, peer)
+            self._process_until(retry.done, "Peer retry did not settle")
+            self.assertEqual(200, retry.result().status_int)
+        for pair, local in ((first, self.local_movies), (peer, self.local_tv)):
+            self._process_until(lambda: any(file.path_pair_id == pair and file.name == name and
+                                            file.state == ModelFile.State.DOWNLOADED
+                                            for file in controller.get_model_files()), "Folder did not reach Final")
+            self.assertEqual(bytes([255]) * size, Path(local, name, leaf).read_bytes())
+
     def test_fast_folder_queue_settles_after_children_reach_final(self):
         name, leaf = "fast-folder", "part.bin"
         targets = (

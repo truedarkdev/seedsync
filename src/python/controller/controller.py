@@ -1648,7 +1648,9 @@ class Controller:
         # Lock for the model. Listeners may re-enter controller model access
         # while the model updater is mutating the model, so this must be reentrant.
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
-        self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock, self.__command_flow_lock))
+        self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
+        self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock,
+                                                      self.__command_flow_lock, self.__persist_state_lock))
         self.__progress_publication_epoch = 0
         # Immutable root identity snapshot for command resolution.  Readers
         # return this tuple without taking the model lock; the model updater
@@ -6195,8 +6197,9 @@ class Controller:
             return
         work_lock = getattr(self, "_Controller__work_state_lock", None)
         command_lock = getattr(self, "_Controller__command_flow_lock", None)
+        persist_lock = getattr(self, "_Controller__persist_state_lock", None)
         if command.callbacks and any(isinstance(lock, ObservedLock) and lock.overdue_for_caller()
-                                     for lock in (work_lock, command_lock)):
+                                     for lock in (work_lock, command_lock, persist_lock)):
             self.__reject_busy_command(command)
             return
         if getattr(command, "flow_id", None) is None:

@@ -1,18 +1,20 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 import json
+import logging
 import math
 import os
 import re
 import uuid
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from itertools import count
-from threading import Lock, RLock
+from threading import Lock
 from typing import Iterator, cast
 
 from common import Constants, Persist, PersistError, overrides
 from model import ModelFile
 
+from .observed_lock import ObservedLock, lock_caller_site
 from .persist_keys import KEY_SEP
 
 
@@ -33,7 +35,7 @@ class ControllerPersist(Persist):
     __MARKER_IDENTITY_PHASE_TWO = 2
 
     def __init__(self):
-        self.__lock = RLock()
+        self.__lock = ObservedLock("persist_state", logging.getLogger(__name__), reentrant=True)
         self.__write_order = count(1)
         self.__replace_lock = Lock()
         self.__replaced_orders: dict[str, int] = {}
@@ -57,14 +59,27 @@ class ControllerPersist(Persist):
         self.display_progress_floors: dict[str, tuple[int, int, int, int, int]] = {}
         self.__marker_identity_migration = 0
 
-    @contextmanager
-    def state_transaction(self) -> Iterator[None]:
-        with self.__lock:
-            yield
+    def state_lock_for_monitor(self, logger: logging.Logger) -> ObservedLock:
+        self.__lock.set_logger(logger)
+        return self.__lock
+
+    def state_transaction(self) -> AbstractContextManager[None]:
+        return self.__state_transaction(lock_caller_site())
 
     @contextmanager
-    def try_state_transaction(self) -> Iterator[bool]:
-        acquired = self.__lock.acquire(blocking=False)
+    def __state_transaction(self, site: str) -> Iterator[None]:
+        self.__lock.acquire(site=site)
+        try:
+            yield
+        finally:
+            self.__lock.release()
+
+    def try_state_transaction(self) -> AbstractContextManager[bool]:
+        return self.__try_state_transaction(lock_caller_site())
+
+    @contextmanager
+    def __try_state_transaction(self, site: str) -> Iterator[bool]:
+        acquired = self.__lock.acquire(blocking=False, site=site)
         try:
             yield acquired
         finally:

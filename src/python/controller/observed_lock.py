@@ -16,7 +16,7 @@ class _Hold:
     started_ns: int
 
 
-def _caller_site():
+def lock_caller_site() -> str:
     caller = sys._getframe(2)
     return f"{caller.f_code.co_qualname}:{caller.f_lineno}"
 
@@ -32,16 +32,19 @@ class ObservedLock:
         self._depth = 0
         self._reported = None
 
+    def set_logger(self, logger):
+        self._logger = logger
+
     def __enter__(self):
-        return self._acquire(True, -1, _caller_site())
+        return self._acquire(True, -1, lock_caller_site())
 
     def __exit__(self, *_):
         self.release()
 
-    def acquire(self, blocking=True, timeout=-1):
+    def acquire(self, blocking=True, timeout=-1, *, site: str | None = None):
         if not blocking and timeout != -1:
             raise ValueError("can't specify a timeout for a non-blocking call")
-        return self._acquire(blocking, timeout, _caller_site())
+        return self._acquire(blocking, timeout, site if site is not None else lock_caller_site())
 
     def _acquire(self, blocking, timeout, site):
         if not self._lock.acquire(False):

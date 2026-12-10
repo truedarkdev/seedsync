@@ -7,7 +7,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from common import PersistError
 from controller import ControllerPersist
@@ -15,6 +15,29 @@ from controller.persist_keys import KEY_SEP, persist_key, strip_persist_key
 
 
 class TestControllerPersist(unittest.TestCase):
+    def test_state_transactions_remain_reentrant_when_lock_logging_fails(self):
+        persist = ControllerPersist()
+        logger = MagicMock()
+        logger.info.side_effect = logger.error.side_effect = RuntimeError("diagnostic delivery failed")
+        observer = persist.state_lock_for_monitor(logger)
+
+        def try_serializing():
+            with persist.try_state_transaction() as acquired:
+                return persist.to_str() if acquired else None
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch("controller.observed_lock.HOLD_LIMIT_NS", 0):
+            with persist.state_transaction() as transaction:
+                self.assertIsNone(transaction)
+                with persist.try_state_transaction() as nested:
+                    self.assertTrue(nested)
+                    persist.stopped_file_names.add("selected")
+                self.assertIsNone(pool.submit(try_serializing).result(timeout=2))
+                observer.check_hold()
+                logger.info.assert_called_once()
+                logger.error.assert_called_once()
+            restored = ControllerPersist.from_str(pool.submit(try_serializing).result(timeout=2))
+            self.assertEqual({"selected"}, restored.stopped_file_names)
+
     def test_slow_save_cannot_block_or_overwrite_a_newer_durable_transaction(self):
         persist = ControllerPersist()
         target = '["pair-a","folder"]'
