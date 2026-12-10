@@ -54,6 +54,15 @@ def _settle_request(request, turn):
     "held-native-payload-artifact-proof", "held-native-payload-late-artifact",
     "held-native-payload-copy-mount-guard-same-pair",
     "held-native-payload-copy-mount-guard-cross-pair",
+    "held-native-payload-copy-stage-digest-same-pair",
+    "held-native-payload-copy-stage-digest-cross-pair",
+    "held-native-payload-copy-stage-digest-changed-before",
+    "held-native-payload-copy-stage-digest-changed-after",
+    "held-native-payload-copy-stage-digest-stop",
+    "held-native-payload-copy-stage-digest-refresh",
+    "held-native-payload-copy-stage-digest-busy",
+    "held-native-payload-copy-stage-digest-mount-during-proof",
+    "held-native-payload-copy-stage-digest-parent-during-proof",
     "held-native-payload-copy-mount-guard-late-mount",
     "held-native-payload-copy-mount-guard-late-root-mount",
     "held-native-payload-copy-mount-guard-stop",
@@ -218,7 +227,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         owned_native_fallback = (same_mount_fallback and not (same_mount_limit or fallback_to_copy or fallback_submount
                                                               or fallback_intent_stop or case.endswith("-temp")))
         fallback_temp = same_mount_fallback and case.endswith("-temp")
-        copy_mount_guard = case.startswith("held-native-payload-copy-mount-guard-")
+        stage_digest_probe = case.startswith("held-native-payload-copy-stage-digest-")
+        stage_digest_changed_before = stage_digest_probe and case.endswith("-changed-before")
+        stage_digest_changed_after = stage_digest_probe and case.endswith("-changed-after")
+        stage_digest_busy = stage_digest_probe and case.endswith("-busy")
+        stage_digest_refresh = stage_digest_probe and case.endswith("-refresh")
+        stage_digest_mount = stage_digest_probe and case.endswith("-mount-during-proof")
+        stage_digest_parent = stage_digest_probe and case.endswith("-parent-during-proof")
+        hold_stage_digest = stage_digest_probe and not (stage_digest_changed_before or stage_digest_changed_after or stage_digest_busy)
+        copy_mount_guard = stage_digest_probe or case.startswith("held-native-payload-copy-mount-guard-")
         late_copy_mount = copy_mount_guard and case.endswith(("-late-mount", "-late-root-mount"))
         stop_at_copy_mount_guard = copy_mount_guard and case.endswith("-stop")
         cross_peer = (same_mount or copy_mount_guard) and case.endswith("-cross-pair")
@@ -463,8 +480,93 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
         controller.queue_command = drain
         inspect_hook = nullcontext()
-        copy_mountinfo_hook = nullcontext()
-        if late_copy_mount:
+        stage_digest_update = Event()
+        stage_digest_attempts = []
+        stage_digest_busy_observed = Event()
+        digest_hook = nullcontext()
+        digest_commit_hook = nullcontext()
+
+        def rewrite_staged_leaf():
+            nonlocal before
+            target = stage / "volume/one.bin"
+            root_before = topology(stage)[str(stage)]
+            directory_before = topology(stage)[str(target.parent)]
+            leaf_before = target.stat()
+            target.write_bytes(b"new.bin")
+            os.utime(target, ns=(leaf_before.st_atime_ns, leaf_before.st_mtime_ns))
+            leaf_after = target.stat()
+            assert topology(stage)[str(stage)] == root_before
+            assert topology(stage)[str(target.parent)] == directory_before
+            assert os.path.samestat(leaf_before, leaf_after) and leaf_before.st_size == leaf_after.st_size
+            assert leaf_before.st_mtime_ns == leaf_after.st_mtime_ns and leaf_before.st_ctime_ns != leaf_after.st_ctime_ns
+            before = tuple(map(topology, observed_roots))
+            stage_digest_update.set()
+
+        if stage_digest_changed_before:
+            prepare_copy_for_digest = MoveCopyAttempt.prepare
+
+            def change_after_copy(*args, **kwargs):
+                result = prepare_copy_for_digest(*args, **kwargs)
+                if result is not None and not stage_digest_update.is_set():
+                    rewrite_staged_leaf()
+                return result
+
+            inspect_hook = patch.object(MoveCopyAttempt, "prepare", change_after_copy)
+        elif stage_digest_changed_after or stage_digest_busy:
+            native_stage_digest = retirement_journal.source_tree_snapshot
+
+            def change_after_stage_digest(path, *args, **kwargs):
+                snapshot = native_stage_digest(path, *args, **kwargs)
+                caller = sys._getframe(1)
+                if (Path(path) == stage and caller.f_code.co_name == "stage_is_current"
+                        and caller.f_back.f_code.co_name in ("prepared_source_current", "publish_and_verify")):
+                    stage_digest_attempts.append(snapshot)
+                    if stage_digest_busy and not entered.is_set():
+                        locks = (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
+                                 persist._ControllerPersist__lock)
+                        copy_mount_locks.append(tuple(hold is not None and hold.thread_id == get_ident()
+                                                      for hold in (lock._hold for lock in locks)))
+                        entered.set()
+                        assert release.wait(5), "native prepublish digest barrier expired"
+                    elif stage_digest_changed_after and not stage_digest_update.is_set():
+                        assert not final.exists()
+                        rewrite_staged_leaf()
+                return snapshot
+
+            digest_hook = patch.object(retirement_journal, "source_tree_snapshot", change_after_stage_digest)
+        if stage_digest_busy:
+            try_copy_commit = controller._Controller__try_prepared_copy_publication
+
+            def observe_busy_commit(*args, **kwargs):
+                result = try_copy_commit(*args, **kwargs)
+                if not result:
+                    stage_digest_busy_observed.set()
+                return result
+
+            digest_commit_hook = patch.object(controller, "_Controller__try_prepared_copy_publication", observe_busy_commit)
+
+        copy_namespace_hook = nullcontext()
+        digest_namespace_changed = Event()
+        if stage_digest_mount:
+            native_mountpoints = placement_publication.linux_mountinfo_mountpoints
+
+            def mount_during_digest():
+                return native_mountpoints() + ([str(stage / "volume")] if digest_namespace_changed.is_set() else [])
+
+            copy_namespace_hook = patch.object(placement_publication, "linux_mountinfo_mountpoints", mount_during_digest)
+        elif stage_digest_parent:
+            root_proof = retirement_journal.roots_proof
+
+            def changed_parent_during_digest(source, destination, roots):
+                proof = root_proof(source, destination, roots)
+                if Path(source) == stage and digest_namespace_changed.is_set():
+                    parents = proof["staging"]["parents"]
+                    path, (device, inode, mode) = next(iter(parents.items()))
+                    parents[path] = [device, inode + 1, mode]
+                return proof
+
+            copy_namespace_hook = patch.object(retirement_journal, "roots_proof", changed_parent_during_digest)
+        elif late_copy_mount:
             copy_ready = Event()
             prepare_copy = MoveCopyAttempt.prepare
             native_mountpoints = placement_publication.linux_mountinfo_mountpoints
@@ -481,7 +583,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 return native_mountpoints() + ([str(mountpoint)] if copy_ready.is_set() else [])
 
             inspect_hook = patch.object(MoveCopyAttempt, "prepare", report_late_mount)
-            copy_mountinfo_hook = patch.object(placement_publication, "linux_mountinfo_mountpoints", mountpoints_after_copy)
+            copy_namespace_hook = patch.object(placement_publication, "linux_mountinfo_mountpoints", mountpoints_after_copy)
         fallback_observations = []
         if peer_alias:
             verify = controller_module.inspect_completed_root
@@ -561,8 +663,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
             def disable_temporary_root_rename(src, dst):
                 nonlocal before
-                if Path(src).name == "payload" and Path(dst) == final:
-                    fallback_attempts.append(dst)
+                if Path(src).name == "payload" and Path(os.path.realpath(dst)) == final:
+                    fallback_attempts.append(str(final))
                     if case == "held-native-payload-manifest-fallback-foreign-final":
                         final.mkdir()
                         (final / "foreign").write_bytes(b"untouched external destination")
@@ -727,7 +829,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             directory_handoff_hook = patch.object(retirement_journal.NativeRenameBinding, "handoff", observe_directory_handoff)
 
         with inspect_hook, rename_hook, stage_manifest_hook, native_admission_hook, directory_handoff_hook, clear_native_hook, \
-                owned_fallback_hook, copy_mountinfo_hook, \
+                owned_fallback_hook, copy_namespace_hook, digest_hook, digest_commit_hook, \
                 patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload or fallback_proof_timeout else 5), \
                 patch.object(controller, "_Controller__move_from_staging",
                                        wraps=controller._Controller__move_from_staging) as move, \
@@ -889,9 +991,24 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     assert release.wait(5), "native fallback Final proof barrier expired"
 
                 def held_scandir(path):
-                    if held_fallback_sync:
+                    if held_fallback_sync or stage_digest_busy:
                         return scandir(path)
-                    if copy_mount_guard:
+                    if hold_stage_digest:
+                        if not entered.is_set() and not isinstance(path, int) and Path(os.path.realpath(path)) == stage / "volume":
+                            frame = sys._getframe(1)
+                            while frame is not None and frame.f_code.co_name not in ("prepared_source_current", "publish_and_verify"):
+                                frame = frame.f_back
+                            if frame is not None:
+                                assert stage.is_dir() and not final.exists()
+                                locks = (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
+                                         persist._ControllerPersist__lock)
+                                held = tuple(hold is not None and hold.thread_id == get_ident()
+                                             for hold in (lock._hold for lock in locks))
+                                copy_mount_locks.append(held)
+                                print(f"{case}: prepublish_stage_digest_work_flow_persist={held}", flush=True)
+                                entered.set()
+                                assert release.wait(5), "native Stage digest barrier expired"
+                    elif copy_mount_guard and not stage_digest_busy:
                         frame = sys._getframe(1)
                         if (not isinstance(path, int) and Path(os.path.realpath(path)) == stage / "volume"
                                 and frame.f_code.co_name == "visit" and frame.f_globals.get("__name__") == "controller.placement_publication"):
@@ -939,7 +1056,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert frame.f_globals.get("__name__") == "controller.retirement_journal"
                             entered.set()
                             assert release.wait(5), "native directory Final proof barrier expired"
-                    elif held_artifact and not entered.is_set():
+                    elif held_artifact and not stage_digest_busy and not entered.is_set():
                         frame = sys._getframe(1)
                         legacy = frame.f_code.co_name == "visit" and frame.f_back.f_code.co_name in (
                             "__source_has_lftp_temp_artifact", "visit",
@@ -1127,6 +1244,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                                  persist._ControllerPersist__lock):
                                         assert not lock.acquire(blocking=False), "legacy intent write released a shared lock"
                                     print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
+                                if hold_stage_digest:
+                                    assert not queue.done()
+                                    print(f"{case}: held_digest_peer_queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}", flush=True)
                                 pytest.fail("peer Queue did not reach command admission during the held native operation")
                         if directory_intent_sync:
                             assert stage.stat().st_ino == original_inode and not final.exists()
@@ -1227,7 +1347,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert _settle_request(stop, controller.process).status_code == 200
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert not release.is_set()
-                            if stop_at_copy_mount_guard:
+                            if stop_at_copy_mount_guard and not stage_digest_probe:
                                 assert not final.exists() and not list(final_root.glob(".seedsync-publish-*"))
                             if final_published:
                                 before = tuple(map(topology, observed_roots))
@@ -1349,6 +1469,22 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 assert not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
+                        if stage_digest_refresh:
+                            prior_generation = controller._Controller__path_pair_refresh_generation
+                            controller.refresh_path_pairs()
+                            with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                                controller.process()
+                            assert controller._Controller__path_pair_refresh_generation == prior_generation + 1
+                            assert _settle_request(retry, controller.process).status_code == 409
+                            assert stage.is_dir() and not final.exists() and not release.is_set()
+                        if stage_digest_busy:
+                            with controller._Controller__work_state_lock:
+                                rewrite_staged_leaf()
+                                release.set()
+                                assert stage_digest_busy_observed.wait(1), "the worker waited for the held permit"
+                                assert not final.exists()
+                        if stage_digest_mount or stage_digest_parent:
+                            digest_namespace_changed.set()
                         if (directory_final_proof or directory_intent_sync or held_fallback_sync or fallback_worker_proof) and not final_local:
                             dequeued.clear()
                             overlapping = requests.submit(
@@ -1493,6 +1629,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         response = _settle_request(retry, turn)
                     if copy_mount_guard:
                         assert copy_mount_locks == [(False, False, False)]
+                    if stage_digest_busy:
+                        assert len(stage_digest_attempts) >= 2 and stage_digest_attempts[-1] != stage_digest_attempts[0]
                     if fallback_stage_proof or fallback_worker_proof:
                         assert not fallback_tree_reads
                     if fallback_sync_retry:
@@ -1668,7 +1806,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         success = (peer_alias or long_payload or (post_handoff and not changed_post_handoff) or final_local
                    or reject_effects or retry_handoff_sync or fallback_stage_proof or fallback_worker_proof or same_mount_limit
                    or fallback_final_proof or fallback_owned_error
-                   or (copy_mount_guard and not (late_copy_mount or stop_at_copy_mount_guard))
+                   or (copy_mount_guard and not (late_copy_mount or stop_at_copy_mount_guard or stage_digest_changed_before
+                                                 or stage_digest_changed_after or stage_digest_busy or stage_digest_refresh
+                                                 or stage_digest_mount or stage_digest_parent))
                    or (held_fallback_sync and not same_mount_stop) or case in (
             "empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner", "verified-staged",
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
@@ -1714,7 +1854,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert (response.status_code, response.text) == (409, "Move retry is temporarily unavailable")
         elif resume_native_commit and not native_commit_admission and (resume_changed or native_commit_busy_stale):
             assert (response.status_code, response.text) == (500, "Final move failed")
-        elif (aliased_payload or mismatch_receipt or fallback_submount or late_copy_mount or case in (
+        elif (aliased_payload or mismatch_receipt or fallback_submount or late_copy_mount or stage_digest_changed_after
+              or stage_digest_mount or case in (
                 "held-native-payload-copy-failure", "held-native-payload-manifest-fallback-foreign-final",
                 "held-native-payload-final-sync-error", "held-native-payload-final-sync-rewritten",
                 "held-native-payload-final-sync-stage-artifact", "held-native-payload-final-tree-error",
@@ -1759,6 +1900,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 assert (final.stat().st_ino == original_inode) is not fallback_to_copy
                 if not fallback_to_copy:
                     assert native_reads == ([(True, True)] if same_mount_limit else [])
+        elif stage_digest_changed_after:
+            assert stage_digest_update.is_set()
+            assert topology(stage) == before[0]
+            assert (stage / "volume/one.bin").read_bytes() == b"new.bin"
+            assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+            assert file_id not in persist.final_move_succeeded_file_names
+            print(f"{case}: HTTP {response.status_code}, exact newer Stage retained, copied Final visible, no completion", flush=True)
         elif changed_handoff or changed_post_handoff or handoff_superseded:
             assert (file_id in persist.final_move_succeeded_file_names) is changed_handoff
         elif case == "verified-staged":
@@ -1797,6 +1945,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 elif case.endswith("-late-final"):
                     assert late_arrived.is_set()
                     assert (final / "foreign").read_bytes() == b"untouched external destination"
+        if stage_digest_changed_before or stage_digest_busy:
+            assert stage_digest_update.is_set()
+            assert (stage / "volume/one.bin").read_bytes() == b"new.bin" and not final.exists()
+            print(f"{case}: HTTP {response.status_code}, exact newer Stage retained, Final absent", flush=True)
         assert persist.stopped_file_names == {file_id, sibling_id}
         assert persist.move_failure_counts == ({sibling_id: count} if success else {file_id: count, sibling_id: count})
         assert file_id in persist.downloaded_file_names

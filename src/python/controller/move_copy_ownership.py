@@ -80,6 +80,12 @@ class MoveCopyAttempt:
     def verify_publication(self, verify: Callable[[int], bytes]) -> Future[bytes] | None:
         return self._lane.verify_publication(self._target, verify) if self._current() else None
 
+    def with_prepared_publication(self, verify: Callable[[int, int], bytes]) -> Future[bytes] | None:
+        return self._lane.with_prepared_publication(self._target, verify) if self._current() else None
+
+    def resume_unpublished(self, future: Future[bytes]) -> bool:
+        return self._current() and self._lane.resume_unpublished(self._target, future)
+
     def run_native_child(self, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
         return self._lane.run_native_child(self._target, operation) if self._current() else None
 

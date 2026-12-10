@@ -634,6 +634,9 @@ class PrivateMoveCopy:
 
     def verify_publication(self, target: str, verify: Callable[[int], bytes]) -> Future[bytes] | None:
         """Keep the prepared copy lease while its atomically published tree is verified."""
+        return self.with_prepared_publication(target, lambda parent, _scratch: verify(parent))
+
+    def with_prepared_publication(self, target: str, verify: Callable[[int, int], bytes]) -> Future[bytes] | None:
         with self._lock:
             job = self._copy
             if (self._closing or job is None or job.target != target or not job.ready or job.discard or
@@ -653,13 +656,13 @@ class PrivateMoveCopy:
             job.thread = thread
             return future
 
-    def _verify_publication(self, job: _Copy, verify: Callable[[int], bytes]) -> None:
+    def _verify_publication(self, job: _Copy, verify: Callable[[int, int], bytes]) -> None:
         assert job.final_verification is not None and job.ticket is not None
         error = None
         try:
             parent, child = self._open_owned(job.ticket)
             try:
-                snapshot = verify(parent)
+                snapshot = verify(parent, child)
             finally:
                 os.close(child)
                 os.close(parent)
@@ -676,6 +679,15 @@ class PrivateMoveCopy:
             self._cleanup(job)
         else:
             self._wake()
+
+    def resume_unpublished(self, target: str, future: Future[bytes]) -> bool:
+        with self._lock:
+            job = self._copy
+            if (job is None or job.target != target or not job.ready or job.discard
+                    or job.final_verification is not future or not future.done()):
+                return False
+            job.final_verification = None
+            return True
 
     def take_ready_signal(self, target: str) -> bool:
         with self._lock:

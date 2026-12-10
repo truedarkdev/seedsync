@@ -15,7 +15,8 @@ from .native_child_placement import NativeChildPlacement
 from .placement_commands import PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
 from .placement_publication import (
-    MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep, prepare_native_directory,
+    CopyPublicationPermit, MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep,
+    PreparedDirectoryPublication, UnpublishedCopyRetry, prepare_native_directory,
 )
 from .private_move_copy import PreparedMoveCopy
 from .retry_root_proof import RetryStageCopy, RetryStageRename, RootProof, RootProofAuthority
@@ -202,7 +203,8 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
 
     def __init__(self, fence: PlacementFence, command: _RetryCommand, authority: RootProofAuthority,
                  attempt: MoveCopyAttempt, copy_paths: tuple[str, str],
-                 finish_invalidation: Callable[[str, int], None]) -> None:
+                 finish_invalidation: Callable[[str, int, bool], None],
+                 capture_copy_permit: Callable[[], CopyPublicationPermit]) -> None:
         self.command = command
         self.authority = authority
         self.waiting_for_copy = False
@@ -211,7 +213,10 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         self.pending_final_verification: _PendingFinalVerification | None = None
         self.directory_settlement_pending = False
         self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
+        self._prepared_copy_receipt: PreparedMoveCopy | None = None
         self._finish_invalidation = finish_invalidation
+        self._capture_copy_permit = capture_copy_permit
+        self.prepared_publication_rejection: OSError | None = None
         super().__init__(
             fence, self._scope_epoch_current, authority.target.explicitly_stopped,
             copy_preparation=attempt, copy_paths=copy_paths,
@@ -262,6 +267,14 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         elif self._copy_identity != identity:
             raise MovePublicationDeferred()
         result = super().prepare_copy(admission, copy_file)
+        if result is not None:
+            accepted = self._prepared_copy_receipt
+            if accepted is None:
+                self._prepared_copy_receipt = result
+            elif result.path != accepted.path or not os.path.samestat(result.identity, accepted.identity):
+                raise MovePublicationDeferred()
+            else:
+                result = accepted
         self.copy_started |= result is not None or self.owns_copy()
         self.waiting_for_copy = result is None
         self.copy_ready = False
@@ -292,6 +305,51 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         self.waiting_for_copy = True
         return True
 
+    def defer_prepared_publication(
+            self, destination: str, tracker: _MoveMutationTracker, publish: PreparedDirectoryPublication,
+            settle: Callable[[Future[bytes]], None],
+    ) -> bool:
+        receipt = self.command.retry_root_result
+        if self.prepared_publication_rejection is not None or self._copy is None or receipt is None or receipt[1] is None:
+            return False
+        authority, proof = receipt
+        assert authority is self.authority
+        permit = self._capture_copy_permit()
+
+        def remember_final(identity: os.stat_result) -> None:
+            published = proof.with_published_final(destination, identity)
+            assert published is not None
+            self.command.retry_root_result = (authority, published)
+            self.bind_prepared_source(published.is_current)
+
+        future = self._copy.with_prepared_publication(
+            lambda parent, scratch: publish(parent, scratch, permit, remember_final),
+        )
+        self.waiting_for_copy = True
+        if future is None:
+            self.copy_ready = True
+            return False
+        self.pending_final_verification = _PendingFinalVerification(future, settle, tracker)
+        return True
+
+    def resume_unpublished_copy(self) -> None:
+        pending = self.pending_final_verification
+        if pending is None or not pending.future.done() or self._copy is None:
+            return
+        reason = pending.future.exception()
+        if not isinstance(reason, UnpublishedCopyRetry) or not self._copy.resume_unpublished(pending.future):
+            return
+        self.pending_final_verification = None
+        self.prepared_publication_rejection = reason.unavailable
+        self.copy_ready = True
+        if pending.invalidation is not None:
+            self._finish_invalidation(*pending.invalidation, False)
+
+    def unpublished_copy_conflicted(self) -> bool:
+        pending = self.pending_final_verification
+        return (pending is not None and pending.future.done() and self.continuation_is_current()
+                and isinstance(pending.future.exception(), FileExistsError))
+
     def settle_final_verification(self, source: str, destination: str) -> None:
         pending = self.pending_final_verification
         if (pending is None or self._copy_paths != (source, destination) or not pending.future.done() or
@@ -308,4 +366,4 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         if pending is not None and pending.invalidation is not None:
             # On cancellation Final may already exist, but Stage is still
             # recoverable. Fence scans that started before the rename.
-            self._finish_invalidation(*pending.invalidation)
+            self._finish_invalidation(*pending.invalidation, True)

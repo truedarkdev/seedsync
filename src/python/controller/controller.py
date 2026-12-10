@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
@@ -4344,7 +4344,8 @@ class Controller:
             self, pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
             *, pending_completion_scope: Optional[str] = None,
             ignored_pending_completion_file_id: Optional[str] = None,
-            ignored_move_attempt: Optional[_ManualRetryMove[Controller.Command]] = None) -> set[str]:
+            ignored_move_attempt: Optional[_ManualRetryMove[Controller.Command]] = None,
+            publication_controls: Optional[_PlacementControls] = None) -> set[str]:
         """Snapshot parent-owned dispatch and worker state without reading subprocess queues."""
         file_ids: set[str] = set()
         for name, entry_pair_id, _ in (
@@ -4367,7 +4368,8 @@ class Controller:
         )
         file_ids.update(file_id for file_id in getattr(self, "_Controller__pending_extract_file_ids", set()) if self.__file_id_targets_path_pair(file_id, pair_id))
         file_ids.update(file_id for file_id in getattr(self, "_Controller__pending_validation_file_ids", set()) if self.__file_id_targets_path_pair(file_id, pair_id))
-        with self.__move_attempt_lock:
+        # A detached publication has already acquired these locks together.
+        with self.__move_attempt_lock if publication_controls is None else nullcontext():
             pending_ids = {file_id for file_id, owner in self.__move_attempt_reservations.items()
                            if ignored_move_attempt is None or owner is not ignored_move_attempt}
             pending_ids.update(self.__deferred_move_file_ids)
@@ -4376,16 +4378,21 @@ class Controller:
         for status in self.__last_lftp_statuses or []:
             if getattr(status, "path_pair_id", None) == pair_id and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                 file_ids.add(status.file_id)
-        with self.__command_state_lock():
-            for wrapper in self.__command_processes:
+        with self.__command_state_lock() if publication_controls is None else nullcontext():
+            processes = self.__command_processes
+            for wrapper in processes:
                 if getattr(wrapper.event_file, "path_pair_id", None) == pair_id or self.__file_id_targets_path_pair(wrapper.file_id, pair_id):
                     file_ids.add(wrapper.file_id)
-            with self.__command_queue.mutex:
-                queued_commands = list(self.__command_queue.queue)
-            for command in queued_commands:
+            if publication_controls is None:
+                with self.__command_queue.mutex:
+                    queued = tuple(self.__command_queue.queue)
+            else:
+                queued = publication_controls.queued
+            for command in queued:
                 if self.__command_targets_path_pair(command, pair_id):
                     file_ids.add(command.filename)
-            for command in self.__command_processes.admissions.parked_commands():
+            deferred = processes.admissions.parked_commands() if publication_controls is None else publication_controls.deferred
+            for command in deferred:
                 if self.__command_targets_path_pair(command, pair_id):
                     file_ids.add(command.delete_identity)
         return file_ids
@@ -8341,17 +8348,28 @@ class Controller:
         if scanner is not None:
             self.__wake_native_active_scan(scanner)
 
-    def __try_native_publication_commit(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: _NativePlacementPublication,
-    ) -> NativeChildStep:
+    @contextmanager
+    def __try_placement_commit(self) -> Iterator[Optional[_PlacementControls]]:
         with defer_lock_observations(), self.__persist.try_state_transaction() as acquired, ExitStack() as held:
             if not acquired:
-                return NativeChildStep.WAITING
+                yield None
+                return
             for lock in (self.__work_state_lock, self.__path_pair_refresh_lock, self.__command_flow_lock,
                          self.__command_queue.mutex, self.__move_attempt_lock):
                 if not lock.acquire(blocking=False):
-                    return NativeChildStep.WAITING
+                    yield None
+                    return
                 held.callback(lock.release)
+            processes = self.__command_processes
+            yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
+                                     self.__is_explicitly_stopped)
+
+    def __try_native_publication_commit(
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: _NativePlacementPublication,
+    ) -> NativeChildStep:
+        with self.__try_placement_commit() as controls:
+            if controls is None:
+                return NativeChildStep.WAITING
             scope = attempt.scope
             pair = self.__get_path_pair(scope.pair_id)
             current = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
@@ -8367,8 +8385,7 @@ class Controller:
                 # A child still owns physical recovery. After a Stop or
                 # refresh, one fresh proof may settle without publishing.
                 return NativeChildStep.SUPERSEDED if scope.directory else NativeChildStep.WAITING
-            queued = self.__command_queue.queue
-            if (len(queued) > 64 or any(expected.controls.overlaps(PlacementCommand.observe(command)) for command in queued)
+            if (len(controls.queued) > 64 or any(expected.controls.overlaps(PlacementCommand.observe(command)) for command in controls.queued)
                     or scope.file_id in getattr(self, "_Controller__pending_folder_queue_writes", {})):
                 return NativeChildStep.WAITING
             live_retry = expected.command is not None
@@ -8377,10 +8394,6 @@ class Controller:
             if not scope.directory:
                 boundary = expected.child_boundary
                 assert boundary is not None
-                processes = self.__command_processes
-                controls = _PlacementControls(
-                    queued, processes, processes.admissions.parked_commands(), self.__is_explicitly_stopped,
-                )
                 if file_id not in persist.final_move_succeeded_file_names and boundary.native_completion_is_current(controls):
                     attempt.provisional_child_download = file_id not in persist.downloaded_file_names
                     persist.downloaded_file_names.add(file_id)
@@ -10268,6 +10281,7 @@ class Controller:
     def __finalized_retry_has_live_owner(
             self, file: ModelFile, names: tuple[str, ...],
             ignored_move_attempt: Optional[_ManualRetryMove[Controller.Command]] = None,
+            publication_controls: Optional[_PlacementControls] = None,
     ) -> bool:
         if not self.__has_current_lftp_ownership_census():
             return True
@@ -10275,6 +10289,7 @@ class Controller:
         overlaps = ScopedOwnerOverlap(file.path_pair_id, names)
         busy = self.__path_pair_busy_file_ids_locked(
             file.path_pair_id, file.file_id, ignored_move_attempt=ignored_move_attempt,
+            publication_controls=publication_controls,
         )
         busy.update(self.__deferred_queue_intents)
         busy.update(self.__accepted_child_resumes)
@@ -10361,15 +10376,51 @@ class Controller:
         if attempt is None:
             return None
 
-        def finish_invalidation(root: str, token: int) -> None:
+        def finish_invalidation(root: str, token: int, mutated: bool) -> None:
             updater = getattr(self, "_Controller__updater", None)
             finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
             if callable(finish):
-                finish(root, target.pair_id, token, True)
+                finish(root, target.pair_id, token, mutated)
+
+        def capture_copy_permit() -> placement_publication.CopyPublicationPermit:
+            remote = self.__model_builder.get_remote_source_root(target.file_id)
+            token = self.__scan_authority_tokens.get("remote", {}).get(target.pair_id)
+            receipt = command.retry_root_result
+            return partial(self.__try_prepared_copy_publication, move, remote, token, receipt)
 
         scope = PlacementCommandScope.retry(target.name, target.pair_id, target.logical_scopes)
-        return _ManualRetryMove(self._placement_fence(scope), command, authority, attempt, (staging, final),
-                                finish_invalidation)
+        move = _ManualRetryMove(self._placement_fence(scope), command, authority, attempt, (staging, final),
+                                finish_invalidation, capture_copy_permit)
+        return move
+
+    def __try_prepared_copy_publication(
+            self, move: _ManualRetryMove[Command], remote: Optional[SystemFile], token: object,
+            receipt: Optional[tuple[RootProofAuthority, Optional[RootProof]]], operation: Callable[[], None],
+    ) -> bool:
+        target = move.authority.target
+        with self.__try_placement_commit() as controls:
+            if controls is None or len(self.__command_queue.queue) > 64:
+                return False
+            pair = self.__get_path_pair(target.pair_id)
+            if (not getattr(pair, "enabled", False) or self.__get_staging_path(target.pair_id) != target.staging_root
+                    or pair.local_path != target.final_root or pair.remote_path != target.remote_path
+                    or self.__retirement_config_path() != target.config_path
+                    or target.pair_id not in self.__reconciled_remote_path_pair_ids
+                    or self.__move_attempt_reservations.get(target.file_id) is not move
+                    or not move.native_completion_is_current(controls)
+                    or move.command.retry_root_result is not receipt
+                    or remote is None or self.__model_builder.get_remote_source_root(target.file_id) is not remote
+                    or self.__scan_authority_tokens.get("remote", {}).get(target.pair_id) != token):
+                return False
+            try:
+                file = self.__model.get_file(target.file_id)
+            except ModelError:
+                return False
+            if (file is None or self.__finalized_retry_has_live_owner(file, target.logical_scopes, move, controls)
+                    or receipt is None or receipt[1] is None or not receipt[1].is_current()):
+                return False
+            operation()
+            return True
 
     def __make_retry_moves(self) -> RetryMoveCoordinator:
         return RetryMoveCoordinator(

@@ -48,6 +48,18 @@ class NativeDirectoryFallbackDeferred(MovePublicationDeferred):
     """The exact rejected intent must settle before the existing fallback."""
 
 
+class UnpublishedCopyRetry(MovePublicationDeferred):
+    """The worker did not consume the private copy and it can be used again."""
+
+    def __init__(self, unavailable: OSError | None = None):
+        super().__init__()
+        self.unavailable = unavailable
+
+
+CopyPublicationPermit = Callable[[Callable[[], None]], bool]
+PreparedDirectoryPublication = Callable[[int, int, CopyPublicationPermit, Callable[[os.stat_result], None]], bytes]
+
+
 class NativeChildPublishStep(Enum):
     PREPARE = auto()
     RENAME = auto()
@@ -97,6 +109,11 @@ class FinalVerificationOwner(Protocol):
     def defer_final_verification(
             self, destination: str, identity: os.stat_result, tracker: _MoveMutationTracker,
             verify: Callable[[int], bytes], settle: Callable[[Future[bytes]], None],
+    ) -> bool: ...
+
+    def defer_prepared_publication(
+            self, destination: str, tracker: _MoveMutationTracker, publish: PreparedDirectoryPublication,
+            settle: Callable[[Future[bytes]], None],
     ) -> bool: ...
 
 
@@ -1642,6 +1659,20 @@ def publish_staging_no_replace(
                     retirement_diagnostics=retirement_diagnostics,
                 )
 
+    def settle_detached_copy(future: Future[bytes], published: os.stat_result | None) -> None:
+        try:
+            final_snapshot = future.result()
+        except BaseException as error:
+            observe("verify", error)
+            raise
+        assert published is not None
+        settle_verified_copy(published, final_snapshot)
+
+    def verify_bound_final(parent_fd: int, published: os.stat_result, manifest: TreeManifest, identity: bytes) -> bytes:
+        parent = f"/proc/self/fd/{parent_fd}"
+        sync_directory_if_supported(parent)
+        return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published, manifest, identity)
+
     try:
         try:
             if copy_owner is not None:
@@ -1665,11 +1696,68 @@ def publish_staging_no_replace(
                     raise
                 if prepared_copy is None:
                     raise MovePublicationDeferred()
-                # The worker checked the whole tree. Refresh mountinfo for an
-                # identical-inode bind made since then, including at the root.
+                temporary_path = prepared_copy.path
+
+                defer_publish = getattr(final_verifier, "defer_prepared_publication", None)
+                rejected_copy_publication = getattr(final_verifier, "prepared_publication_rejection", None)
+                if (check_on_worker and journal_eligible and mutation_tracker is not None
+                        and prepared_copy.tree_identity is not None and callable(defer_publish)
+                        and rejected_copy_publication is None):
+                    temporary_manifest = prepared_copy.manifest
+                    worker_published_stat = None
+
+                    def publish_and_verify(parent_fd: int, scratch_fd: int, permit: CopyPublicationPermit,
+                                           remember_final: Callable[[os.stat_result], None]) -> bytes:
+                        nonlocal worker_published_stat
+                        # The exact descendant digest and the rename share this
+                        # worker turn. A busy permit cannot keep this proof.
+                        if not admission.stage_is_current():
+                            raise MovePublicationDeferred()
+                        if has_linux_mountpoint_at_or_below(src):
+                            raise OSError(errno.EXDEV, "mounted path appeared before copy publication", src)
+                        parent_path = f"/proc/self/fd/{parent_fd}"
+                        source_path = f"/proc/self/fd/{scratch_fd}/payload"
+                        final_path = os.path.join(parent_path, os.path.basename(dst))
+
+                        def rename() -> None:
+                            nonlocal worker_published_stat
+                            try:
+                                current_roots = retirement_journal.roots_proof(src, dst, retirement_roots)
+                            except OSError as error:
+                                raise MovePublicationDeferred() from error
+                            if (not same_path_identity(destination_parent, os.fstat(parent_fd))
+                                    or not same_path_identity(destination_parent, admission.parent_stat)
+                                    or not prepared_copy.is_current(source_path)
+                                    or current_roots != root_authority):
+                                raise MovePublicationDeferred()
+                            unavailable = strict_placement_rename(source_path, final_path)
+                            if unavailable is not None:
+                                if retirement_journal.path_exists(final_path):
+                                    raise FileExistsError(errno.EEXIST, "destination appeared during publication", dst)
+                                raise UnpublishedCopyRetry(unavailable) from unavailable
+                            observed = os.lstat(final_path)
+                            if not os.path.samestat(prepared_copy.identity, observed):
+                                raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
+                            worker_published_stat = observed
+                            remember_final(observed)
+
+                        if not permit(rename):
+                            raise UnpublishedCopyRetry()
+                        mutation_tracker.mutated()
+                        observe("publish")
+                        assert worker_published_stat is not None
+                        return verify_bound_final(parent_fd, worker_published_stat, temporary_manifest,
+                                                  prepared_copy.tree_identity)
+
+                    def settle_worker_publication(future: Future[bytes]) -> None:
+                        settle_detached_copy(future, worker_published_stat)
+
+                    defer_publish(dst, mutation_tracker, publish_and_verify, settle_worker_publication)
+                    verification_deferred = True
+                    raise MovePublicationDeferred()
+
                 if check_on_worker and has_linux_mountpoint_at_or_below(src):
                     raise OSError(errno.EXDEV, "mounted path appeared before copy publication", src)
-                temporary_path = prepared_copy.path
 
                 def prepared_source_current() -> bool:
                     try:
@@ -1707,9 +1795,11 @@ def publish_staging_no_replace(
             prepared_copy.manifest if prepared_copy is not None else publication_tree_manifest(temporary_path)
         )
         try:
-            unavailable = _attempt_no_replace(
-                lambda: strict_placement_rename(temporary_path, dst), automatic_move_boundary,
-            )
+            unavailable = getattr(final_verifier, "prepared_publication_rejection", None)
+            if unavailable is None:
+                unavailable = _attempt_no_replace(
+                    lambda: strict_placement_rename(temporary_path, dst), automatic_move_boundary,
+                )
         except OSError as error:
             observe("publish", error)
             raise
@@ -1744,22 +1834,10 @@ def publish_staging_no_replace(
                     if not os.path.samestat(prepared_copy.identity, published_stat):
                         raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
 
-                    def complete_detached_verification(future: Future[bytes]) -> None:
-                        try:
-                            final_snapshot = future.result()
-                        except BaseException as error:
-                            observe("verify", error)
-                            raise
-                        settle_verified_copy(published_stat, final_snapshot)
-
-                    def verify_from_bound_parent(descriptor: int) -> bytes:
-                        parent = f"/proc/self/fd/{descriptor}"
-                        sync_directory_if_supported(parent)
-                        return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published_stat,
-                                                     temporary_manifest, tree_identity)
-
                     if final_verifier.defer_final_verification(
-                            dst, published_stat, mutation_tracker, verify_from_bound_parent, complete_detached_verification):
+                            dst, published_stat, mutation_tracker,
+                            lambda descriptor: verify_bound_final(descriptor, published_stat, temporary_manifest, tree_identity),
+                            lambda future: settle_detached_copy(future, published_stat)):
                         verification_deferred = True
                         raise MovePublicationDeferred()
                 _sync_final_parent_and_verify(dst, published_stat, temporary_manifest,

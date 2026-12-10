@@ -287,6 +287,7 @@ class RetryMoveCoordinator:
                 if attempt.pending_final_verification is not None:
                     if not attempt.pending_final_verification.future.done():
                         continue
+                    attempt.resume_unpublished_copy()
                 elif attempt.native_placement is not None and not attempt.copy_started:
                     if not attempt.native_placement.directory_preparation_ready():
                         continue
@@ -510,6 +511,11 @@ class RetryMoveCoordinator:
             fail: Callable[[RetryMoveFailure], None],
     ) -> bool:
         # A deferred command leaves its callback with the associated owner.
+        manual = command.retry_move_copy
+        if manual is not None and manual.unpublished_copy_conflicted():
+            fail(RetryMoveFailure("Final move failed", 500))
+            self.finish(command)
+            return False
         retired = command.retry_collision_result
         command.retry_collision_result = None
         if isinstance(retired, RetainCollisionClaim):
