@@ -235,6 +235,27 @@ def same_path_identity(path: str, expected: os.stat_result) -> bool:
         return False
 
 
+def _require_final_tree(
+        path: str, identity: os.stat_result, manifest: TreeManifest | None, *,
+        changed: str = "final target changed during publication", tree_changed: str | None = None,
+) -> None:
+    """Verify the bound public name after the route's required durability steps."""
+    if not same_path_identity(path, identity):
+        raise OSError(errno.EAGAIN, changed, path)
+    if manifest is not None and publication_tree_manifest(path) != manifest:
+        raise OSError(errno.EAGAIN, tree_changed or changed, path)
+
+
+def _sync_final_parent_and_verify(
+        path: str, identity: os.stat_result, manifest: TreeManifest, *, check_before_sync: bool = False,
+        changed: str = "final target changed during publication", tree_changed: str | None = None,
+) -> None:
+    if check_before_sync:
+        _require_final_tree(path, identity, None, changed=changed)
+    sync_directory_if_supported(os.path.dirname(path))
+    _require_final_tree(path, identity, manifest, changed=changed, tree_changed=tree_changed)
+
+
 def reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directory: Optional[str] = None) -> None:
     """Fail closed before recursively copying or deleting a directory."""
     root_stat = os.lstat(path)
@@ -692,13 +713,7 @@ def publish_regular_file_exclusively(
             target.flush()
             os.fsync(target.fileno())
         apply_owned_metadata(fd, os.lstat(temporary_path))
-        if not same_path_identity(dst, published_stat):
-            raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-        sync_directory_if_supported(os.path.dirname(dst))
-        if not same_path_identity(dst, published_stat):
-            raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-        if publication_tree_manifest(dst) != expected_manifest:
-            raise OSError(errno.EAGAIN, "final target changed during publication", dst)
+        _sync_final_parent_and_verify(dst, published_stat, expected_manifest, check_before_sync=True)
         if mutation_tracker is not None:
             try:
                 final_fd_stat = os.fstat(fd)
@@ -759,11 +774,10 @@ def publish_temporary_directory(
         if not same_path_identity(dst, published_stat):
             raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
         sync_directory_if_supported(dst)
-        sync_directory_if_supported(os.path.dirname(dst))
-        if not same_path_identity(dst, published_stat):
-            raise OSError(errno.EAGAIN, "final directory changed during publication", dst)
-        if publication_tree_manifest(dst) != expected_manifest:
-            raise OSError(errno.EAGAIN, "final directory tree changed during publication", dst)
+        _sync_final_parent_and_verify(
+            dst, published_stat, expected_manifest, changed="final directory changed during publication",
+            tree_changed="final directory tree changed during publication",
+        )
         os.rmdir(temporary_path)
         if mutation_tracker is not None and automatic_move_boundary is not None:
             mutation_tracker.capture_destination(dst, published_stat, expected_manifest)
@@ -799,9 +813,7 @@ def publish_temporary_no_replace(
         published_stat = os.lstat(dst)
         if not stat.S_ISLNK(published_stat.st_mode) or os.readlink(dst) != link_target:
             raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
-        sync_directory_if_supported(os.path.dirname(dst))
-        if not same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != expected_manifest:
-            raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
+        _sync_final_parent_and_verify(dst, published_stat, expected_manifest, changed="final symlink changed during publication")
         os.unlink(temporary_path)
         return
     if not stat.S_ISREG(temporary_stat.st_mode):
@@ -823,13 +835,7 @@ def publish_temporary_no_replace(
     else:
         if mutation_tracker is not None:
             mutation_tracker.mutated()
-        if not same_path_identity(dst, temporary_stat):
-            raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-        sync_directory_if_supported(os.path.dirname(dst))
-        if not same_path_identity(dst, temporary_stat):
-            raise OSError(errno.EAGAIN, "final target changed during publication", dst)
-        if publication_tree_manifest(dst) != expected_manifest:
-            raise OSError(errno.EAGAIN, "final target changed during publication", dst)
+        _sync_final_parent_and_verify(dst, temporary_stat, expected_manifest, check_before_sync=True)
         if mutation_tracker is not None:
             mutation_tracker.capture_regular_destination(
                 dst, temporary_stat)
@@ -1133,8 +1139,7 @@ def _try_publish_native_stage(
                 sync_directory_if_supported(os.path.dirname(src))
             elif binding.recover(intent) is not True:
                 raise OSError(errno.EAGAIN, "native retirement publication is unverified", dst)
-            if not same_path_identity(dst, published_stat) or (manifest is not None and publication_tree_manifest(dst) != manifest):
-                raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
+            _require_final_tree(dst, published_stat, manifest, changed="final target changed during native publication")
         except BaseException as error:
             record("verify", error)
             raise
@@ -1288,7 +1293,7 @@ def publish_staging_no_replace(
 
     observe("reserve_start", operation="reserve", side="destination_parent")
     stage_witness = retirement_journal.source_tree_witness(src)
-    source_stat, source_snapshot = stage_witness.root_stat, stage_witness.snapshot
+    source_stat = stage_witness.root_stat
     temporary_root: Optional[str] = None
     prepared_copy: Optional[PreparedMoveCopy] = None
     prepared_directory_fallback = False
@@ -1300,22 +1305,25 @@ def publish_staging_no_replace(
         retirement_diagnostics = {"retirement_failure_phase": "none"}
     verification_deferred = False
 
-    def record_verified_final(published_stat: os.stat_result, manifest: TreeManifest) -> None:
-        if mutation_tracker is not None:
+    def settle_verified_copy(
+            renamed_identity: os.stat_result | None, final_snapshot: bytes | None = None,
+    ) -> None:
+        nonlocal temporary_path
+        if renamed_identity is not None and mutation_tracker is not None:
             mutation_tracker.capture_destination(
-                dst, published_stat, manifest if automatic_move_boundary is not None else None,
+                dst, renamed_identity, temporary_manifest if automatic_move_boundary is not None else None,
             )
-            observe("verify")
-
-    def retire_copied_source(revalidate: Optional[Callable[[], None]] = None,
-                             expected_final_snapshot: bytes | None = None) -> None:
+        observe("verify")
+        temporary_path = None
         failure = None
         try:
             with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck", metrics=publication_metrics):
-                if retirement_journal.source_tree_snapshot(src) != source_snapshot:
+                if retirement_journal.source_tree_snapshot(src) != stage_witness.snapshot:
                     raise OSError(errno.EAGAIN, "staging source changed during publication", src)
-            if revalidate is not None:
-                revalidate()
+            if final_snapshot is not None:
+                assert final_verifier is not None
+                if not final_verifier.run_if_scope_current():
+                    raise MovePublicationDeferred()
             cleanup_private = getattr(automatic_move_boundary, "cleanup_private", None) \
                 if automatic_move_boundary is not None else None
             if not callable(cleanup_private):
@@ -1330,7 +1338,7 @@ def publish_staging_no_replace(
                 retirement_context=retirement_context,
                 retirement_roots=retirement_roots,
                 expected_root_authority=root_authority,
-                expected_final_snapshot=expected_final_snapshot,
+                expected_final_snapshot=final_snapshot,
             )
             if journal_eligible and settle_retirement_journal(
                     src, dst, journal_path, retirement_context, retirement_roots) is not True:
@@ -1413,51 +1421,8 @@ def publish_staging_no_replace(
         except OSError as error:
             observe("publish", error)
             raise
-        if unavailable is None:
-            if mutation_tracker is not None:
-                mutation_tracker.mutated()
-            observe("publish")
-            try:
-                if not os.path.lexists(dst) or os.path.lexists(temporary_path):
-                    raise OSError(errno.EIO, "temporary publication did not reach the expected final state", dst)
-                published_stat = os.lstat(dst)
-                tree_identity = prepared_copy.tree_identity if prepared_copy is not None else None
-                if (journal_eligible and final_verifier is not None and prepared_copy is not None and
-                        tree_identity is not None and mutation_tracker is not None):
-                    if not os.path.samestat(prepared_copy.identity, published_stat):
-                        raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
-
-                    def revalidate() -> None:
-                        if not final_verifier.run_if_scope_current():
-                            raise MovePublicationDeferred()
-
-                    def settle_verified_copy(future: Future[bytes]) -> None:
-                        try:
-                            final_snapshot = future.result()
-                        except BaseException as error:
-                            observe("verify", error)
-                            raise
-                        record_verified_final(published_stat, temporary_manifest)
-                        retire_copied_source(revalidate, final_snapshot)
-
-                    def verify_from_bound_parent(descriptor: int) -> bytes:
-                        parent = f"/proc/self/fd/{descriptor}"
-                        sync_directory_if_supported(parent)
-                        return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published_stat,
-                                                     temporary_manifest, tree_identity)
-
-                    if final_verifier.defer_final_verification(
-                            dst, published_stat, mutation_tracker, verify_from_bound_parent, settle_verified_copy):
-                        verification_deferred = True
-                        raise MovePublicationDeferred()
-                sync_directory_if_supported(os.path.dirname(dst))
-                if not same_path_identity(dst, published_stat) or publication_tree_manifest(dst) != temporary_manifest:
-                    raise OSError(errno.EAGAIN, "final target changed during native publication", dst)
-                record_verified_final(published_stat, temporary_manifest)
-            except OSError as error:
-                observe("verify", error)
-                raise
-        else:
+        published_stat = None
+        if unavailable is not None:
             try:
                 if prepared_copy is not None and stat.S_ISDIR(prepared_copy.identity.st_mode):
                     if not prepared_copy.is_current():
@@ -1473,10 +1438,44 @@ def publish_staging_no_replace(
             except BaseException as fallback_error:
                 observe("publish", fallback_error)
                 raise
-            observe("publish")
-            observe("verify")
-        temporary_path = None
-        retire_copied_source()
+        elif mutation_tracker is not None:
+            mutation_tracker.mutated()
+        observe("publish")
+        if unavailable is None:
+            try:
+                if not os.path.lexists(dst) or os.path.lexists(temporary_path):
+                    raise OSError(errno.EIO, "temporary publication did not reach the expected final state", dst)
+                published_stat = os.lstat(dst)
+                tree_identity = prepared_copy.tree_identity if prepared_copy is not None else None
+                if (journal_eligible and final_verifier is not None and prepared_copy is not None and
+                        tree_identity is not None and mutation_tracker is not None):
+                    if not os.path.samestat(prepared_copy.identity, published_stat):
+                        raise OSError(errno.EAGAIN, "prepared directory changed during publication", dst)
+
+                    def complete_detached_verification(future: Future[bytes]) -> None:
+                        try:
+                            final_snapshot = future.result()
+                        except BaseException as error:
+                            observe("verify", error)
+                            raise
+                        settle_verified_copy(published_stat, final_snapshot)
+
+                    def verify_from_bound_parent(descriptor: int) -> bytes:
+                        parent = f"/proc/self/fd/{descriptor}"
+                        sync_directory_if_supported(parent)
+                        return verify_published_tree(os.path.join(parent, os.path.basename(dst)), published_stat,
+                                                     temporary_manifest, tree_identity)
+
+                    if final_verifier.defer_final_verification(
+                            dst, published_stat, mutation_tracker, verify_from_bound_parent, complete_detached_verification):
+                        verification_deferred = True
+                        raise MovePublicationDeferred()
+                _sync_final_parent_and_verify(dst, published_stat, temporary_manifest,
+                                              changed="final target changed during native publication")
+            except OSError as error:
+                observe("verify", error)
+                raise
+        settle_verified_copy(published_stat)
     except BaseException:
         publication_error = True
         raise
