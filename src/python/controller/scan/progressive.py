@@ -13,7 +13,7 @@ from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
-from .authority import datetime_strictly_after
+from .authority import bounded_generation, datetime_strictly_after
 from .scanner_process import ScannerResult
 
 
@@ -299,6 +299,14 @@ class _ProgressiveScanAccumulator:
 
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool:
         return bool(self.__move_invalidations_by_root.get((path_pair_id, root_name)))
+
+    def __confirmed_delete_generation(self, pair_id: Optional[str], root_name: str) -> Optional[int]:
+        invalidations = self.__move_invalidations_by_root.get((pair_id, root_name))
+        if invalidations:
+            for generation, status, _ in invalidations.values():
+                if status == "confirmed_delete":
+                    return generation
+        return None
 
     def begin_root_invalidation(
             self, path_pair_id: Optional[str], root_name: str, generation: int,
@@ -1355,8 +1363,7 @@ class _ProgressiveScanAccumulator:
                 continue
             authoritative_roots = self.__authoritative_by_pair.get(pair_id, {})
             for root_name, outcome_and_start in outcomes.items():
-                invalidations = self.__move_invalidations_by_root.get((pair_id, root_name), {})
-                if any(status == "confirmed_delete" for _, status, _ in invalidations.values()):
+                if self.__confirmed_delete_generation(pair_id, root_name) is not None:
                     continue
                 current_root = authoritative_roots.get(root_name)
                 if outcome_and_start[0] == (True, True) and isinstance(current_root, SystemFile):
@@ -1388,6 +1395,16 @@ class _ProgressiveScanAccumulator:
             expected_session: str, expected_generation: int,
     ) -> Optional[datetime]:
         """Return timing only for the exact current accepted root outcome."""
+        observation = self.current_root_scan_source_with_started_at(
+            path_pair_id, root_name, expected_session, expected_generation,
+        )
+        return observation[1] if observation is not None else None
+
+    def current_root_scan_source_with_started_at(
+            self, path_pair_id: Optional[str], root_name: str,
+            expected_session: str, expected_generation: int,
+    ) -> Optional[tuple[SystemFile, datetime]]:
+        """Read one accepted root and its true start without an inventory walk."""
         if not isinstance(root_name, str) or not root_name or \
                 not isinstance(expected_session, str) or not expected_session or \
                 type(expected_generation) is not int or expected_generation < 0 or \
@@ -1401,25 +1418,13 @@ class _ProgressiveScanAccumulator:
         if not isinstance(outcome_and_start, tuple) or len(outcome_and_start) != 2 or \
                 outcome_and_start[0] != (True, True):
             return None
-        if any(status == "confirmed_delete" for _, status, _ in
-               self.__move_invalidations_by_root.get((path_pair_id, root_name), {}).values()):
+        if self.__confirmed_delete_generation(path_pair_id, root_name) is not None:
             return None
         current_root = self.__authoritative_by_pair.get(path_pair_id, {}).get(root_name)
         started_at = outcome_and_start[1]
-        return started_at if isinstance(current_root, SystemFile) and isinstance(started_at, datetime) else None
-
-    def current_root_scan_source_with_started_at(
-            self, path_pair_id: Optional[str], root_name: str,
-            expected_session: str, expected_generation: int,
-    ) -> Optional[tuple[SystemFile, datetime]]:
-        """Read one accepted root and its true start without an inventory walk."""
-        started_at = self.current_root_scan_source_started_at(
-            path_pair_id, root_name, expected_session, expected_generation,
-        )
-        if started_at is None:
-            return None
-        root = self.__authoritative_by_pair.get(path_pair_id, {}).get(root_name)
-        return (root, started_at) if isinstance(root, SystemFile) else None
+        if isinstance(current_root, SystemFile) and isinstance(started_at, datetime):
+            return current_root, started_at
+        return None
 
     @staticmethod
     def __record_current_root_scan_source_gate(
@@ -1429,9 +1434,6 @@ class _ProgressiveScanAccumulator:
             confirmed_delete_generation: object = None,
             source_root_present: object = None, source_root_matches: object = None,
     ) -> None:
-        def bounded_generation(value: object) -> Optional[int]:
-            return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
-
         try:
             diagnostic["root_proof_gate"] = {
                 "gate": gate,
@@ -1479,112 +1481,59 @@ class _ProgressiveScanAccumulator:
             self, path_pair_id: Optional[str], root_name: str,
             diagnostic: Optional[dict[str, object]],
     ) -> Optional[tuple[SystemFile, str, int]]:
-        if not isinstance(root_name, str) or not root_name:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(diagnostic, "invalid_root")
-            return None
-        generation = self.__generation(path_pair_id)
-        if type(generation) is not int or generation < 0:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(diagnostic, "no_active_generation")
-            return None
-        evidence = self.__root_scan_outcomes_by_pair.get(path_pair_id)
-        if evidence is None:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "no_current_outcome", active_generation=generation,
-                )
-            return None
-        if evidence[0] != generation:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "outcome_generation_mismatch", active_generation=generation,
-                    outcome_generation=evidence[0],
-                )
-            return None
-        outcome_and_start = evidence[1].get(root_name)
-        if outcome_and_start is None:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "root_outcome_missing", active_generation=generation,
-                    outcome_generation=evidence[0],
-                )
-            return None
-        if not isinstance(outcome_and_start, tuple) or len(outcome_and_start) != 2:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "root_outcome_invalid", active_generation=generation,
-                    outcome_generation=evidence[0],
-                )
-            return None
-        final_complete = None
-        staging_complete = None
-        if diagnostic is not None:
+        generation = outcome_generation = delete_generation = None
+        root_outcome = source_present = source_matches = None
+        gate = "invalid_root"
+        try:
+            if not isinstance(root_name, str) or not root_name:
+                return None
+            generation = self.__generation(path_pair_id)
+            if type(generation) is not int or generation < 0:
+                gate = "no_active_generation"
+                return None
+            evidence = self.__root_scan_outcomes_by_pair.get(path_pair_id)
+            if evidence is None:
+                gate = "no_current_outcome"
+                return None
+            outcome_generation, outcomes = evidence
+            if outcome_generation != generation:
+                gate = "outcome_generation_mismatch"
+                return None
+            outcome_and_start = outcomes.get(root_name)
+            if outcome_and_start is None:
+                gate = "root_outcome_missing"
+                return None
+            if not isinstance(outcome_and_start, tuple) or len(outcome_and_start) != 2:
+                gate = "root_outcome_invalid"
+                return None
             root_outcome = outcome_and_start[0]
-            if isinstance(root_outcome, tuple) and len(root_outcome) == 2:
-                final_complete = root_outcome[0] if type(root_outcome[0]) is bool else None
-                staging_complete = root_outcome[1] if type(root_outcome[1]) is bool else None
-        else:
-            root_outcome = outcome_and_start[0]
-        if root_outcome != (True, True):
+            if root_outcome != (True, True):
+                gate = "root_incomplete"
+                return None
+            delete_generation = self.__confirmed_delete_generation(path_pair_id, root_name)
+            if delete_generation is not None:
+                gate = "confirmed_delete"
+                return None
+            root = self.__authoritative_by_pair.get(path_pair_id, {}).get(root_name)
+            source_present = root is not None
+            source_matches = isinstance(root, SystemFile) and root.is_dir and root.name == root_name and \
+                root.path_pair_id == path_pair_id
+            if not source_matches:
+                gate = "source_shape" if source_present else "source_absent"
+                return None
+            gate = "accepted"
+            return root, self.__session_token, generation
+        finally:
             if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "root_incomplete", active_generation=generation,
-                    outcome_generation=evidence[0], root_final_complete=final_complete,
-                    root_staging_complete=staging_complete,
+                final_complete, staging_complete = (
+                    root_outcome if type(root_outcome) is tuple and len(root_outcome) == 2 else (None, None)
                 )
-            return None
-        if diagnostic is None:
-            confirmed_delete = any(status == "confirmed_delete" for _, status, _ in
-                                   self.__move_invalidations_by_root.get((path_pair_id, root_name), {}).values())
-            delete_generation = None
-        else:
-            delete_generation = None
-            confirmed_delete = False
-            for captured_generation, status, _ in self.__move_invalidations_by_root.get(
-                    (path_pair_id, root_name), {}).values():
-                if status == "confirmed_delete":
-                    confirmed_delete = True
-                    delete_generation = captured_generation
-                    break
-        if confirmed_delete:
-            if diagnostic is not None:
                 self.__record_current_root_scan_source_gate(
-                    diagnostic, "confirmed_delete", active_generation=generation,
-                    outcome_generation=evidence[0], root_final_complete=final_complete,
-                    root_staging_complete=staging_complete,
-                    confirmed_delete_generation=delete_generation,
+                    diagnostic, gate, active_generation=generation, outcome_generation=outcome_generation,
+                    root_final_complete=final_complete, root_staging_complete=staging_complete,
+                    confirmed_delete_generation=delete_generation, source_root_present=source_present,
+                    source_root_matches=source_matches,
                 )
-            return None
-        root = self.__authoritative_by_pair.get(path_pair_id, {}).get(root_name)
-        if root is None:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "source_absent", active_generation=generation,
-                    outcome_generation=evidence[0], root_final_complete=final_complete,
-                    root_staging_complete=staging_complete,
-                        source_root_present=False, source_root_matches=False,
-                )
-            return None
-        source_matches = isinstance(root, SystemFile) and root.is_dir and root.name == root_name and \
-            root.path_pair_id == path_pair_id
-        if not source_matches:
-            if diagnostic is not None:
-                self.__record_current_root_scan_source_gate(
-                    diagnostic, "source_shape", active_generation=generation,
-                    outcome_generation=evidence[0], root_final_complete=final_complete,
-                    root_staging_complete=staging_complete,
-                    source_root_present=True, source_root_matches=False,
-                )
-            return None
-        if diagnostic is not None:
-            self.__record_current_root_scan_source_gate(
-                diagnostic, "accepted", active_generation=generation,
-                outcome_generation=evidence[0], root_final_complete=final_complete,
-                root_staging_complete=staging_complete, source_root_present=True,
-                source_root_matches=True,
-            )
-        return root, self.__session_token, generation
 
     def current_root_scan_proofs(self) -> dict[str, tuple[str, int]]:
         """Return proof tokens only for roots with accepted current source data."""
