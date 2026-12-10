@@ -66,6 +66,8 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-final-proof-retirement-active-scan",
     "held-native-payload-same-mount-final-proof-retirement-active-scan-cross-pair",
     "held-native-payload-same-mount-final-proof-retirement-active-scan-error",
+    "held-native-payload-same-mount-final-proof-retirement-local-scan",
+    "held-native-payload-same-mount-final-proof-retirement-local-scan-cross-pair",
     "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
     "held-native-payload-same-mount-intent-sync-stop", "held-native-payload-same-mount-intent-sync-refresh",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
@@ -119,6 +121,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         resume_refresh = resume_retirement and case.endswith("-refresh")
         resume_endpoint = resume_retirement and case.endswith("-endpoint")
         resume_active_scan = resume_retirement and "-active-scan" in case
+        resume_local_scan = resume_retirement and "-local-scan" in case
+        terminal_scan = resume_active_scan or resume_local_scan
         resume_error = resume_retirement and not resume_active_scan and case.endswith("-error")
         active_scan_error = resume_active_scan and case.endswith("-error")
         resume_unconfirmed = resume_changed or resume_refresh or resume_endpoint
@@ -623,22 +627,38 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     return lstat(path, *args, **kwargs)
 
                 prepare_state = persist._prepare_file
-                active_mutex_held = False
-                active_request_finished = Event()
+                scan_mutex_held = False
+                scan_request_finished = Event()
+                late_local_scan_requested = Event()
 
-                def held_active_scan(*args, **kwargs):
-                    nonlocal active_mutex_held
-                    selected_request = file_id in persist.final_move_succeeded_file_names and not entered.is_set()
+                def held_terminal_scan(*args, **kwargs):
+                    nonlocal scan_mutex_held
+                    selected_request = (file_id in persist.final_move_succeeded_file_names and not entered.is_set()
+                                        and (resume_active_scan or kwargs.get("caller") == "manual_move_retry"))
                     if selected_request:
-                        active_mutex.acquire()
-                        active_mutex_held = True
+                        scan_mutex.acquire()
+                        scan_mutex_held = True
                         entered.set()
-                    result = force_active_scan(*args, **kwargs)
+                    result = force_terminal_scan(*args, **kwargs)
                     if selected_request:
-                        active_request_finished.set()
+                        scan_request_finished.set()
                         if active_scan_error:
                             raise OSError(errno.EIO, "active scan wake failed")
+                    if (resume_local_scan and args == (pair,) and kwargs.get("caller") == "final_move"
+                            and controller._Controller__native_children.find(file_id) is None):
+                        late_local_scan_requested.set()
                     return result
+
+                def hold_handoff_final_stat(path, *args, **kwargs):
+                    if path == str(final) and not entered.is_set() and file_id in persist.final_move_succeeded_file_names:
+                        frame = sys._getframe(1)
+                        while frame is not None:
+                            if frame.f_code is handoff.__code__:
+                                entered.set()
+                                assert release.wait(5), "handoff Final stat barrier expired"
+                                break
+                            frame = frame.f_back
+                    return lstat(path, *args, **kwargs)
 
                 @contextmanager
                 def held_resume_retirement(path, serialize):
@@ -753,10 +773,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         return digest
 
                     journal_patch = patch.object(retirement_journal, "source_tree_snapshot", arrive_before_owned_rename)
-                if resume_active_scan:
-                    force_active_scan = active.force_scan
-                    active_mutex = active._ScannerProcess__scan_target_queue.mutex
-                    hold_native = patch.object(active, "force_scan", held_active_scan)
+                hold_handoff = nullcontext()
+                if terminal_scan:
+                    scanner = active if resume_active_scan else local
+                    force_terminal_scan = scanner.force_scan
+                    scan_mutex = scanner._ScannerProcess__scan_target_queue.mutex
+                    hold_native = patch.object(scanner, "force_scan", held_terminal_scan)
+                    if resume_local_scan:
+                        hold_handoff = patch.object(os, "lstat", hold_handoff_final_stat)
                 elif resume_retirement:
                     hold_native = patch.object(persist, "_prepare_file", held_resume_retirement)
                 elif directory_recovery_binding:
@@ -769,7 +793,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     hold_native = patch.object(shutil, "copyfile", held_copyfile)
                 else:
                     hold_native = patch.object(os, "scandir", held_scandir)
-                with hold_native, journal_patch, \
+                with hold_native, hold_handoff, journal_patch, \
                         patch.object(ControllerHandler, "_queue_action_timeout", return_value=3), \
                         patch.object(controller, "_Controller__source_has_lftp_temp_artifact", check_artifacts_before_publish), \
                         ThreadPoolExecutor(max_workers=1) as processing:
@@ -828,19 +852,23 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
                                 phase = ("directory recovery binding" if directory_recovery_binding else
                                          "active scan request" if resume_active_scan else
+                                         "early local scan request" if resume_local_scan else
                                          "folder resume retirement" if resume_retirement else
                                          "directory Final proof" if directory_final_proof else
                                          "metadata manifest" if same_mount else "artifact proof")
                                 pytest.fail(f"native Stage {phase} still owns the controller turn with peer Queue pending")
                         else:
                             work.result(timeout=0.5)
-                        if resume_active_scan:
+                        if terminal_scan:
                             assert retry.result(timeout=1).status_code == 200
                             assert not stage.exists() and final.stat().st_ino == original_inode
                             assert file_id in persist.final_move_succeeded_file_names
                             assert file_id not in ControllerPersist.from_file(persist_path).folder_resume_intents
                             attempt = controller._Controller__native_children.find(file_id)
                             assert retirement_journal.read(attempt.placement.binding.path)["phase"] == "settled"
+                            if resume_local_scan:
+                                local_scans = controller._Controller__progressive_local_scan_state
+                                assert local_scans.has_root_move_invalidation(pair, name)
                         elif directory_final_proof:
                             assert not retry.done(), "Retry Move replied before its physical proof"
                             assert not stage.exists() and final.stat().st_ino == original_inode
@@ -989,7 +1017,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                                 f"{scoped['records'][0]}, status polls "
                                                 f"{backend._status_with_private_census.call_count}, "
                                                 f"accepted {controller._Controller__last_lftp_statuses}")
-                                assert (resume_active_scan or not retry.done()) and not release.is_set()
+                                assert (terminal_scan or not retry.done()) and not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
                         if directory_final_proof or directory_intent_sync:
@@ -1001,7 +1029,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             overlap_response = _settle_request(overlapping, controller.process)
                             assert overlap_response.status_code == 409
                             assert overlap_response.text == "A child move is awaiting durable settlement"
-                            assert (resume_active_scan or not retry.done()) and not release.is_set()
+                            assert (terminal_scan or not retry.done()) and not release.is_set()
                         if same_mount_stop or intent_stop:
                             dequeued.clear()
                             stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
@@ -1034,8 +1062,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             before = tuple(map(topology, observed_roots))
                     finally:
                         release.set()
-                        if active_mutex_held:
-                            active_mutex.release()
+                        if scan_mutex_held:
+                            scan_mutex.release()
                     turn = (controller._Controller__process_commands if (
                         same_mount_refresh or intent_refresh or resume_refresh or resume_endpoint)
                             else controller.process)
@@ -1062,7 +1090,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         assert persist.folder_resume_intents.get(file_id) == expected_resume
                         assert ControllerPersist.from_file(persist_path).folder_resume_intents.get(file_id) == expected_resume
                     if resume_active_scan:
-                        assert active_request_finished.is_set()
+                        assert scan_request_finished.is_set()
+                    if resume_local_scan:
+                        assert not scan_request_finished.is_set()
+                        assert late_local_scan_requested.is_set()
+                        local.run_loop()
+                        controller.process()
+                        assert not local_scans.has_root_move_invalidation(pair, name)
                     if stop_after_retirement is not None:
                         assert _settle_request(stop_after_retirement, controller.process).status_code == 200
                     if resume_unconfirmed:
@@ -1157,6 +1191,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-same-mount-final-proof-retirement-active-scan",
             "held-native-payload-same-mount-final-proof-retirement-active-scan-cross-pair",
             "held-native-payload-same-mount-final-proof-retirement-active-scan-error",
+            "held-native-payload-same-mount-final-proof-retirement-local-scan",
+            "held-native-payload-same-mount-final-proof-retirement-local-scan-cross-pair",
             "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",

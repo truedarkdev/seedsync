@@ -10608,8 +10608,8 @@ class TestModelBuilder(unittest.TestCase):
         pair_id = "pair-a"
         file_id = ModelFile.build_file_id("release", pair_id)
         epoch = 1_700_000_000_000_000_000
-        for case in ("known_final", "deleted_final", "unknown_local", "explicit_stop", "reported_zero",
-                     "nonempty_stage"):
+        for case in ("known_final", "excluded_final", "changed_excluded_final", "wrong_exclusion",
+                     "deleted_final", "unknown_local", "explicit_stop", "reported_zero", "nonempty_stage"):
             with self.subTest(case=case):
                 builder = ModelBuilder()
                 remote = SystemFile("release", 100, True, mtime_ns=epoch + 2_000_000_000)
@@ -10619,12 +10619,20 @@ class TestModelBuilder(unittest.TestCase):
                     root.path_pair_id = pair_id
                 remote.add_child(SystemFile("retained.bin", 20, False, mtime_ns=epoch))
                 remote.add_child(SystemFile("active.bin", 80, False, mtime_ns=epoch))
-                final.add_child(SystemFile("retained.bin", 20, False, mtime_ns=epoch))
+                final.add_child(SystemFile(
+                    "retained.bin", 20, False,
+                    mtime_ns=epoch - 1_000_000_000 if case == "changed_excluded_final" else epoch,
+                ))
                 if case == "nonempty_stage":
                     active.add_child(SystemFile("active.bin", 0, False, is_staging=True, mtime_ns=epoch))
 
+                exclusions = {
+                    "excluded_final": frozenset({r"^retained\.bin$"}),
+                    "changed_excluded_final": frozenset({r"^retained\.bin$"}),
+                    "wrong_exclusion": frozenset({r"^active\.bin$"}),
+                }.get(case, frozenset())
                 status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
-                                       "release", "")
+                                       "release", "", mirror_exclusion_patterns=exclusions)
                 status.path_pair_id = pair_id
                 builder.set_remote_files([remote])
                 builder.set_local_files([final])
@@ -10642,13 +10650,13 @@ class TestModelBuilder(unittest.TestCase):
                     status.total_transfer_state = LftpJobStatus.TransferState(0, 100, 0, None, None)
                     builder.set_lftp_statuses([status])
                 builder.set_active_files([active])
-                expected = 20 if case == "known_final" else 0
+                expected = 20 if case in {"known_final", "excluded_final"} else 0
                 partial = builder.build_active_transfer_roots({file_id}).model.published_file(file_id)
                 full = builder.build_model().published_file(file_id)
                 self.assertEqual(expected, partial.local_size)
                 self.assertEqual(expected, full.local_size)
                 self.assertFalse(partial.complete_local_coverage or full.complete_local_coverage)
-                if case == "known_final":
+                if case in {"known_final", "excluded_final", "changed_excluded_final", "wrong_exclusion"}:
                     self.assertEqual(ModelFile.State.DOWNLOADING, partial.state)
                     self.assertEqual(expected, partial.transferred_size)
                     self.assertEqual(expected, full.transferred_size)
@@ -10661,6 +10669,12 @@ class TestModelBuilder(unittest.TestCase):
         epoch = 1_700_000_000_000_000_000
         cases = (
             ("final_only", 0, 0, "^final$", False, False, False, 60),
+            ("initial_zero_exact", 0, 100, "^final$", False, False, False, 60),
+            ("initial_zero_rounded", 0, 101, "^final$", False, False, False, 60),
+            ("initial_small_rounded", 10, 101, "^final$", False, False, False, 60),
+            ("initial_zero_changed", 0, 101, "^final$", True, False, False, 0),
+            ("initial_zero_overlap", 0, 101, "^final$", False, False, True, 0),
+            ("initial_zero_unknown", 0, 101, "^final$", False, False, False, 0),
             ("active_only", 10, 40, "^final$", False, False, False, 70),
             ("merged_split", 10, 40, "^final$", False, False, False, 70),
             ("whole_root", 70, 100, "^final$", False, False, False, 70),
@@ -10697,7 +10711,7 @@ class TestModelBuilder(unittest.TestCase):
                 builder.set_local_files([scanned])
                 if case == "refresh_after_queue":
                     self.assertEqual(("final",), builder.get_trusted_final_leaf_paths(file_id))
-                if case in {"unknown_local", "refresh_after_queue"}:
+                if case in {"unknown_local", "initial_zero_unknown", "refresh_after_queue"}:
                     builder.set_unknown_local_path_pair_ids({pair_id})
                 if case != "final_only":
                     active = SystemFile("release", 70 if overlap else 10, True, is_staging=True)
@@ -10711,13 +10725,14 @@ class TestModelBuilder(unittest.TestCase):
                     self.assertIs(effective, scanned if case == "final_only" else active)
 
                 option = "--exclude-glob" if case == "glob" else "--exclude"
-                status, = LftpJobStatusParser().parse(
+                listing = (
                     "[0] queue (sftp://user:@localhost)\n"
                     "sftp://user:@localhost/remote\n"
                     "Queue is running.\n"
                     f"[7] mirror -c {option} {pattern} /remote/release /local/ "
                     f"-- {raw}/{selected} ({raw * 100 // selected if selected else 0}%)\n"
                 )
+                status, = LftpJobStatusParser().parse(listing)
                 status.path_pair_id = "other-pair" if case == "other_status_pair" else pair_id
                 builder.set_lftp_statuses([status])
                 row = builder.build_model().get_file(file_id)
@@ -10725,6 +10740,14 @@ class TestModelBuilder(unittest.TestCase):
                 self.assertEqual((140 + expected, 240), (row.display_transferred_size,
                                                          row.display_size_total))
                 self.assertEqual((raw, selected), tuple(status.total_transfer_state[:2]))
+                if case.startswith("initial_"):
+                    update, = LftpJobStatusParser().parse(listing)
+                    update.path_pair_id = pair_id
+                    update.total_transfer_state = update.total_transfer_state._replace(speed=500)
+                    builder.set_lftp_statuses([update])
+                    overlay = builder.build_read_only_lftp_root_counter_overlays({file_id})
+                    self.assertIsNotNone(overlay)
+                    self.assertEqual(expected, overlay[file_id].transferred_size)
                 snapshots = builder._ModelBuilder__recent_live_transfer_snapshots
                 if case == "other_status_pair":
                     self.assertNotEqual(ModelFile.State.DOWNLOADING, row.state)
@@ -10787,7 +10810,7 @@ class TestModelBuilder(unittest.TestCase):
                     row = builder.build_model().get_file(file_id)
                     self.assertEqual((75, 215), (row.transferred_size, row.display_transferred_size))
 
-                    for raw, selected, expected_bytes in ((18, 140, 18), (0, 40, 60)):
+                    for raw, selected, expected_bytes in ((18, 140, 60), (0, 40, 60)):
                         report, = LftpJobStatusParser().parse(
                             "[0] queue (sftp://user:@localhost)\n"
                             "sftp://user:@localhost/remote\n"

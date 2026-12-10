@@ -26633,6 +26633,26 @@ class TestController(unittest.TestCase):
             for pair_id in ("pair-a", "pair-b"):
                 self.assertEqual(b"abcd", Path(temp_dir, pair_id, "stage", "resume.bin.lftp").read_bytes())
 
+    def test_startup_owner_snapshot_keeps_legacy_and_reads_named_pending_queues_once(self):
+        controller = self.controller
+
+        class CountingPendingQueues(type(controller._Controller__pending_queues)):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        pending = controller._Controller__queue_registry = CountingPendingQueues()
+        selected, peer = (ModelFile.build_file_id("same/child", pair) for pair in ("pair-a", "pair-b"))
+        for file_id in (selected, peer, "legacy/child"):
+            pending.admit(file_id, PendingQueueDispatch(time.monotonic()))
+
+        # The command-ignore argument must still keep the in-flight transport owner.
+        self.assertEqual({"same/child"}, controller._Controller__startup_recovery_owned_paths("pair-a", selected))
+        self.assertEqual(1, pending.scans)
+        self.assertIn("legacy/child", controller._Controller__startup_recovery_owned_paths(None))
+
     def test_scoped_startup_recovery_preserves_active_parent_and_pending_child_ownership(self):
         controller = self.controller
         pair_id = "pair-a"

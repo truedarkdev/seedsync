@@ -8306,8 +8306,10 @@ class Controller:
                 self.__publish_retry_move_completion(
                     root_file, MoveFromStagingResult.COMPLETED, already_proved_final=not live_retry,
                     resume_retirement_handled=attempt.resume_retirement_handled,
-                    wake_active_scan=False,
+                    request_scans=False,
                 )
+                # The Local scan can accept this root after the exact
+                # invalidation is finished at handoff.
                 attempt.wake_active_scan = partial(self.__wake_native_directory_active_scan, self.__active_scan_process)
             self.__reply_to_native_directory(attempt, CommandReply())
             move.handoff(lane, directory_publication_accepted=True, wake_active_scan=attempt.wake_active_scan)
@@ -10530,7 +10532,7 @@ class Controller:
 
     def __publish_retry_move_completion(
             self, file: ModelFile, result: MoveFromStagingResult, already_proved_final: bool,
-            *, resume_retirement_handled: bool = False, wake_active_scan: bool = True,
+            *, resume_retirement_handled: bool = False, request_scans: bool = True,
     ) -> None:
         self.__persist.move_failure_counts.pop(file.file_id, None)
         self._reset_move_retry_rebuild_gate(file.file_id)
@@ -10551,7 +10553,7 @@ class Controller:
         if result == MoveFromStagingResult.COMPLETED:
             self.__persist.final_move_succeeded_file_names.add(file.file_id)
             self._mark_successful_final_move_handoff(file.file_id)
-            if wake_active_scan:
+            if request_scans:
                 self._mark_current_process_final_publication(file.file_id)
             else:
                 self.__record_current_process_final_publication(file.file_id)
@@ -10580,7 +10582,7 @@ class Controller:
             file_id for file_id, count in self.__persist.move_failure_counts.items()
             if count >= Controller.__MAX_MOVE_FAILURES
         })
-        if not already_proved_final:
+        if request_scans and not already_proved_final:
             args = (file.path_pair_id,) if file.path_pair_id is not None else ()
             try:
                 force_scan_with_caller(self.__local_scan_process, *args, caller="manual_move_retry")
@@ -10802,7 +10804,9 @@ class Controller:
             self, path_pair_id: Optional[str], ignored_dispatch_file_id: Optional[str] = None,
     ) -> set[str]:
         busy_ids = self.__path_pair_busy_file_ids_locked(path_pair_id, ignored_dispatch_file_id)
-        busy_ids.update(self.__pending_queues)
+        if path_pair_id is None:
+            # The named-pair snapshot already includes matching pending dispatches.
+            busy_ids.update(self.__pending_queues)
         busy_ids.update(self.__deferred_queue_intents_map())
         busy_ids.update(getattr(self, "_Controller__accepted_child_resumes", {}))
         busy_ids.update(file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None)

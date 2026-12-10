@@ -75,8 +75,9 @@ from .retained_transfer_progress import (
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .split_root_progress import (
-    add_split_root_scan_credit, apply_local_only_union_progress, percent_of_root, project_split_root_counters,
-    retain_split_root_live_floor, split_root_stage_checkpoint_limit, transfer_with_root_bytes,
+    add_split_root_scan_credit, apply_local_only_union_progress, mirror_reports_subset, percent_of_root,
+    project_split_root_counters, retain_split_root_live_floor, split_root_stage_checkpoint_limit,
+    transfer_with_root_bytes,
 )
 from .validate import ValidateStatus
 
@@ -2664,18 +2665,21 @@ class ModelBuilder:
 
     def __running_mirror_final_bytes(
             self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
+            *, verify_counterless: bool = False,
     ) -> Optional[int]:
         if status is None or status.type != LftpJobStatus.Type.MIRROR or \
                 status.state != LftpJobStatus.State.RUNNING or status.file_id != file_id or \
                 status.path_pair_id is None or not status.mirror_exclusion_patterns:
             return None
 
-        # A partial denominator can be a discovery counter. Only matching the
-        # literal exclusions on this running job establishes disjoint credit.
-        subset_total = status.total_transfer_state.size_remote
         scanned = self.__local_file(file_id)
-        if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir or \
-                subset_total is None or not 0 <= subset_total < remote.size:
+        if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir:
+            return 0
+        raw_bytes, reported_total = status.total_transfer_state[:2]
+        # A whole-root report needs the proof only if Final can raise its floor.
+        if not mirror_reports_subset(reported_total, remote.size) and not (
+            verify_counterless if raw_bytes is None else raw_bytes < scanned.size
+        ):
             return 0
 
         local_refreshing = status.path_pair_id in self.__unknown_local_path_pair_ids
@@ -2773,9 +2777,13 @@ class ModelBuilder:
             checkpoint_bytes = staged_bytes if stage_limit is None else min(staged_bytes, stage_limit)
         if raw_bytes == 0 and matching_snapshot is not None:
             checkpoint_bytes = max(checkpoint_bytes, fresh_checkpoint_bytes)
+        mirror_stage_floor = resumed_mirror_stage_bytes if (
+            verified_mirror_final_bytes and root_size is not None
+            and not mirror_reports_subset(transfer_state.size_remote, root_size)
+        ) else None
         return add_split_root_scan_credit(
             transfer, root_size, final_bytes=final_bytes, checkpoint_bytes=checkpoint_bytes,
-            verified_mirror_subset=verified_mirror_subset,
+            verified_mirror_subset=verified_mirror_subset, mirror_stage_floor=mirror_stage_floor,
         )
 
     def adopt_local_root_scan_sources(self, sources: object) -> None:
@@ -4960,6 +4968,9 @@ class ModelBuilder:
             status.file_id == file_id and status.path_pair_id == existing.path_pair_id
             and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
             and status.total_transfer_state.size_local is None and status.total_transfer_state.percent_local is None
+            and (not status.mirror_exclusion_patterns or bool(self.__running_mirror_final_bytes(
+                file_id, remote, status, verify_counterless=True,
+            )))
         )
         selected_final = remote is not None and self.__selected_final_over_empty_stage(
             file_id, existing, remote, active, authority,

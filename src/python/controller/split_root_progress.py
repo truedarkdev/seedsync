@@ -25,6 +25,10 @@ def percent_of_root(size: int, root_size: int) -> int | None:
     return int(round(size * 100 / root_size)) if root_size > 0 else None
 
 
+def mirror_reports_subset(reported_total: int | None, root_size: int | None) -> bool:
+    return reported_total is not None and root_size is not None and 0 <= reported_total < root_size
+
+
 def transfer_with_root_bytes(
         transfer: _TransferState, root_size: int | None, size: int, *, keep_percent: bool = False,
 ) -> _TransferState:
@@ -113,14 +117,19 @@ def split_root_stage_checkpoint_limit(
 def add_split_root_scan_credit(
         transfer: _TransferState, root_size: int | None, *,
         final_bytes: int, checkpoint_bytes: int, verified_mirror_subset: bool,
+        mirror_stage_floor: int | None = None,
 ) -> _TransferState:
     # Scan and status both count staged bytes, so use the larger witness once.
     staged_bytes = max(transfer.size_local or 0, checkpoint_bytes)
     if not verified_mirror_subset and final_bytes == 0 and staged_bytes == (transfer.size_local or 0):
         return transfer
-    return transfer_with_root_bytes(
-        transfer, root_size, final_bytes + staged_bytes, keep_percent=root_size == 0,
-    )
+    if mirror_stage_floor is None:
+        root_bytes = final_bytes + staged_bytes
+    else:
+        # A whole-root report can already include Final. Only the independent
+        # Stage witnesses can be added to Final when calculating the minimum.
+        root_bytes = max(staged_bytes, final_bytes + max(mirror_stage_floor, checkpoint_bytes))
+    return transfer_with_root_bytes(transfer, root_size, root_bytes, keep_percent=root_size == 0)
 
 
 def apply_local_only_union_progress(
