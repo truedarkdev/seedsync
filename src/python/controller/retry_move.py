@@ -89,6 +89,7 @@ class RetiredRetryCollision:
     required_sources: frozenset[str]
     claimed_paths: tuple[str, ...]
     merge_receipt: MergedDirectorySync | None = None
+    merge_fallback: bool = False
 
     @property
     def merged_root(self) -> bool:
@@ -142,7 +143,7 @@ class RetryCollisionSettlement(CollisionTerminalFence):
         if self.merge_sync is not None:
             if self.command is None:
                 return self.RETRY_LATER
-            return replace(self.retired, merge_receipt=self.merge_sync) if confirmed else self.IO_FAILURE
+            return replace(self.retired, merge_receipt=self.merge_sync, merge_fallback=False) if confirmed else self.IO_FAILURE
         if confirmed:
             return self.retired
         if self.scan_deadline is not None and now >= self.scan_deadline:

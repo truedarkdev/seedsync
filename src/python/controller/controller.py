@@ -8035,10 +8035,9 @@ class Controller:
                     # newly appeared tree for normal collision admission.
                     return Controller.MoveFromStagingResult.DEFERRED
                 if (
-                        retry_first_claim is not None and required_collision_sources and
-                        len(required_collision_sources) == 1 and sys.platform.startswith("linux") and
-                        self.__prepare_single_retry_merge_claim(
-                            retry_first_claim, src, dst, next(iter(required_collision_sources)),
+                        retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux") and
+                        self.__prepare_next_retry_merge_claim(
+                            retry_first_claim, src, dst, required_collision_sources,
                         )
                 ):
                     return Controller.MoveFromStagingResult.DEFERRED
@@ -8048,6 +8047,7 @@ class Controller:
                 empty_merge = None
                 scan_floor = None
                 if retired_collision is not None and not retired_collision.required_sources and \
+                        not retired_collision.merge_fallback and \
                         local_root_invalidation is not None and isinstance(scanner, ScannerProcess) and \
                         self.__collision_lane_idle() and getattr(self, "_Controller__collision_settlement", None) is None:
                     snapshot = scanner.root_scan_authority_snapshot(retired_collision.authority.target.pair_id)
@@ -8056,10 +8056,15 @@ class Controller:
                         claim = retired_collision.claim
                         previous_stage = receipt.source if receipt is not None else claim.original
                         previous_final = receipt.final if receipt is not None else claim.destination
-                        stage_directory = os.path.dirname(previous_stage)
+                        stage_directory, final_directory = os.path.dirname(previous_stage), os.path.dirname(previous_final)
+                        remaining = dict(receipt.remaining_children).get(stage_directory) if receipt is not None else None
+                        if remaining:
+                            stage_directory = os.path.join(stage_directory, remaining[0])
+                            final_directory = os.path.join(final_directory, remaining[0])
                         if receipt is not None or stage_directory != src:
                             empty_merge = placement_publication.EmptyDirectoryMerge.bind(
-                                src, dst, stage_directory, os.path.dirname(previous_final), self._FINALIZED_RETRY_MAX_DEPTH,
+                                src, dst, stage_directory, final_directory, self._FINALIZED_RETRY_MAX_DEPTH,
+                                resume=receipt.remaining_children if receipt is not None else (),
                             )
                 merged = empty_merge.receipt if empty_merge is not None else self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
@@ -8704,8 +8709,9 @@ class Controller:
                 merge_tree = placement_publication.FirstCollisionTree.bind(
                     *owner.merge_roots, owner.source, owner.destination, self._FINALIZED_RETRY_MAX_DEPTH,
                 )
-                if merge_tree is None or not merge_tree.verify():
+                if merge_tree is None:
                     return None
+                merge_tree.verify()
             sidecar = collision_claim.prepare_sidecar(
                 owner.source, pair_id, owner.tracker, owner.trace.record_claim, owner.cancelled,
             )
@@ -9041,7 +9047,9 @@ class Controller:
         else:
             attempt.add_done_callback(lambda _: self.wake_process())
 
-    def __perform_empty_retry_merge(self, settlement: _CollisionSettlement, scope: RetryCollisionSettlement) -> bool:
+    def __perform_empty_retry_merge(
+            self, settlement: _CollisionSettlement, scope: RetryCollisionSettlement,
+    ) -> bool | placement_publication.EmptyMergeDisposition | placement_publication.MergedDirectorySync:
         if settlement.cancelled.is_set() or scope.empty_merge is None:
             return False
 
@@ -9234,6 +9242,11 @@ class Controller:
             (merging and not empty_merge) or scope.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
         )
         if isinstance(scope, RetryCollisionSettlement):
+            if empty_merge and not superseded and result is placement_publication.EmptyMergeDisposition.FALLBACK:
+                self.__commit_retry_collision(settlement, scope, replace(scope.retired, merge_fallback=True))
+                return
+            if empty_merge and isinstance(result, placement_publication.MergedDirectorySync):
+                scope.merge_sync = result
             decision = (scope.after_verification(
                 superseded=superseded or (empty_merge and result is False), confirmed=not sync_failed, now=time.monotonic(),
             )
@@ -10415,7 +10428,10 @@ class Controller:
         )
         return self.__prepare_collision_claim(owner, target.staging_root, target.final_root)
 
-    def __prepare_single_retry_merge_claim(self, intent: _RetryFirstClaim, stage: str, final: str, source: str) -> bool:
+    def __prepare_next_retry_merge_claim(
+            self, intent: _RetryFirstClaim, stage: str, final: str, candidates: set[str],
+    ) -> bool:
+        source = min(candidates, key=lambda path: os.path.relpath(path, stage).split(os.sep))
         relative = os.path.relpath(source, stage)
         destination = self.__safe_final_move_candidate(final, relative)
         if destination is None:

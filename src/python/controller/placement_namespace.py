@@ -2,11 +2,13 @@
 
 import errno
 import os
+import re
 
 
 _NOREPLACE_UNAVAILABLE = frozenset({errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP,
                                     getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)})
 _HARDLINK_COPY_ERRORS = _NOREPLACE_UNAVAILABLE | {errno.EPERM, errno.EACCES, errno.EMLINK}
+PRIVATE_COLLISION_ARTIFACT = re.compile(r"\.seedsync-retire-([0-9a-f]{48})(\.json)?")
 
 
 def rename_no_replace(src: str, dst: str) -> None:

@@ -18,7 +18,10 @@ from typing import Callable, Optional, Protocol, Tuple, cast
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
-from .placement_namespace import can_copy_instead_of_link, file_stamp, is_no_replace_capability_error, rename_no_replace
+from .placement_namespace import (
+    PRIVATE_COLLISION_ARTIFACT, can_copy_instead_of_link, file_stamp, is_no_replace_capability_error,
+    rename_no_replace,
+)
 from .retirement_journal import PreparedNativeRename
 from .placement_observation import _MoveMutationTracker, publication_clock, publication_elapsed, publication_timing
 from .private_move_copy import PreparedMoveCopy
@@ -384,9 +387,13 @@ class MergedDirectorySync:
 class _MergeDirectory:
     source: str
     final: str
-    source_identity: tuple[int, int]
+    source_stamp: tuple[int, int, int, int, int, int]
     final_identity: tuple[int, int]
     child: str | None
+
+    @property
+    def source_identity(self) -> tuple[int, int]:
+        return self.source_stamp[:2]
 
     def is_current(self) -> bool:
         return (_directory_identity(self.source) == self.source_identity and
@@ -397,6 +404,26 @@ class _MergeDirectory:
             children = (entry.name for entry in entries if entry.path != sidecar)
             return next(children, None) == self.child and next(children, None) is None
 
+    def stage_suffix(self, sidecar: str | None = None) -> tuple[str, ...] | None:
+        """Bind later siblings only when this child is the next merge action."""
+        expected = self.child
+        if expected is None:
+            return () if self.has_only_expected_stage_child(sidecar) else None
+        rest = []
+        seen = False
+        with os.scandir(self.source) as entries:
+            for entry in entries:
+                if entry.path == sidecar:
+                    continue
+                name = entry.name
+                if name < expected or PRIVATE_COLLISION_ARTIFACT.fullmatch(name) is not None:
+                    return None
+                if name == expected:
+                    seen = True
+                else:
+                    rest.append(name)
+        return tuple(sorted(rest)) if seen else None
+
 
 def _bind_merge_directories(
         source: str, final: str, parts: tuple[str, ...], leaf: str | None = None,
@@ -404,19 +431,32 @@ def _bind_merge_directories(
     directories = []
     for depth in range(len(parts) + 1):
         stage_dir, final_dir = os.path.join(source, *parts[:depth]), os.path.join(final, *parts[:depth])
-        stage_id, final_id = _directory_identity(stage_dir), _directory_identity(final_dir)
-        if stage_id is None or final_id is None:
+        stage_info, final_id = os.lstat(stage_dir), _directory_identity(final_dir)
+        if not stat.S_ISDIR(stage_info.st_mode) or final_id is None:
             return None
         child = parts[depth] if depth < len(parts) else leaf
-        directories.append(_MergeDirectory(stage_dir, final_dir, stage_id, final_id, child))
+        directories.append(_MergeDirectory(stage_dir, final_dir, file_stamp(stage_info), final_id, child))
     return tuple(directories)
+
+
+def _stage_merge_order(
+        directories: tuple[_MergeDirectory, ...], sidecar: str | None = None,
+) -> tuple[tuple[str, ...], ...] | None:
+    later_siblings = []
+    for directory in directories:
+        rest = directory.stage_suffix(sidecar) if directory.is_current() else None
+        if rest is None:
+            return None
+        later_siblings.append(rest)
+    return tuple(later_siblings)
 
 
 @dataclass(frozen=True)
 class FirstCollisionTree:
-    """A merge that can only perform its first private leaf claim."""
+    """A merge prefix ending at the next collision leaf and its later siblings."""
 
     directories: tuple[_MergeDirectory, ...]
+    later_siblings: tuple[tuple[str, ...], ...]
 
     @classmethod
     def bind(
@@ -426,26 +466,31 @@ class FirstCollisionTree:
         if parts is None or len(parts) > max_depth or os.path.join(final, *parts) != destination:
             return None
         directories = _bind_merge_directories(stage, final, parts[:-1], parts[-1])
-        return cls(directories) if directories is not None else None
+        if directories is None:
+            return None
+        later_siblings = _stage_merge_order(directories)
+        return cls(directories, later_siblings) if later_siblings is not None else None
 
-    def verify(self, sidecar: str | None = None) -> bool:
-        def exact_stage_chain() -> bool:
-            return all(directory.is_current() and directory.has_only_expected_stage_child(sidecar)
-                       for directory in self.directories)
+    def verify(self, sidecar: str | None = None) -> None:
+        def exact_stage_chain() -> None:
+            if _stage_merge_order(self.directories, sidecar) != self.later_siblings:
+                raise OSError(errno.EAGAIN, "collision merge namespace changed during verification",
+                              self.directories[0].source)
 
-        if not exact_stage_chain():
-            return False
+        exact_stage_chain()
         root = self.directories[0]
         reject_nested_mounts_or_reparse_points(root.source)
         reject_nested_mounts_or_reparse_points(root.final)
         _reject_linux_nested_mounts(root.source)
         _reject_linux_nested_mounts(root.final)
-        if not exact_stage_chain():
-            raise OSError(errno.EAGAIN, "collision merge namespace changed during verification", root.source)
-        return True
+        exact_stage_chain()
 
 
 DirectoryRemoval = Callable[[Callable[[], bool]], bool]
+
+
+class EmptyMergeDisposition(Enum):
+    FALLBACK = auto()
 
 
 @dataclass(frozen=True)
@@ -454,10 +499,13 @@ class EmptyDirectoryMerge:
 
     receipt: MergedDirectorySync
     directories: tuple[_MergeDirectory, ...]
+    resume: tuple[tuple[str, tuple[str, ...]], ...]
+    max_depth: int
 
     @classmethod
     def bind(
             cls, source: str, final: str, source_directory: str, final_directory: str, max_depth: int,
+            *, resume: tuple[tuple[str, tuple[str, ...]], ...] = (),
     ) -> EmptyDirectoryMerge | None:
         if not sys.platform.startswith("linux") or os.rmdir not in os.supports_dir_fd:
             return None
@@ -473,27 +521,55 @@ class EmptyDirectoryMerge:
             receipt = MergedDirectorySync.bind(last.source, last.final)
             if receipt is None:
                 return None
-            remaining = tuple(
-                (directory.source, () if index == len(parts) - 1 else (parts[index],))
-                for index, directory in enumerate(directories[:-1])
-            )
-            plan = cls(replace(receipt, remaining_children=remaining), directories)
-            return plan if plan.is_current() else None
+            return cls(receipt, directories, resume, max_depth)
         except OSError:
             return None
 
-    def is_current(self) -> bool:
-        if not self._directories_current():
-            return False
-        return all(directory.has_only_expected_stage_child() for directory in self.directories)
-
-    def _directories_current(self) -> bool:
-        return all(directory.is_current() for directory in self.directories)
+    def _leading_empty_directory(self) -> tuple[_MergeDirectory, ...] | None:
+        """Descend only through the next names that are ordinary on both sides."""
+        directories = list(self.directories)
+        while len(directories) <= self.max_depth + 1:
+            current = directories[-1]
+            with os.scandir(current.source) as entries:
+                children = tuple(sorted(entry.name for entry in entries))
+            if not children:
+                return tuple(directories)
+            if any(PRIVATE_COLLISION_ARTIFACT.fullmatch(name) is not None for name in children):
+                return None
+            child = children[0]
+            stage, final = os.path.join(current.source, child), os.path.join(current.final, child)
+            try:
+                stage_info, final_id = os.lstat(stage), _directory_identity(final)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISDIR(stage_info.st_mode) or final_id is None:
+                return None
+            directories[-1] = replace(current, child=child)
+            directories.append(_MergeDirectory(stage, final, file_stamp(stage_info), final_id, None))
+        return None
 
     def remove_and_sync(
             self, tracker: _MoveMutationTracker, commit: Callable[[DirectoryRemoval], bool],
-    ) -> bool:
-        receipt = self.receipt
+    ) -> bool | EmptyMergeDisposition | MergedDirectorySync:
+        if not all(file_stamp(os.lstat(directory.source)) == directory.source_stamp for directory in self.directories):
+            return False
+        directories = self._leading_empty_directory()
+        if directories is None:
+            return EmptyMergeDisposition.FALLBACK
+        order = _stage_merge_order(directories)
+        if order is None:
+            return EmptyMergeDisposition.FALLBACK if all(directory.is_current() for directory in directories) else False
+        previous = dict(self.resume)
+        for directory, later in zip(directories, order):
+            current = (directory.child, *later) if directory.child is not None else later
+            if directory.source in previous and previous[directory.source] != current:
+                # The synchronous continuation keeps the earlier inventory and
+                # its established partial-progress result on a changed tree.
+                return EmptyMergeDisposition.FALLBACK
+        leaf = directories[-1]
+        receipt = self.receipt if leaf.source == self.receipt.source else MergedDirectorySync.bind(leaf.source, leaf.final)
+        if receipt is None:
+            return False
         parent, name = os.path.split(receipt.source)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         parent_fd = os.open(parent, flags)
@@ -501,19 +577,20 @@ class EmptyDirectoryMerge:
             leaf_fd = os.open(name, flags, dir_fd=parent_fd)
             try:
                 parent_info, leaf_info = os.fstat(parent_fd), os.fstat(leaf_fd)
-                leaf_identity = self.directories[-1].source_identity
+                leaf_identity = leaf.source_identity
                 if (parent_info.st_dev, parent_info.st_ino) != receipt.stage_parent_identity or \
-                        (leaf_info.st_dev, leaf_info.st_ino) != leaf_identity or not self.is_current():
+                        (leaf_info.st_dev, leaf_info.st_ino) != leaf_identity or \
+                        _stage_merge_order(directories) != order:
                     return False
-                root = self.directories[0]
+                root = directories[0]
                 source_root, final_root = root.source, root.final
                 reject_nested_mounts_or_reparse_points(source_root)
                 reject_nested_mounts_or_reparse_points(final_root)
-                if not self.is_current():
+                if _stage_merge_order(directories) != order:
                     return False
 
                 def remove(permit: Callable[[], bool]) -> bool:
-                    if not self._directories_current():
+                    if not all(directory.is_current() for directory in directories):
                         return False
                     _reject_linux_nested_mounts(source_root)
                     _reject_linux_nested_mounts(final_root)
@@ -533,7 +610,11 @@ class EmptyDirectoryMerge:
         finally:
             os.close(parent_fd)
         receipt.sync()
-        return True
+        remaining = tuple(
+            (directory.source, ((directory.child,) if index < len(directories) - 2 else ()) + order[index])
+            for index, directory in enumerate(directories[:-1])
+        )
+        return replace(receipt, remaining_children=remaining)
 
 
 def copy_to_publish_temporary(

@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import errno
 import os
-import re
 import stat
 import sys
 from logging import Logger
 
 from . import collision_claim
-from .placement_namespace import file_stamp
+from .placement_namespace import PRIVATE_COLLISION_ARTIFACT, file_stamp
 from .placement_observation import _MoveMutationTracker
 from .storage_geometry import path_is_within
 
 
-_PRIVATE_CLAIM = re.compile(r"\.seedsync-retire-([0-9a-f]{48})(\.json)?")
 _MAX_REUSED_NAMES = 1024
 
 
@@ -72,7 +70,7 @@ def recover_and_list_children(
     sidecars: dict[str, str] = {}
     with os.scandir(source) as entries:
         for entry in entries:
-            match = _PRIVATE_CLAIM.fullmatch(entry.name)
+            match = PRIVATE_COLLISION_ARTIFACT.fullmatch(entry.name)
             if match is None:
                 if names is not None:
                     names.append(entry.name)
@@ -94,7 +92,7 @@ def recover_and_list_children(
     with os.scandir(source) as entries:
         return tuple(sorted(
             entry.name for entry in entries
-            if entry.path not in active_paths and _PRIVATE_CLAIM.fullmatch(entry.name) is None
+            if entry.path not in active_paths and PRIVATE_COLLISION_ARTIFACT.fullmatch(entry.name) is None
         ))
 
 
