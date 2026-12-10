@@ -98,11 +98,11 @@ class PublicationFence(Protocol):
     def publish_no_replace(self, operation: Callable[[], object]) -> bool: ...
 
 
-class CopyPlacementBoundary(PublicationFence, Protocol):
+class CopyPlacement(Protocol):
     def copy_private(self, operation: Callable[[], object]) -> object: ...
 
 
-class PreparedCopyBoundary(CopyPlacementBoundary, Protocol):
+class PreparedCopyPlacement(CopyPlacement, Protocol):
     def private_copy_root(self, source: str, dest: str, source_kind: int) -> str | None: ...
     def owns_prepared_copy(self, source: str, dest: str) -> bool: ...
     def prepare_copy(self, admission: MoveCopyAdmission,
@@ -1508,8 +1508,8 @@ def _clean_scratch(
 def publish_staging_no_replace(
         src: str, dst: str,
         mutation_tracker: Optional[_MoveMutationTracker] = None,
-        automatic_move_boundary: CopyPlacementBoundary | None = None,
-        *, retirement: RetirementBinding | None = None,
+        automatic_move_boundary: PublicationFence | None = None,
+        *, copy_placement: CopyPlacement | None = None, retirement: RetirementBinding | None = None,
         final_verifier: FinalVerificationOwner | None = None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
         prepared_native: PreparedNativeRename | None = None,
@@ -1529,6 +1529,9 @@ def publish_staging_no_replace(
     journal_path, retirement_context, retirement_roots = (
         (retirement.path, retirement.context, retirement.roots) if retirement is not None else (None, None, None)
     )
+    if copy_placement is None:
+        # Child and Retry Move boundaries retain their anchored copy operations.
+        copy_placement = cast(CopyPlacement | None, automatic_move_boundary)
     proof_reader = getattr(automatic_move_boundary, "pending_regular_proof", None)
     pending_regular = proof_reader() if callable(proof_reader) else None
     try:
@@ -1540,11 +1543,11 @@ def publish_staging_no_replace(
     except FileNotFoundError:
         # Missing public staging still requires exact journal recovery.
         source_kind = None
-    private_copy_root = getattr(automatic_move_boundary, "private_copy_root", None)
+    private_copy_root = getattr(copy_placement, "private_copy_root", None)
     prepared_root = private_copy_root(src, dst, source_kind) if source_kind is not None and (
         stat.S_ISDIR(source_kind) or stat.S_ISREG(source_kind)
     ) and callable(private_copy_root) else None
-    copy_owner = cast(PreparedCopyBoundary, automatic_move_boundary) if isinstance(prepared_root, str) else None
+    copy_owner = cast(PreparedCopyPlacement, copy_placement) if isinstance(prepared_root, str) else None
     captured_copy = captured_stage if isinstance(captured_stage, RetryStageCopy) else None
     captured_rename = captured_stage if isinstance(captured_stage, RetryStageRename) else None
     directory = (
@@ -1672,8 +1675,7 @@ def publish_staging_no_replace(
                 assert final_verifier is not None
                 if not final_verifier.run_if_scope_current():
                     raise MovePublicationDeferred()
-            cleanup_private = getattr(automatic_move_boundary, "cleanup_private", None) \
-                if automatic_move_boundary is not None else None
+            cleanup_private = getattr(copy_placement, "cleanup_private", None)
             if not callable(cleanup_private):
                 cleanup_private = None
             remove_published_source(
@@ -1834,11 +1836,11 @@ def publish_staging_no_replace(
                 copy_operation = partial(copy_to_publish_temporary, src, destination_parent)
                 if mutation_tracker is not None:
                     copy_operation = partial(copy_operation, mutation_tracker=mutation_tracker, destination_path=dst)
-                if automatic_move_boundary is None:
+                if copy_placement is None:
                     temporary_path, temporary_root = copy_operation()
                 else:
                     temporary_path, temporary_root = cast(
-                        tuple[str, str | None], automatic_move_boundary.copy_private(copy_operation),
+                        tuple[str, str | None], copy_placement.copy_private(copy_operation),
                     )
         except MovePublicationDeferred:
             raise

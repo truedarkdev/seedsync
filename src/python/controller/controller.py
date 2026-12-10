@@ -7430,7 +7430,9 @@ class Controller:
                 getattr(self, "_Controller__collision_settlement", None) is None:
             merge_sync = placement_publication.MergedDirectorySync.bind(src, dst)
         placement_publication.reject_nested_mounts_or_reparse_points(src)
-        scratch_reader = getattr(automatic_move_boundary, "active_scratch_directory", None)
+        copy_placement = (automatic_move_boundary.copy_placement if isinstance(automatic_move_boundary, _AutomaticMoveBoundary)
+                          else automatic_move_boundary)
+        scratch_reader = getattr(copy_placement, "active_scratch_directory", None)
         scratch = scratch_reader() if callable(scratch_reader) else None
         placement_publication.reject_nested_mounts_or_reparse_points(dst, ignored_private_directory=scratch if isinstance(scratch, str) else None)
         claim_before_settle = getattr(self, "_Controller__collision_compare_claim", None)
@@ -7794,7 +7796,7 @@ class Controller:
                 prepare = None
                 if (isinstance(automatic_move_boundary, _AutomaticMoveBoundary) and path_pair_id is not None
                         and os.path.basename(name) == name and isinstance(self.__local_scan_process, ScannerProcess)):
-                    lane = automatic_move_boundary.directory_recovery_attempt()
+                    lane = automatic_move_boundary.copy_placement.directory_recovery_attempt()
                     if lane is not None:
                         prepare = lambda: self.__check_copy_retirement(
                             lane, name, path_pair_id, CopyRecoveryPaths(src, dst, journal_path, roots, retirement_context),
@@ -9743,7 +9745,7 @@ class Controller:
     def __publish_staging_no_replace(
             src: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
-            automatic_move_boundary: placement_publication.CopyPlacementBoundary | None = None,
+            automatic_move_boundary: placement_publication.PublicationFence | None = None,
             *, retirement: placement_publication.RetirementBinding | None = None,
             native_directory: NativeChildPlacement | None = None,
     ) -> None:
@@ -9752,6 +9754,8 @@ class Controller:
         native = child.native_placement if child is not None else None
         return placement_publication.publish_staging_no_replace(
             src, dst, mutation_tracker, automatic_move_boundary, retirement=retirement,
+            copy_placement=(automatic_move_boundary.copy_placement
+                            if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None),
             final_verifier=manual, native_retirement=child.native_retirement if child is not None else None,
             prepared_native=native.prepared if native is not None else None,
             rejected_native=native.fallback if native is not None and native_directory is None else None,

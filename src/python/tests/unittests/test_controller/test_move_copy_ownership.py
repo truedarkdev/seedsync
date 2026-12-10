@@ -5,13 +5,15 @@ import json
 import logging
 from pathlib import Path
 import shutil
+import stat
 from threading import Event
 import time
 
 import pytest
 
 from controller import retirement_journal
-from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
+from controller.move_copy_ownership import AutomaticCopyPlacement, MoveCopyAdmission, MoveCopyOwnership
+from controller.placement_completion import MoveBinding
 from controller.private_move_copy import PrivateMoveCopy
 from model import ModelFile
 
@@ -54,6 +56,69 @@ def _start(attempt, source, final, copy=shutil.copy2):
     admission = MoveCopyAdmission(str(source), str(final / source.name), str(final),
                                  retirement_journal.source_tree_witness(str(source)), final.stat())
     assert attempt.prepare(("fixture",), admission, copy, admission.stage_is_current) is None
+
+
+def test_automatic_copy_preparation_retains_exact_scope_until_cleanup(tmp_path):
+    final, stage = (tmp_path / name for name in ("final", "stage"))
+    source, destination = stage / "folder" / "payload", final / "folder" / "payload"
+    source.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True)
+    source.write_bytes(b"selected payload")
+    file_id = ModelFile.build_file_id("folder", "pair")
+    binding = MoveBinding(2, 4, str(final), str(stage))
+    witness = source.stat()
+    remote = (witness.st_size, witness.st_mtime_ns)
+    ownership = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
+    trace = []
+
+    def run_unlocked(operation):
+        return operation()
+
+    def fail_copy():
+        raise OSError("copy failed")
+
+    try:
+        ownership.configure(str(tmp_path / "settings.cfg"), {"pair": (str(final), str(stage))})
+        attempt = ownership.root_attempt("pair", file_id)
+        owner = AutomaticCopyPlacement("folder", True, binding, attempt, remote, run_unlocked,
+                                       lambda *event: trace.append(event))
+        assert owner.directory_recovery_attempt() is attempt
+        assert owner.private_copy_root(str(source.parent), str(destination.parent), stat.S_IFDIR) == str(final)
+        assert owner.private_copy_root(str(source), str(destination), stat.S_IFREG) == str(destination.parent)
+        assert owner.private_copy_root(str(source.parent), str(destination.parent), stat.S_IFREG) is None
+        assert owner.private_copy_root(str(source), str(final / "other" / source.name), stat.S_IFREG) is None
+        (stage / "folder" / "alias").symlink_to(source.parent, target_is_directory=True)
+        assert owner.private_copy_root(str(source.parent / "alias" / source.name),
+                                       str(destination.parent / "alias" / destination.name), stat.S_IFREG) is None
+
+        admission = MoveCopyAdmission(str(source), str(destination), str(destination.parent),
+                                      retirement_journal.source_tree_witness(str(source)), destination.parent.stat())
+        assert owner.prepare_copy(admission, shutil.copy2) is None
+        _wait(lambda: ownership.take_root_ready_signal("pair", file_id))
+        assert ownership.has_current_root("pair", file_id, binding, remote)
+        assert owner.owns_prepared_copy(str(source), str(destination))
+        assert not owner.owns_prepared_copy(str(source), str(destination.with_name("other")))
+        assert owner.verify_prepared_copy() and owner.active_scratch_directory()
+        owner.bind_prepared_source(admission.stage_is_current)
+        assert owner.prepared_source_current()
+        replacement = source.with_name("replacement")
+        replacement.write_bytes(b"new Stage custody")
+        replacement.replace(source)
+        assert not owner.prepared_source_current()
+        owner.finish_prepared_copy()
+        assert owner.prepared_source_current is None
+        _wait(lambda: not owner.owns_prepared_copy(str(source), str(destination)))
+        assert source.read_bytes() == b"new Stage custody" and not destination.exists()
+
+        assert owner.copy_private(lambda: "private bytes") == "private bytes"
+        with pytest.raises(OSError, match="copy failed"):
+            owner.copy_private(fail_copy)
+        assert [(phase, outcome) for phase, outcome, _, _ in trace] == [
+            ("copy_yield", "started"), ("copy_reacquired", "ready"),
+            ("copy_yield", "started"), ("copy_reacquired", "failed"),
+        ]
+    finally:
+        ownership.close()
 
 
 def test_recovers_legacy_and_both_scoped_ticket_namespaces(tmp_path):

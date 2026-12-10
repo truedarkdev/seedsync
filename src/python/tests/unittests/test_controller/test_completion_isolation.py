@@ -15,6 +15,7 @@ from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
 from controller.placement_completion import MoveBinding
+from controller.move_copy_ownership import AutomaticCopyPlacement
 import controller.scan.multi_path_active_scanner as active_module
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.scanner_process import ScannerProcess, ScannerResult
@@ -140,8 +141,11 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
     boundary._AutomaticMoveBoundary__file = ModelFile("sample", folder)
     boundary._AutomaticMoveBoundary__pending_regular = None
     boundary._AutomaticMoveBoundary__requires_pending_regular = False
-    boundary._AutomaticMoveBoundary__private_copy = None
-    boundary._AutomaticMoveBoundary__publication_binding = MoveBinding(0, 0, str(final), str(staging))
+    binding = MoveBinding(0, 0, str(final), str(staging))
+    boundary._AutomaticMoveBoundary__publication_binding = binding
+    boundary.copy_placement = AutomaticCopyPlacement(
+        "sample", folder, binding, None, (), lambda operation: operation(), lambda *_: None,
+    )
     boundary.publication_scope = boundary.final_publication = None
 
     def publish(operation):

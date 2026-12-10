@@ -18854,7 +18854,7 @@ class TestModelUpdater(unittest.TestCase):
                 if not allow_copy_to_finish.wait(5):
                     raise TimeoutError("test copy was not released")
 
-            automatic_move_boundary.copy_private(wait_for_copy)
+            automatic_move_boundary.copy_placement.copy_private(wait_for_copy)
             return Controller.MoveFromStagingResult.COMPLETED
 
         bind_automatic_placement_observation(controller)
@@ -18985,9 +18985,9 @@ class TestModelUpdater(unittest.TestCase):
             try:
                 admission = MoveCopyAdmission(str(payload), str(target / payload.name), str(target),
                                              retirement_journal.source_tree_witness(str(payload)), target.stat())
-                self.assertIsNone(boundary.prepare_copy(admission, held_copy))
+                self.assertIsNone(boundary.copy_placement.prepare_copy(admission, held_copy))
                 self.assertTrue(copy_started.wait(5))
-                self.assertTrue(boundary.owns_prepared_copy(str(payload), str(target / payload.name)))
+                self.assertTrue(boundary.copy_placement.owns_prepared_copy(str(payload), str(target / payload.name)))
                 listener = MagicMock()
                 model.add_listener(listener)
 
@@ -19027,7 +19027,7 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual("stopped", Controller._model_record_visible_state(stopped))
 
                 # Existing verified Final still supplies the terminal state after owner retirement.
-                boundary.finish_prepared_copy()
+                boundary.copy_placement.finish_prepared_copy()
                 controller._Controller__persist.stopped_file_names.clear()
                 controller._Controller__is_explicitly_stopped.return_value = False
                 builder.request_rebuild()
@@ -19071,7 +19071,7 @@ class TestModelUpdater(unittest.TestCase):
                 if not allow_copy_to_finish.wait(5):
                     raise TimeoutError("test copy was not released")
 
-            automatic_move_boundary.copy_private(wait_for_copy)
+            automatic_move_boundary.copy_placement.copy_private(wait_for_copy)
             return Controller.MoveFromStagingResult.COMPLETED
 
         bind_automatic_placement_observation(controller)
@@ -19304,7 +19304,7 @@ class TestModelUpdater(unittest.TestCase):
                 if not allow_copy_to_finish.wait(5):
                     raise TimeoutError("test copy was not released")
 
-            automatic_move_boundary.copy_private(wait_for_copy)
+            automatic_move_boundary.copy_placement.copy_private(wait_for_copy)
             return Controller.MoveFromStagingResult.COMPLETED
 
         bind_automatic_placement_observation(controller)

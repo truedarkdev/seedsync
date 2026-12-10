@@ -21,7 +21,7 @@ import stat
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
 from itertools import islice
 from types import SimpleNamespace
 from enum import Enum
@@ -152,7 +152,7 @@ from .scan.source_settlement import (
 )
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
-from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
+from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
 from .placement_completion import (
@@ -160,7 +160,6 @@ from .placement_completion import (
 )
 from .placement_manifest import TreeManifest
 from .settled_copy_recovery import CopyRecoverySource
-from .private_move_copy import PreparedMoveCopy
 
 
 # This private, opt-in stream is separate from the lossy breadcrumb queue.
@@ -3277,11 +3276,9 @@ class _AutomaticMoveBoundary:
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
             native_only: bool = False,
     ) -> None:
-        self.__updater = updater
         self.__controller = controller
-        self.__timed_model_lock = timed_model_lock
         self.__file = file
-        self.__poll_correlation = poll_correlation
+        self.__trace = partial(self.__record, updater, file.file_id, poll_correlation)
         self.__requires_pending_regular = require_pending_regular
         self.native_only = native_only
         self.publication_scope: Optional[MovePublicationScope] = None
@@ -3290,9 +3287,12 @@ class _AutomaticMoveBoundary:
         self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
         provider = getattr(controller, "_automatic_root_copy_attempt", None)
         attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
-        self.__private_copy = attempt if isinstance(attempt, MoveCopyAttempt) else None
-        self.__copy_publication_source = _copy_publication_source(file) if self.__private_copy is not None else None
-        self.__prepared_source_current: Optional[Callable[[], bool]] = None
+        if not isinstance(attempt, MoveCopyAttempt):
+            attempt = None
+        self.copy_placement = AutomaticCopyPlacement(
+            file.name, getattr(file, "is_dir", False), self.__publication_binding, attempt,
+            _copy_publication_source(file) if attempt is not None else (), timed_model_lock.run_unlocked, self.__trace,
+        )
         refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
         if refresh_lock is None:
             self.__snapshot = self.__capture_authority()
@@ -3312,7 +3312,9 @@ class _AutomaticMoveBoundary:
         proof = _pending_regular_proof_current(self.__controller, self.__file.file_id, scope.fence if scope else None)
         return self.__controller._observe_automatic_placement(self.__file, proof)
 
-    def __record(self, phase: str, decision: str, reason: Optional[str] = None,
+    @staticmethod
+    def __record(updater: "ModelUpdater", file_id: str, poll_correlation: Optional[str],
+                 phase: str, decision: str, reason: Optional[str] = None,
                  duration_ms: Optional[int] = None,
                  changed_dimensions: Optional[tuple[str, ...]] = None) -> None:
         details: dict[str, object] = {
@@ -3336,9 +3338,8 @@ class _AutomaticMoveBoundary:
         if type(duration_ms) is int and duration_ms >= 0:
             details["duration_ms"] = min(duration_ms, 600_000)
         try:
-            self.__updater._record_completion_gate_breadcrumb(
-                self.__file.file_id, "automatic_move_copy_boundary", details,
-                poll_correlation=self.__poll_correlation,
+            updater._record_completion_gate_breadcrumb(
+                file_id, "automatic_move_copy_boundary", details, poll_correlation=poll_correlation,
             )
         except Exception:
             pass
@@ -3373,98 +3374,29 @@ class _AutomaticMoveBoundary:
         if receipt is not None:
             self.final_publication = receipt
 
-    def copy_private(self, operation: Callable[[], object]) -> object:
-        started_ns = time.monotonic_ns()
-        self.__record("copy_yield", "started")
-        succeeded = False
-        try:
-            result = self.__timed_model_lock.run_unlocked(operation)
-            succeeded = True
-            return result
-        finally:
-            elapsed_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
-            self.__record(
-                "copy_reacquired", "ready" if succeeded else "failed",
-                None if succeeded else "copy_failed", int(elapsed_ms),
-            )
-
-    def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
-        if self.__private_copy is None or not self.__private_copy.available():
-            return None
-        _, _, final_root, staging_root = self.__publication_binding
-        name = self.__file.name
-        if not isinstance(final_root, str) or not isinstance(staging_root, str) or os.path.basename(name) != name:
-            return None
-        final_root, staging_root = os.path.realpath(final_root), os.path.realpath(staging_root)
-        relative = os.path.relpath(source, staging_root)
-        if relative != os.path.relpath(dest, final_root) or relative.split(os.sep, 1)[0] != name:
-            return None
-        if relative == name and not stat.S_ISDIR(source_kind):
-            # Keep the existing standalone regular publication path.
-            return None
-        if relative != name and not self.__file.is_dir:
-            return None
-        if os.path.realpath(os.path.dirname(source)) != os.path.dirname(source) or \
-                os.path.realpath(os.path.dirname(dest)) != os.path.dirname(dest):
-            return None
-        return os.path.dirname(dest)
-
-    def directory_recovery_attempt(self) -> Optional[MoveCopyAttempt]:
-        return self.__private_copy if self.__file.is_dir else None
-
     def directory_recovery_source(self) -> CopyRecoverySource | None:
         published = self.__snapshot.published_snapshot
         if not self.__file.is_dir or not published.known or published.file is None or self.__requires_pending_regular:
             return None
         return CopyRecoverySource(published.job_identity, self.__file.remote_size, self.__file.remote_modified_timestamp)
 
-    def active_scratch_directory(self) -> Optional[str]:
-        return self.__private_copy.scratch_directory() if self.__private_copy else None
-
-    def owns_prepared_copy(self, source: str, dest: str) -> bool:
-        return self.__private_copy is not None and self.__private_copy.owns(
-            self.__publication_binding + (source, dest),
-        )
-
-    def prepare_copy(self, admission: MoveCopyAdmission,
-                     copy_file: Callable[[str, str], str]) -> Optional[PreparedMoveCopy]:
-        assert self.__private_copy is not None
-        return self.__private_copy.prepare(
-            self.__publication_binding + (admission.source, admission.destination), admission,
-            copy_file, admission.stage_is_current, publication_source=self.__copy_publication_source,
-        )
-
-    def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
-        self.__prepared_source_current = is_current
-
-    def finish_prepared_copy(self) -> None:
-        self.__prepared_source_current = None
-        if self.__private_copy is not None:
-            self.__private_copy.discard()
-
-    def verify_prepared_copy(self) -> bool:
-        return self.__private_copy is not None and self.__private_copy.verify_ready()
-
-    def cleanup_private(self, operation: Callable[[], object]) -> object:
-        """Yield only deletion of a validated, private source claim."""
-        return self.__timed_model_lock.run_unlocked(operation)
-
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
         try:
             denial = self.__publication_gate.publish(
                 operation, capture_authority=self.__capture_authority, require_regular_proof=self.__requires_pending_regular,
-                fence_bound=self.publication_scope is not None, prepared_source_current=self.__prepared_source_current,
+                fence_bound=self.publication_scope is not None,
+                prepared_source_current=self.copy_placement.prepared_source_current,
             )
         except BaseException:
-            self.__record("prepublish_gate", "failed", "publication_failed")
+            self.__trace("prepublish_gate", "failed", "publication_failed")
             raise
         if denial is not None:
             if denial.reason != "stale_regular_proof":
-                self.__record(
+                self.__trace(
                     "prepublish_gate", "deferred", denial.reason, changed_dimensions=denial.changed_dimensions,
                 )
             return False
-        self.__record("prepublish_gate", "published", "published")
+        self.__trace("prepublish_gate", "published", "published")
         return True
 
 

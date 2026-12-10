@@ -8,7 +8,10 @@ from logging import Logger
 from typing import Callable, Optional, TypeVar
 import json
 import os
+import stat
+import time
 
+from .placement_completion import MoveBinding
 from .private_move_copy import ChildCopyReservations, PreparedMoveCopy, PrivateMoveCopy
 from . import retirement_journal
 
@@ -106,6 +109,87 @@ class MoveCopyAttempt:
     def discard(self) -> None:
         if self._current():
             self._lane.discard(self._target)
+
+
+class AutomaticCopyPlacement:
+    """Bind automatic private work to one observed Stage and Final layout."""
+
+    def __init__(
+        self, name: str, directory: bool, binding: MoveBinding, attempt: MoveCopyAttempt | None,
+        publication_source: tuple[object, ...], run_unlocked: Callable[[Callable[[], object]], object],
+        trace: Callable[[str, str, str | None, int | None], None],
+    ) -> None:
+        self._name = name
+        self._directory = directory
+        self._binding = binding
+        self._attempt = attempt
+        self._publication_source = publication_source
+        self.cleanup_private = run_unlocked
+        self._trace = trace
+        self.prepared_source_current: Callable[[], bool] | None = None
+
+    def copy_private(self, operation: Callable[[], object]) -> object:
+        started = time.monotonic_ns()
+        self._trace("copy_yield", "started", None, None)
+        succeeded = False
+        try:
+            result = self.cleanup_private(operation)
+            succeeded = True
+            return result
+        finally:
+            elapsed_ms = max(0, (time.monotonic_ns() - started) // 1_000_000)
+            self._trace("copy_reacquired", "ready" if succeeded else "failed",
+                        None if succeeded else "copy_failed", elapsed_ms)
+
+    def private_copy_root(self, source: str, destination: str, source_kind: int) -> str | None:
+        if self._attempt is None or not self._attempt.available():
+            return None
+        final_root, staging_root = self._binding.final_root, self._binding.staging_root
+        if not isinstance(final_root, str) or not isinstance(staging_root, str) or os.path.basename(self._name) != self._name:
+            return None
+        relative = os.path.relpath(source, os.path.realpath(staging_root))
+        if relative != os.path.relpath(destination, os.path.realpath(final_root)) or \
+                relative.split(os.sep, 1)[0] != self._name:
+            return None
+        # A standalone regular file uses its existing direct publication path.
+        if not (stat.S_ISDIR(source_kind) if relative == self._name else self._directory):
+            return None
+        source_parent, destination_parent = os.path.dirname(source), os.path.dirname(destination)
+        if os.path.realpath(source_parent) != source_parent or os.path.realpath(destination_parent) != destination_parent:
+            return None
+        return destination_parent
+
+    def _key(self, source: str, destination: str) -> tuple[object, ...]:
+        return self._binding + (source, destination)
+
+    def directory_recovery_attempt(self) -> MoveCopyAttempt | None:
+        return self._attempt if self._directory else None
+
+    def active_scratch_directory(self) -> str | None:
+        return self._attempt.scratch_directory() if self._attempt is not None else None
+
+    def owns_prepared_copy(self, source: str, destination: str) -> bool:
+        return self._attempt is not None and self._attempt.owns(self._key(source, destination))
+
+    def prepare_copy(
+        self, admission: MoveCopyAdmission, copy_file: Callable[[str, str], str],
+    ) -> PreparedMoveCopy | None:
+        assert self._attempt is not None
+        return self._attempt.prepare(
+            self._key(admission.source, admission.destination), admission, copy_file, admission.stage_is_current,
+            publication_source=self._publication_source,
+        )
+
+    def bind_prepared_source(self, is_current: Callable[[], bool]) -> None:
+        self.prepared_source_current = is_current
+
+    def verify_prepared_copy(self) -> bool:
+        return self._attempt is not None and self._attempt.verify_ready()
+
+    def finish_prepared_copy(self) -> None:
+        self.prepared_source_current = None
+        if self._attempt is not None:
+            self._attempt.discard()
 
 
 @dataclass(frozen=True)
