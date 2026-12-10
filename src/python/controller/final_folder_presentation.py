@@ -7,8 +7,8 @@ from typing import AbstractSet, Callable, Optional, Protocol
 from model import ModelFile
 from system import SystemFile
 
-MoveBinding = tuple[object, object, object, object]
-MoveFence = tuple[Optional[str], str, int, int]
+from .placement_completion import MoveBinding, MovePublicationScope
+
 CurrentMoveBinding = Callable[[str, Optional[str]], Optional[MoveBinding]]
 
 
@@ -23,12 +23,6 @@ class LocalMoveScans(Protocol):
     def completed_pair_token(self, pair_id: Optional[str]) -> Optional[tuple[str, int]]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class CompletedFolderMove:
-    fence: MoveFence
-    binding: MoveBinding
-
-
 @dataclass(slots=True)
 class _HeldFolder:
     remote: SystemFile
@@ -36,7 +30,7 @@ class _HeldFolder:
     remote_size: Optional[int]
     remote_mtime: Optional[datetime]
     session: str
-    move: CompletedFolderMove
+    move: MovePublicationScope
     withheld: bool = False
 
 
@@ -61,11 +55,14 @@ class FinalFolderPresentationHolds:
         return file_id in self.__held
 
     def selected_keys(self, file_ids: AbstractSet[str]) -> set[tuple[Optional[str], str]]:
-        return {held.move.fence[:2] for file_id, held in self.__held.items() if file_id in file_ids}
+        return {
+            (held.move.fence.pair_id, held.move.fence.name)
+            for file_id, held in self.__held.items() if file_id in file_ids
+        }
 
     def record_completed(
         self, file_id: str, published: Optional[ModelFile], remote: Optional[SystemFile],
-        local: Optional[SystemFile], move: CompletedFolderMove, scans: LocalMoveScans,
+        local: Optional[SystemFile], move: MovePublicationScope, scans: LocalMoveScans,
     ) -> None:
         session = scans.session_token
         if (session and scans.awaits_post_move_scan(*move.fence)
@@ -80,18 +77,18 @@ class FinalFolderPresentationHolds:
         file_id: str, held: _HeldFolder,
         scans: Optional[LocalMoveScans], current_binding: CurrentMoveBinding,
     ) -> bool:
-        pair_id, root_name, generation, _ = held.move.fence
-        if (current_binding(file_id, pair_id) != held.move.binding
+        fence = held.move.fence
+        if (current_binding(file_id, fence.pair_id) != held.move.binding
                 or scans is None or scans.session_token != held.session):
             return False
-        if scans.awaits_post_move_scan(*held.move.fence):
+        if scans.awaits_post_move_scan(*fence):
             return True
-        if not held.withheld or scans.has_root_move_invalidation(pair_id, root_name):
+        if not held.withheld or scans.has_root_move_invalidation(fence.pair_id, fence.name):
             return False
         # A root-only scan can release the move fence before the old Local
         # source is replaced. A completed post-move pair ends that hold.
-        completed = scans.completed_pair_token(pair_id)
-        return completed is None or completed[1] <= generation
+        completed = scans.completed_pair_token(fence.pair_id)
+        return completed is None or completed[1] <= fence.generation
 
     def retire(self, scans: Optional[LocalMoveScans], current_binding: CurrentMoveBinding) -> bool:
         rebuild = False

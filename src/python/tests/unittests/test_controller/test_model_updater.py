@@ -198,7 +198,7 @@ class TestModelUpdater(unittest.TestCase):
         boundary.bind_move_invalidation(pair_id, name, 1, fence)
         completed_at = datetime.now()
         accumulator.finish_root_invalidation(pair_id, name, fence, True, completed_at)
-        move = boundary.completed_folder_move()
+        move = boundary.publication_scope
         self.assertIsNotNone(move)
         holds = updater._ModelUpdater__final_folder_presentations
         holds.record_completed(file_id, model.published_file(file_id), remote, None, move, accumulator)

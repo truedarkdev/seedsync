@@ -2,15 +2,16 @@ from datetime import datetime
 
 import pytest
 
-from controller.final_folder_presentation import CompletedFolderMove, FinalFolderPresentationHolds
+from controller.final_folder_presentation import FinalFolderPresentationHolds
+from controller.placement_completion import MoveBinding, MoveFence, MovePublicationScope
 from model import ModelFile
 from system import SystemFile
 
 
 ROOT_NAME = "folder"
 PAIR_ID = "selected"
-FENCE = (PAIR_ID, ROOT_NAME, 4, 17)
-BINDING = (2, 7, "/final", "/stage")
+FENCE = MoveFence(PAIR_ID, ROOT_NAME, 4, 17)
+BINDING = MoveBinding(2, 7, "/final", "/stage")
 STAMP = datetime(2026, 1, 1)
 
 
@@ -48,7 +49,7 @@ def held_folder():
     remote = SystemFile(ROOT_NAME, 100, True)
     local = SystemFile(ROOT_NAME, 5, True)
     published = root(PAIR_ID, ModelFile.State.DOWNLOADED)
-    move = CompletedFolderMove(FENCE, BINDING)
+    move = MovePublicationScope(FENCE, BINDING)
     holds.record_completed(published.file_id, published, remote, local, move, scans)
     return holds, scans, remote, local, published
 
@@ -119,7 +120,7 @@ def test_record_requires_an_already_published_terminal_root_and_current_move_fen
     local = SystemFile(ROOT_NAME, 5, True)
     incomplete = root(PAIR_ID)
     complete = root(PAIR_ID, ModelFile.State.DOWNLOADED)
-    move = CompletedFolderMove(FENCE, BINDING)
+    move = MovePublicationScope(FENCE, BINDING)
     holds.record_completed(incomplete.file_id, incomplete, remote, local, move, scans)
     assert not holds
     scans.current_fence = None

@@ -308,11 +308,17 @@ class _ProgressiveScanAccumulator:
         entry = self.__move_invalidations_by_root.get((pair_id, root_name), {}).get(token)
         return entry is not None and entry[1] == "pending"
 
-    def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool:
+    def awaits_post_move_scan(
+        self, pair_id: Optional[str], root_name: str, generation: int, token: int,
+        completed_at: Optional[datetime] = None, *, allow_released: bool = False,
+    ) -> bool:
+        """Check the sole committed fence, optionally after its scan release."""
         entries = self.__move_invalidations_by_root.get((pair_id, root_name), {})
+        if not entries:
+            return allow_released
         entry = entries.get(token)
-        return len(entries) == 1 and entry is not None and entry[:2] == (generation, "committed") and \
-            entry[2] is not None
+        return (len(entries) == 1 and entry is not None and entry[:2] == (generation, "committed")
+                and entry[2] is not None and (completed_at is None or entry[2] == completed_at))
 
     def __confirmed_delete_generation(self, pair_id: Optional[str], root_name: str) -> Optional[int]:
         invalidations = self.__move_invalidations_by_root.get((pair_id, root_name))

@@ -10,10 +10,11 @@ from lftp import LftpJobStatus
 from datetime import datetime
 from unittest.mock import patch
 from common.path_pair import PathPair
-from controller import placement_publication
+from controller import placement_completion, placement_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
+from controller.placement_completion import MoveBinding
 import controller.scan.multi_path_active_scanner as active_module
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.scanner_process import ScannerProcess, ScannerResult
@@ -26,7 +27,8 @@ from tests.unittests.test_controller.test_controller import TestController as _C
 from tests.pending_completion_fixture import completion_progress_field
 
 
-def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_path):
+@pytest.mark.parametrize("copied", [False, True], ids=["native", "copy"])
+def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_path, copied):
     from types import SimpleNamespace
     from controller.model_builder import ModelBuilder
     from controller.model_updater import _ProgressiveScanAccumulator
@@ -36,6 +38,7 @@ def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_pat
     (staged_folder / "season").mkdir(parents=True)
     (staged_folder / "season" / "file.bin").write_bytes(b"0123456789")
     final.mkdir()
+    staged_identity = staged_folder.stat()
     tracker = _MoveMutationTracker()
 
     def publish(operation):
@@ -46,28 +49,55 @@ def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_pat
     session = "folder-move-session"
     accumulator.set_session_token(session)
     token = accumulator.begin_root_invalidation("pair", "folder", 7)
-    Controller._Controller__publish_staging_no_replace(
-        str(staged_folder), str(final_folder), tracker, SimpleNamespace(publish_no_replace=publish),
-    )
+    native_rename = placement_publication.rename_staging_no_replace
+    with patch.object(placement_publication, "rename_staging_no_replace",
+                      side_effect=lambda *args: OSError(errno.EXDEV, "copy required") if copied else native_rename(*args)):
+        Controller._Controller__publish_staging_no_replace(
+            str(staged_folder), str(final_folder), tracker,
+            SimpleNamespace(publish_no_replace=publish, copy_private=lambda operation: operation()),
+        )
     assert not staged_folder.exists()
     assert (final_folder / "season" / "file.bin").read_bytes() == b"0123456789"
     assert tracker.published_directory is not None
     path, destination, manifest = tracker.published_directory
     assert path == str(final_folder)
+    assert os.path.samestat(destination, final_folder.stat())
+    if os.name == "posix":
+        assert os.path.samestat(destination, staged_identity) is not copied
     completed = datetime.now()
-    accumulator.finish_root_invalidation("pair", "folder", token, True, completed)
-
     owner = SimpleNamespace(_Controller__progressive_local_scan_state=accumulator,
                             _Controller__local_scan_process=SimpleNamespace(session_token=session))
     boundary = _AutomaticMoveBoundary.__new__(_AutomaticMoveBoundary)
     boundary._AutomaticMoveBoundary__controller = owner
-    boundary._AutomaticMoveBoundary__file = ModelFile("folder", True)
-    boundary._AutomaticMoveBoundary__own_fence = ("pair", "folder", 7, token)
+    file = ModelFile("folder", True)
+    file.path_pair_id = "pair"
+    boundary._AutomaticMoveBoundary__file = file
     boundary._AutomaticMoveBoundary__requires_pending_regular = False
-    boundary._AutomaticMoveBoundary__publication_binding = (0, 0, str(final), str(staging))
-    boundary._AutomaticMoveBoundary__final_publication = None
+    boundary._AutomaticMoveBoundary__pending_regular = None
+    boundary._AutomaticMoveBoundary__publication_binding = MoveBinding(0, 0, str(final), str(staging))
+    boundary.publication_scope = None
+    boundary.final_publication = None
+    boundary.bind_move_invalidation("pair", "folder", 7, token)
     boundary.record_final_publication(destination, completed, directory_manifest=manifest)
-    source, _, _, _, _, _ = boundary.final_publication()
+    assert boundary.final_publication is None
+
+    accumulator.finish_root_invalidation("pair", "folder", token, True, completed)
+    boundary.record_final_publication(destination, completed)
+    assert boundary.final_publication is None and boundary.publication_scope is not None
+    peer_token = accumulator.begin_root_invalidation("pair", "folder", 7)
+    boundary.record_final_publication(destination, completed, directory_manifest=manifest)
+    assert boundary.final_publication is None
+    accumulator.finish_root_invalidation("pair", "folder", peer_token, False)
+
+    owner._Controller__local_scan_process.session_token = ""
+    boundary.record_final_publication(destination, completed, directory_manifest=manifest)
+    assert boundary.final_publication is None
+    owner._Controller__local_scan_process.session_token = session
+    boundary.record_final_publication(destination, completed, directory_manifest=manifest)
+    receipt = boundary.final_publication
+    assert receipt.scope is boundary.publication_scope
+    assert receipt.completed_at == completed
+    source = receipt.source
     assert source.path_pair_id == "pair" and source.size == 10
     season, = source.iter_children()
     leaf, = season.iter_children()
@@ -83,6 +113,73 @@ def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_pat
     builder.set_transient_final_sources({file_id: source})
     root = builder.build_model().get_file(file_id)
     assert root.state == ModelFile.State.DOWNLOADED and root.complete_local_coverage
+
+
+@pytest.mark.parametrize("failure", ["timestamp", "manifest"])
+def test_optional_final_projection_failure_preserves_completed_move(tmp_path, monkeypatch, failure):
+    final, staging = tmp_path / "final", tmp_path / "stage"
+    final.mkdir()
+    staging.mkdir()
+    folder = failure == "manifest"
+    staged = staging / "sample"
+    if folder:
+        staged.mkdir()
+    payload = staged / "payload" if folder else staged
+    payload.write_bytes(b"finished")
+    staged_stat = staged.stat()
+    fixture = _ControllerFixture()
+    fixture.setUp()
+    controller = fixture.controller
+    controller._Controller__legacy_local_path = str(final)
+    controller._Controller__staging_path = str(staging)
+    controller._Controller__local_scan_process.session_token = "capture-session"
+    controller._Controller__local_scan_process.generation = 7
+    controller._Controller__updater = ModelUpdater(controller)
+    boundary = _AutomaticMoveBoundary.__new__(_AutomaticMoveBoundary)
+    boundary._AutomaticMoveBoundary__controller = controller
+    boundary._AutomaticMoveBoundary__file = ModelFile("sample", folder)
+    boundary._AutomaticMoveBoundary__pending_regular = None
+    boundary._AutomaticMoveBoundary__requires_pending_regular = False
+    boundary._AutomaticMoveBoundary__private_copy = None
+    boundary._AutomaticMoveBoundary__publication_binding = MoveBinding(0, 0, str(final), str(staging))
+    boundary.publication_scope = boundary.final_publication = None
+
+    def publish(operation):
+        operation()
+        return True
+
+    class UnrepresentableTime(datetime):
+        @classmethod
+        def fromtimestamp(cls, *args):
+            raise OverflowError("test Final timestamp out of range")
+
+    exceptions = []
+    original = boundary.record_final_publication
+
+    def record(published, completed_at, **kwargs):
+        if folder:
+            kwargs["directory_manifest"] += (("malformed",),)
+        try:
+            original(published, completed_at, **kwargs)
+        except (ValueError, OverflowError) as error:
+            exceptions.append(type(error))
+            raise
+
+    monkeypatch.setattr(boundary, "publish_no_replace", publish)
+    monkeypatch.setattr(boundary, "record_final_publication", record)
+    if not folder:
+        monkeypatch.setattr(placement_completion, "datetime", UnrepresentableTime)
+    result = controller._Controller__move_from_staging(
+        "sample", automatic_move_boundary=boundary, retirement_journal_enabled=False,
+    )
+    assert result is Controller.MoveFromStagingResult.COMPLETED
+    assert exceptions == [ValueError if folder else OverflowError]
+    assert boundary.final_publication is None
+    scans = controller._Controller__progressive_local_scan_state
+    assert scans.awaits_post_move_scan(*boundary.publication_scope.fence)
+    destination = final / staged.name
+    assert os.path.samestat(destination.stat(), staged_stat)
+    assert not staged.exists() and (destination / "payload" if folder else destination).read_bytes() == b"finished"
 
 
 @pytest.mark.parametrize("case", ["success", "temp_before", "temp_after", "direct_before", "direct_after", "replacement",
@@ -259,10 +356,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     original_record=_AutomaticMoveBoundary.record_final_publication
     def record_publication(boundary, published, completed_at, **kwargs):
         original_record(boundary, published, completed_at, **kwargs)
-        receipt=boundary.final_publication()
-        if receipt is not None and receipt[0].name == name and receipt[0].path_pair_id == pair:
-            assert ModelFile.build_file_id(receipt[0].name, receipt[0].path_pair_id) == file_id
-            publication_receipts.append((receipt, kwargs))
+        receipt=boundary.final_publication
+        if receipt is not None and receipt.source.name == name and receipt.source.path_pair_id == pair:
+            assert ModelFile.build_file_id(receipt.source.name, receipt.source.path_pair_id) == file_id
+            publication_receipts.append((receipt, kwargs, published))
             if case == "source_ordinary":
                 assert boundary._AutomaticMoveBoundary__requires_pending_regular is False
                 assert boundary._AutomaticMoveBoundary__pending_regular is None
@@ -388,9 +485,9 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 final_stat=os.lstat(final/name)
                 if case == "source_recovery":
                     assert publication_receipts and publication_receipts[-1][1].get("recovered") is True
-                    receipt=publication_receipts[-1][0]
-                    assert receipt[-2][:3] == (final_stat.st_dev, final_stat.st_ino, final_stat.st_mode)
-                    assert controller._Controller__transient_final_sources[file_id][-1] == receipt[-2]
+                    receipt, _, published = publication_receipts[-1]
+                    assert os.path.samestat(published, final_stat) and published.st_mode == final_stat.st_mode
+                    assert controller._Controller__transient_final_sources[file_id] is receipt
                 else:
                     assert not publication_receipts
                     assert file_id not in getattr(controller, "_Controller__transient_final_sources", {})
@@ -483,9 +580,12 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         assert file_id not in retained
                     else:
                         assert file_id in retained
-                        identity = retained[file_id][-1]
-                        assert identity[:3] == (before_stat.st_dev, before_stat.st_ino, before_stat.st_mode)
-                        assert identity[3:] == (before_stat.st_size, before_stat.st_mtime_ns)
+                        assert publication_receipts and retained[file_id] is publication_receipts[-1][0]
+                        published = publication_receipts[-1][2]
+                        assert os.path.samestat(published, before_stat)
+                        assert (published.st_mode, published.st_size, published.st_mtime_ns) == (
+                            before_stat.st_mode, before_stat.st_size, before_stat.st_mtime_ns,
+                        )
                         if case != "source_ordinary":
                             assert not builder.has_verified_complete_staging_remote_identity(file_id)
                             assert not builder.has_complete_local_coverage(file_id)

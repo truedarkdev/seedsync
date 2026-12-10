@@ -4255,7 +4255,7 @@ class Controller:
             setter = getattr(getattr(self, "_Controller__model_builder", None), "set_transient_final_sources", None)
             if callable(setter):
                 try:
-                    setter({key: item[0] for key, item in retained.items()})
+                    setter({key: receipt.source for key, receipt in retained.items()})
                 except Exception:
                     pass
         # Revoke the target immediately. Only an independently witnessed

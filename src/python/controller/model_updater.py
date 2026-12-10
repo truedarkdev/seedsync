@@ -105,7 +105,7 @@ from .root_publication import (
 )
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
-from .final_folder_presentation import CompletedFolderMove, FinalFolderPresentationHolds, MoveBinding, MoveFence
+from .final_folder_presentation import FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
     ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
@@ -155,7 +155,10 @@ from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
-from .placement_completion import DownloadCompletion, commit_terminal_markers
+from .placement_completion import (
+    DownloadCompletion, FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope, commit_terminal_markers,
+)
+from .placement_manifest import TreeManifest
 from .settled_copy_recovery import CopyRecoverySource
 from .private_move_copy import PreparedMoveCopy
 
@@ -1431,38 +1434,30 @@ def _sync_transient_final_sources(controller: object, *, require_published: bool
     setter = getattr(builder, "set_transient_final_sources", None)
     if not isinstance(records, dict) or not callable(setter):
         return
-    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-    pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
-    staging = getattr(controller, "_Controller__path_pair_staging_paths", {})
     accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-    fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-    for file_id, item in tuple(records.items()):
-        source, completed, own_fence, original_session, epoch, refresh, final_root, staging_root, identity = item
-        pair_id, name, generation, token = own_fence
-        pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
-        current_final = getattr(pair, "local_path", None) if pair_id is not None else \
-            getattr(controller, "_Controller__legacy_local_path", None)
-        current_staging = staging.get(pair_id) if pair_id is not None and isinstance(staging, dict) else \
-            getattr(controller, "_Controller__staging_path", None)
-        entries = fences.get((pair_id, name)) if isinstance(fences, dict) else None
+    current_publications = getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
+    persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
+    for file_id, receipt in tuple(records.items()):
+        fence = receipt.scope.fence
+        binding = receipt.scope.binding
         # A later scan may release the fence before its pair snapshot is
         # adopted.  Retain until a post-completion authoritative full result;
         # a scanner session replacement alone is not physical invalidation.
-        valid_fence = not entries or entries == {token: (generation, "committed", completed)}
-        current_publications = getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
-        persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
-        if (require_published and (not isinstance(current_publications, set) or
-                                   not isinstance(persisted, set) or
-                                   file_id not in current_publications or file_id not in persisted)) or \
-                type(epoch) is not int or type(refresh) is not int or \
-                not isinstance(final_root, str) or not final_root or \
-                not isinstance(staging_root, str) or not staging_root or \
-                not isinstance(epochs, dict) or epochs.get(file_id, 0) != epoch or \
-                getattr(controller, "_Controller__path_pair_refresh_requested", False) or \
-                getattr(controller, "_Controller__path_pair_refresh_generation", None) != refresh or \
-                current_final != final_root or current_staging != staging_root or not valid_fence:
+        if (require_published and (
+            not isinstance(current_publications, set) or not isinstance(persisted, set)
+            or file_id not in current_publications or file_id not in persisted
+        )) or (
+            type(binding.lifecycle_epoch) is not int or type(binding.refresh_generation) is not int
+            or not isinstance(binding.final_root, str) or not binding.final_root
+            or not isinstance(binding.staging_root, str) or not binding.staging_root
+            or getattr(controller, "_Controller__path_pair_refresh_requested", False)
+            or _move_publication_binding(controller, file_id, fence.pair_id) != binding
+        ) or (
+            isinstance(accumulator, _ProgressiveScanAccumulator)
+            and not accumulator.awaits_post_move_scan(*fence, receipt.completed_at, allow_released=True)
+        ):
             records.pop(file_id, None)
-    setter({file_id: item[0] for file_id, item in records.items()})
+    setter({file_id: receipt.source for file_id, receipt in records.items()})
 
 
 @dataclass
@@ -3279,7 +3274,7 @@ def _move_publication_binding(controller: object, file_id: str, pair_id: Optiona
     pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
     paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
     pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
-    return (
+    return MoveBinding(
         epochs.get(file_id, 0) if isinstance(epochs, dict) else None,
         getattr(controller, "_Controller__path_pair_refresh_generation", None),
         getattr(pair, "local_path", None) if pair_id is not None else
@@ -3309,8 +3304,8 @@ class _AutomaticMoveBoundary:
         self.__poll_correlation = poll_correlation
         self.__requires_pending_regular = require_pending_regular
         self.native_only = native_only
-        self.__own_fence: Optional[MoveFence] = None
-        self.__final_publication: Optional[tuple] = None
+        self.publication_scope: Optional[MovePublicationScope] = None
+        self.final_publication: Optional[FinalPublicationReceipt] = None
         pair_id = file.path_pair_id
         self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
         provider = getattr(controller, "_automatic_root_copy_attempt", None)
@@ -3333,7 +3328,8 @@ class _AutomaticMoveBoundary:
         )
 
     def __capture_authority(self) -> AutomaticPlacementAuthority:
-        proof = _pending_regular_proof_current(self.__controller, self.__file.file_id, self.__own_fence)
+        scope = self.publication_scope
+        proof = _pending_regular_proof_current(self.__controller, self.__file.file_id, scope.fence if scope else None)
         return self.__controller._observe_automatic_placement(self.__file, proof)
 
     def __record(self, phase: str, decision: str, reason: Optional[str] = None,
@@ -3372,90 +3368,30 @@ class _AutomaticMoveBoundary:
 
     def bind_move_invalidation(self, pair_id: object, root_name: str, generation: int, token: int) -> None:
         """Bind only this move's pre-mutation fence to its captured witness."""
-        if self.__own_fence is None and pair_id == self.__file.path_pair_id and \
+        if self.publication_scope is None and pair_id == self.__file.path_pair_id and \
                 root_name == self.__file.name and type(generation) is int and type(token) is int:
-            self.__own_fence = (self.__file.path_pair_id, root_name, generation, token)
+            self.publication_scope = MovePublicationScope(
+                MoveFence(self.__file.path_pair_id, root_name, generation, token), self.__publication_binding,
+            )
 
     def record_final_publication(
         self, published: object, completed_at: datetime, *, recovered: bool = False,
-        directory_manifest: Optional[tuple[tuple[object, ...], ...]] = None,
+        directory_manifest: Optional[TreeManifest] = None,
     ) -> None:
         """Capture a verified destination only after its fence commits."""
-        try:
-            if self.__own_fence is None or not isinstance(published, os.stat_result):
-                return
-            directory = stat.S_ISDIR(published.st_mode)
-            if directory != self.__file.is_dir or not (directory or stat.S_ISREG(published.st_mode)):
-                return
-            if self.__requires_pending_regular and not recovered and (not isinstance(self.__pending_regular, dict) or
-                    not isinstance(self.__pending_regular.get("root"), SystemFile) or
-                    self.__pending_regular["root"].size != published.st_size or
-                    self.__pending_regular["root"].mtime_ns != published.st_mtime_ns):
-                return
-            pair_id, name, generation, token = self.__own_fence
-            accumulator = getattr(self.__controller, "_Controller__progressive_local_scan_state", None)
-            fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-            if fences.get((pair_id, name)) != {token: (generation, "committed", completed_at)}:
-                return
-            process = getattr(self.__controller, "_Controller__local_scan_process", None)
-            session = getattr(process, "session_token", None)
-            if not isinstance(session, str) or not session:
-                return
-            birth = getattr(published, "st_birthtime", published.st_ctime)
-            if directory:
-                source = self._folder_source_from_manifest(name, directory_manifest)
-                if source is None:
-                    return
-            else:
-                source = SystemFile(name, published.st_size, False,
-                                    time_created=datetime.fromtimestamp(birth),
-                                    time_modified=datetime.fromtimestamp(published.st_mtime),
-                                    mtime_ns=published.st_mtime_ns, has_staging_origin=False)
-            source.path_pair_id = pair_id
-            source.path_pair_name = self.__file.path_pair_name
-            self.__final_publication = (source, completed_at, self.__own_fence, session,
-                                        (published.st_dev, published.st_ino, published.st_mode,
-                                         published.st_size, published.st_mtime_ns), self.__publication_binding)
-        except Exception:
-            # Optional presentation evidence must never change move outcome.
+        scope = self.publication_scope
+        accumulator = getattr(self.__controller, "_Controller__progressive_local_scan_state", None)
+        if scope is None or not isinstance(accumulator, _ProgressiveScanAccumulator) or \
+                not accumulator.awaits_post_move_scan(*scope.fence, completed_at):
             return
-
-    @staticmethod
-    def _folder_source_from_manifest(
-        name: str, manifest: Optional[tuple[tuple[object, ...], ...]],
-    ) -> Optional[SystemFile]:
-        if not manifest or manifest[0][:2] != (".", stat.S_IFDIR):
-            return None
-        children_by_path: dict[str, list[SystemFile]] = {}
-        for relative, kind, _, size, mtime_ns, _ in reversed(manifest):
-            if not isinstance(relative, str) or type(size) is not int or type(mtime_ns) is not int:
-                return None
-            directory = kind == stat.S_IFDIR
-            basename = name if relative == "." else os.path.basename(relative)
-            if (not directory and kind != stat.S_IFREG) or basename.endswith(
-                (".lftp-pget-status", Constants.LFTP_TEMP_FILE_SUFFIX),
-            ):
-                return None
-            children = children_by_path.pop(relative, [])
-            source = SystemFile(
-                basename, sum(child.size for child in children) if directory else size, directory,
-                time_modified=datetime.fromtimestamp(mtime_ns / 1_000_000_000) if mtime_ns >= 0 else None,
-                mtime_ns=mtime_ns if mtime_ns >= 0 else None, has_staging_origin=False,
-            )
-            for child in reversed(children):
-                source.add_child(child)
-            if relative == ".":
-                return source if not children_by_path else None
-            children_by_path.setdefault(os.path.dirname(relative) or ".", []).append(source)
-        return None
-
-    def final_publication(self) -> Optional[tuple]:
-        return self.__final_publication
-
-    def completed_folder_move(self) -> Optional[CompletedFolderMove]:
-        if self.__own_fence is None:
-            return None
-        return CompletedFolderMove(self.__own_fence, self.__publication_binding)
+        receipt = FinalPublicationReceipt.capture(
+            scope, published, completed_at, _current_scan_session_token(self.__controller, "local"),
+            directory=self.__file.is_dir, pair_name=self.__file.path_pair_name, manifest=directory_manifest,
+            require_pending_regular=self.__requires_pending_regular and not recovered,
+            pending_regular=self.__pending_regular.get("root") if isinstance(self.__pending_regular, dict) else None,
+        )
+        if receipt is not None:
+            self.final_publication = receipt
 
     def copy_private(self, operation: Callable[[], object]) -> object:
         started_ns = time.monotonic_ns()
@@ -3537,7 +3473,7 @@ class _AutomaticMoveBoundary:
         try:
             denial = self.__publication_gate.publish(
                 operation, capture_authority=self.__capture_authority, require_regular_proof=self.__requires_pending_regular,
-                fence_bound=self.__own_fence is not None, prepared_source_current=self.__prepared_source_current,
+                fence_bound=self.publication_scope is not None, prepared_source_current=self.__prepared_source_current,
             )
         except BaseException:
             self.__record("prepublish_gate", "failed", "publication_failed")
@@ -3945,10 +3881,9 @@ def _drain_progressive_scan_updates(
         full = bool(event.is_full_snapshot) and pair_id in event.full_snapshot_path_pair_ids and \
             pair_id in event.completed_path_pair_ids and pair_id not in event.unknown_path_pair_ids
         removed = False
-        for file_id, item in tuple(records.items()):
-            source, completed, own, _, _, _, _, _, _ = item
-            if own[0] != pair_id or source.name in protected or \
-                    _datetime_strictly_after(started, completed) is not True:
+        for file_id, receipt in tuple(records.items()):
+            if receipt.scope.fence.pair_id != pair_id or receipt.source.name in protected or \
+                    _datetime_strictly_after(started, receipt.completed_at) is not True:
                 continue
             if full:
                 records.pop(file_id, None); removed = True
@@ -5691,8 +5626,8 @@ class ModelUpdater(_ControllerCoreAccess):
             exact_ids = {getattr(status, "file_id", None) for status in owners}
             unscoped_names = {getattr(status, "name", None) for status in owners
                               if getattr(status, "path_pair_id", None) is None}
-            for file_id, item in tuple(retained.items()):
-                if file_id in exact_ids or item[0].name in unscoped_names:
+            for file_id, receipt in tuple(retained.items()):
+                if file_id in exact_ids or receipt.source.name in unscoped_names:
                     retained.pop(file_id, None)
             _sync_transient_final_sources(controller)
         retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
@@ -11324,22 +11259,19 @@ class ModelUpdater(_ControllerCoreAccess):
                             )
                         if move_result == controller.MoveFromStagingResult.COMPLETED and boundary is not None:
                             try:
-                                receipt = boundary.final_publication()
+                                receipt = boundary.final_publication
                                 if receipt is not None:
-                                    source, completed, own_fence, session, identity, binding = receipt
-                                    epoch, refresh, final_root, staging_root = binding
                                     retained = getattr(controller, "_Controller__transient_final_sources", None)
                                     if not isinstance(retained, dict):
-                                        retained = {}; controller._Controller__transient_final_sources = retained
-                                    retained[file.file_id] = (source, completed, own_fence, session,
-                                        epoch, refresh, final_root, staging_root, identity)
+                                        retained = controller._Controller__transient_final_sources = {}
+                                    retained[file.file_id] = receipt
                                     _sync_transient_final_sources(controller, require_published=False)
                             except Exception:
                                 # Presentation metadata is optional after a successful move.
                                 pass
                             if file.is_dir and file.parent is None and isinstance(model, Model):
                                 try:
-                                    move = boundary.completed_folder_move()
+                                    move = boundary.publication_scope
                                     scans = local_move_scans()
                                     if move is not None and scans is not None:
                                         remote, local = candidate_source_roots(file)
