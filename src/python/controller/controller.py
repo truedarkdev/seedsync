@@ -96,9 +96,9 @@ from .storage_geometry import (
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
-    FileResumePermission, StartupCheckpointDecision, StartupStageListing,
-    classify_startup_checkpoint, discover_nested_checkpoints,
-    file_resume_permission, file_resume_queue_options,
+    FileResumePermission, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
+    file_resume_permission, file_resume_queue_options, index_startup_sources, plan_startup_checkpoints,
+    startup_dispatch_trace,
 )
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
 from .command_reply import CommandReply, command_dequeued_details
@@ -6183,16 +6183,6 @@ class Controller:
                 except Exception:
                     self.logger.warning("Download start listener failed", exc_info=True)
 
-    @staticmethod
-    def __resume_source_identity(remote_file: object) -> Optional[tuple[int, int]]:
-        """Build the file-resume identity directly from a remote scan root."""
-        size = getattr(remote_file, "size", None)
-        mtime_ns = getattr(remote_file, "mtime_ns", None)
-        if getattr(remote_file, "is_dir", False) or type(size) is not int or size < 0 or \
-                type(mtime_ns) is not int or mtime_ns < 0:
-            return None
-        return size, mtime_ns // 1_000_000_000
-
     def __file_resume_permission(
             self, file_id: str, is_dir: bool, source_identity: Optional[tuple[int, int]],
     ) -> FileResumePermission:
@@ -11216,6 +11206,64 @@ class Controller:
             getattr(self.__persist, "folder_resume_intents", {}), pair_id,
         ))
 
+    def __dispatch_startup_checkpoint(
+            self, checkpoint: StartupCheckpoint, pair_id: Optional[str], staging_path: str, remote_path: Optional[str],
+    ) -> bool:
+        name, is_dir = checkpoint.target, checkpoint.is_dir
+        file_id = ModelFile.build_file_id(name, pair_id)
+        asynchronous = self.__uses_async_lftp_owner()
+        try:
+            sequence = self.__pending_queues.next_sequence(file_id)
+            identity = checkpoint.source_identity
+            permission = self.__file_resume_permission(file_id, is_dir, identity)
+            self.__log_stop_resume_trace(
+                "recover_interrupted_download", file_id, name, pair_id, is_dir, None, remote_path, staging_path, False,
+            )
+            options: dict[str, object] = {}
+            exclusions = self.__transfer_exclude_patterns(file_id, is_dir, None, path_pair_id=pair_id)
+            if exclusions:
+                options["exclude_patterns"] = exclusions
+            if asynchronous and not is_dir:
+                options.update(file_resume_queue_options(identity, permission))
+
+            def queue_lftp() -> object:
+                if self.__safe_recovery_staging_entry(staging_path, checkpoint.entry, is_dir) is None:
+                    raise LftpError("Interrupted recovery staging artifact is unsafe")
+                return self.__lftp.queue(name, is_dir, remote_base_dir_path=remote_path,
+                                         local_base_dir_path=staging_path, **options)
+
+            submit = None
+            if asynchronous:
+                dispatch = PendingQueueDispatch(
+                    time.monotonic(), name, pair_id, is_dir, sequence,
+                    identity if permission is not FileResumePermission.SOURCE_BOUND else None,
+                )
+                self.__pending_queues.admit(file_id, dispatch)
+                # Recovery keeps its own diagnostic lifecycle. Suppress the
+                # ordinary Queue recorder fallback for this submission.
+                submit = partial(self.__submit_lftp_operation, "queue", queue_lftp, file_id, sequence,
+                                 diagnostic_admission_attempted=True)
+            submission = submit_queue(queue_lftp, submit)
+            if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+                self.__pending_queues.retire(file_id, dispatch)
+                self.logger.warning("Failed to recover interrupted download '%s' from '%s': "
+                                    "transfer backend is shutting down", name, staging_path)
+            _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
+                                           lambda: startup_dispatch_trace(submission))
+            if not submission.submitted:
+                return False
+            self.__startup_recovery_owners[file_id] = (name, pair_id)
+            self.__next_lftp_status_poll_at = None
+            self.__lftp_idle_status_authoritative = False
+            self.logger.info("Recovered interrupted download '%s' from '%s'", name, staging_path)
+            return True
+        except (LftpError, RcloneTransferError) as error:
+            submission = QueueSubmission.ASYNC_ERROR if asynchronous else QueueSubmission.INLINE_ERROR
+            _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
+                                           lambda: startup_dispatch_trace(submission))
+            self.logger.warning("Failed to recover interrupted download '%s' from '%s': %s", name, staging_path, error)
+            return False
+
     def __recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
             stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
@@ -11228,18 +11276,7 @@ class Controller:
             return
         retry_scopes: set[Optional[str]] = set()
         dispatched = stopped = owned = 0
-        remote_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
-        def add_remote_file(remote_file: SystemFile, relative_path: str, path_pair_id: Optional[str]) -> None:
-            remote_files_by_pair.setdefault(path_pair_id, {})[relative_path] = remote_file
-            iter_children = getattr(remote_file, "iter_children", None)
-            if remote_file.is_dir and callable(iter_children):
-                for child in iter_children():
-                    add_remote_file(child, relative_path + "/" + child.name, path_pair_id)
-
-        for remote_file in remote_files:
-            pair_id = getattr(remote_file, "path_pair_id", None)
-            if pair_id in scopes:
-                add_remote_file(remote_file, remote_file.name, pair_id)
+        remote_files_by_pair = index_startup_sources(remote_files, scopes)
 
         for path_pair_id in scopes:
             remote_files_for_pair = remote_files_by_pair.get(path_pair_id, {})
@@ -11271,11 +11308,13 @@ class Controller:
             owned_paths = self.__startup_recovery_owned_paths(path_pair_id)
             stopped_paths = self.__startup_recovery_relative_paths(self.__persist.stopped_file_names, path_pair_id)
 
-            nested_checkpoint_roots = discover_nested_checkpoints(
-                staging_path, staging_entries, folder_intents, self.__safe_recovery_staging_entry,
-                candidates=nested_candidates,
+            def permits_legacy(name: str, identity: tuple[int, int]) -> bool:
+                return self.__allow_legacy_file_resume(ModelFile.build_file_id(name, path_pair_id), False, identity)
+
+            checkpoints = plan_startup_checkpoints(
+                staging_path, staging_entries, remote_files_for_pair, folder_intents,
+                self.__safe_recovery_staging_entry, permits_legacy, nested_candidates=nested_candidates,
             )
-            entry_names = set(staging_entries)
 
             for folder in folder_intents:
                 remote_folder = remote_files_for_pair.get(folder)
@@ -11291,26 +11330,13 @@ class Controller:
                     origin="startup_recovery",
                 ))
 
-            def legacy_identity(name: str, source: SystemFile) -> Optional[tuple[int, int]]:
-                identity = self.__resume_source_identity(source)
-                file_id = ModelFile.build_file_id(name, path_pair_id)
-                return identity if self.__allow_legacy_file_resume(file_id, False, identity) else None
-
-            for entry in staging_entries:
-                if entry.split("/", 1)[0] in folder_intents:
-                    # The normal directory Queue owns its retained children.
-                    continue
-                checkpoint = classify_startup_checkpoint(
-                    staging_path, entry, entries=entry_names, remote=remote_files_for_pair,
-                    nested_roots=nested_checkpoint_roots, safe_entry=self.__safe_recovery_staging_entry,
-                    legacy_identity=legacy_identity, prepared_nested=nested_candidates is not None,
-                )
+            for checkpoint in checkpoints:
                 if checkpoint is StartupCheckpointDecision.REFRESH_NESTED_STAGE:
                     retry_scopes.add(path_pair_id)
                     continue
                 if checkpoint is None:
                     continue
-                file_name, is_dir, remote_file = checkpoint.target, checkpoint.is_dir, checkpoint.source
+                file_name, is_dir = checkpoint.target, checkpoint.is_dir
                 if self.__is_previously_downloaded(file_name, path_pair_id):
                     continue
                 if any(file_name == path or file_name.startswith(path + "/") or
@@ -11325,138 +11351,16 @@ class Controller:
                 final_root = path_pair.local_path if path_pair is not None else self.__legacy_local_path
                 final_path = os.path.join(final_root, file_name)
                 try:
-                    if not is_dir and os.path.isfile(final_path) and os.path.getsize(final_path) == remote_file.size:
+                    if not is_dir and os.path.isfile(final_path) and os.path.getsize(final_path) == checkpoint.source_size:
                         # A completed final target wins over stale staging
                         # artifacts left by an interrupted previous process.
                         continue
                 except OSError:
                     pass
-                try:
-                    file_id = ModelFile.build_file_id(file_name, path_pair_id)
-                    operation_sequence = self.__pending_queues.next_sequence(file_id)
-                    source_identity = self.__resume_source_identity(remote_file)
-                    permission = self.__file_resume_permission(file_id, is_dir, source_identity)
-                    self.__log_stop_resume_trace(
-                        "recover_interrupted_download",
-                        file_id,
-                        file_name,
-                        path_pair_id,
-                        is_dir,
-                        None,
-                        path_pair.remote_path if path_pair is not None else None,
-                        staging_path,
-                        False
-                    )
-                    queue_kwargs: dict[str, object] = {}
-                    exclude_patterns = self.__transfer_exclude_patterns(
-                        file_id, is_dir, None, path_pair_id=path_pair_id,
-                    )
-                    if exclude_patterns:
-                        queue_kwargs["exclude_patterns"] = exclude_patterns
-                    if self.__uses_async_lftp_owner() and not is_dir:
-                        queue_kwargs.update(file_resume_queue_options(source_identity, permission))
-                    # Startup recovery is outside the exact normal Queue
-                    # breadcrumb path.  Preserve its transfer behavior while
-                    # preventing the generic executor fallback from attaching
-                    # diagnostic state to this lifecycle.
-                    queue_diagnostic_recorder = None
-                    def queue_lftp(
-                            file_name: str = file_name,
-                            is_dir: bool = is_dir,
-                            remote_base_dir_path: Optional[str] =
-                                path_pair.remote_path if path_pair is not None else None,
-                            local_base_dir_path: Optional[str] = staging_path,
-                            staging_entry: str = entry,
-                            queue_kwargs: dict[str, object] = queue_kwargs,
-                            diagnostic_recorder: Optional[Callable[[str, dict[str, object]], None]] =
-                                queue_diagnostic_recorder,
-                    ) -> object:
-                        if self.__safe_recovery_staging_entry(
-                                local_base_dir_path, staging_entry, is_dir) is None:
-                            raise LftpError("Interrupted recovery staging artifact is unsafe")
-                        diagnostic_kwargs = {
-                            "diagnostic_recorder": diagnostic_recorder,
-                        } if diagnostic_recorder is not None else {}
-                        return self.__lftp.queue(
-                            file_name,
-                            is_dir,
-                            remote_base_dir_path=remote_base_dir_path,
-                            local_base_dir_path=local_base_dir_path,
-                            **queue_kwargs,
-                            **diagnostic_kwargs,
-                        )
-                    if self.__uses_async_lftp_owner():
-                        dispatch = PendingQueueDispatch(
-                            time.monotonic(), file_name, path_pair_id, is_dir, operation_sequence,
-                            source_identity if permission is not FileResumePermission.SOURCE_BOUND else None,
-                        )
-                        self.__pending_queues.admit(file_id, dispatch)
-                        if not self.__submit_lftp_operation(
-                                "queue", queue_lftp, file_id, operation_sequence,
-                                diagnostic_recorder=queue_diagnostic_recorder,
-                                diagnostic_admission_attempted=True):
-                            self.__pending_queues.retire(file_id, dispatch)
-                            self.logger.warning(
-                                "Failed to recover interrupted download '%s' from '%s': "
-                                "transfer backend is shutting down",
-                                file_name,
-                                staging_path,
-                            )
-                            _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch", lambda: {
-                                "schema": "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2",
-                                "dispatch_mode": "async_future",
-                                "outcome": "backend_rejection",
-                                "future_outcome": "backend_rejection",
-                                "status_acknowledgement": "not_applicable",
-                                "result": "rejected",
-                                "reason": "backend_shutting_down",
-                            })
-                            continue
-                        _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch", lambda: {
-                            "schema": "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2",
-                            "dispatch_mode": "async_future",
-                            "future_outcome": "pending",
-                            "status_acknowledgement": "pending",
-                            "result": "submitted",
-                        })
-                    else:
-                        if queue_lftp() is False:
-                            _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch", lambda: {
-                                "schema": "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2",
-                                "dispatch_mode": "sync_backend",
-                                "future_outcome": "backend_rejection",
-                                "status_acknowledgement": "not_applicable",
-                                "result": "rejected",
-                            })
-                            continue
-                        _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch", lambda: {
-                            "schema": "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2",
-                            "dispatch_mode": "sync_backend",
-                            "future_outcome": "not_applicable",
-                            "status_acknowledgement": "pending",
-                            "result": "submitted",
-                        })
+                if self.__dispatch_startup_checkpoint(checkpoint, path_pair_id, staging_path,
+                                                      path_pair.remote_path if path_pair is not None else None):
                     owned_paths.add(file_name)
-                    self.__startup_recovery_owners[file_id] = (file_name, path_pair_id)
-                    self.__next_lftp_status_poll_at = None
-                    self.__lftp_idle_status_authoritative = False
                     dispatched += 1
-                    self.logger.info("Recovered interrupted download '%s' from '%s'", file_name, staging_path)
-                except (LftpError, RcloneTransferError) as error:
-                    _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch", lambda: {
-                        "schema": "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2",
-                        "dispatch_mode": "async_future" if self.__uses_async_lftp_owner() else "sync_backend",
-                        "future_outcome": "error",
-                        "status_acknowledgement": "not_applicable",
-                        "result": "rejected",
-                        "reason": "backend_error",
-                    })
-                    self.logger.warning(
-                        "Failed to recover interrupted download '%s' from '%s': %s",
-                        file_name,
-                        staging_path,
-                        error
-                    )
         self.__startup_recovered_path_pair_ids.update(scopes - retry_scopes)
         self.__startup_recovery_done = enabled_scopes.issubset(self.__startup_recovered_path_pair_ids)
         self.logger.info(

@@ -12,15 +12,70 @@ import pytest
 from webtest import TestApp as WebTestApp
 
 from common import Config
+from controller import Controller
+from controller.queue_admission import QueueSubmission
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
-from controller.startup_resume import classify_startup_checkpoint, start_startup_stage_listing
+from controller.startup_resume import (
+    StartupCheckpoint, classify_startup_checkpoint, index_startup_sources, plan_startup_checkpoints,
+    start_startup_stage_listing, startup_dispatch_trace,
+)
 from model import ModelFile
+from system import SystemFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
 from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller, _status
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
+
+
+def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_path):
+    source = SystemFile("file.bin", 12, False, mtime_ns=1_700_000_000_123_456_789)
+    source.path_pair_id = "selected"
+    peer = SystemFile(source.name, 24, False, mtime_ns=1_800_000_000_000_000_000)
+    peer.path_pair_id = "peer"
+    saved = SystemFile("saved", 16, True)
+    saved.path_pair_id = source.path_pair_id
+    saved.add_child(SystemFile("retained.bin", 16, False, mtime_ns=source.mtime_ns))
+    indexed = index_startup_sources([source, peer, saved], {"selected", "peer"})
+    assert indexed["peer"] == {source.name: peer}
+    (tmp_path / source.name).write_bytes(b"first bytes")
+    (tmp_path / "saved").mkdir()
+    (tmp_path / "saved" / "retained.bin").write_bytes(b"kept")
+    (tmp_path / "saved" / "retained.bin.lftp-pget-status").write_text("size=16\n0.pos=4\n0.limit=16\n")
+    permission_checks = []
+
+    def permits_legacy(name, identity):
+        permission_checks.append((name, identity))
+        return True
+
+    plans = list(plan_startup_checkpoints(
+        str(tmp_path), [source.name, "saved"], indexed["selected"], frozenset({"saved"}),
+        Controller._Controller__safe_recovery_staging_entry, permits_legacy,
+        nested_candidates=("saved/retained.bin",),
+    ))
+    assert plans == [StartupCheckpoint(source.name, source.name, False, 12, (12, 1_700_000_000))]
+    assert permission_checks == [(source.name, (12, 1_700_000_000))]
+
+
+@pytest.mark.parametrize("submission,fields", [
+    (QueueSubmission.ASYNC_SUBMITTED, ("pending", "pending", "submitted")),
+    (QueueSubmission.INLINE_SUBMITTED, ("not_applicable", "pending", "submitted")),
+    (QueueSubmission.EXECUTOR_UNAVAILABLE, ("backend_rejection", "not_applicable", "rejected")),
+    (QueueSubmission.INLINE_REJECTED, ("backend_rejection", "not_applicable", "rejected")),
+    (QueueSubmission.ASYNC_ERROR, ("error", "not_applicable", "rejected")),
+    (QueueSubmission.INLINE_ERROR, ("error", "not_applicable", "rejected")),
+])
+def test_startup_dispatch_trace_preserves_its_distinct_recovery_payload(submission, fields):
+    trace = startup_dispatch_trace(submission)
+    future, confirmation, result = fields
+    assert trace["schema"] == "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2"
+    assert (trace["future_outcome"], trace["status_acknowledgement"], trace["result"]) == (future, confirmation, result)
+    assert ("outcome" in trace) is (submission is QueueSubmission.EXECUTOR_UNAVAILABLE)
+    reason = "backend_error" if future == "error" else (
+        "backend_shutting_down" if submission is QueueSubmission.EXECUTOR_UNAVAILABLE else None
+    )
+    assert trace.get("reason") == reason
 
 
 @pytest.mark.parametrize("control", [
@@ -335,7 +390,7 @@ def test_prepared_nested_stage_recovery_rechecks_checkpoint_authority(tmp_path, 
             source_index = {"episode": folder, **{"episode/" + leaf.name: leaf for leaf in folder.iter_children()}}
             mirror = classify_startup_checkpoint(
                 str(stage), "episode", entries=set(listing.names), remote=source_index, nested_roots=set(),
-                safe_entry=controller._Controller__safe_recovery_staging_entry, legacy_identity=lambda *_: None,
+                safe_entry=controller._Controller__safe_recovery_staging_entry, permits_legacy=lambda *_: False,
             )
             assert mirror is not None and mirror.is_dir
             payload.write_bytes(partial)

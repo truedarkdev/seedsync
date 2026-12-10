@@ -282,6 +282,75 @@ class TestControllerMultiPath(unittest.TestCase):
                 release_first_queue.set()
                 release_empty.set()
 
+    def test_native_startup_resumes_selected_checkpoints_once_with_current_scans(self):
+        root_name, nested_name, size = "checkpoint.bin", "release/part.bin", 768 * 1024
+        targets = (
+            (self.movies_pair_id, self.remote_movies, self.local_movies, nested_name, True),
+            (self.tv_pair_id, self.remote_tv, self.local_tv, root_name, True),
+            (self.movies_pair_id, self.remote_movies, self.local_movies, root_name, False),
+        )
+        checkpoints = {}
+        stopped_id = ModelFile.build_file_id(root_name, self.movies_pair_id)
+        self.controller_persist.stopped_file_names.add(stopped_id)
+        for pair, remote, final, name, resume in targets:
+            directory, leaf = os.path.split(name)
+            source = os.path.join(remote, name)
+            stage = os.path.join(final, "incomplete", name)
+            os.makedirs(os.path.dirname(source), exist_ok=True)
+            os.makedirs(os.path.dirname(stage), exist_ok=True)
+            self._write_file(os.path.join(remote, directory), leaf, size)
+            offset = size // 4
+            self._write_file(os.path.dirname(stage), leaf, offset)
+            with open(stage + ".lftp-pget-status", "w", encoding="ascii") as sidecar:
+                sidecar.write(f"size={size}\n0.pos={offset}\n0.limit={size}\n")
+            file_id = ModelFile.build_file_id(name, pair)
+            self.controller_persist.resume_source_identities[file_id] = (size, os.stat(source).st_mtime_ns // 10**9)
+            checkpoints[remote, name] = (file_id, source, stage, os.path.join(final, name), os.stat(stage), resume)
+        self._allow_group_access(self.remote_movies)
+        self._allow_group_access(self.remote_tv)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_root_file = 1
+        self.context.config.controller.interval_ms_local_scan = 100
+        self.context.config.controller.interval_ms_remote_scan = 100
+        native_queue = Lftp.queue
+        submitted = []
+
+        def verify_resume(backend, name, is_dir, **kwargs):
+            file_id, _, stage, _, original, resume = checkpoints[kwargs["remote_base_dir_path"], name]
+            self.assertTrue(resume)
+            self.assertFalse(is_dir)
+            self.assertIs(kwargs["allow_resume"], True)
+            self.assertEqual(size, kwargs["expected_size"])
+            self.assertTrue(os.path.samestat(original, os.stat(stage)))
+            submitted.append(file_id)
+            return native_queue(backend, name, is_dir, **kwargs)
+
+        with patch.object(Lftp, "queue", verify_resume):
+            self._start_controller()
+            controller = self.controller
+            expected = {file_id for file_id, _, _, _, _, resume in checkpoints.values() if resume}
+            owners = set()
+
+            def settled():
+                owners.update(controller._Controller__startup_recovery_owners)
+                return controller._Controller__startup_recovery_done and all(
+                    os.path.isfile(final) for _, _, _, final, _, resume in checkpoints.values() if resume
+                )
+
+            self._process_until(settled, "Native recovery did not place the exact selected checkpoints")
+            self.assertEqual(expected, owners)
+            self.assertCountEqual(expected, submitted)
+            self.assertIn(stopped_id, self.controller_persist.stopped_file_names)
+            for file_id, source, stage, final, original, resume in checkpoints.values():
+                if resume:
+                    with open(source, "rb") as source_file, open(final, "rb") as payload:
+                        self.assertEqual(source_file.read(), payload.read(), file_id)
+                    self.assertFalse(os.path.exists(stage))
+                else:
+                    self.assertFalse(os.path.exists(final))
+                    self.assertTrue(os.path.samestat(original, os.stat(stage)))
+                    self.assertEqual(size // 4, os.path.getsize(stage))
+
     def _process_until(self, predicate, message: str):
         for _ in range(400):
             self.controller.process()

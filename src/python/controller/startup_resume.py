@@ -10,11 +10,14 @@ import math
 import os
 import stat
 from threading import Thread
-from typing import AbstractSet, Callable, Iterator, Mapping
+from typing import AbstractSet, Callable, Iterable, Iterator, Mapping
 
 from common import Constants
 from lftp import Lftp
 from system import SystemFile
+
+from .queue_admission import QueueSubmission
+from .queue_trace import dispatch_fields
 
 
 class FileResumePermission(Enum):
@@ -64,13 +67,34 @@ SafeStageEntry = Callable[[str, str, bool], str | None]
 
 @dataclass(frozen=True)
 class StartupCheckpoint:
+    entry: str
     target: str
     is_dir: bool
-    source: SystemFile
+    source_size: int | None
+    source_identity: tuple[int, int] | None
 
 
 class StartupCheckpointDecision(Enum):
     REFRESH_NESTED_STAGE = auto()
+
+
+def index_startup_sources(
+        roots: Iterable[SystemFile], scopes: AbstractSet[str | None],
+) -> dict[str | None, dict[str, SystemFile]]:
+    index: dict[str | None, dict[str, SystemFile]] = {}
+
+    def add(source: SystemFile, relative: str, selected: dict[str, SystemFile]) -> None:
+        selected[relative] = source
+        children = getattr(source, "iter_children", None)
+        if source.is_dir and callable(children):
+            for child in children():
+                add(child, relative + "/" + child.name, selected)
+
+    for root in roots:
+        pair_id = getattr(root, "path_pair_id", None)
+        if pair_id in scopes:
+            add(root, root.name, index.setdefault(pair_id, {}))
+    return index
 
 
 def _stage_directory_identity(path: str) -> tuple[int, int, int, int]:
@@ -202,11 +226,12 @@ def _interrupted_mirror(
 def classify_startup_checkpoint(
         staging_path: str, entry: str, *, entries: AbstractSet[str], remote: Mapping[str, SystemFile],
         nested_roots: AbstractSet[str], safe_entry: SafeStageEntry,
-        legacy_identity: Callable[[str, SystemFile], tuple[int, int] | None],
+        permits_legacy: Callable[[str, tuple[int, int]], bool],
         prepared_nested: bool = False,
 ) -> StartupCheckpoint | StartupCheckpointDecision | None:
     target = entry
     is_dir = False
+    needs_legacy_proof = False
     file_path = safe_entry(staging_path, entry, False)
     if entry.endswith(_TEMP_SUFFIX):
         target = entry[:-len(_TEMP_SUFFIX)]
@@ -227,22 +252,60 @@ def classify_startup_checkpoint(
         if file_path is None:
             return None
         if not _valid_stage_sidecar(staging_path, entry, safe_entry):
-            source = remote.get(entry)
-            if source is None or any(candidate in entries for candidate in (
+            if any(candidate in entries for candidate in (
                     entry + _TEMP_SUFFIX, entry + _STATUS_SUFFIX, entry + _TEMP_SUFFIX + _STATUS_SUFFIX,
             )):
                 return None
-            identity = legacy_identity(entry, source)
-            if identity is None:
-                return None
-            try:
-                info = os.lstat(file_path)
-            except OSError:
-                return None
-            if not stat.S_ISREG(info.st_mode) or info.st_size > identity[0]:
-                return None
+            needs_legacy_proof = True
 
     source = remote.get(target)
     if source is None or getattr(source, "is_dir", None) is not is_dir:
         return None
-    return StartupCheckpoint(target, is_dir, source)
+    size = getattr(source, "size", None)
+    mtime_ns = getattr(source, "mtime_ns", None)
+    identity = (size, mtime_ns // 1_000_000_000) if (
+        not is_dir and type(size) is int and size >= 0 and type(mtime_ns) is int and mtime_ns >= 0
+    ) else None
+    if needs_legacy_proof:
+        if identity is None or not permits_legacy(target, identity):
+            return None
+        assert file_path is not None
+        try:
+            info = os.lstat(file_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size > identity[0]:
+            return None
+    return StartupCheckpoint(entry, target, is_dir, size, identity)
+
+
+def plan_startup_checkpoints(
+        staging_path: str, entries: list[str], remote: Mapping[str, SystemFile], saved_folders: AbstractSet[str],
+        safe_entry: SafeStageEntry, permits_legacy: Callable[[str, tuple[int, int]], bool], *,
+        nested_candidates: tuple[str, ...] | None,
+) -> Iterator[StartupCheckpoint | StartupCheckpointDecision | None]:
+    nested_roots = discover_nested_checkpoints(staging_path, entries, saved_folders, safe_entry,
+                                               candidates=nested_candidates)
+    entry_names = set(entries)
+    # Saved folder Queue owns its retained children. Check every other entry
+    # as it is consumed, so earlier reservations can still fence later work.
+    return (classify_startup_checkpoint(
+        staging_path, entry, entries=entry_names, remote=remote, nested_roots=nested_roots, safe_entry=safe_entry,
+        permits_legacy=permits_legacy, prepared_nested=nested_candidates is not None,
+    ) for entry in entries if entry.split("/", 1)[0] not in saved_folders)
+
+
+def startup_dispatch_trace(submission: QueueSubmission) -> dict[str, object]:
+    mode = "async_future" if submission.asynchronous else "sync_backend"
+    if submission.submitted:
+        future = "pending" if submission.asynchronous else "not_applicable"
+        fields = dispatch_fields(mode, future, "pending", "submitted")
+    elif submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+        fields = dispatch_fields(mode, "backend_rejection", "not_applicable", "rejected",
+                                 outcome="backend_rejection", reason="backend_shutting_down")
+    elif submission is QueueSubmission.INLINE_REJECTED:
+        fields = dispatch_fields(mode, "backend_rejection", "not_applicable", "rejected")
+    else:
+        fields = dispatch_fields(mode, "error", "not_applicable", "rejected", reason="backend_error")
+    fields["schema"] = "fractional_mtime_redownload.startup_recovery_queue_dispatch.v2"
+    return fields
