@@ -6150,6 +6150,7 @@ class TestController(unittest.TestCase):
 
         callback.on_failure.assert_called_once_with("Transfer backend error: bad status", 500)
         callback.on_success.assert_not_called()
+        self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
 
     def test_process_commands_stop_reports_missing_lftp_job_as_failure(self):
         file = ModelFile("example", False)

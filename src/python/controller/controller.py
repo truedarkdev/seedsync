@@ -12900,7 +12900,14 @@ class Controller:
                     ),
                 )
 
-            outcome = dispatch_stop(kill, submit if self.__uses_async_lftp_owner() else None)
+            try:
+                outcome = dispatch_stop(kill, submit if self.__uses_async_lftp_owner() else None)
+            except (LftpError, LftpJobStatusParserError, RcloneTransferError):
+                self.__rollback_stop_admission(
+                    file_id, admission, backend_outcome="error", rejection_reason="backend_error",
+                    sequence=sequence, poll_correlation=poll_correlation,
+                )
+                raise
             backend, reason, error, status = outcome.value
             if error is not None:
                 self.__rollback_stop_admission(
