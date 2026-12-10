@@ -56,8 +56,6 @@ from controller.model_updater import (
     _record_pending_queue_overlay_publications,
     _run_local_root_proof_writer,
     _ProgressiveScanAccumulator,
-    _JointProgressiveReconciler,
-    _filter_progressive_remote_state,
     _lifecycle_scanned_path_pair_ids,
     _merge_targeted_legacy_scan_files,
     _remote_reconciliation_established,
@@ -76,6 +74,7 @@ from controller.model_updater import (
 )
 from web.serialize.serialize_model import SerializeModel
 from controller.scan.local_scanner import LocalScanner
+from controller.scan.reconciliation import JointScanReconciler, ScanSideState, filter_remote_roots
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from controller.scan.scanner_process import _scan_pair_trace_token
 from common.performance_diagnostics import (
@@ -4157,11 +4156,11 @@ class TestModelUpdater(unittest.TestCase):
             ("pair", root.name): root,
             ("pair", root_skip.name): root_skip,
         }
-        filtered_snapshot, filtered_authority, excluded = _filter_progressive_remote_state(
-            snapshot,
-            dict(snapshot),
+        filtered, excluded = filter_remote_roots(
+            ScanSideState(snapshot, dict(snapshot), set(), {"pair"}),
             "*.nfo, Sample/",
         )
+        filtered_snapshot, filtered_authority = filtered.snapshot, filtered.authority
 
         self.assertNotIn(("pair", "skip.nfo"), filtered_snapshot)
         self.assertIn(("pair", "skip.nfo"), excluded)
@@ -4169,20 +4168,20 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(["Season 1", "keep.mkv"], [child.name for child in filtered_root.children])
         self.assertEqual(["episode.mkv"], [child.name for child in filtered_root.children[0].children])
         self.assertEqual(set(), filtered_authority.keys() & excluded)
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         _, remote_files, unknown = reconciler.reconcile(
-            filtered_snapshot, filtered_authority, set(), {"pair"},
-            filtered_snapshot, filtered_authority, set(), {"pair"},
-            {"pair"}, excluded,
+            ScanSideState(filtered_snapshot, filtered_authority, set(), {"pair"}),
+            ScanSideState(filtered_snapshot, filtered_authority, set(), {"pair"}),
+            {"pair"}, remote_excluded=excluded,
         )
         self.assertEqual(["Series"], [file.name for file in remote_files])
         self.assertNotIn("pair", unknown)
 
     def test_joint_reconciler_marks_enabled_pairs_unknown_before_first_events(self):
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         local_files, remote_files, unknown = reconciler.reconcile(
-            {}, {}, set(), set(),
-            {}, {}, set(), set(),
+            ScanSideState({}, {}, set(), set()),
+            ScanSideState({}, {}, set(), set()),
             {"pair-a", "pair-b"},
         )
         self.assertEqual([], local_files)
@@ -4190,48 +4189,52 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({"pair-a", "pair-b"}, unknown)
 
     def test_joint_reconciler_gates_new_root_until_both_sides_are_authoritative(self):
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         remote = SystemFile("new.bin", 4)
         key = ("pair", "new.bin")
         local_files, remote_files, unknown = reconciler.reconcile(
-            {}, {}, {"pair"}, set(),
-            {key: remote}, {key: remote}, set(), {"pair"}, {"pair"},
+            ScanSideState({}, {}, {"pair"}, set()),
+            ScanSideState({key: remote}, {key: remote}, set(), {"pair"}),
+            {"pair"},
         )
         self.assertEqual([], local_files)
         self.assertEqual([], remote_files)
         self.assertIn("pair", unknown)
 
         local_files, remote_files, unknown = reconciler.reconcile(
-            {}, {}, set(), {"pair"},
-            {key: remote}, {key: remote}, set(), {"pair"}, {"pair"},
+            ScanSideState({}, {}, set(), {"pair"}),
+            ScanSideState({key: remote}, {key: remote}, set(), {"pair"}),
+            {"pair"},
         )
         self.assertEqual([], local_files)
         self.assertEqual(["new.bin"], [file.name for file in remote_files])
         self.assertNotIn("pair", unknown)
 
     def test_joint_reconciler_publishes_each_side_only_after_other_side_absence_or_presence(self):
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         key = ("pair", "new.bin")
         local = SystemFile("new.bin", 2)
         remote = SystemFile("new.bin", 3)
 
         _, remote_files, unknown = reconciler.reconcile(
-            {key: local}, {key: local}, set(), {"pair"},
-            {}, {}, {"pair"}, set(), {"pair"},
+            ScanSideState({key: local}, {key: local}, set(), {"pair"}),
+            ScanSideState({}, {}, {"pair"}, set()),
+            {"pair"},
         )
         self.assertEqual([], remote_files)
         self.assertIn("pair", unknown)
 
         local_files, remote_files, unknown = reconciler.reconcile(
-            {key: local}, {key: local}, set(), {"pair"},
-            {}, {key: None}, set(), {"pair"}, {"pair"},
+            ScanSideState({key: local}, {key: local}, set(), {"pair"}),
+            ScanSideState({}, {key: None}, set(), {"pair"}),
+            {"pair"},
         )
         self.assertEqual(["new.bin"], [file.name for file in local_files])
         self.assertEqual([], remote_files)
         self.assertNotIn("pair", unknown)
 
     def test_joint_reconciler_refreshes_only_existing_local_roots_while_remote_is_unknown(self):
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         key = ("pair", "root")
         original_local = SystemFile("root", 10, True)
         original_local.add_child(SystemFile("old.bin", 10))
@@ -4240,8 +4243,9 @@ class TestModelUpdater(unittest.TestCase):
         for root in (original_local, original_remote):
             root.path_pair_id = "pair"
         reconciler.reconcile(
-            {key: original_local}, {key: original_local}, set(), {"pair"},
-            {key: original_remote}, {key: original_remote}, set(), {"pair"}, {"pair"},
+            ScanSideState({key: original_local}, {key: original_local}, set(), {"pair"}),
+            ScanSideState({key: original_remote}, {key: original_remote}, set(), {"pair"}),
+            {"pair"},
         )
 
         refreshed_local = SystemFile("root", 20, True)
@@ -4249,10 +4253,15 @@ class TestModelUpdater(unittest.TestCase):
         refreshed_local.path_pair_id = "pair"
         new_root = SystemFile("unpublished", 3)
         new_root.path_pair_id = "pair"
-        local_files, remote_files, unknown = reconciler.reconcile_delta(
-            {key: refreshed_local, ("pair", "unpublished"): new_root},
-            {key: refreshed_local, ("pair", "unpublished"): new_root}, set(), {"pair"},
-            {}, {}, {"pair"}, set(), {"pair"}, {key, ("pair", "unpublished")},
+        local_files, remote_files, unknown = reconciler.reconcile(
+            ScanSideState(
+                {key: refreshed_local, ("pair", "unpublished"): new_root},
+                {key: refreshed_local, ("pair", "unpublished"): new_root},
+                set(),
+                {"pair"},
+            ),
+            ScanSideState({}, {}, {"pair"}, set()),
+            {"pair"}, touched_keys={key, ("pair", "unpublished")},
         )
         self.assertEqual(["new.bin"], [child.name for child in local_files[0].iter_children()])
         self.assertIs(original_remote, remote_files[0])
@@ -4261,9 +4270,10 @@ class TestModelUpdater(unittest.TestCase):
 
         # A local explicit absence is not enough to replace a prior root while
         # the remote side remains unknown.
-        local_files, remote_files, unknown = reconciler.reconcile_delta(
-            {key: refreshed_local}, {key: None}, set(), {"pair"},
-            {}, {}, {"pair"}, set(), {"pair"}, {key},
+        local_files, remote_files, unknown = reconciler.reconcile(
+            ScanSideState({key: refreshed_local}, {key: None}, set(), {"pair"}),
+            ScanSideState({}, {}, {"pair"}, set()),
+            {"pair"}, touched_keys={key},
         )
         self.assertEqual(["new.bin"], [child.name for child in local_files[0].iter_children()])
         self.assertIs(original_remote, remote_files[0])
@@ -4282,12 +4292,17 @@ class TestModelUpdater(unittest.TestCase):
         local_scan.session_token = "accepted-session"
         accumulator = _ProgressiveScanAccumulator()
         accumulator.apply([local_scan])
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         key = (pair_id, "root")
         reconciler.reconcile(
-            accumulator.snapshot(), accumulator.authority(), accumulator.incomplete_pairs(),
-            accumulator.completed_pairs(),
-            {key: remote_root}, {key: remote_root}, set(), {pair_id}, {pair_id},
+            ScanSideState(
+                accumulator.snapshot(),
+                accumulator.authority(),
+                accumulator.incomplete_pairs(),
+                accumulator.completed_pairs(),
+            ),
+            ScanSideState({key: remote_root}, {key: remote_root}, set(), {pair_id}),
+            {pair_id},
         )
         controller = SimpleNamespace(
             _Controller__local_scan_process=SimpleNamespace(session_token=None, generation=None),
@@ -4308,10 +4323,15 @@ class TestModelUpdater(unittest.TestCase):
 
         # Reconciliation with the still-unknown peer uses the pruned accepted
         # local source; the remote half remains the same cached object.
-        local_files, remote_files, unknown = reconciler.reconcile_delta(
-            accumulator.snapshot(), accumulator.authority(), accumulator.incomplete_pairs(),
-            accumulator.completed_pairs(),
-            {}, {}, {pair_id}, set(), {pair_id}, {key},
+        local_files, remote_files, unknown = reconciler.reconcile(
+            ScanSideState(
+                accumulator.snapshot(),
+                accumulator.authority(),
+                accumulator.incomplete_pairs(),
+                accumulator.completed_pairs(),
+            ),
+            ScanSideState({}, {}, {pair_id}, set()),
+            {pair_id}, touched_keys={key},
         )
         self.assertEqual(["keep.bin"], [child.name for child in local_files[0].iter_children()])
         self.assertIs(remote_root, remote_files[0])
@@ -4321,10 +4341,15 @@ class TestModelUpdater(unittest.TestCase):
             updater.confirm_local_delete(ModelFile.build_file_id("root", pair_id), pair_id),
         )
         self.assertNotIn(key, accumulator.authority())
-        local_files, remote_files, unknown = reconciler.reconcile_delta(
-            accumulator.snapshot(), accumulator.authority(), accumulator.incomplete_pairs(),
-            accumulator.completed_pairs(),
-            {}, {}, {pair_id}, set(), {pair_id}, {key},
+        local_files, remote_files, unknown = reconciler.reconcile(
+            ScanSideState(
+                accumulator.snapshot(),
+                accumulator.authority(),
+                accumulator.incomplete_pairs(),
+                accumulator.completed_pairs(),
+            ),
+            ScanSideState({}, {}, {pair_id}, set()),
+            {pair_id}, touched_keys={key},
         )
         self.assertEqual([], local_files)
         self.assertIs(remote_root, remote_files[0])
@@ -5583,10 +5608,15 @@ class TestModelUpdater(unittest.TestCase):
                                    completed_path_pair_ids={"pair", "healthy-pair"},
                                    is_full_snapshot=True,
                                    full_snapshot_path_pair_ids={"pair", "healthy-pair"})])
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         first = reconciler.reconcile(
-            local.snapshot(), local.authority(), local.incomplete_pairs(), local.completed_pairs(),
-            remote.snapshot(), remote.authority(), remote.incomplete_pairs(), remote.completed_pairs(),
+            ScanSideState(local.snapshot(), local.authority(), local.incomplete_pairs(), local.completed_pairs()),
+            ScanSideState(
+                remote.snapshot(),
+                remote.authority(),
+                remote.incomplete_pairs(),
+                remote.completed_pairs(),
+            ),
             {"pair", "healthy-pair"},
         )
         self.assertEqual(["healthy.bin", "last-good.bin"], sorted(file.name for file in first[1]))
@@ -5595,8 +5625,13 @@ class TestModelUpdater(unittest.TestCase):
                                     failed=True, is_progress=True,
                                     unknown_path_pair_ids={"pair"})])
         outage = reconciler.reconcile(
-            local.snapshot(), local.authority(), local.incomplete_pairs(), local.completed_pairs(),
-            remote.snapshot(), remote.authority(), remote.incomplete_pairs(), remote.completed_pairs(),
+            ScanSideState(local.snapshot(), local.authority(), local.incomplete_pairs(), local.completed_pairs()),
+            ScanSideState(
+                remote.snapshot(),
+                remote.authority(),
+                remote.incomplete_pairs(),
+                remote.completed_pairs(),
+            ),
             {"pair", "healthy-pair"},
         )
         self.assertEqual(["healthy.bin", "last-good.bin"], sorted(file.name for file in outage[1]))
@@ -5604,23 +5639,26 @@ class TestModelUpdater(unittest.TestCase):
         self.assertNotIn("healthy-pair", outage[2])
 
     def test_joint_reconciler_excludes_disabled_pairs_from_live_output(self):
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         root = SystemFile("old.bin", 1)
         key = ("pair", root.name)
         first = reconciler.reconcile(
-            {key: root}, {key: root}, set(), {"pair"},
-            {key: root}, {key: root}, set(), {"pair"}, {"pair"},
+            ScanSideState({key: root}, {key: root}, set(), {"pair"}),
+            ScanSideState({key: root}, {key: root}, set(), {"pair"}),
+            {"pair"},
         )
         self.assertEqual(["old.bin"], [file.name for file in first[1]])
         disabled = reconciler.reconcile(
-            {key: root}, {key: root}, set(), {"pair"},
-            {key: root}, {key: root}, set(), {"pair"}, set(),
+            ScanSideState({key: root}, {key: root}, set(), {"pair"}),
+            ScanSideState({key: root}, {key: root}, set(), {"pair"}),
+            set(),
         )
         self.assertEqual([], disabled[0])
         self.assertEqual([], disabled[1])
         reenabled = reconciler.reconcile(
-            {key: root}, {key: root}, set(), {"pair"},
-            {key: root}, {key: root}, set(), {"pair"}, {"pair"},
+            ScanSideState({key: root}, {key: root}, set(), {"pair"}),
+            ScanSideState({key: root}, {key: root}, set(), {"pair"}),
+            {"pair"},
         )
         self.assertEqual(["old.bin"], [file.name for file in reenabled[1]])
 
@@ -5647,12 +5685,20 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(local_partial.is_scan_final)
         self.assertTrue(remote_final.is_scan_final)
 
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         local_files, remote_files, unknown = reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
         self.assertEqual([], remote_files)
@@ -5669,10 +5715,18 @@ class TestModelUpdater(unittest.TestCase):
         ])
         self.assertTrue(local_final.is_scan_final)
         local_files, remote_files, unknown = reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
         self.assertEqual(["late.bin"], [file.name for file in local_files])
@@ -5699,11 +5753,19 @@ class TestModelUpdater(unittest.TestCase):
             ),
         ])
 
-        local_files, remote_files, unknown = _JointProgressiveReconciler().reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+        local_files, remote_files, unknown = JointScanReconciler().reconcile(
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
 
@@ -5732,12 +5794,20 @@ class TestModelUpdater(unittest.TestCase):
                 is_full_snapshot=True, full_snapshot_path_pair_ids={"pair"},
             ),
         ])
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
 
@@ -5750,10 +5820,18 @@ class TestModelUpdater(unittest.TestCase):
             ),
         ])
         local_files, remote_files, unknown = reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
 
@@ -6120,12 +6198,20 @@ class TestModelUpdater(unittest.TestCase):
                 is_full_snapshot=True, full_snapshot_path_pair_ids={"pair"},
             ),
         ])
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
 
@@ -6141,10 +6227,18 @@ class TestModelUpdater(unittest.TestCase):
             ),
         ])
         local_files, remote_files, unknown = reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
         self.assertEqual(["old.bin"], [file.name for file in local_files])
@@ -6161,10 +6255,18 @@ class TestModelUpdater(unittest.TestCase):
             ),
         ])
         local_files, remote_files, unknown = reconciler.reconcile(
-            local_accumulator.snapshot(), local_accumulator.authority(),
-            local_accumulator.incomplete_pairs(), local_accumulator.completed_pairs(),
-            remote_accumulator.snapshot(), remote_accumulator.authority(),
-            remote_accumulator.incomplete_pairs(), remote_accumulator.completed_pairs(),
+            ScanSideState(
+                local_accumulator.snapshot(),
+                local_accumulator.authority(),
+                local_accumulator.incomplete_pairs(),
+                local_accumulator.completed_pairs(),
+            ),
+            ScanSideState(
+                remote_accumulator.snapshot(),
+                remote_accumulator.authority(),
+                remote_accumulator.incomplete_pairs(),
+                remote_accumulator.completed_pairs(),
+            ),
             {"pair"},
         )
         self.assertEqual(["new.bin"], [file.name for file in local_files])
@@ -6175,7 +6277,7 @@ class TestModelUpdater(unittest.TestCase):
         """A bounded queue may retain completion before its authoritative aggregate."""
         local = _ProgressiveScanAccumulator()
         remote = _ProgressiveScanAccumulator()
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         marker_id = ModelFile.build_file_id("movie.mkv", "pair")
 
         def root(name, size):
@@ -6198,8 +6300,18 @@ class TestModelUpdater(unittest.TestCase):
 
         def current_movie_state():
             local_files, remote_files, unknown_pairs = reconciler.reconcile(
-                local.snapshot(), local.authority(), local.incomplete_pairs(), local.completed_pairs(),
-                remote.snapshot(), remote.authority(), remote.incomplete_pairs(), remote.completed_pairs(),
+                ScanSideState(
+                    local.snapshot(),
+                    local.authority(),
+                    local.incomplete_pairs(),
+                    local.completed_pairs(),
+                ),
+                ScanSideState(
+                    remote.snapshot(),
+                    remote.authority(),
+                    remote.incomplete_pairs(),
+                    remote.completed_pairs(),
+                ),
                 {"pair"},
             )
             builder = ModelBuilder()
@@ -11148,14 +11260,14 @@ class TestModelUpdater(unittest.TestCase):
         old.path_pair_id = "pair-a"
         untouched = SystemFile("idle.bin", 20, False)
         untouched.path_pair_id = "pair-b"
-        reconciler = _JointProgressiveReconciler()
+        reconciler = JointScanReconciler()
         snapshot = {
             ("pair-a", "old.bin"): old,
             ("pair-b", "idle.bin"): untouched,
         }
         reconciler.reconcile(
-            snapshot, dict(snapshot), set(), {"pair-a", "pair-b"},
-            snapshot, dict(snapshot), set(), {"pair-a", "pair-b"},
+            ScanSideState(snapshot, dict(snapshot), set(), {"pair-a", "pair-b"}),
+            ScanSideState(snapshot, dict(snapshot), set(), {"pair-a", "pair-b"}),
             {"pair-a", "pair-b"},
         )
         replacement_local = SystemFile("new.bin", 30, False)

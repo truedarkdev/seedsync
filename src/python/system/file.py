@@ -1,6 +1,6 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import List, NotRequired, TypedDict
 from datetime import datetime
 
@@ -210,6 +210,55 @@ class SystemFile:
         if self.__children is None:
             self.__children = []
         self.__children.append(file)
+
+    def copy(
+            self, children: Sequence["SystemFile"] | None = None,
+            is_staging: bool | None = None, aggregate_size: int | None = None,
+    ) -> "SystemFile":
+        """Copy the entry and optionally replace its direct children."""
+        if aggregate_size is None:
+            aggregate_size = self.size if children is None else sum(child.size for child in children)
+        cloned = SystemFile(
+            self.name, aggregate_size, self.is_dir,
+            time_created=self.timestamp_created, time_modified=self.timestamp_modified,
+            is_staging=self.is_staging if is_staging is None else is_staging,
+            mtime_ns=self.mtime_ns, has_staging_origin=self.has_staging_origin,
+        )
+        cloned.path_pair_id = self.path_pair_id
+        cloned.path_pair_name = self.path_pair_name
+        cloned.status_sidecar_ready = self.status_sidecar_ready
+        cloned.has_staging_collision = self.has_staging_collision
+        for child in self.iter_children() if children is None else children:
+            cloned.add_child(child)
+        return cloned
+
+    def without_confirmed_path(self, path: tuple[str, ...]) -> "SystemFile | None":
+        """Apply an exact confirmed absence without changing the old snapshot."""
+        return self.__remove_confirmed_path(path)[0]
+
+    def __remove_confirmed_path(self, path: tuple[str, ...]) -> "tuple[SystemFile | None, int]":
+        if not path:
+            return None, self.size
+        if not self.is_dir:
+            return self, 0
+        children = []
+        matched = False
+        removed = 0
+        for child in self.iter_children():
+            if child.name != path[0]:
+                children.append(child)
+                continue
+            if matched:
+                return self, 0
+            matched = True
+            updated, removed = child.__remove_confirmed_path(path[1:])
+            if updated is child:
+                return self, 0
+            if updated is not None:
+                children.append(updated)
+        if not matched:
+            return self, 0
+        return self.copy(children, aggregate_size=max(0, self.size - removed)), removed
 
     def to_dict(self) -> SystemFileData:
         d: SystemFileData = {

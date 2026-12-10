@@ -131,6 +131,7 @@ from .scan.intake import (
     current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
+from .scan.reconciliation import JointScanReconciler, ScanSideState, filter_remote_roots
 from .scan.authority_trace import (
     record_remote_root_membership, record_scan_join, record_settled_scan_authority, select_remote_root_joins,
 )
@@ -3725,228 +3726,6 @@ class _AutomaticMoveBoundary:
         return True
 
 
-class _JointProgressiveReconciler:
-    """Gate new roots until local and remote evidence agree for that root."""
-
-    def __init__(self) -> None:
-        # This is the reconciler's sole published scan authority.  Keep it by
-        # pair so a completed pair can replace its own roots without walking
-        # every unrelated completed pair.
-        self.__published_by_pair: dict[
-            Optional[str], dict[str, tuple[Optional[SystemFile], Optional[SystemFile]]]
-        ] = {}
-
-    def __reconcile(
-        self,
-        local_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        local_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        local_incomplete: set[Optional[str]],
-        local_completed: set[Optional[str]],
-        remote_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        remote_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        remote_incomplete: set[Optional[str]],
-        remote_completed: set[Optional[str]],
-        enabled_pair_ids: set[Optional[str]],
-        remote_excluded_keys: Optional[set[tuple[Optional[str], str]]] = None,
-        candidate_keys: Optional[set[tuple[Optional[str], str]]] = None,
-    ) -> tuple[list[SystemFile], list[SystemFile], set[Optional[str]]]:
-        remote_excluded_keys = remote_excluded_keys or set()
-        if candidate_keys is None:
-            keys = {
-                (pair_id, name)
-                for pair_id, files in self.__published_by_pair.items()
-                for name in files
-            }
-            keys.update(local_snapshot)
-            keys.update(remote_snapshot)
-            keys.update(local_authority)
-            keys.update(remote_authority)
-        else:
-            keys = set(candidate_keys)
-        for pair_id, name in keys:
-            if pair_id not in enabled_pair_ids:
-                continue
-            if (pair_id, name) in remote_excluded_keys:
-                local_file = local_authority.get((pair_id, name), local_snapshot.get((pair_id, name)))
-                if local_file is None:
-                    self.__published_by_pair.get(pair_id, {}).pop(name, None)
-                else:
-                    self.__published_by_pair.setdefault(pair_id, {})[name] = (local_file, None)
-                continue
-            local_known = (pair_id, name) in local_authority or pair_id in local_completed
-            remote_known = (pair_id, name) in remote_authority or pair_id in remote_completed
-            if not local_known or not remote_known:
-                if local_known and not remote_known:
-                    # A fresh local authority can advance the local half of an
-                    # already-published root while its remote peer is unknown.
-                    # Never create a root here, and keep the last remote half.
-                    key = (pair_id, name)
-                    local_file = local_authority.get(key)
-                    published = self.__published_by_pair.get(pair_id, {}).get(name)
-                    if local_file is not None and published is not None:
-                        self.__published_by_pair[pair_id][name] = (local_file, published[1])
-                continue
-            local_file = local_authority.get((pair_id, name))
-            remote_file = remote_authority.get((pair_id, name))
-            if local_file is None and remote_file is None:
-                self.__published_by_pair.get(pair_id, {}).pop(name, None)
-            else:
-                self.__published_by_pair.setdefault(pair_id, {})[name] = (local_file, remote_file)
-
-        local_files: list[SystemFile] = []
-        remote_files: list[SystemFile] = []
-        output_keys = keys if candidate_keys is None else set(candidate_keys)
-        for pair_id, name in output_keys:
-            if pair_id not in enabled_pair_ids:
-                continue
-            published = self.__published_by_pair.get(pair_id, {}).get(name)
-            if published is None:
-                continue
-            local_file, remote_file = published
-            if local_file is not None:
-                local_files.append(local_file)
-            if remote_file is not None:
-                remote_files.append(remote_file)
-        unknown_local_pairs = set(local_incomplete) | set(remote_incomplete)
-        unknown_local_pairs.update(enabled_pair_ids - set(local_completed))
-        unknown_local_pairs.update(enabled_pair_ids - set(remote_completed))
-        return local_files, remote_files, unknown_local_pairs
-
-    def prune_confirmed_local_deletion(
-            self, path_pair_id: Optional[str], root_name: str,
-            relative_path_segments: tuple[str, ...],
-    ) -> None:
-        """Prune one confirmed local deletion without changing remote authority."""
-        pair_roots = self.__published_by_pair.get(path_pair_id)
-        published = pair_roots.get(root_name) if pair_roots is not None else None
-        if published is None:
-            return
-        local_file, remote_file = published
-        if local_file is None:
-            return
-        updated_local = ModelBuilder.prune_confirmed_local_deletion(
-            local_file, relative_path_segments,
-        )
-        if updated_local is None and remote_file is None:
-            pair_roots.pop(root_name, None)
-            if not pair_roots:
-                self.__published_by_pair.pop(path_pair_id, None)
-            return
-        pair_roots[root_name] = (updated_local, remote_file)
-
-    def reconcile(
-        self,
-        local_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        local_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        local_incomplete: set[Optional[str]],
-        local_completed: set[Optional[str]],
-        remote_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        remote_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        remote_incomplete: set[Optional[str]],
-        remote_completed: set[Optional[str]],
-        enabled_pair_ids: set[Optional[str]],
-        remote_excluded_keys: Optional[set[tuple[Optional[str], str]]] = None,
-    ) -> tuple[list[SystemFile], list[SystemFile], set[Optional[str]]]:
-        return self.__reconcile(
-            local_snapshot, local_authority, local_incomplete, local_completed,
-            remote_snapshot, remote_authority, remote_incomplete, remote_completed,
-            enabled_pair_ids, remote_excluded_keys,
-        )
-
-    def reconcile_delta(
-        self,
-        local_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        local_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        local_incomplete: set[Optional[str]],
-        local_completed: set[Optional[str]],
-        remote_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        remote_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        remote_incomplete: set[Optional[str]],
-        remote_completed: set[Optional[str]],
-        enabled_pair_ids: set[Optional[str]],
-        candidate_keys: set[tuple[Optional[str], str]],
-        remote_excluded_keys: Optional[set[tuple[Optional[str], str]]] = None,
-    ) -> tuple[list[SystemFile], list[SystemFile], set[Optional[str]]]:
-        """Reconcile and materialize only roots touched by the current drain."""
-        return self.__reconcile(
-            local_snapshot, local_authority, local_incomplete, local_completed,
-            remote_snapshot, remote_authority, remote_incomplete, remote_completed,
-            enabled_pair_ids, remote_excluded_keys, candidate_keys,
-        )
-
-    def reconcile_pairs(
-        self,
-        local_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        local_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        local_incomplete: set[Optional[str]],
-        local_completed: set[Optional[str]],
-        remote_snapshot: dict[tuple[Optional[str], str], SystemFile],
-        remote_authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-        remote_incomplete: set[Optional[str]],
-        remote_completed: set[Optional[str]],
-        enabled_pair_ids: set[Optional[str]],
-        pair_ids: set[Optional[str]],
-        remote_excluded_keys: Optional[set[tuple[Optional[str], str]]] = None,
-    ) -> tuple[list[SystemFile], list[SystemFile], set[Optional[str]]]:
-        """Reconcile selected authoritative pair buckets without global lookup."""
-        candidate_keys = {
-            (pair_id, name)
-            for pair_id in pair_ids
-            for name in self.__published_by_pair.get(pair_id, {})
-        }
-        candidate_keys.update(local_snapshot)
-        candidate_keys.update(local_authority)
-        candidate_keys.update(remote_snapshot)
-        candidate_keys.update(remote_authority)
-        return self.reconcile_delta(
-            local_snapshot, local_authority, local_incomplete, local_completed,
-            remote_snapshot, remote_authority, remote_incomplete, remote_completed,
-            enabled_pair_ids, candidate_keys, remote_excluded_keys,
-        )
-
-
-def _filter_progressive_remote_state(
-    snapshot: dict[tuple[Optional[str], str], SystemFile],
-    authority: dict[tuple[Optional[str], str], Optional[SystemFile]],
-    exclude_patterns: str,
-) -> tuple[
-    dict[tuple[Optional[str], str], SystemFile],
-    dict[tuple[Optional[str], str], Optional[SystemFile]],
-    set[tuple[Optional[str], str]],
-]:
-    """Apply legacy remote exclusions to progressive root evidence."""
-    if not exclude_patterns:
-        return dict(snapshot), dict(authority), set()
-
-    filtered_snapshot: dict[tuple[Optional[str], str], SystemFile] = {}
-    filtered_authority: dict[tuple[Optional[str], str], Optional[SystemFile]] = {}
-    excluded_keys: set[tuple[Optional[str], str]] = set()
-    keys = set(snapshot) | set(authority)
-    for key in keys:
-        raw_file = snapshot.get(key)
-        authority_present = key in authority
-        authority_file = authority.get(key)
-        candidate = raw_file if raw_file is not None else authority_file
-        filtered_file = None
-        if candidate is not None:
-            filtered = filter_excluded_files([candidate], exclude_patterns)
-            filtered_file = filtered[0] if filtered else None
-            if filtered_file is None and raw_file is not None:
-                excluded_keys.add(key)
-        if raw_file is not None and filtered_file is not None:
-            filtered_snapshot[key] = filtered_file
-        if authority_present:
-            if authority_file is None:
-                filtered_authority[key] = None
-            elif filtered_file is not None:
-                filtered_authority[key] = filtered_file
-            elif raw_file is None:
-                # A non-null authority entry without a snapshot is still
-                # authoritative; retain its exclusion semantics.
-                excluded_keys.add(key)
-    return filtered_snapshot, filtered_authority, excluded_keys
-
-
 def _remote_reconciliation_established(
     latest_remote_scan: Optional[ScannerResult],
     scan_final_relevant: bool,
@@ -4071,7 +3850,7 @@ def _record_lifecycle_scan_breadcrumb(
 
 def _retire_failed_local_scan_absences(
         controller: "Controller", scan: Optional[ScannerResult],
-        builder: ModelBuilder, reconciler: _JointProgressiveReconciler,
+        builder: ModelBuilder, reconciler: JointScanReconciler,
 ) -> None:
     namespaces = getattr(scan, "_failed_local_namespaces", None)
     if scan is None or not namespaces or not isinstance(builder, ModelBuilder):
@@ -5890,7 +5669,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 path_pair_id, root_name, descendant_segments,
             )
         reconciler = getattr(self._controller, "_Controller__progressive_joint_reconciler", None)
-        if isinstance(reconciler, _JointProgressiveReconciler):
+        if isinstance(reconciler, JointScanReconciler):
             reconciler.prune_confirmed_local_deletion(
                 path_pair_id, root_name, descendant_segments,
             )
@@ -7636,8 +7415,8 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__active_scan_lftp_roots_awaiting.clear()
             controller._Controller__active_scan_lftp_roots_seen.clear()
         joint_reconciler = getattr(controller, "_Controller__progressive_joint_reconciler", None)
-        if progressive_mode and not isinstance(joint_reconciler, _JointProgressiveReconciler):
-            joint_reconciler = _JointProgressiveReconciler()
+        if progressive_mode and not isinstance(joint_reconciler, JointScanReconciler):
+            joint_reconciler = JointScanReconciler()
             controller._Controller__progressive_joint_reconciler = joint_reconciler
 
         final_event_pair_ids: set[Optional[str]] = set()
@@ -7660,18 +7439,19 @@ class ModelUpdater(_ControllerCoreAccess):
         def side_state(
                 side: str, result: Optional[ScannerResult],
                 pair_ids: Optional[set[Optional[str]]] = None,
-        ):
+        ) -> ScanSideState:
             accumulator = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
             if isinstance(accumulator, _ProgressiveScanAccumulator):
-                return (
+                return ScanSideState(
                     accumulator.snapshot_for_pairs(pair_ids), accumulator.authority_for_pairs(pair_ids),
                     accumulator.incomplete_pairs(), accumulator.completed_pairs(),
                 )
             if result is None or bool(getattr(result, "failed", False)):
-                return {}, {}, set(getattr(result, "scanned_path_pair_ids", {None})) if result is not None else set(), set()
+                incomplete = set(getattr(result, "scanned_path_pair_ids", {None})) if result is not None else set()
+                return ScanSideState({}, {}, incomplete, set())
             snapshot = {(file.path_pair_id, file.name): file for file in result.files}
             ids = set(getattr(result, "scanned_path_pair_ids", {None}))
-            return snapshot, dict(snapshot), set(getattr(result, "unknown_path_pair_ids", set())), ids
+            return ScanSideState(snapshot, dict(snapshot), set(getattr(result, "unknown_path_pair_ids", set())), ids)
 
         def side_has_session_progressive_evidence(side: str, result: Optional[ScannerResult]) -> bool:
             accumulator = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
@@ -7984,28 +7764,22 @@ class ModelUpdater(_ControllerCoreAccess):
             # event still re-enters reconciliation against the standing side.
             if progressive_scan_event_arrived or not bool(
                     getattr(controller, "_Controller__progressive_joint_authoritative", False)):
-                local_snapshot, local_authority, local_incomplete, local_completed = side_state(
-                    "local", latest_local_scan, scoped_final_pair_ids
-                )
-                lifecycle_local_snapshot = local_snapshot
-                lifecycle_local_authority = local_authority
-                lifecycle_local_incomplete = local_incomplete
-                lifecycle_local_completed = local_completed
-                remote_snapshot, remote_authority, remote_incomplete, remote_completed = side_state(
-                    "remote", latest_remote_scan, scoped_final_pair_ids
-                )
-                lifecycle_remote_incomplete = remote_incomplete
-                lifecycle_remote_completed = remote_completed
+                local_side = side_state("local", latest_local_scan, scoped_final_pair_ids)
+                remote_side = side_state("remote", latest_remote_scan, scoped_final_pair_ids)
+                lifecycle_local_snapshot = local_side.snapshot
+                lifecycle_local_authority = local_side.authority
+                lifecycle_local_incomplete = local_side.incomplete
+                lifecycle_local_completed = local_side.completed
+                lifecycle_remote_incomplete = remote_side.incomplete
+                lifecycle_remote_completed = remote_side.completed
                 # Keep the already-computed accumulator view by reference for
                 # the post-publication diagnostic join; do not recopy or
                 # re-enumerate Builder's retained root buckets.
-                remote_scoped_snapshot = remote_snapshot
-                remote_snapshot, remote_authority, joint_remote_excluded_keys = _filter_progressive_remote_state(
-                    remote_snapshot,
-                    remote_authority,
-                    self._get_exclude_patterns(controller),
+                remote_scoped_snapshot = remote_side.snapshot
+                remote_side, joint_remote_excluded_keys = filter_remote_roots(
+                    remote_side, self._get_exclude_patterns(controller),
                 )
-                remote_filtered_snapshot = remote_snapshot
+                remote_filtered_snapshot = remote_side.snapshot
                 enabled_pair_ids = set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys())
                 if not enabled_pair_ids:
                     enabled_pair_ids = {None}
@@ -8013,12 +7787,11 @@ class ModelUpdater(_ControllerCoreAccess):
                 progressive_joint_delta_keys = side_touched_keys("local", latest_local_scan) \
                     | progressive_remote_delta_keys
                 record_joint_root_shape_boundary(
-                    "reconcile_delta_input", local_snapshot, remote_snapshot,
+                    "reconcile_delta_input", local_side.snapshot, remote_side.snapshot,
                 )
-                joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile_delta(
-                    local_snapshot, local_authority, local_incomplete, local_completed,
-                    remote_snapshot, remote_authority, remote_incomplete, remote_completed,
-                    enabled_pair_ids, progressive_joint_delta_keys, joint_remote_excluded_keys,
+                joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile(
+                    local_side, remote_side, enabled_pair_ids, touched_keys=progressive_joint_delta_keys,
+                    remote_excluded=joint_remote_excluded_keys,
                 )
                 record_joint_root_shape_boundary(
                     "reconcile_delta_output", joint_local_files, joint_remote_files,
@@ -8098,20 +7871,12 @@ class ModelUpdater(_ControllerCoreAccess):
         if progressive_mode and joint_reconciler is not None and joint_reconciliation_final and \
                 progressive_final_publication_required:
             record_joint_root_shape_boundary(
-                "reconcile_final_input", local_snapshot, remote_snapshot,
+                "reconcile_final_input", local_side.snapshot, remote_side.snapshot,
             )
-            if scoped_final_pair_ids:
-                joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile_pairs(
-                    local_snapshot, local_authority, local_incomplete, local_completed,
-                    remote_snapshot, remote_authority, remote_incomplete, remote_completed,
-                    enabled_pair_ids, scoped_final_pair_ids, joint_remote_excluded_keys,
-                )
-            else:
-                joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile(
-                    local_snapshot, local_authority, local_incomplete, local_completed,
-                    remote_snapshot, remote_authority, remote_incomplete, remote_completed,
-                    enabled_pair_ids, joint_remote_excluded_keys,
-                )
+            joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile(
+                local_side, remote_side, enabled_pair_ids, completed_pairs=scoped_final_pair_ids,
+                remote_excluded=joint_remote_excluded_keys,
+            )
             record_joint_root_shape_boundary(
                 "reconcile_final_output", joint_local_files, joint_remote_files,
             )
@@ -10269,7 +10034,7 @@ class ModelUpdater(_ControllerCoreAccess):
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILD_FINALIZATION)
         # Build the new model, if needed.
-        if isinstance(joint_reconciler, _JointProgressiveReconciler):
+        if isinstance(joint_reconciler, JointScanReconciler):
             _retire_failed_local_scan_absences(controller, latest_local_scan, model_builder, joint_reconciler)
         auto_purge_candidate_ids: set[str] = set()
         # Result-dependent remote lifecycle work must only run on a tick that

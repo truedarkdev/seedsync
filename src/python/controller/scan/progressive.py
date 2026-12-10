@@ -12,7 +12,6 @@ from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
-from ..model_builder import ModelBuilder
 from .authority import datetime_strictly_after
 from .scanner_process import ScannerResult
 
@@ -374,9 +373,7 @@ class _ProgressiveScanAccumulator:
             root = files.get(root_name)
             if root is None:
                 return
-            updated = ModelBuilder.prune_confirmed_local_deletion(
-                root, relative_path_segments,
-            )
+            updated = root.without_confirmed_path(relative_path_segments)
             if updated is None:
                 files.pop(root_name, None)
             else:

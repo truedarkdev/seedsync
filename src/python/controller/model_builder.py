@@ -4804,55 +4804,6 @@ class ModelBuilder:
         self.__active_file_event_input_complete = None
 
     @staticmethod
-    def __prune_confirmed_local_descendant(
-            source: SystemFile, path_segments: Tuple[str, ...],
-    ) -> Tuple[Optional[SystemFile], int, bool]:
-        """Copy only ancestors of an exact confirmed nested local deletion."""
-        if not path_segments or not source.is_dir:
-            return source, 0, False
-
-        matches = 0
-        changed = False
-        removed_size = 0
-        children = []
-        target_name = path_segments[0]
-        for child in source.iter_children():
-            if child.name != target_name:
-                children.append(child)
-                continue
-            matches += 1
-            if len(path_segments) == 1:
-                child_changed = True
-                child_removed_size = child.size
-                updated_child = None
-            else:
-                updated_child, child_removed_size, child_changed = \
-                    ModelBuilder.__prune_confirmed_local_descendant(child, path_segments[1:])
-            if child_changed:
-                changed = True
-                removed_size += child_removed_size
-            if updated_child is not None:
-                children.append(updated_child)
-        if matches != 1 or not changed:
-            return source, 0, False
-
-        return ModelBuilder.__clone_system_file(
-            source, children, aggregate_size=max(0, source.size - removed_size),
-        ), removed_size, True
-
-    @staticmethod
-    def prune_confirmed_local_deletion(
-            source: SystemFile, path_segments: Tuple[str, ...],
-    ) -> Optional[SystemFile]:
-        """Return the exact-root snapshot after a confirmed nested deletion."""
-        if not path_segments:
-            return None
-        updated, _, changed = ModelBuilder.__prune_confirmed_local_descendant(
-            source, path_segments,
-        )
-        return updated if changed else source
-
-    @staticmethod
     def __completion_relative_path_segments(
             file_id: str, root: SystemFile, path_pair_id: Optional[str],
     ) -> Optional[Tuple[str, ...]]:
@@ -4892,14 +4843,9 @@ class ModelBuilder:
                     )
                     if path_segments is None:
                         continue
-                    updated_root, _, changed = self.__prune_confirmed_local_descendant(
-                        root, path_segments,
-                    )
-                    if changed:
-                        if updated_root is None:
-                            local_bucket.pop(root_file_id, None)
-                        else:
-                            local_bucket[root_file_id] = updated_root
+                    updated_root = root.without_confirmed_path(path_segments)
+                    if updated_root is not None and updated_root is not root:
+                        local_bucket[root_file_id] = updated_root
                         changed_file_ids.add(file_id)
                         break
             if local_bucket is not None and not local_bucket:
@@ -4917,14 +4863,9 @@ class ModelBuilder:
                     )
                     if path_segments is None:
                         continue
-                    updated_root, _, changed = self.__prune_confirmed_local_descendant(
-                        root, path_segments,
-                    )
-                    if changed:
-                        if updated_root is None:
-                            self.__active_files.pop(root_file_id, None)
-                        else:
-                            self.__active_files[root_file_id] = updated_root
+                    updated_root = root.without_confirmed_path(path_segments)
+                    if updated_root is not None and updated_root is not root:
+                        self.__active_files[root_file_id] = updated_root
                         changed_file_ids.add(file_id)
                         break
             for snapshots in (
@@ -4981,30 +4922,6 @@ class ModelBuilder:
             if source.has_children:
                 pending.extend(source.iter_children())
         return ("staging" if staging else "final"), False
-
-    @staticmethod
-    def __clone_system_file(system_file: SystemFile,
-                            children: Optional[List[SystemFile]] = None,
-                            is_staging: Optional[bool] = None,
-                            aggregate_size: Optional[int] = None) -> SystemFile:
-        cloned = SystemFile(
-            system_file.name,
-            aggregate_size if aggregate_size is not None else
-            sum(child.size for child in children) if children is not None else system_file.size,
-            system_file.is_dir,
-            time_created=system_file.timestamp_created,
-            time_modified=system_file.timestamp_modified,
-            is_staging=system_file.is_staging if is_staging is None else is_staging,
-            mtime_ns=system_file.mtime_ns,
-            has_staging_origin=system_file.has_staging_origin,
-        )
-        cloned.path_pair_id = system_file.path_pair_id
-        cloned.path_pair_name = system_file.path_pair_name
-        cloned.status_sidecar_ready = system_file.status_sidecar_ready
-        cloned.has_staging_collision = system_file.has_staging_collision
-        for child in children if children is not None else system_file.iter_children():
-            cloned.add_child(child)
-        return cloned
 
     @staticmethod
     def __split_root_leaf_proof(
@@ -5067,8 +4984,7 @@ class ModelBuilder:
         ]
         if not retained_children and existing_file.is_staging:
             return None
-        return ModelBuilder.__clone_system_file(
-            existing_file,
+        return existing_file.copy(
             retained_children,
             is_staging=False,
         )
@@ -5084,10 +5000,10 @@ class ModelBuilder:
                 # Keep the shape that matches the remote tree.  The competing
                 # active shape is retained as ambiguity metadata so neither
                 # this node nor its descendants can be trusted as final.
-                merged = ModelBuilder.__clone_system_file(existing_file)
+                merged = existing_file.copy()
                 merged.has_staging_collision = True
                 return merged
-            merged = ModelBuilder.__clone_system_file(active_file)
+            merged = active_file.copy()
             merged.has_staging_collision = True
             return merged
         if existing_file.is_dir and active_file.is_dir:
@@ -5113,8 +5029,7 @@ class ModelBuilder:
                 ))
             merged_children.extend(active_children.values())
             merged_children.sort(key=lambda child: child.name)
-            merged = ModelBuilder.__clone_system_file(
-                existing_file,
+            merged = existing_file.copy(
                 merged_children,
                 is_staging=existing_file.is_staging and active_file.is_staging,
             )
@@ -5128,7 +5043,7 @@ class ModelBuilder:
                 not existing_file.is_staging and \
                 remote_file is not None and \
                 ModelBuilder.__leaf_matches_remote_identity(remote_file, existing_file):
-            merged = ModelBuilder.__clone_system_file(existing_file)
+            merged = existing_file.copy()
             # The final copy always wins.  It is safe to reconcile only when
             # the staging duplicate independently carries the same portable
             # source identity; otherwise retain a terminal collision marker.
@@ -5143,7 +5058,7 @@ class ModelBuilder:
                 merged.has_staging_origin = True
             return merged
 
-        merged = ModelBuilder.__clone_system_file(active_file)
+        merged = active_file.copy()
         merged.has_staging_collision = existing_file.has_staging_collision or \
             active_file.has_staging_collision
         return merged
