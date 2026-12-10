@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import os
 from pathlib import Path
+import sys
 from threading import Event
 import time
 from urllib.parse import quote, urlencode
@@ -28,6 +29,11 @@ from web.handler.controller import ControllerHandler
 @pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
 @pytest.mark.parametrize(("peer_pair", "case"), (
     ("pair-a", "complete"), ("pair-b", "complete"), ("pair-a", "stop"),
+    ("pair-a", "first-merge-walk"), ("pair-b", "first-merge-walk"),
+    ("pair-a", "first-merge-walk-stop"), ("pair-a", "first-merge-walk-rename-stop"),
+    ("pair-a", "first-merge-walk-refresh"), ("pair-a", "first-merge-walk-final-replaced"),
+    ("pair-a", "first-merge-walk-late-mount"), ("pair-a", "first-merge-walk-late-stage"),
+    ("pair-a", "first-merge-walk-sibling"),
     ("pair-a", "refresh"), ("pair-a", "shutdown"), ("pair-a", "rename-stop"),
     ("pair-a", "renew-census"), ("pair-a", "final-replaced"), ("pair-a", "unscoped-owner"),
     ("pair-a", "final-merge"), ("pair-b", "final-merge"),
@@ -58,12 +64,17 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "final-merge-nested-mount-scan-ancestor-root"),
 ))
 def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp_path, peer_pair, case):
+    first_walk = case.startswith("first-merge-walk")
+    if first_walk and not sys.platform.startswith("linux"):
+        pytest.skip("first-claim topology proof requires Linux")
     controller, scans, roots, source, destination, contents, target, peer = _collision_controller(tmp_path, peer_pair)
     stage, remote, final = roots["pair-a"]
-    nested = case.startswith("final-merge-nested")
+    first_walk_sibling = case == "first-merge-walk-sibling"
+    first_walk_rename = case == "first-merge-walk-rename-stop"
+    nested = first_walk or case.startswith("final-merge-nested")
     nested_error = case == "final-merge-nested-error"
     empty_sibling = case == "final-merge-nested-empty-sibling"
-    mount_scan = case.startswith("final-merge-nested-mount-scan")
+    mount_scan = first_walk or case.startswith("final-merge-nested-mount-scan")
     ancestor_scan = case.startswith("final-merge-nested-mount-scan-ancestor")
     root_scan = case == "final-merge-nested-mount-scan-ancestor-root"
     empty_submit_rejection = case == "final-merge-nested-mount-scan-submit-rejected"
@@ -81,7 +92,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
 
         source, destination = nest(source), nest(destination)
         nest(remote / "collision" / source.name)
-    if nested_error or empty_sibling or case in (
+    if first_walk:
+        for index in range(128):
+            (destination.parent / f"wide-{index:03d}").mkdir()
+    if nested_error or empty_sibling or first_walk_sibling or case in (
             "final-merge-nested-executor-rejected", "final-merge-nested-rejected-shutdown"):
         later_stage = stage / "collision" / "z-later"
         later_remote = remote / "collision" / later_stage.name
@@ -168,6 +182,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
         assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
         assert controller._Controller__model.get_file(target).state is ModelFile.State.MOVE_FAILED
         assert builder.has_verified_staging_collision_remote_identity(target)
+        initial_peer_bytes = None
+        if first_walk:
+            controller._Controller__ensure_collision_worker_state()
+            initial_peer_bytes = controller.get_model_root_updates(peer_pair, [peer])["records"][0]["transferred_size"]
 
         with patch.object(controller, "queue_command", side_effect=detect_queue), \
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
@@ -249,7 +267,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         not ancestor_scan or not previous_removal.exists()):
                     frames = [frame.function for frame in inspect.stack(context=0)]
                     if "reject_nested_mounts_or_reparse_points" in frames:
-                        assert {"__merge_staging_directory_no_replace", "remove_and_sync"} & set(frames)
+                        if first_walk_rename and "begin_comparison" not in frames:
+                            return native_scandir(path)
+                        assert {"__merge_staging_directory_no_replace", "remove_and_sync", "verify"} & set(frames)
                         print(f"Final mount scan frames={frames[:14]}")
                         hold()
                 return native_scandir(path)
@@ -328,6 +348,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     available = {}
                     for label, mutex in (
                         ("work_state", controller._Controller__work_state_lock),
+                        ("model", controller._Controller__model_lock),
                         ("persist", persist._ControllerPersist__lock),
                         ("collision", controller._Controller__collision_compare_lock),
                         ("scanner", scans[1].root_scan_admission_lock),
@@ -341,9 +362,16 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                             queue.result(timeout=0.15)
                         except TimeoutError:
                             pass
-                        scoped = controller.get_model_root_updates(peer_pair, [peer])
+                        byte_count = None
+                        if available["model"]:
+                            scoped = controller.get_model_root_updates(peer_pair, [peer])
+                            byte_count = scoped["records"][0]["transferred_size"]
                         print(f"first-claim {peer_pair} elapsed_ms={(time.monotonic() - peer_started) * 1000:.1f} "
-                              f"locks={available!r} queue_done={queue.done()} bytes={scoped['records'][0]['transferred_size']}")
+                              f"locks={available!r} queue_done={queue.done()} bytes={byte_count}")
+                        if first_walk and available["model"]:
+                            assert byte_count == initial_peer_bytes
+                        if first_walk_sibling:
+                            return
                     if executor_rejection:
                         assert rejected.is_set()
                     assert all(available.values()), "native Retry Move retained shared state"
@@ -411,11 +439,12 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert settlement.attempt.result(timeout=2) is stop_after_permit
                         assert source.parent.exists() is stop_before_commit
                         _settle_request(stop_request, controller_turn)
-                    if case in ("stop", "rename-stop", "final-merge-stop", "final-merge-nested-stop",
+                    if case in ("stop", "rename-stop", "first-merge-walk-stop", "first-merge-walk-rename-stop",
+                                "final-merge-stop", "final-merge-nested-stop",
                                 "final-merge-nested-mount-scan-stop", "final-merge-nested-mount-scan-ancestor-stop"):
                         stop = _settle_request(requests.submit(post, "stop", "collision", target), controller_turn)
                         assert stop.status_code == 409 and not retry.done()
-                    elif case == "refresh":
+                    elif case in ("refresh", "first-merge-walk-refresh"):
                         assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
                         assert not retry.done()
                     elif case in ("shutdown", "final-merge-shutdown"):
@@ -460,7 +489,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         late_stage = source.parent.parent / "new.bin"
                         late_stage.write_bytes(b"synthetic Stage data during ancestor verification")
                     elif case in ("final-merge-nested-mount-scan-late-mount",
-                                  "final-merge-nested-mount-scan-ancestor-late-mount"):
+                                  "final-merge-nested-mount-scan-ancestor-late-mount", "first-merge-walk-late-mount"):
                         publication = collision_claim.placement_publication
                         initial_mountpoints = publication.linux_mountinfo_mountpoints()
                         barriers.enter_context(patch.object(
@@ -476,6 +505,15 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         failed_scan = barriers.enter_context(patch.object(
                             scans[1], "force_scan", side_effect=OSError(errno.EIO, "fixture force-scan request failed"),
                         ))
+                    elif case == "first-merge-walk-final-replaced":
+                        saved_final = final / "retained-fixture-directory"
+                        destination.parent.rename(saved_final)
+                        destination.parent.mkdir()
+                        destination.write_bytes(contents)
+                        final_ino = destination.stat().st_ino
+                    elif case == "first-merge-walk-late-stage":
+                        late_stage = source.parent / "new.bin"
+                        late_stage.write_bytes(b"synthetic Stage sibling during first collision verification")
                     elif case == "final-replaced":
                         changed = destination.with_suffix(".replacement")
                         changed.write_bytes(b"other final")
@@ -514,6 +552,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         executor.shutdown(wait=True)
                     elif queue is not None:
                         _settle_request(queue, controller_turn)
+                    if first_walk and not retry.done():
+                        _settle_request(retry, controller_turn)
                 if final_merge:
                     response = (retry.result(timeout=2) if case == "final-merge-shutdown" else
                                 _settle_request(retry, controller_turn))
@@ -601,14 +641,21 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert (later_stage.stat().st_ino, later_final.stat().st_ino) == later_identity
                         assert later_final not in nested_syncs
                     return
-                if case not in ("complete", "renew-census"):
+                if case not in ("complete", "renew-census", "first-merge-walk"):
                     response = retry.result(timeout=2) if case == "shutdown" else _settle_request(retry, controller_turn)
-                    assert response.status_code == (503 if case == "shutdown" else 409)
+                    expected = {"shutdown": 503, "first-merge-walk-final-replaced": 500,
+                                "first-merge-walk-late-mount": 500, "first-merge-walk-late-stage": 500}.get(case, 409)
+                    assert response.status_code == expected
                     assert source.stat().st_ino == original_ino and source.read_bytes() == contents
                     assert not list(source.parent.glob(".seedsync-retire-*"))
                     assert target not in persist.downloaded_file_names
                     assert destination.stat().st_ino == final_ino
                     assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
+                    if case == "first-merge-walk-final-replaced":
+                        assert (saved_final / destination.name).read_bytes() == contents
+                    if case == "first-merge-walk-late-stage":
+                        assert late_stage.read_bytes() == b"synthetic Stage sibling during first collision verification"
+                        assert not (destination.parent / late_stage.name).exists()
                     return
 
                 retry_response = _settle_request(retry, controller_turn)

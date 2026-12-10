@@ -381,12 +381,68 @@ class MergedDirectorySync:
 
 
 @dataclass(frozen=True)
-class _EmptyMergeDirectory:
+class _MergeDirectory:
     source: str
     final: str
     source_identity: tuple[int, int]
     final_identity: tuple[int, int]
     child: str | None
+
+    def is_current(self) -> bool:
+        return (_directory_identity(self.source) == self.source_identity and
+                _directory_identity(self.final) == self.final_identity)
+
+    def has_only_expected_stage_child(self, sidecar: str | None = None) -> bool:
+        with os.scandir(self.source) as entries:
+            children = (entry.name for entry in entries if entry.path != sidecar)
+            return next(children, None) == self.child and next(children, None) is None
+
+
+def _bind_merge_directories(
+        source: str, final: str, parts: tuple[str, ...], leaf: str | None = None,
+) -> tuple[_MergeDirectory, ...] | None:
+    directories = []
+    for depth in range(len(parts) + 1):
+        stage_dir, final_dir = os.path.join(source, *parts[:depth]), os.path.join(final, *parts[:depth])
+        stage_id, final_id = _directory_identity(stage_dir), _directory_identity(final_dir)
+        if stage_id is None or final_id is None:
+            return None
+        child = parts[depth] if depth < len(parts) else leaf
+        directories.append(_MergeDirectory(stage_dir, final_dir, stage_id, final_id, child))
+    return tuple(directories)
+
+
+@dataclass(frozen=True)
+class FirstCollisionTree:
+    """A merge that can only perform its first private leaf claim."""
+
+    directories: tuple[_MergeDirectory, ...]
+
+    @classmethod
+    def bind(
+            cls, stage: str, final: str, source: str, destination: str, max_depth: int,
+    ) -> FirstCollisionTree | None:
+        parts = move_path_parts(os.path.relpath(source, stage))
+        if parts is None or len(parts) > max_depth or os.path.join(final, *parts) != destination:
+            return None
+        directories = _bind_merge_directories(stage, final, parts[:-1], parts[-1])
+        return cls(directories) if directories is not None else None
+
+    def verify(self, sidecar: str | None = None) -> bool:
+        def exact_stage_chain() -> bool:
+            return all(directory.is_current() and directory.has_only_expected_stage_child(sidecar)
+                       for directory in self.directories)
+
+        if not exact_stage_chain():
+            return False
+        root = self.directories[0]
+        reject_nested_mounts_or_reparse_points(root.source)
+        reject_nested_mounts_or_reparse_points(root.final)
+        _reject_linux_nested_mounts(root.source)
+        _reject_linux_nested_mounts(root.final)
+        if not exact_stage_chain():
+            raise OSError(errno.EAGAIN, "collision merge namespace changed during verification", root.source)
+        return True
 
 
 DirectoryRemoval = Callable[[Callable[[], bool]], bool]
@@ -397,7 +453,7 @@ class EmptyDirectoryMerge:
     """The next empty staging directory in a retired collision merge."""
 
     receipt: MergedDirectorySync
-    directories: tuple[_EmptyMergeDirectory, ...]
+    directories: tuple[_MergeDirectory, ...]
 
     @classmethod
     def bind(
@@ -409,23 +465,19 @@ class EmptyDirectoryMerge:
         parts = () if relative == os.curdir else move_path_parts(relative)
         if parts is None or len(parts) > max_depth or os.path.join(final, *parts) != final_directory:
             return None
-        directories = []
         try:
-            for depth in range(len(parts) + 1):
-                stage_dir, final_dir = os.path.join(source, *parts[:depth]), os.path.join(final, *parts[:depth])
-                stage_id, final_id = _directory_identity(stage_dir), _directory_identity(final_dir)
-                if stage_id is None or final_id is None:
-                    return None
-                child = parts[depth] if depth < len(parts) else None
-                directories.append(_EmptyMergeDirectory(stage_dir, final_dir, stage_id, final_id, child))
-            receipt = MergedDirectorySync.bind(stage_dir, final_dir)
+            directories = _bind_merge_directories(source, final, parts)
+            if directories is None:
+                return None
+            last = directories[-1]
+            receipt = MergedDirectorySync.bind(last.source, last.final)
             if receipt is None:
                 return None
             remaining = tuple(
                 (directory.source, () if index == len(parts) - 1 else (parts[index],))
                 for index, directory in enumerate(directories[:-1])
             )
-            plan = cls(replace(receipt, remaining_children=remaining), tuple(directories))
+            plan = cls(replace(receipt, remaining_children=remaining), directories)
             return plan if plan.is_current() else None
         except OSError:
             return None
@@ -433,21 +485,10 @@ class EmptyDirectoryMerge:
     def is_current(self) -> bool:
         if not self._directories_current():
             return False
-        for directory in self.directories:
-            with os.scandir(directory.source) as entries:
-                entry = next(entries, None)
-                if directory.child is None:
-                    if entry is not None:
-                        return False
-                elif entry is None or entry.name != directory.child or next(entries, None) is not None:
-                    return False
-        return True
+        return all(directory.has_only_expected_stage_child() for directory in self.directories)
 
     def _directories_current(self) -> bool:
-        return all(
-            _directory_identity(directory.source) == directory.source_identity and
-            _directory_identity(directory.final) == directory.final_identity for directory in self.directories
-        )
+        return all(directory.is_current() for directory in self.directories)
 
     def remove_and_sync(
             self, tracker: _MoveMutationTracker, commit: Callable[[DirectoryRemoval], bool],

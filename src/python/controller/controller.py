@@ -762,6 +762,7 @@ class _CollisionPreparation:
     restore: Future[None] | None = None
     stop_settled: Future[None] = field(default_factory=Future)
     retry_restore_at: float = 0.0
+    merge_roots: tuple[str, str] | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -8059,6 +8060,14 @@ class Controller:
                     # The accepted route owns an absent destination. Leave a
                     # newly appeared tree for normal collision admission.
                     return Controller.MoveFromStagingResult.DEFERRED
+                if (
+                        retry_first_claim is not None and required_collision_sources and
+                        len(required_collision_sources) == 1 and sys.platform.startswith("linux") and
+                        self.__prepare_single_retry_merge_claim(
+                            retry_first_claim, src, dst, next(iter(required_collision_sources)),
+                        )
+                ):
+                    return Controller.MoveFromStagingResult.DEFERRED
                 self.__collision_merge_deferred = False
                 receipt = retired_collision.merge_receipt if retired_collision is not None else None
                 scanner = self.__local_scan_process
@@ -8716,8 +8725,17 @@ class Controller:
                 return None
             if not retry_root_layout_is_disjoint(owner.root, staging, final, peers, mounts):
                 return None
-            return collision_claim.prepare_sidecar(owner.source, pair_id, owner.tracker,
-                                                  owner.trace.record_claim, owner.cancelled)
+            merge_tree = None
+            if owner.merge_roots is not None:
+                merge_tree = placement_publication.FirstCollisionTree.bind(
+                    *owner.merge_roots, owner.source, owner.destination, self._FINALIZED_RETRY_MAX_DEPTH,
+                )
+                if merge_tree is None or not merge_tree.verify():
+                    return None
+            sidecar = collision_claim.prepare_sidecar(
+                owner.source, pair_id, owner.tracker, owner.trace.record_claim, owner.cancelled,
+            )
+            return replace(sidecar, merge_tree=merge_tree) if merge_tree is not None else sidecar
 
         self.__ensure_collision_worker_state()
         with self.__collision_compare_lock:
@@ -10411,6 +10429,7 @@ class Controller:
     def __prepare_retry_first_claim(
             self, intent: _RetryFirstClaim, source: str, final: str,
             source_stat: os.stat_result, final_stat: os.stat_result,
+            *, merge_roots: tuple[str, str] | None = None,
     ) -> bool:
         target = intent.target
         owner = _CollisionPreparation(
@@ -10418,8 +10437,23 @@ class Controller:
             collision_claim.regular_signature(source_stat), collision_claim.regular_signature(final_stat),
             getattr(self, "_Controller__collision_compare_epoch", 0), 0, target.remote_token,
             None, _MoveMutationTracker(target.file_id), CollisionLeafTrace(gate="claim"),
+            merge_roots=merge_roots,
         )
         return self.__prepare_collision_claim(owner, target.staging_root, target.final_root)
+
+    def __prepare_single_retry_merge_claim(self, intent: _RetryFirstClaim, stage: str, final: str, source: str) -> bool:
+        relative = os.path.relpath(source, stage)
+        destination = self.__safe_final_move_candidate(final, relative)
+        if destination is None:
+            return False
+        try:
+            source_stat, final_stat = os.lstat(source), os.lstat(destination)
+        except OSError:
+            return False
+        return (
+            equivalent_leaf(source_stat, final_stat) and self.__cached_collision_outcome(source, destination) is None and
+            self.__prepare_retry_first_claim(intent, source, destination, source_stat, final_stat, merge_roots=(stage, final))
+        )
 
     def __start_retry_collision_terminal(
             self, command: Command, file: ModelFile, collision: RetryMoveCollision,

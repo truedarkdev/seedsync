@@ -422,6 +422,7 @@ class PreparedCollisionSidecar:
     private: str
     path: str
     identity: Signature
+    merge_tree: placement_publication.FirstCollisionTree | None = None
 
     def discard(self, tracker: _MoveMutationTracker | None = None) -> None:
         """Remove only this durable reservation while its private leaf is absent."""
@@ -715,6 +716,8 @@ def begin_comparison(
         _observe(claim_diagnostic, value, error, **outcomes)
 
     mark("preclaim_source")
+    if prepared is not None and prepared.merge_tree is not None and not prepared.merge_tree.verify(prepared.path):
+        raise OSError(errno.EAGAIN, "collision merge namespace changed before claim", source)
     if expected_source_signature is not None and not signatures_match(
             path_signature(source), expected_source_signature):
         raise OSError(errno.EAGAIN, "collision source changed before claim")
