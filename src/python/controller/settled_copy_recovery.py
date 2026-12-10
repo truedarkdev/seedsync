@@ -77,7 +77,6 @@ class SettledCopyRecovery:
             proof = retirement_journal.prepare_copy_recovery(
                 paths.source, paths.final, paths.journal, paths.context, paths.roots,
                 accept, install, layout_is_disjoint, detach_settled_confirmation=publish is not None,
-                detach_deleting_confirmation=saved_intent is None,
             )
             if proof is None or not proof.detached_confirmation:
                 return proof

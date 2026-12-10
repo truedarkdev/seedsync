@@ -8216,6 +8216,8 @@ class Controller:
         saved_intent = CopyRecoverySavedIntent(resume_path, saved) if resume_path is not None and saved is not None else None
         if self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None):
             publication_source = None
+        if publication_source is None:
+            saved_intent = None
         remote_scanner = self.__remote_scan_process
         remote_session = remote_scanner.session_token
         tokens = self.__scan_authority_tokens
@@ -8239,7 +8241,8 @@ class Controller:
         @contextmanager
         def commit(proof: retirement_journal.PreparedCopyRecovery, install: Callable[[], None]) -> Iterator[None]:
             with self.__try_placement_commit() as controls:
-                if not current(controls) or not proof.namespace_is_current():
+                if (not current(controls) or not proof.namespace_is_current()
+                        or (saved_intent is not None and not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent))):
                     raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
                 reservations = self.__move_attempt_reservations
                 if file_id in reservations or any(
@@ -8287,9 +8290,7 @@ class Controller:
         file_id, scope, persist = fence.child_id, fence.scope, self.__persist
         if ((saved_intent is None) != (revoke is None)
                 or scope.pair_id in self.__path_pair_relocation_reservations
-                or persist.folder_resume_intents.get(file_id) != (saved_intent.identity if saved_intent else None)
-                or (saved_intent is not None and self.__persist_controller_path != saved_intent.path)
-                or self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None)
+                or not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent)
                 or self.__native_children.unresolved_root(scope.pair_id, scope.root)
                 or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
                 or any(scope.overlaps_path(other) or self.__move_scope_overlaps(owner, file_id)
@@ -8309,6 +8310,13 @@ class Controller:
             return self.__settled_copies.commit(persist, fence, self._download_timestamp_clock, revoke)
         finally:
             self.__model_lock.release()
+
+    def __copy_recovery_resume_is_current(
+            self, scope: PlacementCommandScope, file_id: str, saved_intent: CopyRecoverySavedIntent | None,
+    ) -> bool:
+        return (self.__persist.folder_resume_intents.get(file_id) == (saved_intent.identity if saved_intent else None)
+                and (saved_intent is None or self.__persist_controller_path == saved_intent.path)
+                and not self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None))
 
     def __has_copy_recovery_resume_owner(self, scope: PlacementCommandScope, *, except_saved_id: str | None = None) -> bool:
         if any(file_id != except_saved_id and scope.overlaps_path(file_id)

@@ -43,6 +43,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux 
 
 
 CRASH_EXIT = 79
+SAVED_INTENT_BEFORE_REVOCATION = ("before-saved-settle", "after-saved-settle", "before-revoke")
 PAIR = "pair-a"
 ROOT = "collision"
 CHILD = "z-payload.bin"
@@ -1409,7 +1410,7 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
     assert retirement_journal.read(marker)["phase"] == starting_phase
     persist = controller._Controller__persist
     saved_identity = ("a" * 64, "b" * 64)
-    has_saved_intent = boundary in ("before-revoke", "after-revoke", "after-saved-commit")
+    has_saved_intent = boundary in SAVED_INTENT_BEFORE_REVOCATION + ("after-revoke", "after-saved-commit")
     if has_saved_intent:
         persist.folder_resume_intents[file_id] = saved_identity
     persist.stopped_file_names.add(file_id)
@@ -1448,7 +1449,8 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
         assert starting_phases == [starting_phase]
         if has_saved_intent:
             on_disk = ControllerPersist.from_file(persist_path)
-            assert on_disk.folder_resume_intents.get(file_id) == (saved_identity if boundary == "before-revoke" else None)
+            expected_intent = saved_identity if boundary in SAVED_INTENT_BEFORE_REVOCATION else None
+            assert on_disk.folder_resume_intents.get(file_id) == expected_intent
             assert (file_id in on_disk.final_move_succeeded_file_names) is completed
         receipt = {"inode_hash": _inode_hash(destination / "nested" / "payload"),
                    "timestamp": persist.downloaded_timestamps.get(file_id), "marker": record}
@@ -1469,14 +1471,14 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
 
     def sync_temporary(descriptor):
         fsync(descriptor)
-        if boundary == "before-settle":
+        if boundary in ("before-settle", "before-saved-settle"):
             path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
             if path.parent == sandbox and path.name.startswith(".seedsync-retirement-write-"):
                 crash("deleting", completed=False)
 
     def after_durable_settle(proof, *args):
         settled = settle(proof, *args)
-        if boundary == "after-settle":
+        if boundary in ("after-settle", "after-saved-settle"):
             crash("settled", completed=False)
         return settled
 
@@ -1520,6 +1522,9 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
     ("after-commit", "deleting", True),
     ("before-revoke", "settled", False), ("after-revoke", "settled", False),
     ("after-saved-commit", "settled", False),
+    ("before-saved-settle", "deleting", False), ("after-saved-settle", "deleting", False),
+    ("before-revoke", "deleting", False), ("after-revoke", "deleting", False),
+    ("after-saved-commit", "deleting", False),
 ])
 def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, starting_phase, large):
     child = multiprocessing.get_context("spawn").Process(
@@ -1539,8 +1544,8 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     peer_id = ModelFile.build_file_id("peer", PAIR)
     persist = controller._Controller__persist
     committed = boundary in ("after-commit", "after-saved-commit")
-    assert (file_id in persist.folder_resume_intents) is (boundary == "before-revoke")
-    if boundary == "before-revoke":
+    assert (file_id in persist.folder_resume_intents) is (boundary in SAVED_INTENT_BEFORE_REVOCATION)
+    if boundary in SAVED_INTENT_BEFORE_REVOCATION:
         controller._Controller__persist_controller_path = str(tmp_path / "controller.persist")
         controller._Controller__persist_controller_state = lambda: persist.to_file(str(tmp_path / "controller.persist"))
     assert persist.downloaded_timestamps.get(file_id) == receipt["timestamp"]
@@ -1600,6 +1605,12 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     (PAIR, "marker-temp-sync"), ("pair-b", "marker-parent-sync"), ("pair-b", "marker-temp-late"),
     (PAIR, "completion-proof"), ("pair-b", "completion-proof"),
     (PAIR, "completion-saved-intent"), ("pair-b", "completion-saved-intent"),
+    (PAIR, "settling-saved-intent"), ("pair-b", "settling-saved-intent"),
+    ("pair-b", "settling-saved-intent-parent-sync"),
+    (PAIR, "settling-saved-intent-before-stage"), (PAIR, "settling-saved-intent-before-rewrite"),
+    (PAIR, "settling-saved-intent-before-new-intent"), (PAIR, "settling-saved-intent-stage"),
+    ("pair-b", "settling-saved-intent-rewrite"), (PAIR, "settling-saved-intent-new-intent"),
+    (PAIR, "settling-saved-intent-stop"), (PAIR, "settling-saved-intent-refresh"),
     ("pair-b", "completion-saved-intent-write"),
     (PAIR, "completion-saved-intent-queue"), (PAIR, "completion-saved-intent-stop"),
     (PAIR, "completion-saved-intent-refresh"), (PAIR, "completion-saved-intent-rewrite"),
@@ -1615,6 +1626,12 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
         "final-changes-during-marker-sync", "stop", "final-changes-after-accept",
         "marker-temp-sync", "marker-parent-sync", "marker-temp-late", "completion-proof", "completion-proof-cross-pair",
         "completion-saved-intent-same-pair", "completion-saved-intent-cross-pair",
+        "settling-saved-intent-same-pair", "settling-saved-intent-cross-pair",
+        "settling-saved-intent-parent-sync",
+        "settling-saved-intent-before-stage", "settling-saved-intent-before-rewrite",
+        "settling-saved-intent-before-new-intent", "settling-saved-intent-stage",
+        "settling-saved-intent-rewrite", "settling-saved-intent-new-intent",
+        "settling-saved-intent-stop", "settling-saved-intent-refresh",
         "completion-saved-intent-write",
         "completion-saved-intent-queue", "completion-saved-intent-stop", "completion-saved-intent-refresh",
         "completion-saved-intent-rewrite", "completion-saved-intent-new-intent", "completion-saved-intent-parked",
@@ -1668,11 +1685,16 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     )
     expected = _inode_hash(final / "nested" / "payload")
     starts_settled = case in ("settled", "final-changes-after-accept") or case.startswith("completion-")
-    saved_intent = case.startswith("completion-saved-intent")
-    saved_intent_rewrite = case == "completion-saved-intent-rewrite"
+    saved_intent = case.startswith(("completion-saved-intent", "settling-saved-intent"))
+    before_intent_settle = case.startswith("settling-saved-intent-before-")
+    saved_intent_rewrite = saved_intent and case.endswith("-rewrite")
     saved_intent_write = case == "completion-saved-intent-write"
-    saved_intent_conflict = saved_intent and case != "completion-saved-intent" and not (saved_intent_rewrite or saved_intent_write)
-    completion_proof = (case in ("completion-proof", "settling-proof", "completion-saved-intent") or saved_intent_write
+    saved_parent_sync = case == "settling-saved-intent-parent-sync"
+    saved_intent_positive = case in ("completion-saved-intent", "settling-saved-intent")
+    saved_intent_conflict = saved_intent and not (
+        saved_intent_positive or saved_intent_rewrite or saved_intent_write or saved_parent_sync or before_intent_settle
+    )
+    completion_proof = (case in ("completion-proof", "settling-proof") or saved_intent_positive or saved_intent_write
                         or (large_proof and not late_large_replacement))
     child = multiprocessing.get_context("spawn").Process(
         target=_exit_at_copy_retirement,
@@ -1715,7 +1737,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     app = WebTestApp(web.build(), extra_environ={"HTTP_AUTHORIZATION": "Bearer " + fixture.integration_admin_secret})
     peer_stage = roots[peer_pair][0] / "peer" / "payload.bin"
     temp_sync = case in ("marker-temp-sync", "marker-temp-late")
-    parent_sync = case in ("marker-parent-sync", "final-changes-during-marker-sync")
+    parent_sync = case in ("marker-parent-sync", "final-changes-during-marker-sync") or saved_parent_sync
     entered, release = Event(), Event()
     replaced_tail = Event()
     checked_after_sync = Event()
@@ -1744,9 +1766,10 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 hold("oversized_final_proof")
             return scandir(path)
         if case.startswith(("completion-", "settling-")):
+            proof_caller = "prepare_copy_recovery" if before_intent_settle else "confirm"
             if (path == str(final / "nested") and not saved_intent_write and not entered.is_set() and
-                    any(frame.function == "confirm" for frame in inspect.stack(context=0))):
-                hold("completion_proof")
+                    any(frame.function == proof_caller for frame in inspect.stack(context=0))):
+                hold("before_settle_proof" if before_intent_settle else "completion_proof")
             return scandir(path)
         if (case != "final-changes-after-accept" and path == str(final / "nested") and any(
                 frame.function in ("publication_current", "prepare_copy_recovery", "confirm")
@@ -1862,6 +1885,38 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             assert recovery_id not in persist.final_move_succeeded_file_names
             assert retirement_journal.read(marker) == interrupted
             assert not stage.exists() and (final / "nested" / "payload").read_bytes() == b"fixture updated content"
+            return
+        if before_intent_settle:
+            with patch.object(os, "scandir", held_final_recovery_read), ThreadPoolExecutor(max_workers=1) as processing:
+                work = processing.submit(reach_recovery)
+                try:
+                    assert entered.wait(4)
+                    assert work.result(timeout=0.5) is None
+                    assert owners == [(False, False, False, False)]
+                    assert retirement_journal.read(marker) == interrupted
+                    if case.endswith("stage"):
+                        stage.mkdir()
+                        (stage / "late").write_bytes(b"new staged payload")
+                    elif saved_intent_rewrite:
+                        change_final()
+                    else:
+                        identity = ("c" * 64, "d" * 64)
+                        with persist.state_transaction():
+                            persist.folder_resume_intents[recovery_id] = identity
+                        persist.to_file(persisted_path)
+                finally:
+                    release.set()
+                deadline = time.monotonic() + 2
+                while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+            assert recovery_id not in persist.final_move_succeeded_file_names
+            assert retirement_journal.read(marker) == interrupted
+            assert ControllerPersist.from_file(persisted_path).folder_resume_intents[recovery_id] == identity
+            if case.endswith("stage"):
+                assert (stage / "late").read_bytes() == b"new staged payload"
+            if not saved_intent_rewrite:
+                assert _inode_hash(final / "nested" / "payload") == expected
             return
         if case.startswith(("completion-permit-", "settling-permit-")) or saved_intent_conflict:
             confirmation = retirement_journal.PreparedCopyRecovery.confirm
@@ -2163,8 +2218,8 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             assert recovery_id not in persist.final_move_succeeded_file_names
             expected_phase = "settled" if case in (
                 "final-changes-during-marker-sync", "completion-late-leaf", "settling-late-leaf",
-                "settling-large-proof-late", "completion-saved-intent-rewrite",
-            ) else "deleting"
+                "settling-large-proof-late",
+            ) or saved_intent_rewrite else "deleting"
             assert retirement_journal.read(marker)["phase"] == expected_phase
             if case in ("stage-arrives", "marker-temp-late"):
                 assert (stage / "late").read_bytes() == b"later Stage payload"
