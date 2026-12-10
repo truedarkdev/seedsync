@@ -615,7 +615,25 @@ class _NativeFolderRetirement:
 
 
 _FolderWriteCommand = _QueueLaunch | _AcceptedGuardedFolderQueue | _FolderStop | _StopRestore | _NativeFolderRetirement
-_FolderWriteResult = tuple[FolderIntentWrite | None, tuple[str, int] | None]
+_FOLDER_WRITE_FAILED = ("Folder restart intent could not be revoked", 503)
+
+
+class _FolderWriteResult(Enum):
+    JOINED = "joined"
+    UNWRITTEN = "unwritten"
+    SUPERSEDED = "superseded"
+    FAILED = "failed"
+
+    def failure(self, launch: _FolderWriteCommand) -> tuple[str, int] | None:
+        if self is self.FAILED:
+            return _FOLDER_WRITE_FAILED
+        if self is not self.SUPERSEDED:
+            return None
+        if isinstance(launch, _NativeFolderRetirement):
+            return "Move retry is temporarily unavailable", 409
+        if isinstance(launch, (_FolderStop, _StopRestore)):
+            return "Stop was superseded", 409
+        return "Folder Queue was superseded; retry Queue", 409
 
 
 @dataclass
@@ -12713,7 +12731,7 @@ class Controller:
         if folder is None or target is None:
             return False
         if not self.__schedule_folder_write(launch, target, FolderIntentWrite(folder[0], None, (launch.file.file_id, True))):
-            fail(launch.command, "Folder restart intent could not be revoked", 503, launch.file)
+            fail(launch.command, *_FOLDER_WRITE_FAILED, launch.file)
         return True
 
     def __finish_stop_launch(
@@ -13453,14 +13471,6 @@ class Controller:
         assert authority is not None
         return self.__folder_queue_plan_current(authority)
 
-    def __join_folder_write(self, launch: _FolderWriteCommand, receipt: FolderIntentWrite) -> None:
-        if isinstance(launch, (_QueueLaunch, _AcceptedGuardedFolderQueue)):
-            dispatch = launch.dispatch
-            dispatch.folder_resume_before_write = self.__persist.folder_resume_intents.get(receipt.file_id)
-            dispatch.folder_resume_intent = receipt.identity
-            dispatch.folder_queue_receipt = receipt
-        self.__persist.join_folder_intent(receipt)
-
     def __save_folder_queue_correction(self) -> Future[None]:
         assert self.__folder_queue_writer is not None and self.__persist_controller_path is not None
         future = self.__folder_queue_writer.submit(self.__persist.to_file, self.__persist_controller_path)
@@ -13490,20 +13500,15 @@ class Controller:
     def __resolve_folder_write(
             self, file_id: str, owner: _PendingFolderIntentWrite, *, closing: bool = False,
     ) -> _FolderWriteResult | None:
+        """Settle the ordered edit before routing its result to a command."""
         if not (owner.cleanup or owner.future).done():
             return None
         launch = owner.launch
-        if isinstance(launch, _NativeFolderRetirement):
-            superseded = ("Move retry is temporarily unavailable", 409)
-        else:
-            superseded = ("Stop was superseded" if isinstance(launch, (_FolderStop, _StopRestore))
-                          else "Folder Queue was superseded; retry Queue", 409)
-        save_failed = ("Folder restart intent could not be revoked", 503)
         if owner.cleanup is not None:
             removed = self.__report_folder_queue_cleanup(owner.cleanup)
-            return None, superseded if removed and not owner.retire_previous else save_failed
+            return _FolderWriteResult.SUPERSEDED if removed and not owner.retire_previous else _FolderWriteResult.FAILED
         if owner.future.cancelled():
-            return None, save_failed
+            return _FolderWriteResult.FAILED
         try:
             receipt, custody = owner.future.result()
         except (OSError, ValueError, TypeError):
@@ -13512,13 +13517,21 @@ class Controller:
 
         invalid_restore = owner.retire_previous and isinstance(launch, _StopRestore)
         if self.__folder_write_current(launch, custody) and not invalid_restore:
-            if receipt is not None or not owner.retire_previous or not isinstance(launch, _FolderStop):
-                return receipt, None
+            if receipt is not None:
+                if isinstance(launch, (_QueueLaunch, _AcceptedGuardedFolderQueue)):
+                    dispatch = launch.dispatch
+                    dispatch.folder_resume_before_write = self.__persist.folder_resume_intents.get(receipt.file_id)
+                    dispatch.folder_resume_intent = receipt.identity
+                    dispatch.folder_queue_receipt = receipt
+                self.__persist.join_folder_intent(receipt)
+                return _FolderWriteResult.JOINED
+            if not owner.retire_previous or not isinstance(launch, _FolderStop):
+                return _FolderWriteResult.UNWRITTEN
             # Completion or a rejected predecessor invalidated the old record
             # while Stop owned its removal. Repair it even though Stop failed.
             if closing:
                 self.__write_folder_resume_intent(file_id, None)
-                return None, save_failed
+                return _FolderWriteResult.FAILED
             self.__persist.folder_resume_intents.pop(file_id, None)
             self.__retire_startup_folder_presentation(file_id)
         elif receipt is not None:
@@ -13528,9 +13541,9 @@ class Controller:
                     self.__persist_controller_state()
                 except (OSError, ValueError, TypeError):
                     self.logger.warning("Could not revoke superseded folder restart intent", exc_info=True)
-                return None, superseded
+                return _FolderWriteResult.SUPERSEDED
         else:
-            return None, superseded
+            return _FolderWriteResult.SUPERSEDED
         owner.cleanup = self.__save_folder_queue_correction()
         return None
 
@@ -13546,15 +13559,13 @@ class Controller:
             result = self.__resolve_folder_write(file_id, owner)
             if result is None:
                 continue
-            receipt, failure = result
             launch = owner.launch
-            if receipt is not None:
-                self.__join_folder_write(launch, receipt)
+            failure = result.failure(launch)
             drain_file_ids.add(file_id)
             del pending[file_id]
             if isinstance(launch, _NativeFolderRetirement):
                 launch.attempt.resume_retirement_handled = failure is None
-                if receipt is not None:
+                if result is _FolderWriteResult.JOINED:
                     self.__retire_startup_folder_presentation(file_id)
                 elif failure is not None:
                     self.__reply_to_native_directory(launch.attempt, CommandReply(*failure))
@@ -13562,10 +13573,10 @@ class Controller:
                 operation = launch.operation
                 self.__settle_stop_callbacks(operation, False, *launch.completion.stop_failure(operation.future.cancelled()))
             elif isinstance(launch, _FolderStop):
-                if failure is not None or receipt is None:
-                    fail(launch.command, *(failure or ("Folder restart intent could not be revoked", 503)), launch.file)
+                if result is not _FolderWriteResult.JOINED:
+                    fail(launch.command, *(failure or _FOLDER_WRITE_FAILED), launch.file)
                 else:
-                    self.__retire_startup_folder_presentation(receipt.file_id)
+                    self.__retire_startup_folder_presentation(file_id)
                     joined = replace(launch, durable=True, folder_resume=None if owner.retire_previous else launch.folder_resume)
                     self.__finish_stop_launch(joined, self.__pending_queues, stopped_queue_ids, fail)
             elif isinstance(launch, _AcceptedGuardedFolderQueue):
@@ -13601,9 +13612,6 @@ class Controller:
         for file_id, owner in owners:
             result = self.__resolve_folder_write(file_id, owner, closing=True)
             assert result is not None
-            receipt, _ = result
-            if receipt is not None:
-                self.__join_folder_write(owner.launch, receipt)
             commands = owner.waiters
             if isinstance(owner.launch, _StopRestore):
                 self.__settle_stop_callbacks(owner.launch.operation, False, "Stop outcome unavailable during shutdown", 503)
