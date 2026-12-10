@@ -49,6 +49,7 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-late-artifact", "held-native-payload-same-mount-late-final",
     "held-native-payload-same-mount-stop", "held-native-payload-same-mount-fallback",
     "held-native-payload-same-mount-fallback-temp", "held-native-payload-same-mount-status-sidecar",
+    "held-native-payload-same-mount-late-leaf", "held-native-payload-same-mount-manifest-limit",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
     "held-native-payload-final-sync", "held-native-payload-final-sync-stop",
     "held-native-payload-final-sync-replaced", "held-native-payload-final-sync-rewritten",
@@ -92,6 +93,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         same_mount = case.startswith("held-native-payload-same-mount-")
         same_mount_stop = case == "held-native-payload-same-mount-stop"
         same_mount_status = case == "held-native-payload-same-mount-status-sidecar"
+        same_mount_late_leaf = case == "held-native-payload-same-mount-late-leaf"
+        same_mount_limit = case == "held-native-payload-same-mount-manifest-limit"
         same_mount_fallback = same_mount and "-fallback" in case
         fallback_temp = same_mount_fallback and case.endswith("-temp")
         cross_peer = same_mount and case.endswith("-cross-pair")
@@ -156,6 +159,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 named_payload = root / "volume/one.bin.lftp"
                 named_payload.write_bytes(b"ordinary .lftp payload")
                 os.utime(named_payload, ns=(1_700_000_000_000_000_000,) * 2)
+            if same_mount_limit:
+                for index in range(129):
+                    extra = root / "volume" / f"part-{index:03d}.bin"
+                    extra.write_bytes(b"fixture")
+                    os.utime(extra, ns=(1_700_000_000_000_000_000,) * 2)
         local_extra = final / "historical"
         if not held_payload:
             local_extra.mkdir()
@@ -405,6 +413,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             rename_hook = patch.object(placement_publication, "rename_no_replace", disable_native_stage_rename)
 
         stage_manifest_hook = nullcontext()
+        native_admission_hook = nullcontext()
         if check_stage_retry:
             stage_manifest = placement_publication.publication_tree_manifest
             scans = []
@@ -422,10 +431,6 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             original_inode = stage.stat().st_ino
 
             def observe_native_manifest(path):
-                nonlocal before
-                if Path(path) == stage and same_mount_status and not late_arrived.is_set():
-                    (stage / "volume/one.bin.lftp-pget-status").write_bytes(b"ordinary LFTP status fixture")
-                    late_arrived.set()
                 result = stage_manifest(path)
                 if Path(path) == stage:
                     locks = (controller._Controller__work_state_lock, persist._ControllerPersist__lock)
@@ -433,6 +438,25 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         hold is not None and hold.thread_id == get_ident()
                         for hold in (lock._hold for lock in locks)
                     ))
+                return result
+
+            native_publish = placement_publication.rename_staging_no_replace
+
+            def observe_native_admission(src, dst, *args, **kwargs):
+                nonlocal before
+                if Path(src) == stage and not late_arrived.is_set():
+                    if same_mount_status:
+                        (stage / "volume/one.bin.lftp-pget-status").write_bytes(b"ordinary LFTP status fixture")
+                        late_arrived.set()
+                    elif same_mount_late_leaf:
+                        leaf = stage / "volume/two.bin"
+                        folder_before = leaf.parent.stat()
+                        leaf_before = leaf.stat()
+                        leaf.write_bytes(b"bad.bin")
+                        os.utime(leaf, ns=(leaf_before.st_atime_ns, leaf_before.st_mtime_ns))
+                        assert os.path.samestat(leaf_before, leaf.stat()) and leaf.stat().st_ctime_ns != leaf_before.st_ctime_ns
+                        assert leaf.parent.stat() == folder_before
+                        late_arrived.set()
                     if case.endswith("-late-artifact") and not late_arrived.is_set():
                         ctime = stage.stat().st_ctime_ns
                         (stage / "volume/two.bin.lftp").write_bytes(b"late temporary payload")
@@ -444,11 +468,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         late_arrived.set()
                     if late_arrived.is_set():
                         before = tuple(map(topology, observed_roots))
-                return result
+                return native_publish(src, dst, *args, **kwargs)
 
             stage_manifest_hook = patch.object(placement_publication, "publication_tree_manifest", observe_native_manifest)
+            native_admission_hook = patch.object(placement_publication, "rename_staging_no_replace", observe_native_admission)
 
-        with inspect_hook, rename_hook, stage_manifest_hook, \
+        with inspect_hook, rename_hook, stage_manifest_hook, native_admission_hook, \
                 patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload else 5), \
                 patch.object(controller, "_Controller__move_from_staging",
                                        wraps=controller._Controller__move_from_staging) as move, \
@@ -495,10 +520,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                         legacy = frame.f_code.co_name == "visit" and frame.f_back.f_code.co_name in (
                             "__source_has_lftp_temp_artifact", "visit",
                         )
-                        captured = frame.f_code.co_name == "inspect" and (
-                            frame.f_locals.get("stage_witness") is not None or
-                            frame.f_locals.get("stage_directories") is not None
-                        )
+                        if same_mount:
+                            legacy = frame.f_globals.get("__name__") == "controller.placement_manifest"
+                            captured = (frame.f_code.co_name == "inspect" and
+                                        frame.f_locals.get("stage_directories") is not None and
+                                        callable(frame.f_locals.get("record_stage_entry")))
+                        else:
+                            captured = frame.f_code.co_name == "inspect" and frame.f_locals.get("stage_witness") is not None
                         resolved = Path(os.path.realpath(f"/proc/self/fd/{path}" if isinstance(path, int) else path))
                         if resolved == stage / "volume" and (legacy or captured):
                             entered.set()
@@ -634,7 +662,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                                 for lock in (controller._Controller__work_state_lock, persist._ControllerPersist__lock):
                                     assert not lock.acquire(blocking=False), "legacy walk released a shared lock"
                                 print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
-                                pytest.fail("native Stage artifact proof still owns the controller turn with peer Queue pending")
+                                phase = "metadata manifest" if same_mount else "artifact proof"
+                                pytest.fail(f"native Stage {phase} still owns the controller turn with peer Queue pending")
                         else:
                             work.result(timeout=0.5)
                         assert not retry.done(), "Retry Move replied before its physical proof"
@@ -862,7 +891,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
             "held-native-payload-artifact-proof",
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
-            "held-native-payload-same-mount-fallback",
+            "held-native-payload-same-mount-fallback", "held-native-payload-same-mount-manifest-limit",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",
@@ -920,7 +949,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 assert (final / "top-level.bin").read_bytes() == b"another root entry"
             assert file_id in persist.final_move_succeeded_file_names
             if same_mount:
-                assert final.stat().st_ino == original_inode and native_reads == [(True, True)]
+                assert final.stat().st_ino == original_inode
+                assert native_reads == ([(True, True)] if same_mount_limit else [])
         elif case == "verified-staged":
             assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert (final / "volume/two.bin").read_bytes() == b"two.bin"
@@ -939,9 +969,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             if case == "held-native-payload-late-artifact":
                 assert not final.exists() and (stage / "volume/one.bin.lftp").read_bytes() == b"new partial"
             if same_mount and not same_mount_stop:
-                assert native_reads == [(True, True)]
+                assert not native_reads
                 if same_mount_status:
                     assert not final.exists() and (stage / "volume/one.bin.lftp-pget-status").is_file()
+                elif same_mount_late_leaf:
+                    assert not final.exists() and (stage / "volume/two.bin").read_bytes() == b"bad.bin"
                 elif case.endswith("-late-artifact") or fallback_temp:
                     assert late_arrived.is_set()
                     assert not final.exists() and (stage / "volume/two.bin.lftp").read_bytes() == b"late temporary payload"

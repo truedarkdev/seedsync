@@ -980,7 +980,7 @@ def publish_temporary_no_replace(
 
 def _require_retry_stage_rename(src: str, dst: str, proof: RetryStageRename) -> None:
     try:
-        proof.directories.require_current()
+        proof.source.require_current()
     except StagingArtifactBlocked as error:
         raise MovePublicationDeferred() from error
     if (not same_path_identity(os.path.dirname(dst), proof.final_parent) or
@@ -1220,7 +1220,9 @@ def _try_publish_native_stage(
             intent = prepared_native.record
         # A v4 regular-file receipt already binds mode, size and mtime plus
         # the source inode. Use the independent manifest only on the legacy route.
-        manifest = publication_tree_manifest(src) if intent is None else None
+        manifest = retry_stage.manifest if retry_stage is not None else None
+        if intent is None and manifest is None:
+            manifest = publication_tree_manifest(src)
         if intent is None:
             if retry_stage is not None and any(
                     kind == stat.S_IFLNK or (

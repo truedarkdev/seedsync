@@ -17,6 +17,7 @@ from common import Constants
 from system import SystemFile
 
 from .placement_artifacts import StagingArtifactScope, StagingArtifactWitness, is_lftp_artifact
+from .placement_manifest import TreeManifest, manifest_entry
 from .placement_namespace import file_stamp
 from .retirement_journal import SourceTreeDigest, SourceTreeWitness
 
@@ -27,9 +28,9 @@ class RootProofKind(Enum):
     UNPROVEN_STORAGE_LAYOUT = "unproven_storage_layout"
 
 
-# The native commit rechecks directories, never their entries. Large directory
-# counts keep the existing placement path rather than expanding that permit.
+# Limit the exact metadata checks in the native publication permit.
 _MAX_NATIVE_RENAME_DIRECTORIES = 64
+_MAX_NATIVE_RENAME_MANIFEST_ENTRIES = 128
 
 
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
@@ -55,9 +56,10 @@ class RetryStageCopy:
 class RetryStageRename:
     """The Stage namespace and Final parent observed on the same mount."""
 
-    directories: StagingArtifactWitness
+    source: StagingArtifactWitness
     artifacts: StagingArtifactScope
     final_parent: os.stat_result
+    manifest: TreeManifest | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,7 @@ def inspect_completed_root(
     final_directories_missing = False
     stage_witness: SourceTreeDigest | None = None
     stage_directories: list[tuple[str, tuple[int, int, int, int, int, int]]] | None = None
+    stage_entries: list[tuple[str, os.stat_result]] = []
     placement_parent: os.stat_result | None = None
     clean_stage = True
 
@@ -159,20 +162,27 @@ def inspect_completed_root(
         except FileNotFoundError:
             return None
 
+    def record_stage_entry(relative: str, info: os.stat_result) -> None:
+        if stage_witness is not None:
+            stage_witness.record(relative, info)
+        if stage_directories is None:
+            return
+        if len(stage_entries) <= _MAX_NATIVE_RENAME_MANIFEST_ENTRIES:
+            stage_entries.append((relative, info))
+        if stat.S_ISDIR(info.st_mode) and len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES:
+            path = staging if relative == "." else os.path.join(staging, relative)
+            stage_directories.append((path, file_stamp(info)))
+
     def inspect(expected: SystemFile, final_fd: int | None, staging_fd: int | None,
-                depth: int, relative: str, stage_witness: SourceTreeDigest | None) -> bool:
+                depth: int, relative: str) -> bool:
         nonlocal files_seen, staged_files, final_directories_missing, clean_stage
         if depth >= max_depth or time.monotonic() >= deadline:
             return False
         final_before = _stamp(os.fstat(final_fd)) if final_fd is not None else None
         staged_info = os.fstat(staging_fd) if staging_fd is not None else None
         staged_before = _stamp(staged_info) if staged_info is not None else None
-        if stage_witness is not None and staged_info is not None:
-            stage_witness.record(relative, staged_info)
-        if (stage_directories is not None and staged_info is not None and
-                len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES):
-            path = staging if relative == "." else os.path.join(staging, relative)
-            stage_directories.append((path, file_stamp(staged_info)))
+        if staged_info is not None:
+            record_stage_entry(relative, staged_info)
         final_directories_missing |= final_fd is None
         children = {}
         for child in expected.iter_children():
@@ -194,7 +204,8 @@ def inspect_completed_root(
             child = children.get(name)
             return child is not None and not child.is_dir
 
-        for name in sorted(children) if stage_witness is not None else children:
+        names = sorted(children) if stage_witness is not None or stage_directories is not None else children
+        for name in names:
             child = children[name]
             child_relative = os.path.join(relative, name)
             if time.monotonic() >= deadline:
@@ -212,9 +223,10 @@ def inspect_completed_root(
                     return False
                 files_seen += 1
                 staged_files += staged_entry is not None
-                if stage_witness is not None and staged_entry is not None:
-                    clean_stage &= not is_lftp_artifact(name, remote_leaf_exists)
-                    stage_witness.record(child_relative, staged_entry)
+                if staged_entry is not None:
+                    if stage_witness is not None:
+                        clean_stage &= not is_lftp_artifact(name, remote_leaf_exists)
+                    record_stage_entry(child_relative, staged_entry)
                 continue
             final_child = None
             staging_child = None
@@ -223,7 +235,7 @@ def inspect_completed_root(
                     final_child = os.open(name, flags, dir_fd=final_fd)
                 if staged_entry is not None:
                     staging_child = os.open(name, flags, dir_fd=staging_fd)
-                if not inspect(child, final_child, staging_child, depth + 1, child_relative, stage_witness):
+                if not inspect(child, final_child, staging_child, depth + 1, child_relative):
                     return False
             finally:
                 if staging_child is not None:
@@ -257,7 +269,7 @@ def inspect_completed_root(
                                 stage_directories = []
                     finally:
                         os.close(final_parent)
-        if not inspect(target.remote, final_fd, staging_fd, 0, ".", stage_witness) or not files_seen:
+        if not inspect(target.remote, final_fd, staging_fd, 0, ".") or not files_seen:
             return None
         if not staged_files and final_directories_missing:
             return None
@@ -266,10 +278,17 @@ def inspect_completed_root(
             if stage_witness is not None:
                 stage_placement = RetryStageCopy(stage_witness.witness(os.fstat(staging_fd)), placement_parent)
             elif stage_directories is not None and len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES:
+                manifest = None
+                file_stamps = ()
+                if len(stage_entries) <= _MAX_NATIVE_RENAME_MANIFEST_ENTRIES:
+                    manifest = tuple(manifest_entry(name, info, None) for name, info in stage_entries)
+                    file_stamps = tuple((os.path.join(staging, name), file_stamp(info))
+                                        for name, info in stage_entries if not stat.S_ISDIR(info.st_mode))
                 stage_placement = RetryStageRename(
-                    StagingArtifactWitness(tuple(stage_directories)),
+                    StagingArtifactWitness(tuple(stage_directories), file_stamps),
                     StagingArtifactScope(target.staging_root, staging, target.remote),
                     placement_parent,
+                    manifest,
                 )
         receipt = RootProof(
             RootProofKind.STAGED if staged_files else RootProofKind.FINAL_ONLY,

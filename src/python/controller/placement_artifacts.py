@@ -53,12 +53,14 @@ class StagingArtifactScope:
 @dataclass(frozen=True)
 class StagingArtifactWitness:
     directories: tuple[tuple[str, tuple[int, int, int, int, int, int]], ...]
+    files: tuple[tuple[str, tuple[int, int, int, int, int, int]], ...] = ()
 
     def require_current(self) -> None:
-        for directory, stamp in self.directories:
+        # Check the namespace last when the same receipt also binds file metadata.
+        for path, stamp in self.files + self.directories:
             try:
-                current = file_stamp(os.lstat(directory))
+                current = file_stamp(os.lstat(path))
             except OSError as error:
-                raise StagingArtifactBlocked(directory) from error
+                raise StagingArtifactBlocked(path) from error
             if current != stamp:
-                raise StagingArtifactBlocked(directory)
+                raise StagingArtifactBlocked(path)
