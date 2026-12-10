@@ -1394,6 +1394,17 @@ def _add_balanced_retirement_entries(folder, over_budget):
                 os.utime(payload, ns=(1_700_000_000_000_000_000,) * 2)
 
 
+def _add_wide_retirement_frontier(folder):
+    parent = folder
+    for _ in range(33):
+        for index in range(64):
+            payload = parent / f"payload-{index}"
+            payload.write_bytes(b"fixture sibling payload")
+            os.utime(payload, ns=(1_700_000_000_000_000_000,) * 2)
+        parent = parent / "a"
+        parent.mkdir()
+
+
 def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, large):
     controller, scanners, roots, _, _, _, _, peer_id = _collision_controller(sandbox, PAIR)
     name = "recovered"
@@ -1404,7 +1415,9 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
         (folder / "nested").mkdir(parents=True)
         (folder / "nested" / "payload").write_bytes(b"fixture settled directory")
         os.utime(folder / "nested" / "payload", ns=(1_700_000_000_000_000_000,) * 2)
-        if large == "balanced":
+        if large == "frontier":
+            _add_wide_retirement_frontier(folder)
+        elif large == "balanced":
             _add_balanced_retirement_entries(folder, over_budget=True)
         elif large:
             for index in range(retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT):
@@ -1491,8 +1504,8 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
             if path.parent == sandbox and path.name.startswith(".seedsync-retirement-write-"):
                 crash("deleting", completed=False)
 
-    def after_durable_settle(proof, *args):
-        settled = settle(proof, *args)
+    def after_durable_settle(proof, *args, **kwargs):
+        settled = settle(proof, *args, **kwargs)
         if boundary in ("after-settle", "after-saved-settle"):
             crash("settled", completed=False)
         return settled
@@ -1542,6 +1555,8 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
     ("after-saved-commit", "deleting", False),
     ("before-saved-settle", "deleting", "balanced"), ("after-saved-settle", "deleting", "balanced"),
     ("after-revoke", "deleting", "balanced"), ("after-saved-commit", "deleting", "balanced"),
+    ("before-saved-settle", "deleting", "frontier"), ("after-saved-settle", "deleting", "frontier"),
+    ("after-revoke", "deleting", "frontier"), ("after-saved-commit", "deleting", "frontier"),
 ])
 def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, starting_phase, large):
     child = multiprocessing.get_context("spawn").Process(
@@ -1549,7 +1564,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     )
     child.start()
     try:
-        child.join(16 if large == "balanced" else 9)
+        child.join(16 if large in ("balanced", "frontier") else 9)
         assert child.exitcode == CRASH_EXIT
     finally:
         if child.is_alive():
@@ -1580,7 +1595,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
         for scanner in scanners:
             scanner.run_init()
             scanner.run_loop()
-        deadline = time.monotonic() + (8 if large == "balanced" else 3)
+        deadline = time.monotonic() + (8 if large in ("balanced", "frontier") else 3)
         file = None
         saw_scanned_final = False
         while time.monotonic() < deadline:
@@ -1639,6 +1654,8 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     ("pair-b", "completion-large-proof-balanced"),
     (PAIR, "completion-large-proof-budget-balanced"), ("pair-b", "settling-large-proof-budget-balanced"),
     (PAIR, "settling-large-proof-budget-late-balanced"),
+    (PAIR, "completion-large-proof-frontier"), ("pair-b", "settling-large-proof-frontier"),
+    (PAIR, "settling-large-proof-late-frontier"), (PAIR, "settling-permit-frontier-stop"),
     (PAIR, "settling-permit-budget-balanced-queue"),
     (PAIR, "settling-proof"), ("pair-b", "settling-proof"), (PAIR, "settling-late-leaf"),
     (PAIR, "settling-permit-stage"), (PAIR, "settling-permit-stop"), (PAIR, "settling-permit-refresh"),
@@ -1660,6 +1677,8 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
         "settling-resume-owned", "completion-large-proof", "settling-large-proof-cross-pair",
         "settling-large-proof-late", "completion-large-proof-balanced", "completion-large-proof-budget-balanced",
         "settling-large-proof-budget-balanced", "settling-large-proof-budget-late-balanced",
+        "completion-large-proof-frontier", "settling-large-proof-frontier",
+        "settling-large-proof-late-frontier", "settling-permit-frontier-stop",
         "settling-permit-budget-balanced-queue", "settling-proof",
         "settling-proof-cross-pair", "settling-late-leaf", "settling-permit-stage", "settling-permit-stop",
         "settling-permit-refresh"])
@@ -1670,20 +1689,18 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     recovery_id = ModelFile.build_file_id(recovery_name, PAIR)
     large_proof = "-large-proof" in case
     balanced_proof = "-balanced" in case
-    over_budget = "-budget-" in case
+    wide_frontier = "-frontier" in case
+    over_budget = "-budget-" in case or wide_frontier
     late_large_replacement = large_proof and "-late" in case
-    if case.endswith("-large"):
-        # Exercise the fallback with the same real tree. The wide-journal unit
-        # control checks the actual production budget during discovery.
-        monkeypatch.setattr(retirement_journal, "MAX_COPY_RECOVERY_FINAL_ENTRIES",
-                            retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT)
     stage, remote, final = (parent / recovery_name for parent in (stage_root, remote_root, final_root))
     for folder in (stage, remote, final):
         (folder / "nested").mkdir(parents=True)
         leaf = folder / "nested" / "payload"
         leaf.write_bytes(b"fixture retirement data")
         os.utime(leaf, ns=(1_700_000_000_000_000_000,) * 2)
-        if balanced_proof:
+        if wide_frontier:
+            _add_wide_retirement_frontier(folder)
+        elif balanced_proof:
             _add_balanced_retirement_entries(folder, over_budget)
         elif case.endswith("-large") or large_proof:
             for index in range(retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT):
@@ -1698,7 +1715,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     source, destination = str(stage), str(final)
     if over_budget:
         entries = sum(1 + len(files) for _, _, files in os.walk(final))
-        assert entries == (2133 if large_proof else 2131)
+        assert entries == (2148 if wide_frontier else 2131) + (2 if large_proof else 0)
     placement_roots = str(stage_root), str(final_root)
     marker, context = controller._Controller__retirement_binding(
         recovery_name, PAIR, source, destination, placement_roots,
@@ -1715,7 +1732,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         saved_intent_positive or saved_intent_rewrite or saved_intent_write or saved_parent_sync or before_intent_settle
     )
     completion_proof = (case in ("completion-proof", "settling-proof") or saved_intent_positive or saved_intent_write
-                        or (large_proof and not late_large_replacement))
+                        or case.endswith("-large") or (large_proof and not late_large_replacement))
     child = multiprocessing.get_context("spawn").Process(
         target=_exit_at_copy_retirement,
         args=(tmp_path, "settled" if starts_settled else "removed",
@@ -1745,7 +1762,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     if case == "settling-resume-owned":
         # The ineligible synchronous confirmation keeps its original path
         # even when this fixture exceeds the worker's independent buffer.
-        monkeypatch.setattr(retirement_journal, "MAX_COPY_RECOVERY_PENDING_ENTRIES", 1)
+        monkeypatch.setattr(retirement_journal, "MAX_COPY_RECOVERY_PAGE_NAMES", 1)
         persist.folder_resume_intents[recovery_id] = ("a" * 64, "b" * 64)
         controller._Controller__persist_controller_state = lambda: persist.to_file(str(tmp_path / "controller.persist"))
     builder = controller._Controller__model_builder
@@ -1875,7 +1892,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         persist.stopped_file_names.remove(recovery_id)
         builder.set_stopped_files(persist.stopped_file_names)
         builder.request_rebuild()
-        if case.endswith("-large") or case == "settling-resume-owned":
+        if case == "settling-resume-owned":
             commit = controller._Controller__commit_automatic_copy_recovery
             with patch.object(controller, "_Controller__commit_automatic_copy_recovery", wraps=commit) as detached:
                 deadline = time.monotonic() + 4
@@ -1956,7 +1973,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
 
             def after_descendant_proof(proof, **kwargs):
                 verified = confirmation(proof, **kwargs)
-                if verified and proof.destination == destination and kwargs.get("max_entries") and not entered.is_set():
+                if verified and proof.destination == destination and kwargs.get("checkpoint") and not entered.is_set():
                     observed["worker"] = get_ident()
                     observed["proof_ns"] = time.monotonic_ns()
                     hold("after_descendant_proof")
@@ -2040,12 +2057,20 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                         (stage / "late").write_bytes(b"new staged payload")
                 finally:
                     release.set()
-                assert permit_done.wait(2)
-                assert observed["granted"]
-                full_gap = (observed["permit_ns"] - observed["proof_ns"]) / 1e6
-                after_gate = (observed["permit_ns"] - observed["resumed_ns"]) / 1e6
-                print(f"{case}: proof_to_permit_ms={full_gap:.3f} resumed_to_permit_ms={after_gate:.3f} "
-                      f"marker_committed={observed['committed']} final_walks={len(final_walks)}", flush=True)
+                if case.endswith("refresh"):
+                    deadline = time.monotonic() + 2
+                    while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                        assert time.monotonic() < deadline
+                        time.sleep(0.005)
+                    assert not permit_done.is_set()
+                    observed["committed"] = recovery_id in persist.final_move_succeeded_file_names
+                else:
+                    assert permit_done.wait(2)
+                    assert observed["granted"]
+                    full_gap = (observed["permit_ns"] - observed["proof_ns"]) / 1e6
+                    after_gate = (observed["permit_ns"] - observed["resumed_ns"]) / 1e6
+                    print(f"{case}: proof_to_permit_ms={full_gap:.3f} resumed_to_permit_ms={after_gate:.3f} "
+                          f"marker_committed={observed['committed']} final_walks={len(final_walks)}", flush=True)
                 assert final_walks and all(locks == (False, False, False, False) for locks in final_walks)
                 assert retirement_journal.read(marker) == dict(interrupted, phase="settled")
                 if saved_intent:

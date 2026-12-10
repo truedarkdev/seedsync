@@ -66,30 +66,30 @@ class SettledCopyRecovery:
             install: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
             layout_is_disjoint: Callable[[], bool],
             publish: Callable[[PreparedCopyRecovery, Callable[[], bool] | None], bool] | None,
-            *, saved_intent: CopyRecoverySavedIntent | None = None,
+            *, proof_is_current: Callable[[], bool], saved_intent: CopyRecoverySavedIntent | None = None,
             persist: ControllerPersist | None = None,
             file_id: str | None = None,
     ) -> PreparedCopyRecovery | None:
         if self._closed:
             raise OSError(errno.EAGAIN, "copy recovery is closed", paths.journal)
 
-        def read() -> PreparedCopyRecovery | None:
+        def read(cancelled: Callable[[], bool]) -> PreparedCopyRecovery | None:
+            def checkpoint() -> None:
+                if cancelled() or self._closed or (publish is not None and not proof_is_current()):
+                    raise OSError(errno.EAGAIN, "copy recovery proof superseded", paths.journal)
+
+            checkpoint()
             proof = retirement_journal.prepare_copy_recovery(
                 paths.source, paths.final, paths.journal, paths.context, paths.roots,
-                accept, install, layout_is_disjoint, detach_settled_confirmation=publish is not None,
+                accept, install, layout_is_disjoint, checkpoint=checkpoint if publish is not None else None,
             )
             if proof is None or not proof.detached_confirmation:
                 return proof
             assert publish is not None
-            verified = None
-
             def finish(revoke: Callable[[], bool] | None = None) -> bool:
-                nonlocal verified
-                verified = proof.confirm_bounded(layout_is_disjoint)
-                if verified is None:
-                    return False
-                if not verified:
+                if not proof.confirm(layout_is_disjoint=layout_is_disjoint, checkpoint=checkpoint):
                     raise OSError(errno.EAGAIN, "copy recovery Final changed before publication", paths.final)
+                checkpoint()
                 return publish(proof, revoke)
 
             if saved_intent is None:
@@ -108,8 +108,6 @@ class SettledCopyRecovery:
                     return finish(revoke)
 
                 published = persist.try_folder_intent_write(saved_intent.path, edit, permit)
-            if verified is None:
-                return None
             if not published:
                 raise retirement_journal.CopyRecoveryPermitUnavailable(
                     errno.EAGAIN, "copy recovery authority changed", paths.journal,

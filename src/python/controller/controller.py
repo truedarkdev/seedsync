@@ -8196,9 +8196,14 @@ class Controller:
         binding = (paths, fence.refresh_generation, fence.lifecycle_epochs,
                    (id(idle_statuses), idle_statuses), scanner_session, remote_session, scan_receipt,
                    publication_source, saved_intent)
+
+        def proof_is_current() -> bool:
+            return (fence.is_current() and self.__local_scan_process is scanner and scanner.session_token == scanner_session
+                    and self.__remote_scan_process is remote_scanner and remote_scanner.session_token == remote_session)
+
         return self.__settled_copies.check(
             lane, binding, paths, accept, commit, layout_is_disjoint, publish if publication_source is not None else None,
-            saved_intent=saved_intent, persist=self.__persist, file_id=file_id,
+            proof_is_current=proof_is_current, saved_intent=saved_intent, persist=self.__persist, file_id=file_id,
         )
 
     @property

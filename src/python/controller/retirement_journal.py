@@ -12,6 +12,7 @@ import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from heapq import nsmallest
 from typing import Callable, ContextManager, Iterator, Literal, Optional, Protocol, TypedDict, cast
 
 from common import Constants
@@ -40,8 +41,8 @@ _MARKER_NAME = re.compile(r"\.seedsync-retirement-[0-9a-f]{64}\.json")
 _NATIVE_PENDING_NAME = re.compile(r"\.seedsync-retirement-native-([0-9a-f]{64})-[0-9a-f]{64}\.pending")
 _CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 NATIVE_DIRECTORY_MANIFEST_LIMIT = 128
-MAX_COPY_RECOVERY_FINAL_ENTRIES = 16_384
-MAX_COPY_RECOVERY_PENDING_ENTRIES = 2_048
+MAX_COPY_RECOVERY_FINAL_STAMPS = 2_048
+MAX_COPY_RECOVERY_PAGE_NAMES = 8_192
 
 
 class RetirementRecord(TypedDict):
@@ -459,47 +460,50 @@ class PreparedCopyRecovery:
                 and roots_proof(self.source, self.destination, self.roots) == self.record["root_authority"]
                 and not path_exists(self.source) and not path_exists(self.record["claim"]))
 
-    def confirm(self, *, max_entries: int | None = None, layout_is_disjoint: Callable[[], bool] | None = None) -> bool:
+    def confirm(
+            self, *, layout_is_disjoint: Callable[[], bool] | None = None,
+            checkpoint: Callable[[], None] | None = None,
+    ) -> bool:
         # Always verify Final in the publishing operation that uses this proof.
         if not self.namespace_is_current():
             return False
-        matches, observed = self._observe_final(max_entries, stream_large=max_entries is not None)
+        matches, observed = self._observe_final(None, checkpoint=checkpoint)
         return (matches
                 and (layout_is_disjoint is None or layout_is_disjoint())
                 and self.namespace_is_current()
-                and (max_entries is None or self._observations_are_current(observed, max_entries)))
+                and (checkpoint is None or self._observations_are_current(observed, checkpoint)))
 
     def _observe_final(
-            self, max_entries: int | None, *, stream_large: bool,
+            self, max_entries: int | None, *, checkpoint: Callable[[], None] | None,
     ) -> tuple[bool, list[tuple[str, tuple[int, ...]]] | None]:
-        limit = MAX_COPY_RECOVERY_PENDING_ENTRIES if stream_large else None
-        observed = [] if max_entries is not None else None
+        stamp_limit = MAX_COPY_RECOVERY_FINAL_STAMPS if checkpoint is not None else None
+        page_limit = MAX_COPY_RECOVERY_PAGE_NAMES if checkpoint is not None else None
+        observed = [] if max_entries is not None or checkpoint is not None else None
         snapshot = source_tree_snapshot(self.destination, max_entries=max_entries,
-                                        max_pending_entries=limit, observed=observed, max_observations=limit)
+                                        max_pending_entries=page_limit, observed=observed, max_observations=stamp_limit,
+                                        checkpoint=checkpoint)
         return snapshot.hex() == self.record["final_snapshot"], observed or None
 
-    def _observations_are_current(self, observed: list[tuple[str, tuple[int, ...]]] | None, max_entries: int) -> bool:
+    def _observations_are_current(
+            self, observed: list[tuple[str, tuple[int, ...]]] | None, checkpoint: Callable[[], None] | None,
+    ) -> bool:
+        if checkpoint is not None:
+            checkpoint()
         if observed is not None:
             return all(file_stamp(os.lstat(path)) == stamp for path, stamp in observed)
-        try:
-            snapshot = source_tree_snapshot(self.destination, max_entries=max_entries,
-                                            max_pending_entries=MAX_COPY_RECOVERY_PENDING_ENTRIES)
-        except _CopyRecoveryTreeLimit:
-            return False
+        assert checkpoint is not None
+        snapshot = source_tree_snapshot(self.destination, max_pending_entries=MAX_COPY_RECOVERY_PAGE_NAMES,
+                                        checkpoint=checkpoint)
         return snapshot.hex() == self.record["final_snapshot"]
-
-    def confirm_bounded(self, layout_is_disjoint: Callable[[], bool]) -> bool | None:
-        """A larger tree stays on the legacy route, independently of a failed proof."""
-        try:
-            return self.confirm(max_entries=MAX_COPY_RECOVERY_FINAL_ENTRIES, layout_is_disjoint=layout_is_disjoint)
-        except _CopyRecoveryTreeLimit:
-            return None
 
     def settle(
             self, commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
             require_entries_current: Callable[[], None],
+            *, checkpoint: Callable[[], None] | None = None,
     ) -> PreparedCopyRecovery:
         """Install the exact new phase, keeping the scoped grant through parent durability."""
+        if checkpoint is not None:
+            checkpoint()
         assert self.record["phase"] == "deleting"
         directory, marker_name = os.path.split(self.path)
         descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -514,6 +518,8 @@ class PreparedCopyRecovery:
 
                 def install() -> None:
                     nonlocal marker_stamp
+                    if checkpoint is not None:
+                        checkpoint()
                     if (_journal_identity(_no_link_stat(directory)) != identity
                             or file_stamp(os.stat(marker_name, dir_fd=descriptor, follow_symlinks=False)) != marker_stamp
                             or file_stamp(os.stat(temporary_name, dir_fd=descriptor, follow_symlinks=False)) != temporary_stamp):
@@ -545,7 +551,7 @@ def prepare_copy_recovery(
         src: str, dst: str, path: str, context: list | None, roots: tuple[str, str],
         accept: Callable[[PreparedCopyRecovery], bool],
         commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
-        layout_is_disjoint: Callable[[], bool], *, detach_settled_confirmation: bool = False,
+        layout_is_disjoint: Callable[[], bool], *, checkpoint: Callable[[], None] | None = None,
 ) -> PreparedCopyRecovery | None:
     """Verify only no-payload directory replays. Other records keep the existing recovery path."""
     marker = _no_link_stat(path)
@@ -571,15 +577,15 @@ def prepare_copy_recovery(
     final = _no_link_stat(destination)
     if not stat.S_ISDIR(final.st_mode):
         raise OSError(errno.EAGAIN, "retirement destination changed", dst)
-    detached = detach_settled_confirmation and (deleting or layout_is_disjoint())
+    detached = checkpoint is not None and (deleting or layout_is_disjoint())
     prepared = PreparedCopyRecovery(source, destination, path, roots, record, file_stamp(marker), file_stamp(final),
                                     detached_confirmation=detached)
     if detached and not deleting:
         return prepared
-    limit = MAX_COPY_RECOVERY_FINAL_ENTRIES if detached else NATIVE_DIRECTORY_MANIFEST_LIMIT
+    detached_checkpoint = checkpoint if detached else None
 
     def require_entries_current() -> None:
-        if not prepared._observations_are_current(entries, limit):
+        if not prepared._observations_are_current(entries, detached_checkpoint):
             raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
 
     def require_rename_current() -> None:
@@ -588,7 +594,8 @@ def prepare_copy_recovery(
             raise OSError(errno.EAGAIN, "copy retirement layout changed during settlement", dst)
 
     try:
-        matches, entries = prepared._observe_final(limit, stream_large=detached)
+        matches, entries = prepared._observe_final(None if detached else NATIVE_DIRECTORY_MANIFEST_LIMIT,
+                                                   checkpoint=detached_checkpoint)
     except _CopyRecoveryTreeLimit:
         return None
     if not matches:
@@ -597,7 +604,7 @@ def prepare_copy_recovery(
     if deleting:
         # A successor belongs to this worker only after the parent sync and
         # exact record check. Its fresh Final proof precedes the final permit.
-        prepared = prepared.settle(commit, require_rename_current)
+        prepared = prepared.settle(commit, require_rename_current, checkpoint=detached_checkpoint)
     if not detached and not accept(prepared):
         raise OSError(errno.EAGAIN, "retirement publication authority changed", dst)
     return prepared
@@ -1211,11 +1218,94 @@ def _read_source_tree(
     return root
 
 
+@dataclass(slots=True)
+class _CopyDirectoryPage:
+    path: str
+    relative: str
+    stamp: tuple[int, ...]
+    names: list[str]
+    after: str | None = None
+    more: bool = True
+    paged: bool = False
+
+    def require_current(self) -> None:
+        if self.paged and file_stamp(os.lstat(self.path)) != self.stamp:
+            raise OSError(errno.EAGAIN, "retirement directory changed while paging", self.path)
+
+
+def _read_worker_source_tree(
+        path: str, record: Callable[[str, os.stat_result, str | None], None], *,
+        name_limit: int, checkpoint: Callable[[], None],
+) -> None:
+    """Walk the legacy sorted order with a shared buffer of child names."""
+    assert name_limit > 0
+    frames: list[_CopyDirectoryPage] = []
+    spare = name_limit
+
+    def visit(candidate: str, relative: str) -> None:
+        info = os.lstat(candidate)
+        target = os.readlink(candidate) if stat.S_ISLNK(info.st_mode) else None
+        record(relative, info, target)
+        if stat.S_ISDIR(info.st_mode):
+            frames.append(_CopyDirectoryPage(candidate, relative, file_stamp(info), []))
+
+    def refill(frame: _CopyDirectoryPage) -> None:
+        nonlocal spare
+        # Reclaim older sibling pages before a descent can consume the whole
+        # buffer. Their cursor is the last child actually walked.
+        minimum = min(64, name_limit)
+        for ancestor in frames:
+            if spare >= minimum:
+                break
+            if ancestor.names:
+                spare += len(ancestor.names)
+                ancestor.names.clear()
+                ancestor.more = ancestor.paged = True
+
+        def remaining_names() -> Iterator[str]:
+            with os.scandir(frame.path) as entries:
+                for index, entry in enumerate(entries):
+                    if index % 128 == 0:
+                        checkpoint()
+                    if frame.after is None or entry.name > frame.after:
+                        yield entry.name
+
+        frame.require_current()
+        names = nsmallest(spare + 1, remaining_names())
+        frame.more = len(names) > spare
+        if frame.more:
+            names.pop()
+            frame.paged = True
+        frame.require_current()
+        names.reverse()
+        frame.names = names
+        spare -= len(names)
+
+    checkpoint()
+    visit(path, ".")
+    while frames:
+        checkpoint()
+        frame = frames[-1]
+        if not frame.names:
+            if frame.more:
+                refill(frame)
+            if not frame.names:
+                frame.require_current()
+                frames.pop()
+                continue
+        name = frame.names.pop()
+        frame.after = name
+        spare += 1
+        visit(os.path.join(frame.path, name), os.path.join(frame.relative, name))
+    checkpoint()
+
+
 def source_tree_snapshot(
         path: str, ignore_root_ctime: bool = False, *, max_entries: int | None = None,
         max_pending_entries: int | None = None,
         observed: list[tuple[str, tuple[int, ...]]] | None = None,
         max_observations: int | None = None,
+        checkpoint: Callable[[], None] | None = None,
 ) -> bytes:
     """Return the no-follow digest, clearing optional stamps if their budget is exceeded."""
     digest = hashlib.sha256()
@@ -1230,7 +1320,11 @@ def source_tree_snapshot(
                 observed.append((path if relative == "." else os.path.join(path, relative), file_stamp(info)))
         digest.update(retirement_entry(relative, info, target, ignore_root_ctime=ignore_root_ctime))
 
-    _read_source_tree(path, record, max_entries=max_entries, max_pending_entries=max_pending_entries)
+    if checkpoint is None:
+        _read_source_tree(path, record, max_entries=max_entries, max_pending_entries=max_pending_entries)
+    else:
+        assert max_entries is None and max_pending_entries is not None
+        _read_worker_source_tree(path, record, name_limit=max_pending_entries, checkpoint=checkpoint)
     return digest.digest()
 
 

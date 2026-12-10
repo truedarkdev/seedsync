@@ -12,7 +12,7 @@ from controller import retirement_journal as journal
 
 @pytest.mark.parametrize("budget", ["max_entries", "max_pending_entries"])
 def test_retirement_tree_budget_stops_during_wide_directory_enumeration(tmp_path, monkeypatch, budget):
-    limit = journal.MAX_COPY_RECOVERY_PENDING_ENTRIES
+    limit = journal.MAX_COPY_RECOVERY_FINAL_STAMPS
     for index in range(limit + 64):
         (tmp_path / f"child_{index}").touch()
     original = os.scandir
@@ -61,6 +61,93 @@ def test_retirement_tree_snapshot_preserves_sorted_depth_first_digest(tmp_path):
     assert journal.source_tree_snapshot(path, observed=observed, max_observations=len(relative_paths) - 1) == expected.digest()
     assert not observed
     assert journal.source_tree_witness(path).snapshot == expected.digest()
+
+
+def test_worker_final_pages_preserve_the_legacy_digest_across_ancestor_refills(tmp_path):
+    folder = tmp_path
+    for level in range(4):
+        for name in ("a-tail", "m-tail", "z-tail", "é", "中"):
+            (folder / name).write_bytes(bytes([level]))
+        folder = folder / "a-deep"
+        folder.mkdir()
+    path = str(tmp_path)
+    expected = journal.source_tree_snapshot(path)
+    assert journal.source_tree_snapshot(path, max_pending_entries=4, checkpoint=lambda: None) == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires native link and byte-name fixtures")
+def test_worker_final_pages_keep_native_order_without_following_links(tmp_path, monkeypatch):
+    root = tmp_path / "final"
+    root.mkdir()
+    outside = tmp_path / "different-tree"
+    outside.mkdir()
+    (outside / "unrelated").touch()
+    (root / "b-link").symlink_to(outside, target_is_directory=True)
+    for name in ("a", "b", "é", "中"):
+        (root / name).touch()
+    descriptor = os.open(os.fsencode(root) + b"/byte-\xff", os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(descriptor)
+    path = str(root)
+    expected = journal.source_tree_snapshot(path)
+    scandir = os.scandir
+    visited = []
+
+    def observe_scan(directory):
+        visited.append(directory)
+        return scandir(directory)
+
+    monkeypatch.setattr(journal.os, "scandir", observe_scan)
+    assert journal.source_tree_snapshot(path, max_pending_entries=8, checkpoint=lambda: None) == expected
+    assert visited == [path]
+    visited.clear()
+    assert journal.source_tree_snapshot(path, max_pending_entries=2, checkpoint=lambda: None) == expected
+    assert visited == [path] * 3
+
+
+def test_worker_final_refill_refuses_insertion_before_the_cursor(tmp_path, monkeypatch):
+    folder = tmp_path / "nested"
+    folder.mkdir()
+    for index in range(8):
+        (folder / f"payload-{index}").touch()
+    root = journal.file_stamp(tmp_path.stat())
+    record = journal.retirement_entry
+
+    def insert_behind_cursor(relative, *args, **kwargs):
+        if relative == os.path.join(".", "nested", "payload-2"):
+            (folder / "earlier").touch()
+        return record(relative, *args, **kwargs)
+
+    monkeypatch.setattr(journal, "retirement_entry", insert_behind_cursor)
+    with pytest.raises(OSError, match="directory changed while paging") as refusal:
+        journal.source_tree_snapshot(str(tmp_path), max_pending_entries=3, checkpoint=lambda: None)
+    assert refusal.value.errno == errno.EAGAIN and journal.file_stamp(tmp_path.stat()) == root
+
+
+def test_worker_final_cancellation_is_checked_during_a_wide_page(tmp_path, monkeypatch):
+    for index in range(512):
+        (tmp_path / f"payload-{index}").touch()
+    scandir = os.scandir
+    scanned = 0
+
+    @contextmanager
+    def observe_scan(path):
+        def count(entries):
+            nonlocal scanned
+            for entry in entries:
+                scanned += 1
+                yield entry
+
+        with scandir(path) as entries:
+            yield count(entries)
+
+    def checkpoint():
+        if scanned > 128:
+            raise OSError(errno.EAGAIN, "fixture owner cancelled")
+
+    monkeypatch.setattr(journal.os, "scandir", observe_scan)
+    with pytest.raises(OSError, match="owner cancelled"):
+        journal.source_tree_snapshot(str(tmp_path), max_pending_entries=16, checkpoint=checkpoint)
+    assert scanned == 129
 
 
 def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):

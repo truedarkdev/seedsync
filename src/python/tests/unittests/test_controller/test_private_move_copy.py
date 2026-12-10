@@ -53,17 +53,41 @@ def test_recovery_check_waits_and_wakes_on_existing_placement_lane(tmp_path):
     try:
         native = lane.run_native_child("another-file", held_native)
         assert native is not None and entered.wait(1)
-        assert lane.check_copy_recovery("recovery", ("current binding",), lambda: None) is None
+        assert lane.check_copy_recovery("recovery", ("current binding",), lambda _: None) is None
         assert not lane.take_ready_signal("recovery")
         release.set()
         native.result(timeout=1)
         assert wait_for(lambda: lane.take_ready_signal("recovery"))
         assert not lane.take_ready_signal("recovery")
-        assert lane.check_copy_recovery("recovery", ("current binding",), lambda: None) is None
+        assert lane.check_copy_recovery("recovery", ("current binding",), lambda _: None) is None
         assert wait_for(lambda: lane.take_ready_signal("recovery"))
-        assert lane.check_copy_recovery("different recovery", (), lambda: None) is None
-        verified = lane.check_copy_recovery("recovery", ("current binding",), lambda: None)
+        assert lane.check_copy_recovery("different recovery", (), lambda _: None) is None
+        verified = lane.check_copy_recovery("recovery", ("current binding",), lambda _: None)
         assert verified is not None and verified.result(timeout=0) is None
+    finally:
+        release.set()
+        lane.close()
+
+
+def test_discarded_recovery_signals_running_worker_and_releases_lane(tmp_path):
+    entered, release, cancelled = Event(), Event(), Event()
+    lane = PrivateMoveCopy(str(tmp_path), lambda: None, lambda _: False)
+
+    def held_read(is_cancelled):
+        entered.set()
+        assert release.wait(2)
+        if is_cancelled():
+            cancelled.set()
+
+    try:
+        assert lane.check_copy_recovery("first", (), held_read) is None
+        assert entered.wait(1)
+        lane.discard("first")
+        release.set()
+        assert cancelled.wait(1)
+        assert wait_for(lane.idle)
+        assert lane.check_copy_recovery("next", (), lambda _: None) is None
+        assert wait_for(lambda: lane.take_ready_signal("next"))
     finally:
         release.set()
         lane.close()

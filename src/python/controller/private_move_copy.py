@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import AbstractSet, Callable, Optional, TypeVar
 import errno
 import hashlib
@@ -116,6 +116,7 @@ class PreparedMoveCopy:
 class _CopyRecoveryCheck:
     key: tuple[object, ...]
     future: Future[PreparedCopyRecovery | None] | None
+    cancelled: Event
     notified: bool = False
 
 
@@ -168,38 +169,44 @@ class PrivateMoveCopy:
     def run_native_child(self, target: str, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
         """Return a future only once the bounded native placement slot starts work."""
         with self._lock:
-            if self._closing or self._copy is not None or self._native_child is not None:
-                return None
-            future: Future[_ChildResult] = Future()
+            return self._run_native_child_locked(target, operation)
 
-            def finish() -> None:
-                try:
-                    future.set_result(operation())
-                except BaseException as error:
-                    future.set_exception(error.with_traceback(None))
-                finally:
-                    with self._lock:
-                        self._native_child = None
-                    self._wake()
+    def _run_native_child_locked(self, target: str, operation: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
+        if self._closing or self._copy is not None or self._native_child is not None:
+            return None
+        future: Future[_ChildResult] = Future()
 
-            thread = Thread(target=finish, daemon=True, name="SeedSyncNativeChild")
-            self._native_child = target, thread
+        def finish() -> None:
             try:
-                thread.start()
-            except (OSError, RuntimeError):
-                self._native_child = None
-                return None
-            except BaseException:
-                self._native_child = None
-                raise
-            return future
+                future.set_result(operation())
+            except BaseException as error:
+                future.set_exception(error.with_traceback(None))
+            finally:
+                with self._lock:
+                    self._native_child = None
+                self._wake()
+
+        thread = Thread(target=finish, daemon=True, name="SeedSyncNativeChild")
+        self._native_child = target, thread
+        try:
+            thread.start()
+        except (OSError, RuntimeError):
+            self._native_child = None
+            return None
+        except BaseException:
+            self._native_child = None
+            raise
+        return future
 
     def check_copy_recovery(
-            self, target: str, binding: tuple[object, ...], read: Callable[[], PreparedCopyRecovery | None],
+            self, target: str, binding: tuple[object, ...],
+            read: Callable[[Callable[[], bool]], PreparedCopyRecovery | None],
     ) -> Future[PreparedCopyRecovery | None] | None:
         """Retain one matching result between serialized Controller turns."""
         key = (target, *binding)
         with self._lock:
+            if self._closing:
+                return None
             pending = self._copy_recovery
             if pending is not None:
                 if pending.key[0] != target:
@@ -211,11 +218,15 @@ class PrivateMoveCopy:
                         self._copy_recovery = None
                         return pending.future
                 self._copy_recovery = None
-        future = self.run_native_child(target, read)
-        with self._lock:
-            if not self._closing:
-                self._copy_recovery = _CopyRecoveryCheck(key, future)
+            cancelled = Event()
+            future = self._run_native_child_locked(target, lambda: read(cancelled.is_set))
+            self._copy_recovery = _CopyRecoveryCheck(key, future, cancelled)
         return None
+
+    def _cancel_copy_recovery_locked(self) -> None:
+        if self._copy_recovery is not None:
+            self._copy_recovery.cancelled.set()
+            self._copy_recovery = None
 
     def _lease(self) -> Optional[int]:
         assert fcntl is not None
@@ -767,14 +778,14 @@ class PrivateMoveCopy:
         with self._lock:
             self._failures.pop(target, None)
             if self._copy_recovery is not None and self._copy_recovery.key[0] == target:
-                self._copy_recovery = None
+                self._cancel_copy_recovery_locked()
             if self._copy is not None and self._copy.target == target:
                 self._discard_locked(self._copy)
 
     def drop_unowned(self, owned: set[str]) -> None:
         with self._lock:
             if self._copy_recovery is not None and self._copy_recovery.key[0] not in owned:
-                self._copy_recovery = None
+                self._cancel_copy_recovery_locked()
             for target in self._failures.keys() - owned:
                 del self._failures[target]
             job = self._copy
@@ -784,7 +795,7 @@ class PrivateMoveCopy:
     def close(self) -> None:
         with self._lock:
             self._closing = True
-            self._copy_recovery = None
+            self._cancel_copy_recovery_locked()
             self._failures.clear()
             job = self._copy
             if job is not None:

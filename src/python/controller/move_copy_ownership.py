@@ -90,9 +90,13 @@ class MoveCopyAttempt:
         return self._lane.run_native_child(self._target, operation) if self._current() else None
 
     def check_copy_recovery(
-            self, binding: tuple[object, ...], read: Callable[[], retirement_journal.PreparedCopyRecovery | None],
+            self, binding: tuple[object, ...],
+            read: Callable[[Callable[[], bool]], retirement_journal.PreparedCopyRecovery | None],
     ) -> Future[retirement_journal.PreparedCopyRecovery | None] | None:
-        return self._lane.check_copy_recovery(self._target, binding, read) if self._current() else None
+        def scoped_read(cancelled: Callable[[], bool]) -> retirement_journal.PreparedCopyRecovery | None:
+            return read(lambda: cancelled() or not self._current())
+
+        return self._lane.check_copy_recovery(self._target, binding, scoped_read) if self._current() else None
 
     def clear_native_child_intent(self, clear: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
         # A refreshed pair may no longer admit publication. Its existing lane
