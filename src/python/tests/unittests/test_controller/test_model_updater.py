@@ -20108,16 +20108,30 @@ class TestModelUpdater(unittest.TestCase):
         stopped_file_id = ModelFile.build_file_id("same.bin", "pair-a")
         controller._Controller__persist.stopped_file_names.add(stopped_file_id)
         controller._Controller__is_explicitly_stopped = MagicMock(
-            side_effect=lambda name, path_pair_id: ModelFile.build_file_id(name, path_pair_id) == stopped_file_id,
+            side_effect=lambda name, path_pair_id: ModelFile.build_file_id(name, path_pair_id)
+            in controller._Controller__persist.stopped_file_names,
         )
         set_lftp_statuses = MagicMock(wraps=builder.set_lftp_statuses)
         builder.set_lftp_statuses = set_lftp_statuses
 
-        ModelUpdater(controller).update()
+        updater = ModelUpdater(controller)
+        updater.update()
 
         self.assertEqual([active], set_lftp_statuses.call_args.args[0])
         self.assertEqual([("same.bin", "pair-b", None)], controller._Controller__active_downloading_file_names)
         self.assertIs(cached_statuses, controller._Controller__last_lftp_statuses)
+
+        # A nonempty prior cache keeps its in-flight provenance even when
+        # every exact row is filtered. This cannot prove native absence.
+        controller._Controller__persist.stopped_file_names.add(active.file_id)
+        with patch("controller.model_updater._record_lftp_status_breadcrumb") as record:
+            updater.update()
+        self.assertEqual([], set_lftp_statuses.call_args.args[0])
+        self.assertEqual([], controller._Controller__active_downloading_file_names)
+        self.assertIs(cached_statuses, controller._Controller__last_lftp_statuses)
+        self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
+        self.assertEqual("cached_inflight", record.call_args.kwargs["source"])
+        self.assertFalse(record.call_args.kwargs["fresh"])
 
     def test_inflight_status_preserves_owned_mirror_floor_during_full_replacement(self):
         name, pair_id = "active-folder", "pair-a"

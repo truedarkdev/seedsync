@@ -432,12 +432,14 @@ class TestStructuralMirrorPublication(unittest.TestCase):
             )
             self.assertIsNone(_accepted_structural_mirror_identity(
                 file, accepted.get(file.file_id), publication_current=True))
-        for mutation in ("epoch", "stop", "queued", "reset", "name", "type"):
+        for mutation in ("epoch", "stop", "queued", "reset", "name", "type", "missing_size"):
             with self.subTest(mutation=mutation):
                 file, status = self.fixture()
                 if mutation == "stop": file.explicitly_stopped = True
                 if mutation == "reset":
                     status.total_transfer_state = LftpJobStatus.TransferState(0, 1024, 0, 8, 80)
+                if mutation == "missing_size":
+                    status.total_transfer_state = SimpleNamespace(percent_local=39)
                 if mutation in ("name", "type", "queued"):
                     status = LftpJobStatus(
                         51, LftpJobStatus.Type.PGET if mutation == "type" else LftpJobStatus.Type.MIRROR,

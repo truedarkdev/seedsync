@@ -122,6 +122,7 @@ class LftpStatusIntake(NamedTuple):
 
 def select_status_intake(
         observation: LftpStatusObservation, cache: LftpStatusCachePolicy,
+        *, is_stopped: Callable[[str, str | None], bool] | None = None,
 ) -> LftpStatusIntake:
     kind = observation.kind
     cached = cache.rows
@@ -130,10 +131,12 @@ def select_status_intake(
         source = "cached_retry" if cached else "cached_idle" if cache.idle_authoritative else "retry_empty"
         return LftpStatusIntake(source, cached or [], observation)
     if kind == "inflight":
-        # Select the source before the updater filters explicitly stopped rows.
+        # A filtered cache cannot establish absence or change its provenance.
+        source = "cached_inflight" if cached else "inflight_empty"
+        rows = [row for row in cached if not is_stopped(row.name, row.path_pair_id)] \
+            if cached and callable(is_stopped) else list(cached or ())
         return LftpStatusIntake(
-            "cached_inflight" if cached else "inflight_empty", list(cached or ()), observation,
-            LftpStatusCacheUpdate(False, None, None),
+            source, rows, observation, LftpStatusCacheUpdate(False, None, None),
         )
     if kind == "legacy_stop":
         return LftpStatusIntake("fresh_healthy", rows, observation)
@@ -167,6 +170,16 @@ def select_status_intake(
 def accepted_status_poll_deadline(finished_at: datetime, rows: Sequence[LftpJobStatus]) -> datetime | None:
     if any(row.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING) for row in rows):
         return finished_at + _ACTIVE_POLL_INTERVAL
+    return None
+
+
+def positive_running_mirror_identity(status: object) -> tuple[int, str] | None:
+    """Return the identity of a running MIRROR with a positive native counter."""
+    if (isinstance(status, LftpJobStatus) and status.type is LftpJobStatus.Type.MIRROR
+            and status.state is LftpJobStatus.State.RUNNING and type(status.id) is int and status.id >= 0):
+        transferred = getattr(status.total_transfer_state, "size_local", None)
+        if type(transferred) is int and transferred > 0:
+            return status.id, status.type.value
     return None
 
 
