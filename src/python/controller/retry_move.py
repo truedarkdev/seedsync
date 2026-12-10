@@ -273,9 +273,9 @@ class RetryMoveCoordinator:
 
     def continuations(
             self, attempts: Iterable[ManualRetryMove[Controller.Command]], census_current: Callable[[str], bool],
-            take_copy_ready: Callable[[str, str], bool],
+            take_copy_ready: Callable[[str, str], bool], *, status_pending: bool,
     ) -> Iterable[Controller.Command]:
-        for command, authority, proof in self._proofs.ready():
+        for command, authority, proof in self._proofs.ready(status_pending=status_pending):
             command.retry_root_result = (authority, proof)
             yield command
         for attempt in attempts:

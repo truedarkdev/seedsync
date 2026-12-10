@@ -69,6 +69,9 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
     "held-native-payload-same-mount-late-artifact", "held-native-payload-same-mount-late-final",
     "held-native-payload-same-mount-stop", "held-native-payload-same-mount-fallback",
+    "held-native-payload-same-mount-fallback-status-pending",
+    "held-native-payload-same-mount-fallback-status-overlap",
+    "held-native-payload-same-mount-fallback-status-failed",
     "held-native-payload-same-mount-fallback-temp", "held-native-payload-same-mount-status-sidecar",
     "held-native-payload-same-mount-late-leaf", "held-native-payload-same-mount-manifest-limit",
     "held-native-payload-same-mount-fallback-unresolved",
@@ -231,6 +234,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         fallback_worker_proof = case.startswith("held-native-payload-same-mount-fallback-worker-proof-")
         fallback_submount = case.endswith("-fallback-submount")
         fallback_owned_error = case.endswith("-fallback-owned-error")
+        fallback_status_pending = "-fallback-status-" in case
+        fallback_status_overlap = case.endswith("-fallback-status-overlap")
+        fallback_status_failed = case.endswith("-fallback-status-failed")
+        fallback_status_rejected = fallback_status_overlap or fallback_status_failed
         fallback_to_copy = held_fallback_sync or unresolved_fallback or fallback_worker_proof or fallback_sync_retry
         owned_native_fallback = (same_mount_fallback and not (same_mount_limit or fallback_to_copy or fallback_submount
                                                               or fallback_intent_stop or case.endswith("-temp")))
@@ -482,7 +489,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     command.retry_move_census_deadline = time.monotonic() - 0.1
                 elif case == "deadline-while-held":
                     command.retry_move_census_deadline = time.monotonic() + 0.25
-                if renewing_remote or reject_effects or retry_handoff_sync or held_fallback_sync or fallback_final_proof or fallback_owned_error:
+                if (renewing_remote or reject_effects or retry_handoff_sync or held_fallback_sync
+                        or fallback_final_proof or fallback_owned_error or fallback_status_pending):
                     payload_commands.append(command)
                     command.add_callback(SimpleNamespace(
                         on_success=lambda: payload_outcomes.append(200),
@@ -1545,6 +1553,61 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 assert not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
+                        if fallback_status_pending:
+                            # The successful peer sample can be followed by a
+                            # new poll before the root proof is consumed.
+                            owner = controller._Controller__lftp_owner
+                            deadline = time.monotonic() + 1
+                            while owner.status_future is not None and time.monotonic() < deadline:
+                                controller.process()
+                            assert owner.status_future is None
+                            assert controller._Controller__has_current_lftp_ownership_census()
+                            assert [status.file_id for status in controller._Controller__last_lftp_statuses] == [peer_id]
+                            inspections = controller._Controller__retry_moves._proofs._work
+                            reservations = controller._Controller__move_attempt_reservations
+                            proof_work = inspections[file_id]
+                            poll_started, poll_release = Event(), Event()
+                            peer_status, _, _ = backend._status_with_private_census.return_value
+                            resumed_poll = backend._status_with_private_census.return_value
+                            if fallback_status_overlap:
+                                selected_job = LftpJobStatus(
+                                    3, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.QUEUED, name, "",
+                                    remote_path=str(remote), local_path=str(stage_root),
+                                )
+                                selected_job.path_pair_id = pair
+                                resumed_poll = ([*peer_status, selected_job], True, True)
+                            elif fallback_status_failed:
+                                resumed_poll = ([], False, False)
+
+                            def held_peer_poll(**kwargs):
+                                poll_started.set()
+                                assert poll_release.wait(2), "peer status poll was not released"
+                                return resumed_poll
+
+                            backend._status_with_private_census.side_effect = held_peer_poll
+                            try:
+                                controller._Controller__next_lftp_status_poll_at = datetime.now()
+                                controller.process()
+                                assert poll_started.wait(1)
+                                pending_status = owner.status_future
+                                assert pending_status is not None and not pending_status.done()
+                                release.set()
+                                proof = proof_work.future.result(timeout=1)
+                                assert proof is not None and proof.kind.value == "staged" and proof.is_current()
+                                assert not proof_work.authority.invalidated.is_set()
+                                assert proof_work.authority.target.remote is builder.get_remote_source_root(file_id)
+                                controller.process()
+                                assert owner.status_future is pending_status
+                                assert payload_outcomes == [], payload_outcomes
+                                assert inspections[file_id] is proof_work
+                                assert reservations[file_id] is proof_work.authority
+                                assert proof_work.command is payload_commands[0]
+                                assert os.path.samestat(payload, (stage / "volume/one.bin").stat())
+                                assert not final.exists() and not fallback_attempts
+                            finally:
+                                poll_release.set()
+                                backend._status_with_private_census.side_effect = None
+                                backend._status_with_private_census.return_value = resumed_poll
                         if held_copy_retirement:
                             attempt, = controller._Controller__manual_retry_moves()
                             assert attempt.retirement_admitted is retirement_granted
@@ -1740,6 +1803,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             response = _settle_request(retry, controller.process)
                     else:
                         response = _settle_request(retry, turn)
+                    if fallback_status_pending:
+                        assert proof_work.command is None and file_id not in inspections
+                        assert payload_outcomes == ([409] if fallback_status_rejected else [200])
+                        if fallback_status_overlap:
+                            assert selected_job in controller._Controller__last_lftp_statuses
+                        if fallback_status_failed:
+                            assert controller._Controller__lftp_status_poll_retry_active
                     if copy_mount_guard:
                         assert copy_mount_locks == [(False, False, False)]
                     if stage_digest_busy:
@@ -1781,7 +1851,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         assert recovery.find(file_id) is None
                         assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
                         assert stage.stat().st_ino == original_inode and not final.exists()
-                    if check_directory_handoff and not changed_handoff:
+                    if check_directory_handoff and not (changed_handoff or fallback_status_rejected):
                         recovery = controller._Controller__native_children
                         cleanup_deadline = time.monotonic() + 2
                         while recovery.find(file_id) is not None and time.monotonic() < cleanup_deadline:
@@ -1908,7 +1978,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 response = _settle_request(retry, controller._Controller__process_commands)
             if aliased_payload:
                 move.assert_called_once_with(name, pair)
-            elif (same_mount_stop and not held_fallback_sync) or same_mount_refresh:
+            elif (same_mount_stop and not held_fallback_sync) or same_mount_refresh or fallback_status_rejected:
                 move.assert_not_called()
             elif held_payload:
                 assert move.called
@@ -1929,6 +1999,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-artifact-proof",
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
             "held-native-payload-same-mount-fallback",
+            "held-native-payload-same-mount-fallback-status-pending",
             "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
             "held-native-payload-same-mount-final-proof-binding", "held-native-payload-same-mount-final-proof-binding-cross-pair",
             "held-native-payload-same-mount-final-proof-retirement",
@@ -1950,7 +2021,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-final-tree-no-legacy-claims",
         ))
         if force_fallback or same_mount_fallback:
-            assert fallback_attempts == ([] if fallback_intent_stop else [str(final)])
+            assert fallback_attempts == ([] if fallback_intent_stop or fallback_status_rejected else [str(final)])
         if fallback_to_copy:
             assert owned_rejections == [str(final)]
         if mismatch_receipt:

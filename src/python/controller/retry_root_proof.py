@@ -385,24 +385,31 @@ class CompletedRootRetries(Generic[Command]):
         future.add_done_callback(lambda _: self._wake())
         return True
 
-    def ready(self) -> Iterator[tuple[Command, RootProofAuthority, RootProof | None]]:
+    def ready(self, *, status_pending: bool) -> Iterator[tuple[Command, RootProofAuthority, RootProof | None]]:
         for file_id, work in tuple(self._work.items()):
             done = work.future.done()
-            if done:
-                del self._work[file_id]
             if work.command is None:
+                if done:
+                    del self._work[file_id]
                 continue
             expired = time.monotonic() >= work.authority.deadline
-            if not (done or expired or work.authority.invalidated.is_set()):
+            invalidated = work.authority.invalidated.is_set()
+            if not (done or expired or invalidated):
                 continue
             receipt = None
-            if done and not expired and not work.authority.invalidated.is_set():
+            if done and not expired and not invalidated:
                 try:
                     receipt = work.future.result()
                 except (OSError, ValueError, TypeError):
                     pass
                 except BaseException:
                     self._logger.exception("Could not inspect Retry Move folder")
+                # The updater harvests the status poll after the command
+                # drain. Keep the reservation until it can recheck ownership.
+                if receipt is not None and status_pending:
+                    continue
+            if done:
+                del self._work[file_id]
             command, work.command = work.command, None
             yield command, work.authority, receipt
 

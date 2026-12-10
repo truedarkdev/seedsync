@@ -14586,6 +14586,7 @@ class Controller:
         retry_moves = self.__retry_moves
         for continuation in retry_moves.continuations(
                 self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
+                status_pending=self.__lftp_owner.status_future is not None,
         ):
             self.__command_queue.put(continuation)
         resumed_starts: dict[Controller.Command, str] = {}
