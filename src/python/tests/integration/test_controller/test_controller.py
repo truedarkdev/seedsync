@@ -2,6 +2,7 @@
 
 import unittest
 from unittest.mock import MagicMock, patch, PropertyMock
+from hashlib import sha256
 import json
 import os
 import tempfile
@@ -25,8 +26,10 @@ from common import (
     overrides, Context, Config, Args, AppError, Localization, Status,
     BreadcrumbTraceCollector, Constants,
 )
-from controller import Controller, ControllerPersist
+from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
+from controller import AutoQueuePersist, Controller, ControllerPersist
 from model import ModelFile, IModelListener
+from seedsync import Seedsync
 from system.scanner import lftp_sidecar_target_identity
 
 HAS_RAR = shutil.which("rar") is not None and shutil.which("7z") is not None
@@ -550,6 +553,58 @@ class TestController(unittest.TestCase):
             message,
             max_iterations=max_iterations,
         )
+
+    def __run_transfer_command(self, action, file_id):
+        callback = DummyCommandCallback()
+        callback.on_success = MagicMock()
+        callback.on_failure = MagicMock()
+        command = Controller.Command(action, file_id)
+        command.add_callback(callback)
+        self.controller.queue_command(command)
+        self.__process_until(
+            lambda: callback.on_success.called or callback.on_failure.called,
+            "Timed out waiting for {} acknowledgement".format(action.name),
+            timeout_seconds=5,
+            sleep_seconds=0.005,
+        )
+        callback.on_failure.assert_not_called()
+        callback.on_success.assert_called_once_with()
+
+    @staticmethod
+    def __read_native_pget_checkpoint(staging_target):
+        with open(staging_target + ".lftp-pget-status", "rb") as handle:
+            return parse_lftp_pget_status_bytes(handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1))
+
+    def __wait_for_native_pget(self, staging_target, minimum_local_size=1, after_coverage=0):
+        def has_checkpoint(file):
+            if (file.state != ModelFile.State.DOWNLOADING or not file.is_stoppable or
+                    file.local_size is None or file.local_size < minimum_local_size):
+                return False
+            try:
+                staged = os.stat(staging_target, follow_symlinks=False)
+                checkpoint = self.__read_native_pget_checkpoint(staging_target)
+            except FileNotFoundError:
+                return False
+            if (checkpoint is None or checkpoint.total_size != file.remote_size or
+                    not after_coverage < checkpoint.covered_size < file.remote_size):
+                return False
+            self.assertTrue(stat.S_ISREG(staged.st_mode))
+            temp_target = staging_target + Constants.LFTP_TEMP_FILE_SUFFIX
+            self.assertFalse(os.path.lexists(temp_target))
+            self.assertFalse(os.path.lexists(temp_target + ".lftp-pget-status"))
+            return True
+
+        return self.__wait_for_model_file(
+            os.path.basename(staging_target), has_checkpoint,
+            "Timed out waiting for an active transfer with a native PGET checkpoint",
+            timeout_seconds=8,
+            sleep_seconds=0.01,
+        )
+
+    def __assert_final_payload_hash(self, final_target):
+        remote_target = os.path.join(TestController.temp_dir, "remote", os.path.basename(final_target))
+        with open(remote_target, "rb") as remote, open(final_target, "rb") as final:
+            self.assertEqual(sha256(remote.read()).digest(), sha256(final.read()).digest())
 
     def test_bad_config_doesnot_raise_ctor_exception(self):
         self.context.config.lftp.remote_address = "<bad>"
@@ -1256,12 +1311,11 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_not_called()
 
     def test_command_stop_file(self):
-        # White box hack: limit the rate of lftp so download doesn't finish
-        # noinspection PyUnresolvedReferences
+        TestController.my_touch(512 * 1024, "remote", "rc")
+        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", "rc")
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
-        # noinspection PyUnresolvedReferences
-        self.controller._Controller__lftp.rate_limit = 100
+        self.controller._Controller__lftp.rate_limit = 64 * 1024
 
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -1275,63 +1329,27 @@ class TestController(unittest.TestCase):
         listener.file_added = MagicMock()
         listener.file_updated = MagicMock()
         listener.file_removed = MagicMock()
-        callback = DummyCommandCallback()
-        callback.on_success = MagicMock()
-        callback.on_failure = MagicMock()
 
-        # Queue a download
-        command = Controller.Command(Controller.Command.Action.QUEUE, "rc")
-        command.add_callback(callback)
-        self.controller.queue_command(command)
-        # Seed the pget sidecar so this test can observe the gated stoppable state deterministically.
-        local_incomplete_dir = os.path.join(TestController.temp_dir, "local", "incomplete")
-        os.makedirs(local_incomplete_dir, exist_ok=True)
-        status_payload = "size=10240\n0.pos=1\n0.limit=10240\n"
-        for status_name in ("rc.lftp-pget-status", "rc.lftp.lftp-pget-status"):
-            with open(os.path.join(local_incomplete_dir, status_name), "w") as handle:
-                handle.write(status_payload)
-        self.controller._Controller__local_scan_process.force_scan()
-        self.controller._Controller__active_scan_process.force_scan()
-        # Process until download starts
-        for attempt in range(300):
-            self.controller.process()
-            call = listener.file_updated.call_args
-            if call:
-                new_file = call[0][1]
-                self.assertEqual("rc", new_file.name)
-                if new_file.local_size and new_file.local_size > 0 and new_file.is_stoppable:
-                    break
-            time.sleep(0.05)
-        else:
-            self.fail("Timed out waiting for rc download to become stoppable")
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, "rc")
+        partial_file = self.__wait_for_native_pget(staging_target)
+        staged = os.stat(staging_target)
 
-        # Now stop the download
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, "rc"))
-
-        # Process until download stops
-        for _ in range(300):
-            self.controller.process()
-            call = listener.file_updated.call_args
-            if call:
-                new_file = call[0][1]
-                self.assertEqual("rc", new_file.name)
-                if new_file.state == ModelFile.State.DEFAULT:
-                    break
-            time.sleep(0.05)
-        else:
-            self.fail("Timed out waiting for rc download to stop")
-
-        # Verify
-        call = listener.file_updated.call_args
-        new_file = call[0][1]
+        self.__run_transfer_command(Controller.Command.Action.STOP, "rc")
+        self.__wait_for_model_file(
+            "rc",
+            lambda file: file.state == ModelFile.State.DEFAULT and file.local_size >= partial_file.local_size,
+            "Timed out waiting for rc download to stop",
+        )
+        new_file = listener.file_updated.call_args.args[1]
         self.assertEqual("rc", new_file.name)
         self.assertEqual(ModelFile.State.DEFAULT, new_file.state)
         self.assertLess(new_file.local_size, new_file.remote_size)
+        self.assertIn(partial_file.file_id, self.controller_persist.stopped_file_names)
+        self.assertTrue(os.path.samestat(staged, os.stat(staging_target)))
+        self.assertFalse(os.path.lexists(os.path.join(TestController.temp_dir, "local", "rc")))
 
         listener.file_added.assert_not_called()
         listener.file_removed.assert_not_called()
-        callback.on_success.assert_called_once_with()
-        callback.on_failure.assert_not_called()
 
     def test_command_stop_default(self):
         self.controller = Controller(self.context, self.controller_persist)
@@ -2901,50 +2919,24 @@ class TestController(unittest.TestCase):
 
     def test_stop_refresh_resume_completion_does_not_leave_stale_downloading_state(self):
         remote_name = "resume-refresh.bin"
-        remote_size = 256 * 1024
-        TestController.my_sparse_touch(remote_size, "remote", remote_name)
+        remote_size = 512 * 1024
+        TestController.my_touch(remote_size, "remote", remote_name)
+        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
+        final_target = os.path.join(TestController.temp_dir, "local", remote_name)
 
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
-        # noinspection PyUnresolvedReferences
         self.controller._Controller__lftp.rate_limit = 64 * 1024
 
         self.__wait_for_initial_model()
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, remote_name))
-
-        partial_file = None
-        sidecar_seeded = False
-        for _ in range(300):
-            self.controller.process()
-            partial_file = self.__find_model_file(remote_name)
-            if partial_file is not None and \
-                    partial_file.state == ModelFile.State.DOWNLOADING and \
-                    partial_file.local_size is not None and \
-                    partial_file.local_size > 0:
-                if not sidecar_seeded:
-                    local_incomplete_dir = os.path.join(TestController.temp_dir, "local", "incomplete")
-                    os.makedirs(local_incomplete_dir, exist_ok=True)
-                    status_payload = "size=262144\n0.pos=131072\n0.limit=262144\n"
-                    for status_name in (
-                        "{}.lftp-pget-status".format(remote_name),
-                        "{}.lftp.lftp-pget-status".format(remote_name),
-                    ):
-                        with open(os.path.join(local_incomplete_dir, status_name), "w") as handle:
-                            handle.write(status_payload)
-                    self.controller._Controller__local_scan_process.force_scan()
-                    self.controller._Controller__active_scan_process.force_scan()
-                    sidecar_seeded = True
-                if partial_file.is_stoppable:
-                    break
-            time.sleep(0.05)
-        else:
-            self.fail("Timed out waiting for download to become stoppable before stop")
-
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, remote_name)
+        partial_file = self.__wait_for_native_pget(staging_target)
+        staged = os.stat(staging_target)
         stable_file_id = partial_file.file_id
         partial_size = partial_file.local_size
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, remote_name))
+        self.__run_transfer_command(Controller.Command.Action.STOP, remote_name)
 
         stopped_file = self.__wait_for_model_file(
             remote_name,
@@ -2953,6 +2945,9 @@ class TestController(unittest.TestCase):
         )
         self.assertEqual(stable_file_id, stopped_file.file_id)
         self.assertIn(stable_file_id, self.controller_persist.stopped_file_names)
+        self.assertTrue(os.path.samestat(staged, os.stat(staging_target)))
+        stopped_checkpoint = self.__read_native_pget_checkpoint(staging_target)
+        self.assertIsNotNone(stopped_checkpoint)
         self.__process_until(
             lambda: self.controller._Controller__active_downloading_file_names == [],
             "Timed out waiting for active downloading files to clear after stop",
@@ -2964,18 +2959,14 @@ class TestController(unittest.TestCase):
         self.assertEqual(ModelFile.State.DEFAULT, refreshed_file.state)
         self.assertEqual([], self.controller._Controller__active_downloading_file_names)
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, remote_name))
-
-        resumed_file = self.__wait_for_model_file(
-            remote_name,
-            lambda file: file.state == ModelFile.State.DOWNLOADING and file.local_size is not None and file.local_size >= stopped_file.local_size,
-            "Timed out waiting for resumed download progress",
-            max_iterations=4000,
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, remote_name)
+        resumed_file = self.__wait_for_native_pget(
+            staging_target, minimum_local_size=stopped_file.local_size,
+            after_coverage=stopped_checkpoint.covered_size,
         )
         self.assertEqual(stable_file_id, resumed_file.file_id)
+        self.assertTrue(os.path.samestat(staged, os.stat(staging_target)))
 
-        final_target = os.path.join(TestController.temp_dir, "local", remote_name)
-        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
         downloaded_file = self.__wait_for_model_file(
             remote_name,
             lambda file: file.state == ModelFile.State.DOWNLOADED and os.path.exists(final_target),
@@ -2998,10 +2989,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(stable_file_id, self.controller_persist.stopped_file_names)
         self.assertTrue(os.path.exists(final_target))
         self.assertFalse(os.path.exists(staging_target))
-        self.assertTrue(cmp(
-            os.path.join(TestController.temp_dir, "remote", remote_name),
-            final_target
-        ))
+        self.__assert_final_payload_hash(final_target)
 
     def test_stop_requeue_stop_preserves_retained_progress_floor_across_repeat_cycles(self):
         remote_name = "repeat-stop.bin"
@@ -3220,48 +3208,25 @@ class TestController(unittest.TestCase):
 
     def test_stop_persisted_across_controller_restart_resumes_with_same_identity(self):
         remote_name = "resume-restart.bin"
-        remote_size = 256 * 1024
-        TestController.my_sparse_touch(remote_size, "remote", remote_name)
+        remote_size = 512 * 1024
+        TestController.my_touch(remote_size, "remote", remote_name)
+        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
+        final_target = os.path.join(TestController.temp_dir, "local", remote_name)
+        persist_path = os.path.join(TestController.work_dir, "controller.persist")
 
-        self.controller = Controller(self.context, self.controller_persist)
+        self.controller = Controller(self.context, self.controller_persist, controller_persist_path=persist_path)
         self.controller.start()
-        # noinspection PyUnresolvedReferences
         self.controller._Controller__lftp.rate_limit = 64 * 1024
 
         self.__wait_for_initial_model()
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, remote_name))
-
-        partial_file = self.__wait_for_model_file(
-            remote_name,
-            lambda file: file.state == ModelFile.State.DOWNLOADING and file.local_size is not None and file.local_size >= 64 * 1024,
-            "Timed out waiting for partial download progress before stop",
-            max_iterations=3000,
-        )
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, remote_name)
+        partial_file = self.__wait_for_native_pget(staging_target, minimum_local_size=64 * 1024)
+        staged = os.stat(staging_target)
         partial_size = partial_file.local_size
-
-        # Seed the pget sidecar so STOP sees the controller's current stoppable gate deterministically.
-        local_incomplete_dir = os.path.join(TestController.temp_dir, "local", "incomplete")
-        os.makedirs(local_incomplete_dir, exist_ok=True)
-        status_payload = "size={}\n0.pos={}\n0.limit={}\n".format(remote_size, partial_size, remote_size)
-        for status_name in (
-            "{}.lftp-pget-status".format(remote_name),
-            "{}.lftp.lftp-pget-status".format(remote_name),
-        ):
-            with open(os.path.join(local_incomplete_dir, status_name), "w") as handle:
-                handle.write(status_payload)
-        self.controller._Controller__local_scan_process.force_scan()
-        self.controller._Controller__active_scan_process.force_scan()
-
-        partial_file = self.__wait_for_model_file(
-            remote_name,
-            lambda file: file.state == ModelFile.State.DOWNLOADING and
-            file.local_size is not None and file.local_size >= partial_size and file.is_stoppable,
-            "Timed out waiting for download to become stoppable before stop",
-        )
         stable_file_id = partial_file.file_id
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, remote_name))
+        self.__run_transfer_command(Controller.Command.Action.STOP, remote_name)
         stopped_file = self.__wait_for_model_file(
             remote_name,
             lambda file: file.state == ModelFile.State.DEFAULT and file.local_size is not None and file.local_size >= partial_size,
@@ -3270,14 +3235,27 @@ class TestController(unittest.TestCase):
         self.assertEqual(stable_file_id, stopped_file.file_id)
         self.assertIn(stable_file_id, self.controller_persist.stopped_file_names)
 
-        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
-        final_target = os.path.join(TestController.temp_dir, "local", remote_name)
-        self.assertTrue(os.path.exists(staging_target))
+        self.assertTrue(os.path.samestat(staged, os.stat(staging_target)))
         self.assertFalse(os.path.exists(final_target))
+        stopped_checkpoint = self.__read_native_pget_checkpoint(staging_target)
+        self.assertIsNotNone(stopped_checkpoint)
 
+        service = Seedsync.__new__(Seedsync)
+        service.context = self.context
+        service.controller_persist = self.controller_persist
+        service.controller_persist_path = persist_path
+        service.auto_queue_persist = AutoQueuePersist()
+        service.auto_queue_persist_path = os.path.join(TestController.work_dir, "autoqueue.persist")
+        service.config_path = os.path.join(TestController.work_dir, "settings.cfg")
+
+        # Orderly service shutdown exits the Controller before its final state write.
         self.controller.exit()
-        self.controller = Controller(self.context, self.controller_persist)
+        service._final_persist()
+        self.controller_persist = ControllerPersist.from_file(persist_path)
+        self.assertEqual({stable_file_id}, self.controller_persist.stopped_file_names)
+        self.controller = Controller(self.context, self.controller_persist, controller_persist_path=persist_path)
         self.controller.start()
+        self.controller._Controller__lftp.rate_limit = 64 * 1024
 
         self.__wait_for_initial_model()
 
@@ -3289,10 +3267,17 @@ class TestController(unittest.TestCase):
         self.assertEqual(stable_file_id, restarted_file.file_id)
         self.assertEqual([], self.controller._Controller__active_downloading_file_names)
         self.assertIn(stable_file_id, self.controller_persist.stopped_file_names)
+        self.assertTrue(os.path.samestat(staged, os.stat(staging_target)))
 
-        self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, stable_file_id))
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, stable_file_id)
+        resumed_file = self.__wait_for_native_pget(
+            staging_target, minimum_local_size=stopped_file.local_size,
+            after_coverage=stopped_checkpoint.covered_size,
+        )
+        self.assertEqual(stable_file_id, resumed_file.file_id)
+        self.assertTrue(os.path.samestat(staged, os.stat(staging_target)))
 
-        resumed_file = self.__wait_for_model_file(
+        downloaded_file = self.__wait_for_model_file(
             remote_name,
             lambda file: file.state == ModelFile.State.DOWNLOADED and os.path.exists(final_target),
             "Timed out waiting for restarted controller to complete resumed transfer",
@@ -3308,16 +3293,13 @@ class TestController(unittest.TestCase):
         self.assertEqual(stable_file_id, final_file.file_id)
         self.assertEqual(ModelFile.State.DOWNLOADED, final_file.state)
         self.assertEqual(remote_size, final_file.local_size)
-        self.assertEqual(remote_size, resumed_file.local_size)
+        self.assertEqual(remote_size, downloaded_file.local_size)
         self.assertNotEqual(99, final_file.download_progress)
         self.assertEqual([], self.controller._Controller__active_downloading_file_names)
         self.assertNotIn(stable_file_id, self.controller_persist.stopped_file_names)
         self.assertTrue(os.path.exists(final_target))
         self.assertFalse(os.path.exists(staging_target))
-        self.assertTrue(cmp(
-            os.path.join(TestController.temp_dir, "remote", remote_name),
-            final_target
-        ))
+        self.__assert_final_payload_hash(final_target)
 
     def test_password_auth(self):
         # Test password-based auth by downloading a file to completion
