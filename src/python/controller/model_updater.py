@@ -114,6 +114,9 @@ from .lftp_status_intake import (
     LftpStatusObservation, accepted_status_poll_deadline, select_status_intake,
     select_status_poll_request, status_retry_delay,
 )
+from .completion_retirement import (
+    CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
+)
 from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
 from .pending_completion_floor import (
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -6292,11 +6295,30 @@ class ModelUpdater(_ControllerCoreAccess):
             frontier.extend(file.get_children())
         return present
 
+    def _evict_completed_snapshot_batch(
+            self, model_builder: ModelBuilder, batch: CompletionSnapshotEviction, *,
+            reason: str, poll_correlation: str | None,
+            retired_identity_sources: Mapping[str, str] | None, checkpoint_scan: object,
+    ) -> None:
+        evict_snapshots = getattr(model_builder, "evict_recent_live_transfer_snapshots_for_completed_file_ids", None)
+        if not callable(evict_snapshots):
+            return
+        # An empty identity map is meaningful. Unknown ownership cannot
+        # authorize name-only eviction of an accepted live snapshot.
+        options: dict[str, object] = {"retired_job_identities": batch.retired_identities}
+        if batch.preserved_overlay_ids:
+            options["preserve_file_ids"] = batch.preserved_overlay_ids
+        self._evict_recent_completion_snapshots(
+            evict_snapshots, batch.file_ids, reason=reason, poll_correlation=poll_correlation,
+            retired_identity_sources=retired_identity_sources, checkpoint_scan=checkpoint_scan,
+            **options,
+        )
+
     def _handle_lftp_completion_detection(
         self,
-        current_downloading_file_names: list[tuple[str, str | None, str | None]],
+        current_downloading_file_names: list[CompletionEntry],
         should_process_completion_detection: bool,
-        retired_queue_dispatches: set[tuple[str, Optional[str], Optional[str]]] | None = None,
+        retired_queue_dispatches: set[CompletionEntry] | None = None,
         *,
         defer_snapshot_eviction: bool = False,
         retired_job_identities: Optional[Mapping[str, tuple[int, str]]] = None,
@@ -6309,10 +6331,13 @@ class ModelUpdater(_ControllerCoreAccess):
         completion_status_membership_by_file_id: Optional[Mapping[str, Mapping[str, object]]] = None,
         retired_identity_sources: Optional[Mapping[str, str]] = None,
         latest_active_scan: object = None,
-    ) -> tuple[set[str], set[str], dict[str, tuple[int, str]]]:
+    ) -> CompletionSnapshotEviction | None:
         controller = self._controller
-        current_downloading_file_names_set = set(current_downloading_file_names)
-        previous_downloading_file_names = controller._Controller__prev_downloading_file_names
+        retirement = CompletionRetirement(
+            controller._Controller__prev_downloading_file_names,
+            set(current_downloading_file_names),
+        )
+        queue_handoffs = retired_queue_dispatches or ()
         completion_trace_enabled = self._completion_gate_trace_enabled()
         poll_authoritative = bool(
             should_process_completion_detection
@@ -6337,24 +6362,26 @@ class ModelUpdater(_ControllerCoreAccess):
         )
 
         def record_decision(
-                entry: tuple[str, Optional[str], Optional[str]],
+                entry: CompletionEntry,
                 message: str,
                 *,
                 decision: str,
                 reason: str,
                 local_scan_forced: bool,
+                file_id: str | None = None,
         ) -> None:
             private_target = _private_status_join_target()
             if private_target:
                 try:
                     name, pair_id, _ = entry
-                    file_id = ModelFile.build_file_id(name, pair_id)
+                    if file_id is None:
+                        file_id = ModelFile.build_file_id(name, pair_id)
                     if file_id == private_target:
                         _private_status_join(controller, file_id, "completion_decision", {
                             "poll": poll_correlation, "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
                             "pair_ref": opaque_trace_correlation(pair_id), "decision": decision,
-                            "reason": reason, "previous_active": entry in previous_downloading_file_names,
-                            "current_active": entry in current_downloading_file_names_set,
+                            "reason": reason, "previous_active": entry in retirement.previous,
+                            "current_active": entry in retirement.current,
                             "poll_authoritative": poll_authoritative, "poll_fresh": poll_snapshot_fresh,
                             "poll_healthy": poll_healthy, "poll_source": poll_source,
                         })
@@ -6366,7 +6393,8 @@ class ModelUpdater(_ControllerCoreAccess):
             if not completion_trace_enabled:
                 return
             name, path_pair_id, _ = entry
-            file_id = ModelFile.build_file_id(name, path_pair_id)
+            if file_id is None:
+                file_id = ModelFile.build_file_id(name, path_pair_id)
             marker_observed = False
             marker_checker = getattr(controller, "_Controller__is_explicitly_stopped", None)
             if callable(marker_checker):
@@ -6381,8 +6409,8 @@ class ModelUpdater(_ControllerCoreAccess):
                 "poll_fresh": poll_snapshot_fresh,
                 "poll_healthy": poll_healthy,
                 "poll_source": poll_source,
-                "previous_active": entry in previous_downloading_file_names,
-                "current_active": entry in current_downloading_file_names_set,
+                "previous_active": entry in retirement.previous,
+                "current_active": entry in retirement.current,
                 "decision": decision,
                 "reason": reason,
                 "marker_observed": marker_observed,
@@ -6443,10 +6471,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if not should_process_completion_detection or not poll_authoritative:
             # Retain the existing early return and state behavior, but expose
             # why an observed retirement could not be considered authoritative.
-            blocked_file_names = previous_downloading_file_names - current_downloading_file_names_set
-            if retired_queue_dispatches:
-                blocked_file_names.update(retired_queue_dispatches)
-            for entry in sorted(blocked_file_names, key=_completion_entry_sort_key):
+            for entry in sorted(retirement.missing(queue_handoffs), key=_completion_entry_sort_key):
                 record_decision(
                     entry,
                     "completion_retirement_blocked",
@@ -6454,11 +6479,10 @@ class ModelUpdater(_ControllerCoreAccess):
                     reason="completion_detection_not_authoritative",
                     local_scan_forced=False,
                 )
-            return set(), set(), {}
+            return None
 
-        just_completed_file_names = previous_downloading_file_names - current_downloading_file_names_set
         for entry in sorted(
-                previous_downloading_file_names & current_downloading_file_names_set,
+                retirement.previous & retirement.current,
                 key=_completion_entry_sort_key,
         ):
             record_decision(
@@ -6468,19 +6492,11 @@ class ModelUpdater(_ControllerCoreAccess):
                 reason="still_active",
                 local_scan_forced=False,
             )
-        # A prompt-accepted GET can finish before LFTP emits its first RUNNING
-        # row. Controller has already reconciled the absent queue intent
-        # against a fresh healthy idle snapshot; feed that exact identity into
-        # the same pending-completion registration path as a normal retired
-        # RUNNING job. It is still only a candidate: scan authority and the
-        # physical staging proof gate any move below.
-        if retired_queue_dispatches:
-            just_completed_file_names.update(retired_queue_dispatches)
-        explicitly_stopped_file_names = {
-            file_name for file_name in just_completed_file_names
-            if controller._Controller__is_explicitly_stopped(file_name[0], file_name[1])
-        }
-        for entry in sorted(explicitly_stopped_file_names, key=_completion_entry_sort_key):
+        stopped, pending = retirement.select(
+            queue_handoffs,
+            lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),
+        )
+        for entry in sorted(stopped, key=_completion_entry_sort_key):
             record_decision(
                 entry,
                 "completion_retirement_excluded",
@@ -6488,32 +6504,27 @@ class ModelUpdater(_ControllerCoreAccess):
                 reason="explicit_stop",
                 local_scan_forced=False,
             )
-        just_completed_file_names -= explicitly_stopped_file_names
-        deferred_snapshot_eviction: tuple[set[str], set[str], dict[str, tuple[int, str]]] = (
-            set(), set(), {},
-        )
-        if just_completed_file_names:
-            completed_path_pair_ids: set[Optional[str]] = set()
-            completed_file_ids: set[str] = set()
-            for name, path_pair_id, path_pair_name in sorted(
-                    just_completed_file_names, key=_completion_entry_sort_key,
-            ):
-                file_id = ModelFile.build_file_id(name, path_pair_id)
-                completed_file_ids.add(file_id)
-                completed_path_pair_ids.add(path_pair_id)
+        deferred_snapshot_eviction = None
+        if pending:
+            completed_path_pair_ids = {pair for _, pair, _ in pending}
+            completed_file_ids = set(pending.values())
+            retired_jobs = retired_job_identities or {}
+            for entry in sorted(pending, key=_completion_entry_sort_key):
+                file_id = pending[entry]
                 controller.logger.info(
                     "Download completion pending (LFTP job finished): {}".format(
                         file_id
                     )
                 )
                 record_decision(
-                    (name, path_pair_id, path_pair_name),
+                    entry,
                     "completion_pending_registered",
                     decision="pending",
                     reason="lftp_job_finished",
                     local_scan_forced=True,
+                    file_id=file_id,
                 )
-            controller._Controller__pending_completion_file_names.update(just_completed_file_names)
+            controller._Controller__pending_completion_file_names.update(pending)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.
             retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
@@ -6524,11 +6535,9 @@ class ModelUpdater(_ControllerCoreAccess):
                 lifecycle_epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
                 pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
                 staging_paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
-                for name, pair_id, _ in just_completed_file_names:
-                    file_id = ModelFile.build_file_id(name, pair_id)
-                    identity = (retired_job_identities or {}).get(file_id)
-                    if not isinstance(identity, tuple) or len(identity) != 2 or type(identity[0]) is not int or \
-                            identity[0] < 0 or identity[1] != "pget" or not isinstance(name, str) or \
+                for (name, pair_id, _), file_id in pending.items():
+                    identity = completion_job_identity(retired_jobs.get(file_id))
+                    if identity is None or identity[1] != "pget" or not isinstance(name, str) or \
                             not name or name in (".", "..") or os.path.basename(name) != name or \
                             "/" in name or "\\" in name:
                         continue
@@ -6548,7 +6557,6 @@ class ModelUpdater(_ControllerCoreAccess):
             )
             if isinstance(pending_authority_rebuild_ids, set):
                 pending_authority_rebuild_ids.difference_update(completed_file_ids)
-            preserve_overlay_file_ids: set[str] = set()
             live_model = getattr(controller, "_Controller__model", None)
             overlay_snapshot_reader = getattr(live_model, "active_progress_overlays_snapshot", None)
             live_overlay_snapshot: dict[str, ActiveProgressOverlay] = {}
@@ -6578,10 +6586,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 except Exception:
                     live_overlay_snapshot = {}
                     live_overlay_identity_snapshot = {}
-            for name, path_pair_id, _ in just_completed_file_names:
-                file_id = ModelFile.build_file_id(name, path_pair_id)
-                if isinstance(live_overlay_snapshot.get(file_id), ActiveProgressOverlay):
-                    preserve_overlay_file_ids.add(file_id)
+            preserve_overlay_file_ids = {
+                file_id for file_id in completed_file_ids
+                if isinstance(live_overlay_snapshot.get(file_id), ActiveProgressOverlay)
+            }
             pending_floors = getattr(
                 controller, "_Controller__pending_completion_progress_floors", None,
             )
@@ -6609,9 +6617,8 @@ class ModelUpdater(_ControllerCoreAccess):
             if not isinstance(pending_publications, dict):
                 pending_publications = {}
                 controller._Controller__pending_completion_publications = pending_publications
-            for name, path_pair_id, _ in just_completed_file_names:
-                file_id = ModelFile.build_file_id(name, path_pair_id)
-                retired_identity = (retired_job_identities or {}).get(file_id)
+            for file_id in pending.values():
+                retired_identity = retired_jobs.get(file_id)
                 retired_identity_source = retired_identity_sources.get(file_id) \
                     if completion_trace_enabled and isinstance(retired_identity_sources, Mapping) else None
                 current_floor, overlay_sourced, floor_identity = self._capture_pending_completion_progress_floor(
@@ -6627,44 +6634,30 @@ class ModelUpdater(_ControllerCoreAccess):
                 )
                 if current_floor is None:
                     continue
-                pending_floors[file_id] = merge_pending_completion_counters(
+                merged_floor = merge_pending_completion_counters(
                     pending_floors.get(file_id), current_floor,
                 )
+                pending_floors[file_id] = merged_floor
                 if floor_identity is not None:
                     pending_floor_identities[file_id] = floor_identity
                 if overlay_sourced:
                     pending_overlay_ids.add(file_id)
-                merged_floor = pending_floors.get(file_id)
-                if merged_floor is not None and overlay_sourced and floor_identity is not None:
+                if overlay_sourced and floor_identity is not None:
                     pending_publications[file_id] = _PendingCompletionPublication(
                         ActiveProgressOverlay(merged_floor[0], merged_floor[1], None, None),
                         floor_identity,
                         datetime.now(),
                     )
+            eviction = CompletionSnapshotEviction(completed_file_ids, preserve_overlay_file_ids, dict(retired_jobs))
             if defer_snapshot_eviction:
-                deferred_snapshot_eviction = (
-                    completed_file_ids,
-                    preserve_overlay_file_ids,
-                    dict(retired_job_identities or {}),
-                )
+                deferred_snapshot_eviction = eviction
             else:
-                evict_snapshots = controller._Controller__model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids
-                eviction_kwargs: dict[str, object] = {}
-                if preserve_overlay_file_ids:
-                    eviction_kwargs["preserve_file_ids"] = preserve_overlay_file_ids
-                # An empty identity map is meaningful: lookup uncertainty must
-                # fail closed instead of falling back to legacy name-only
-                # eviction. Omit this keyword only for compatibility callers
-                # that do not participate in identity-aware handoff.
-                eviction_kwargs["retired_job_identities"] = dict(retired_job_identities or {})
-                self._evict_recent_completion_snapshots(
-                    evict_snapshots,
-                    completed_file_ids,
+                self._evict_completed_snapshot_batch(
+                    controller._Controller__model_builder, eviction,
                     reason="retirement_immediate",
                     poll_correlation=poll_correlation,
                     retired_identity_sources=retired_identity_sources,
                     checkpoint_scan=latest_active_scan if completion_trace_enabled else None,
-                    **eviction_kwargs,
                 )
             if None in completed_path_pair_ids:
                 force_scan_with_caller(controller._Controller__local_scan_process, caller="transfer_retirement")
@@ -6673,7 +6666,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         completed_path_pair_ids, key=_completion_optional_sort_key,
                 ):
                     force_scan_with_caller(controller._Controller__local_scan_process, path_pair_id, caller="transfer_retirement")
-        controller._Controller__prev_downloading_file_names = current_downloading_file_names_set
+        controller._Controller__prev_downloading_file_names = retirement.current
         return deferred_snapshot_eviction
 
     def _reconcile_malformed_status_rechecks(
@@ -8630,57 +8623,27 @@ class ModelUpdater(_ControllerCoreAccess):
                 if s.file_id in raw_duplicate_status_file_ids and
                 s.state == LftpJobStatus.State.RUNNING
             )
-        completion_candidate_ids = {
-            ModelFile.build_file_id(file_name, path_pair_id)
-            for file_name, path_pair_id, _ in (
-                controller._Controller__prev_downloading_file_names | retired_queue_dispatches
-            )
-        }
-        retired_job_identities: dict[str, tuple[int, str]] = {}
-        for status in pre_poll_lftp_statuses:
-            if status.state == LftpJobStatus.State.RUNNING and type(status.id) is int and \
-                    status.id >= 0 and isinstance(status.type.value, str) and \
-                    status.file_id in completion_candidate_ids:
-                retired_job_identities[status.file_id] = (status.id, status.type.value)
         snapshot_identity_reader = getattr(
             type(model_builder), "recent_live_transfer_snapshot_identities", None,
         )
-        retired_identity_resolution = "snapshot_reader_unavailable"
-        if callable(snapshot_identity_reader):
-            try:
-                for file_id, identity in model_builder.recent_live_transfer_snapshot_identities(
-                        completion_candidate_ids,
-                ).items():
-                    retired_job_identities.setdefault(file_id, identity)
-                retired_identity_resolution = "snapshot_lookup_succeeded"
-            except Exception:
-                retired_identity_resolution = "snapshot_lookup_failed"
-                # A failed snapshot lookup is not evidence that a name-only
-                # retirement is safe. Drop even partial lookup results and
-                    # pass the meaningful empty map so the builder retains floors
-                    # conservatively until a later boundary supplies identity.
-                retired_job_identities = {}
+        try:
+            trace_retirement = self._completion_gate_trace_enabled()
+        except Exception:
+            trace_retirement = False
+        retired_job_identities, retired_identity_resolution, retired_identity_sources = resolve_retired_jobs(
+            controller._Controller__prev_downloading_file_names | retired_queue_dispatches,
+            pre_poll_lftp_statuses,
+            (lambda ids: model_builder.recent_live_transfer_snapshot_identities(ids))
+            if callable(snapshot_identity_reader) else None,
+            trace_sources=trace_retirement,
+        )
 
         completion_status_membership_by_file_id = None
-        retired_identity_sources = None
         try:
             # This projection is diagnostic-only and stays behind the same
             # completion trace gate. It joins existing status containers for
             # identities that the completion detector will actually consume.
-            if self._completion_gate_trace_enabled():
-                retired_identity_sources = {}
-                for status in pre_poll_lftp_statuses:
-                    identity = retired_job_identities.get(getattr(status, "file_id", None))
-                    status_identity = (getattr(status, "id", None),
-                                       getattr(getattr(status, "type", None), "value", None))
-                    if getattr(status, "state", None) == LftpJobStatus.State.RUNNING and \
-                            identity == status_identity and type(status_identity[0]) is int and \
-                            status_identity[0] >= 0 and isinstance(status_identity[1], str) and \
-                            status_identity[1]:
-                        retired_identity_sources[status.file_id] = "pre_poll_status"
-                if retired_identity_resolution == "snapshot_lookup_succeeded":
-                    for file_id in retired_job_identities:
-                        retired_identity_sources.setdefault(file_id, "builder_snapshot")
+            if trace_retirement:
                 consumed_running_entries = set(completion_downloading_file_names)
                 previous_running_entries = getattr(
                     controller, "_Controller__prev_downloading_file_names", set(),
@@ -8757,7 +8720,6 @@ class ModelUpdater(_ControllerCoreAccess):
             defer_snapshot_eviction=True,
             retired_job_identities=retired_job_identities,
             retired_identity_resolution=retired_identity_resolution,
-            lftp_status_poll_authoritative=lftp_status_poll_healthy or bool(lftp_statuses),
             lftp_status_snapshot_fresh=lftp_status_snapshot_fresh,
             lftp_status_poll_healthy=lftp_status_poll_healthy,
             lftp_status_source=lftp_status_source,
@@ -9477,32 +9439,12 @@ class ModelUpdater(_ControllerCoreAccess):
                     level="info",
                     corr_id=controller._Controller__trace_corr_id_from_files(latest_active_scan.files, "active_scan"),
                 )
-        completed_snapshot_ids, preserved_overlay_ids, retired_snapshot_identities = \
-            completion_snapshot_evictions if isinstance(completion_snapshot_evictions, tuple) and \
-            len(completion_snapshot_evictions) == 3 else (set(), set(), {})
-        if completed_snapshot_ids:
-            evict_snapshots = getattr(
-                model_builder,
-                "evict_recent_live_transfer_snapshots_for_completed_file_ids",
-                None,
+        if completion_snapshot_evictions is not None:
+            self._evict_completed_snapshot_batch(
+                model_builder, completion_snapshot_evictions, reason="retirement_deferred",
+                poll_correlation=lftp_status_poll_correlation, retired_identity_sources=retired_identity_sources,
+                checkpoint_scan=latest_active_scan if self._completion_gate_trace_enabled() else None,
             )
-            if callable(evict_snapshots):
-                eviction_kwargs: dict[str, object] = {}
-                if preserved_overlay_ids:
-                    eviction_kwargs["preserve_file_ids"] = preserved_overlay_ids
-                # The updater always uses identity-aware completion handoff;
-                # {} means the retired identity could not be proven and must
-                # therefore retain the snapshot conservatively.
-                eviction_kwargs["retired_job_identities"] = retired_snapshot_identities
-                self._evict_recent_completion_snapshots(
-                    evict_snapshots,
-                    completed_snapshot_ids,
-                    reason="retirement_deferred",
-                    poll_correlation=lftp_status_poll_correlation,
-                    retired_identity_sources=retired_identity_sources,
-                    checkpoint_scan=latest_active_scan if self._completion_gate_trace_enabled() else None,
-                    **eviction_kwargs,
-                )
         if lftp_status_snapshot_fresh and not lftp_status_poll_healthy and not lftp_statuses:
             model_builder.evict_recent_live_transfer_snapshots_missing_roots(
                 {status.file_id for status in lftp_statuses}
