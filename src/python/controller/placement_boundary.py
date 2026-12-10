@@ -1,18 +1,21 @@
-"""Publication and copy ownership for a selected child or manual Retry Move."""
+"""Scoped authority for automatic, child and manual placement publication."""
 
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
+import errno
 import os
 import stat
 import time
-from typing import Callable, ContextManager, Generic, Iterable, Optional, Protocol, TypeVar
+from typing import Callable, ContextManager, Generic, Iterable, Literal, Optional, Protocol, TypeVar
+
+from common import Constants
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .native_child_placement import NativeChildPlacement
-from .placement_commands import PlacementCommand, PlacementCommandScope
+from .placement_commands import AutomaticPlacementScope, PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
 from .placement_publication import (
     CopyPublicationPermit, CopyRetirementRetry, MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep,
@@ -35,6 +38,96 @@ class PlacementControls:
                 or any(scope.overlaps(PlacementCommand.observe(getattr(owner, "command", None)))
                        for owner in self.active)
                 or any(scope.overlaps(PlacementCommand.observe(command)) for command in self.deferred))
+
+    def blocks_automatic(self, scope: AutomaticPlacementScope) -> bool:
+        return (any(scope.overlaps(getattr(owner, "command", None)) for owner in self.active)
+                or any(scope.overlaps(command) for command in self.queued)
+                or any(scope.overlaps(command) for command in self.deferred))
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedPlacementSnapshot:
+    known: bool
+    job_identity: tuple[int, str] | None = None
+    file: tuple[object, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticPlacementAuthority:
+    progress_epoch: object
+    refresh: tuple[object, object]
+    active_paths: tuple[object, ...]
+    scan_publication: object
+    scanner_authority: tuple[tuple[str, object], ...]
+    pending_job: object
+    published_snapshot: PublishedPlacementSnapshot
+    candidate_file: tuple[object, ...]
+    regular_proof: dict[str, object] | None = field(default=None, compare=False, repr=False)
+
+    def changes_from(self, original: AutomaticPlacementAuthority) -> tuple[str, ...]:
+        return tuple(item.name for item in fields(self) if item.compare and
+                     (getattr(self, item.name) != getattr(original, item.name)
+                      or (item.name == "published_snapshot" and not self.published_snapshot.known)))
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticPublicationDenial:
+    reason: Literal["stale_authority", "stop_or_delete_pending", "stale_regular_proof"]
+    changed_dimensions: tuple[str, ...] = ()
+
+
+class AutomaticPublicationGate:
+    """Rejoin a captured authority and apply the final Stop/Delete veto before mutation."""
+
+    def __init__(self, scope: AutomaticPlacementScope, name: str, original: AutomaticPlacementAuthority,
+                 refresh: ContextManager[object] | None,
+                 controls: Callable[[], ContextManager[PlacementControls]] | None) -> None:
+        self._scope = scope
+        self._name = name
+        self._original = original
+        self._refresh = refresh
+        self._controls = controls
+
+    def publish(self, operation: Callable[[], object], *, capture_authority: Callable[[], AutomaticPlacementAuthority],
+                require_regular_proof: bool, fence_bound: bool,
+                prepared_source_current: Callable[[], bool] | None) -> AutomaticPublicationDenial | None:
+        original = self._original
+        proof = original.regular_proof
+        if require_regular_proof and (not fence_bound or proof is None):
+            return AutomaticPublicationDenial("stale_regular_proof")
+        if not original.published_snapshot.known:
+            return AutomaticPublicationDenial("stale_authority", ("published_snapshot",))
+        if self._refresh is None:
+            return AutomaticPublicationDenial("stale_authority")
+
+        with self._refresh:
+            current = capture_authority()
+            if require_regular_proof and current.regular_proof is not proof:
+                return AutomaticPublicationDenial("stale_regular_proof")
+            if current != original or not current.published_snapshot.known:
+                return AutomaticPublicationDenial("stale_authority", current.changes_from(original))
+            if self._controls is None:
+                return AutomaticPublicationDenial("stale_authority")
+
+            # Stop can enqueue without the flow lock. Queue.mutex must protect
+            # the check and no-replace mutation as one decision.
+            with self._controls() as controls:
+                if controls.stopped(self._name, self._scope.pair_id) or controls.blocks_automatic(self._scope):
+                    return AutomaticPublicationDenial("stop_or_delete_pending")
+                if prepared_source_current is not None and not prepared_source_current():
+                    return AutomaticPublicationDenial("stale_authority")
+                if require_regular_proof and proof is not None:
+                    staging = proof["root_authority"]["staging"]["configured_path"]
+                    source = os.path.join(staging, proof["name"])
+                    for target in (source, source + Constants.LFTP_TEMP_FILE_SUFFIX):
+                        sidecar = target + ".lftp-pget-status"
+                        try:
+                            os.lstat(sidecar)
+                        except FileNotFoundError:
+                            continue
+                        raise OSError(errno.EAGAIN, "pending regular sidecar appeared", sidecar)
+                operation()
+        return None
 
 
 @dataclass(frozen=True)

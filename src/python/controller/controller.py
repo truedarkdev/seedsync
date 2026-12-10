@@ -2305,7 +2305,12 @@ class Controller:
 
     @contextmanager
     def __placement_controls(self) -> Iterator[_PlacementControls]:
-        with self.__path_pair_refresh_lock, self.__command_flow_lock, self.__command_queue.mutex:
+        with self.__path_pair_refresh_lock, self._placement_command_controls() as controls:
+            yield controls
+
+    @contextmanager
+    def _placement_command_controls(self) -> Iterator[_PlacementControls]:
+        with self.__command_flow_lock, self.__command_queue.mutex:
             processes = self.__command_processes
             yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
                                      self.__is_explicitly_stopped)
@@ -6186,6 +6191,9 @@ class Controller:
         )
 
     def __put_ingress_command(self, command: Command, timing: dict[str, object] | None) -> int | None:
+        if command.action is Controller.Command.Action.STOP:
+            # Automatic placement checks this immutable command identity under Queue.mutex.
+            _ = command.placement_command
         self.__command_timing_stamp(timing, "queue_put_start_ns")
         self.__command_queue.put(command)
         if command.action == Controller.Command.Action.QUEUE:

@@ -97,6 +97,12 @@ from web.handler.controller import ControllerHandler, WebResponseActionCallback
 from tests.pending_completion_fixture import completion_progress_field, new_completion_progress, seed_completion_progress
 
 
+def _bind_automatic_placement_controls(controller):
+    controller._Controller__command_processes = CommandProcesses(lambda: None, 1)
+    controller._Controller__is_explicitly_stopped = lambda *_: False
+    controller._placement_command_controls = lambda: Controller._placement_command_controls(controller)
+
+
 class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
@@ -15127,10 +15133,9 @@ class TestController(unittest.TestCase):
                     _Controller__model=Model(),
                     _Controller__command_flow_lock=Lock(),
                     _Controller__command_queue=Queue(),
-                    _Controller__command_processes=[],
-                    _Controller__deferred_delete_command_refs=[],
                     _Controller__work_state_lock=work_state_lock,
                 )
+                _bind_automatic_placement_controls(controller)
                 updater = SimpleNamespace(_record_completion_gate_breadcrumb=MagicMock())
                 file = SimpleNamespace(
                     file_id=file_id, name="sample", full_path="sample", path_pair_id=None,
@@ -15415,9 +15420,8 @@ class TestController(unittest.TestCase):
             _Controller__model=Model(),
             _Controller__command_flow_lock=Lock(),
             _Controller__command_queue=command_queue,
-            _Controller__command_processes=[],
-            _Controller__deferred_delete_command_refs=[],
         )
+        _bind_automatic_placement_controls(controller)
         updater = SimpleNamespace(_record_completion_gate_breadcrumb=MagicMock())
         file = SimpleNamespace(
             file_id=ModelFile.build_file_id("sample", None), name="sample",
@@ -15517,9 +15521,8 @@ class TestController(unittest.TestCase):
                     _Controller__model_lock=model_lock,
                     _Controller__command_flow_lock=Lock(),
                     _Controller__command_queue=queue,
-                    _Controller__command_processes=[],
-                    _Controller__deferred_delete_command_refs=[],
                 )
+                _bind_automatic_placement_controls(controller)
                 updater = SimpleNamespace(_record_completion_gate_breadcrumb=MagicMock())
                 file = SimpleNamespace(
                     file_id=ModelFile.build_file_id("sample", None), name="sample",

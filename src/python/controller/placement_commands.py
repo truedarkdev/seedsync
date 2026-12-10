@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 _CHILD_ACTIONS = frozenset({"STOP", "DELETE_LOCAL", "DELETE_REMOTE", "QUEUE"})
 _RETRY_ACTIONS = _CHILD_ACTIONS | {"EXTRACT", "VALIDATE"}
+_AUTOMATIC_CONTROL_ACTIONS = _CHILD_ACTIONS - {"QUEUE"}
 
 
 def command_affects_transfer_paths(command: object) -> bool:
@@ -63,6 +64,7 @@ class _CommandPath:
     name: str
     pair_id: str | None = None
     scoped: bool = False
+    original: str | None = None
 
     @classmethod
     def decode(cls, value: object) -> "_CommandPath | None":
@@ -75,7 +77,7 @@ class _CommandPath:
         if isinstance(parsed, list) and len(parsed) == 2:
             pair_id, name = parsed
             if isinstance(name, str) and (pair_id is None or isinstance(pair_id, str)):
-                return cls(name, pair_id, scoped=True)
+                return cls(name, pair_id, scoped=True, original=value)
             return None
         return cls(value)
 
@@ -86,14 +88,20 @@ class PlacementCommand:
     filename: object
     delete_identity: object
     paths: tuple[_CommandPath, ...]
+    automatic_paths: tuple[_CommandPath, ...]
 
     @classmethod
     def capture(cls, action: str | None, filename: object, delete_identity: object) -> "PlacementCommand":
         values = () if action not in _RETRY_ACTIONS else (
             (filename,) if filename == delete_identity else (filename, delete_identity)
         )
-        paths = tuple(path for value in values if (path := _CommandPath.decode(value)) is not None)
-        return cls(action, filename, delete_identity, paths)
+        decoded = tuple((value, _CommandPath.decode(value)) for value in values)
+        paths = tuple(path for _, path in decoded if path is not None)
+        automatic_paths = () if action not in _AUTOMATIC_CONTROL_ACTIONS else tuple(
+            path if path is not None else _CommandPath(value)
+            for value, path in decoded if isinstance(value, str)
+        )
+        return cls(action, filename, delete_identity, paths, automatic_paths)
 
     @classmethod
     def observe(cls, command: object) -> "PlacementCommand":
@@ -102,6 +110,29 @@ class PlacementCommand:
             return captured
         return cls.capture(getattr(getattr(command, "action", None), "name", None),
                            getattr(command, "filename", None), getattr(command, "delete_identity", None))
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticPlacementScope:
+    """The selected path and aliases protected from Stop and Delete."""
+
+    pair_id: str | None
+    paths: tuple[str, ...]
+    identities: frozenset[str]
+
+    def overlaps(self, command: object) -> bool:
+        if getattr(getattr(command, "action", None), "name", None) not in _AUTOMATIC_CONTROL_ACTIONS:
+            return False
+        for path in PlacementCommand.observe(command).automatic_paths:
+            original = path.original or path.name
+            if original in self.identities:
+                return True
+            relative = path.name if path.scoped and path.pair_id == self.pair_id else original
+            if any(relative == name or relative.startswith(name.rstrip("/") + "/")
+                   or name.startswith(relative.rstrip("/") + "/") for name in self.paths):
+                return True
+        return False
+
 
 @dataclass(frozen=True, slots=True)
 class PlacementCommandScope:

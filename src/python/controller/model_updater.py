@@ -12,7 +12,6 @@ from __future__ import annotations
 from contextlib import ExitStack, nullcontext
 
 import copy
-import errno
 import hashlib
 import json
 import logging
@@ -154,6 +153,8 @@ from .scan.source_settlement import (
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
+from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate, PublishedPlacementSnapshot
+from .placement_commands import AutomaticPlacementScope
 from .placement_completion import DownloadCompletion, commit_terminal_markers
 from .settled_copy_recovery import CopyRecoverySource
 from .private_move_copy import PreparedMoveCopy
@@ -3310,7 +3311,6 @@ class _AutomaticMoveBoundary:
         self.native_only = native_only
         self.__own_fence: Optional[MoveFence] = None
         self.__final_publication: Optional[tuple] = None
-        self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
         pair_id = file.path_pair_id
         self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
         provider = getattr(controller, "_automatic_root_copy_attempt", None)
@@ -3318,7 +3318,19 @@ class _AutomaticMoveBoundary:
         self.__private_copy = attempt if isinstance(attempt, MoveCopyAttempt) else None
         self.__copy_publication_source = _copy_publication_source(file) if self.__private_copy is not None else None
         self.__prepared_source_current: Optional[Callable[[], bool]] = None
-        self.__snapshot = self.__capture_authority()
+        refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
+        if refresh_lock is None:
+            self.__snapshot = self.__capture_authority()
+        else:
+            with refresh_lock:
+                self.__snapshot = self.__capture_authority()
+        self.__pending_regular = self.__snapshot.regular_proof
+        paths = tuple(dict.fromkeys(path for path in (file.name, file.full_path) if isinstance(path, str) and path))
+        identities = frozenset((file.file_id, *paths, *(ModelFile.build_file_id(path, pair_id) for path in paths)))
+        scope = AutomaticPlacementScope(pair_id, paths, identities)
+        self.__publication_gate = AutomaticPublicationGate(
+            scope, file.name, self.__snapshot, refresh_lock, getattr(controller, "_placement_command_controls", None),
+        )
 
     @staticmethod
     def __file_snapshot(file: object) -> tuple[object, ...]:
@@ -3335,24 +3347,15 @@ class _AutomaticMoveBoundary:
             getattr(file, "modified", None),
         )
 
-    def __capture_authority(self, refresh_locked: bool = False) -> tuple[object, ...]:
+    def __capture_authority(self) -> AutomaticPlacementAuthority:
         controller = self.__controller
         file_id = self.__file.file_id
         path_pair_id = self.__file.path_pair_id
         refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
-        if refresh_lock is not None and refresh_locked:
-            refresh = (
-                getattr(controller, "_Controller__path_pair_refresh_requested", None),
-                getattr(controller, "_Controller__path_pair_refresh_generation", None),
-            )
-        elif refresh_lock is not None:
-            with refresh_lock:
-                refresh = (
-                    getattr(controller, "_Controller__path_pair_refresh_requested", None),
-                    getattr(controller, "_Controller__path_pair_refresh_generation", None),
-                )
-        else:
-            refresh = (None, None)
+        refresh = (None, None) if refresh_lock is None else (
+            getattr(controller, "_Controller__path_pair_refresh_requested", None),
+            getattr(controller, "_Controller__path_pair_refresh_generation", None),
+        )
 
         pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
         pair = pairs.get(path_pair_id) if path_pair_id is not None and isinstance(pairs, dict) else None
@@ -3395,7 +3398,7 @@ class _AutomaticMoveBoundary:
                 independent.get("source_identity"), independent.get("scan_session"), independent.get("scan_generation"))
         model = getattr(controller, "_Controller__model", None)
         published_reader = getattr(model, "published_file_with_job_identity", None)
-        published_snapshot: tuple[object, ...] = (False, None, None)
+        published_snapshot = PublishedPlacementSnapshot(False)
         if callable(published_reader):
             try:
                 published = published_reader(file_id)
@@ -3407,14 +3410,14 @@ class _AutomaticMoveBoundary:
                         type(published_identity[0]) is int and isinstance(published_identity[1], str)
                     )
                     if valid_file and valid_identity:
-                        published_snapshot = (
+                        published_snapshot = PublishedPlacementSnapshot(
                             True, published_identity,
                             self.__file_snapshot(published_file) if published_file is not None else None,
                         )
             except Exception:
-                published_snapshot = (False, None, None)
+                published_snapshot = PublishedPlacementSnapshot(False)
 
-        return (
+        return AutomaticPlacementAuthority(
             getattr(controller, "_Controller__progress_publication_epoch", None),
             refresh,
             active_paths,
@@ -3423,25 +3426,8 @@ class _AutomaticMoveBoundary:
             pending_job_identity,
             published_snapshot,
             self.__file_snapshot(self.__file),
+            independent,
         )
-
-    def __changed_authority_dimensions(self, current: tuple[object, ...]) -> tuple[str, ...]:
-        names = (
-            "progress_epoch", "refresh", "active_paths", "scan_publication",
-            "scanner_authority", "pending_job", "published_snapshot", "candidate_file",
-        )
-        try:
-            if len(self.__snapshot) != len(names) or len(current) != len(names):
-                return ()
-            changed = [name for name, before, after in zip(names, self.__snapshot, current)
-                       if before != after]
-            published = current[6]
-            if (not isinstance(published, tuple) or not published or published[0] is not True) and \
-                    "published_snapshot" not in changed:
-                changed.append("published_snapshot")
-            return tuple(changed[:8])
-        except Exception:
-            return ()
 
     def __record(self, phase: str, decision: str, reason: Optional[str] = None,
                  duration_ms: Optional[int] = None,
@@ -3604,10 +3590,10 @@ class _AutomaticMoveBoundary:
         return self.__private_copy if self.__file.is_dir else None
 
     def directory_recovery_source(self) -> CopyRecoverySource | None:
-        published = self.__snapshot[6]
-        if not self.__file.is_dir or not published[0] or published[2] is None or self.__requires_pending_regular:
+        published = self.__snapshot.published_snapshot
+        if not self.__file.is_dir or not published.known or published.file is None or self.__requires_pending_regular:
             return None
-        return CopyRecoverySource(published[1], self.__file.remote_size, self.__file.remote_modified_timestamp)
+        return CopyRecoverySource(published.job_identity, self.__file.remote_size, self.__file.remote_modified_timestamp)
 
     def active_scratch_directory(self) -> Optional[str]:
         return self.__private_copy.scratch_directory() if self.__private_copy else None
@@ -3640,132 +3626,21 @@ class _AutomaticMoveBoundary:
         """Yield only deletion of a validated, private source claim."""
         return self.__timed_model_lock.run_unlocked(operation)
 
-    def __pending_control_intent_unlocked(self, queued_commands: object) -> bool:
-        file = self.__file
-        target_paths = tuple(
-            value for value in (file.name, file.full_path) if isinstance(value, str) and value
-        )
-        target_ids = {file.file_id}
-        for path in target_paths:
-            try:
-                target_ids.add(ModelFile.build_file_id(path, file.path_pair_id))
-            except (TypeError, ValueError):
-                pass
-
-        def matches(command: object) -> bool:
-            action = getattr(getattr(command, "action", None), "name", None)
-            if action not in {"STOP", "DELETE_LOCAL", "DELETE_REMOTE"}:
-                return False
-            values = {
-                getattr(command, "filename", None),
-                getattr(command, "delete_identity", None),
-            }
-            if values.intersection(target_ids) or values.intersection(target_paths):
-                return True
-            # A Stop/Delete of a selected parent or descendant overlaps this
-            # root transaction even when its command uses a relative path.
-            for value in values:
-                if not isinstance(value, str):
-                    continue
-                try:
-                    decoded = json.loads(value)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    decoded = None
-                relative = decoded[1] if isinstance(decoded, list) and len(decoded) == 2 and \
-                    decoded[0] == file.path_pair_id and isinstance(decoded[1], str) else value
-                if any(
-                        relative == path or relative.startswith(path.rstrip("/") + "/") or
-                        path.startswith(relative.rstrip("/") + "/")
-                        for path in target_paths
-                ):
-                    return True
-            return False
-
-        active = getattr(self.__controller, "_Controller__command_processes", ())
-        if any(matches(getattr(wrapper, "command", None)) for wrapper in active):
-            return True
-        if any(matches(command) for command in queued_commands):
-            return True
-        deferred = getattr(self.__controller, "_Controller__deferred_delete_command_refs", ())
-        return isinstance(deferred, list) and any(matches(command) for command in deferred)
-
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
-        controller = self.__controller
-        if self.__requires_pending_regular and (
-                self.__own_fence is None or self.__pending_regular is None or
-                _pending_regular_proof_current(controller, self.__file.file_id, self.__own_fence) is not self.__pending_regular):
-            return False
-        if self.__snapshot[-2][0] is not True:
-            self.__record(
-                "prepublish_gate", "deferred", "stale_authority",
-                changed_dimensions=("published_snapshot",),
+        try:
+            denial = self.__publication_gate.publish(
+                operation, capture_authority=self.__capture_authority, require_regular_proof=self.__requires_pending_regular,
+                fence_bound=self.__own_fence is not None, prepared_source_current=self.__prepared_source_current,
             )
-            return False
-        current_authority = self.__capture_authority()
-        if current_authority[-2][0] is not True or current_authority != self.__snapshot:
-            self.__record(
-                "prepublish_gate", "deferred", "stale_authority",
-                changed_dimensions=self.__changed_authority_dimensions(current_authority),
-            )
-            return False
-
-        stopped = getattr(controller, "_Controller__is_explicitly_stopped", None)
-        if callable(stopped) and stopped(self.__file.name, self.__file.path_pair_id):
-            self.__record("prepublish_gate", "deferred", "stop_or_delete_pending")
-            return False
-
-        flow_lock = getattr(controller, "_Controller__command_flow_lock", None)
-        queue = getattr(controller, "_Controller__command_queue", None)
-        refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
-        if flow_lock is None or queue is None or refresh_lock is None:
-            self.__record("prepublish_gate", "deferred", "stale_authority")
-            return False
-
-        # Lock order matches command admission (flow -> Queue.mutex). The path
-        # request lock is outermost; refresh requests never take these command
-        # locks, and the model lock remains owned by this updater thread.
-        defer_reason: Optional[str] = None
-        stale_dimensions: tuple[str, ...] = ()
-        operation_error: Optional[BaseException] = None
-        with refresh_lock:
-            authority_under_lock = self.__capture_authority(refresh_locked=True)
-            if authority_under_lock != self.__snapshot:
-                defer_reason = "stale_authority"
-                stale_dimensions = self.__changed_authority_dimensions(authority_under_lock)
-            else:
-                with flow_lock:
-                    # Hold Queue.mutex through the no-replace mutation too:
-                    # Stop uses Queue.put without the flow lock, so inspecting
-                    # the queue and then dropping its mutex would leave a gap.
-                    with queue.mutex:
-                        if self.__pending_control_intent_unlocked(queue.queue):
-                            defer_reason = "stop_or_delete_pending"
-                        elif self.__prepared_source_current is not None and not self.__prepared_source_current():
-                            defer_reason = "stale_authority"
-                        else:
-                            try:
-                                if self.__requires_pending_regular:
-                                    staging = self.__pending_regular["root_authority"]["staging"]["configured_path"]
-                                    source = os.path.join(staging, self.__pending_regular["name"])
-                                    for sidecar in (source + ".lftp-pget-status",
-                                                    source + Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status"):
-                                        try:
-                                            os.lstat(sidecar)
-                                        except FileNotFoundError:
-                                            continue
-                                        raise OSError(errno.EAGAIN, "pending regular sidecar appeared", sidecar)
-                                operation()
-                            except BaseException as error:
-                                operation_error = error
-        if defer_reason is not None:
-            self.__record(
-                "prepublish_gate", "deferred", defer_reason,
-                changed_dimensions=stale_dimensions if defer_reason == "stale_authority" else None,
-            )
-            return False
-        if operation_error is not None:
+        except BaseException:
             self.__record("prepublish_gate", "failed", "publication_failed")
-            raise operation_error
+            raise
+        if denial is not None:
+            if denial.reason != "stale_regular_proof":
+                self.__record(
+                    "prepublish_gate", "deferred", denial.reason, changed_dimensions=denial.changed_dimensions,
+                )
+            return False
         self.__record("prepublish_gate", "published", "published")
         return True
 
