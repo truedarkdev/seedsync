@@ -162,14 +162,15 @@ def test_candidate_origin_preserves_cached_collision_and_incomplete_coverage(tmp
         (base / "root").mkdir(parents=True)
     for base in (final, remote):
         (base / "root" / "child.bin").write_bytes(b"payload")
+    (stage / "root" / "child.bin").write_bytes(b"partial")
     local = LocalScanner(str(final), False, str(stage)).scan()
     remote_files = __import__("system", fromlist=["SystemScanner"]).SystemScanner(str(remote)).scan()
     root_id = "root"
     builder = ModelBuilder()
     builder.set_local_files(local)
     builder.set_remote_files(remote_files)
-    with patch.object(builder, "_ModelBuilder__has_staging_collision_descendant", return_value=True):
-        candidate = builder.build_model()
+    candidate = builder.build_model()
+    assert builder.get_unresolved_staging_collision_file_ids() == {root_id}
     assert candidate._model_builder_candidate_local_source_origins[root_id] == "staging"
     (remote / "root" / "missing.bin").write_bytes(b"missing")
     builder.set_remote_files(__import__("system", fromlist=["SystemScanner"]).SystemScanner(str(remote)).scan())
