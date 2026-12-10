@@ -975,7 +975,7 @@ class TestController(unittest.TestCase):
 
         self.context.breadcrumb_trace = BreadcrumbTraceCollector(
             lambda: True,
-            max_entries=128,
+            max_entries=4096,
             policy={
                 "default": "off",
                 "rules": {
@@ -1001,7 +1001,7 @@ class TestController(unittest.TestCase):
         listener.file_updated = MagicMock()
         listener.file_removed = MagicMock()
 
-        entries_before_queue = len(trace.snapshot()["entries"])
+        version_before_queue = trace.snapshot()["version"]
         self.controller.queue_command(
             Controller.Command(Controller.Command.Action.QUEUE, remote_name)
         )
@@ -1040,8 +1040,8 @@ class TestController(unittest.TestCase):
         listener.file_added.assert_not_called()
         listener.file_removed.assert_not_called()
 
-        entries = trace.snapshot()["entries"]
-        post_queue_entries = entries[entries_before_queue:]
+        post_queue_trace = trace.snapshot(since_version=version_before_queue)
+        post_queue_entries = post_queue_trace["entries"]
         status_entries = [
             entry for entry in post_queue_entries
             if entry["category"] == "transfer.lftp" and
@@ -1061,7 +1061,9 @@ class TestController(unittest.TestCase):
             entry["category"] == "completion.gate" and
             entry["message"] == "completion_pending_registered"
             for entry in linked_entries
-        ), "Expected completion registration linked to a fresh LFTP poll")
+        ), "Expected completion registration linked to a fresh LFTP poll ({} retained gaps)".format(
+            len(post_queue_trace["gaps"]),
+        ))
         expected_sidecar_corr_id = lftp_sidecar_target_identity(
             os.path.dirname(staging_target), remote_name,
         )
@@ -1071,7 +1073,7 @@ class TestController(unittest.TestCase):
             entry.get("corr_id") == expected_sidecar_corr_id
             for entry in post_queue_entries
         ), "Expected a post-queue sidecar observation for the transferred target")
-        serialized_entries = str(entries)
+        serialized_entries = str(trace.snapshot()["entries"])
         self.assertNotIn(TestController.temp_dir, serialized_entries)
         self.assertNotIn(remote_name, serialized_entries)
 
@@ -2630,7 +2632,7 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "ra")
         command.add_callback(callback)
         self.controller.queue_command(command)
-        self.controller.process()
+        self.__wait_for_command_callback(callback, "Timed out waiting for the remote-only Delete Local refusal")
 
         # Verify nothing happened
         listener.file_updated.assert_not_called()
