@@ -19326,7 +19326,7 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_active_delta_status_missing_selector_summary_has_bounded_poll_provenance(self):
         builder = ModelBuilder()
-        builder.set_remote_files([SystemFile("active.bin", 100, False)])
+        builder.set_remote_files([SystemFile("active.bin", 100, False), SystemFile("peer.bin", 50, False)])
         live_model = builder.build_model()
         prior_status = LftpJobStatus(
             1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "active.bin", "",
@@ -19341,7 +19341,36 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__context.breadcrumb_trace = trace
         controller._Controller__lftp.status.return_value = []
 
-        ModelUpdater(controller).update()
+        evidence_entered, peer_read = Event(), Event()
+        read_during_evidence = []
+        peer_sizes = []
+
+        def read_peer():
+            if evidence_entered.wait(2):
+                with controller._Controller__model_lock:
+                    peer_sizes.append(live_model.published_file("peer.bin").remote_size)
+                    peer_read.set()
+
+        def delayed_evidence(raw, filtered):
+            project = _active_delta_status_match_evidence(raw, filtered)
+
+            def observe(file_id, pair_id):
+                evidence_entered.set()
+                time.sleep(0.4)
+                read_during_evidence.append(peer_read.is_set())
+                return project(file_id, pair_id)
+
+            return observe
+
+        peer = Thread(target=read_peer, daemon=True)
+        peer.start()
+        try:
+            with patch("controller.model_updater._active_delta_status_match_evidence", side_effect=delayed_evidence):
+                ModelUpdater(controller).update()
+        finally:
+            peer.join(2)
+        self.assertEqual([True], read_during_evidence)
+        self.assertEqual([50], peer_sizes)
 
         summary = trace.snapshot()["active_delta_rejection_summary"]
         self.assertEqual("active_delta_selector_rejected", summary["reason"])

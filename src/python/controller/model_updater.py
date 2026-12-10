@@ -96,6 +96,8 @@ from common.exclude_patterns import filter_excluded_files
 
 from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .active_progress_publication import (
+    ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
+    selected_active_delta_roots,
     admit_direct_root_counters, direct_root_status_rejection, older_counterless_overlay_ids,
     other_roots_need_reconciliation, replacement_status_evidence, status_rows_by_file_id,
     unique_status_rows,
@@ -10684,51 +10686,52 @@ class ModelUpdater(_ControllerCoreAccess):
         ) and authoritative_pair_candidate is None and callable(active_delta_pending) and bool(active_delta_pending()) and \
                 callable(active_delta_selector) and callable(active_delta_builder) and \
                 callable(active_delta_authorizer) and callable(active_delta_adopter):
+            trace_enabled = _active_delta_rejection_trace_enabled(controller)
+            missing_status_target: tuple[str, str | None] | None = None
             try:
                 with controller._Controller__model_lock:
-                    trace_enabled = _active_delta_rejection_trace_enabled(controller)
                     if trace_enabled and isinstance(model_builder, ModelBuilder):
+                        def note_missing_status(file_id: str, pair_id: str | None) -> dict[str, bool]:
+                            nonlocal missing_status_target
+                            missing_status_target = (file_id, pair_id)
+                            return {}
+
                         candidate_file_ids = active_delta_selector(
-                            model_contains_root,
-                            status_match_evidence=_active_delta_status_match_evidence(
-                                raw_lftp_statuses, post_filter_lftp_statuses,
-                            ),
+                            model_contains_root, status_match_evidence=note_missing_status,
                         )
                     else:
                         candidate_file_ids = active_delta_selector(model_contains_root)
-                    if active_delta_diagnostics_only:
-                        # A cached retry may be inspected for bounded
-                        # rejection provenance, but it cannot authorize a
-                        # stale active-delta publication.
-                        candidate_file_ids = None
-                    _record_progress_lineage(
-                        controller, lftp_status_poll_correlation, "active_delta_selector",
-                    )
-                    if not (isinstance(candidate_file_ids, set) and candidate_file_ids and all(
-                            isinstance(file_id, str) for file_id in candidate_file_ids)):
-                        if trace_enabled:
-                            diagnostics_reader = getattr(model_builder, "active_transfer_delta_diagnostics", None)
-                            selector_rejection_diagnostics = _active_delta_diagnostics_snapshot(
-                                diagnostics_reader,
-                                status_missing_provenance=_active_delta_status_missing_provenance(
-                                    controller, source=lftp_status_source,
-                                    fresh=lftp_status_snapshot_fresh,
-                                    healthy=lftp_status_poll_healthy,
-                                    poll_error=lftp_status_poll_error,
-                                    raw_count=raw_lftp_status_count,
-                                    filtered_count=post_filter_lftp_status_count,
-                                    active_scan_root_present=bool(
-                                        latest_active_scan is not None and latest_active_scan.files
-                                    ),
-                                    poll_decision=poll_decision_diagnostics,
-                                ),
-                            )
+                _record_progress_lineage(controller, lftp_status_poll_correlation, "active_delta_selector")
+                active_delta_file_ids = selected_active_delta_roots(
+                    candidate_file_ids, diagnostics_only=active_delta_diagnostics_only,
+                )
             except Exception:
-                candidate_file_ids = None
-            if isinstance(candidate_file_ids, set) and candidate_file_ids and all(
-                    isinstance(file_id, str) for file_id in candidate_file_ids):
-                active_delta_file_ids = candidate_file_ids
+                active_delta_file_ids = None
             else:
+                if active_delta_file_ids is None and trace_enabled:
+                    try:
+                        provenance = _active_delta_status_missing_provenance(
+                            controller, source=lftp_status_source, fresh=lftp_status_snapshot_fresh,
+                            healthy=lftp_status_poll_healthy, poll_error=lftp_status_poll_error,
+                            raw_count=raw_lftp_status_count, filtered_count=post_filter_lftp_status_count,
+                            active_scan_root_present=bool(latest_active_scan is not None and latest_active_scan.files),
+                            poll_decision=poll_decision_diagnostics,
+                        )
+                        if missing_status_target is not None:
+                            try:
+                                project_match = _active_delta_status_match_evidence(
+                                    raw_lftp_statuses, post_filter_lftp_statuses,
+                                )
+                                provenance.update(project_match(*missing_status_target))
+                            except Exception:
+                                pass
+                        selector_rejection_diagnostics = _active_delta_diagnostics_snapshot(
+                            getattr(model_builder, "active_transfer_delta_diagnostics", None),
+                            status_missing_provenance=provenance,
+                        )
+                    except Exception:
+                        pass
+            if active_delta_file_ids is None:
                 active_delta_selection_rejected = True
                 _record_active_delta_rejection_summary(
                     controller, model, "active_delta_selector_rejected", selector_rejection_diagnostics,
@@ -10763,6 +10766,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     active_delta_timing[key] = _progress_lineage_duration_bucket(duration_ms)
             partial_build = None
             partial_model = None
+            prepared_roots = None
             if not timestamp_overlay_rejected:
                 try:
                     if isinstance(model_builder, ModelBuilder) and _active_delta_rejection_trace_enabled(controller):
@@ -10777,55 +10781,45 @@ class ModelUpdater(_ControllerCoreAccess):
                     controller, lftp_status_poll_correlation, "active_delta_builder", active_delta_timing,
                 )
 
+            # The real renderer owns this private Model. Keep all reads of
+            # the live Model, including compatibility adapters, under its lock.
+            if type(partial_model) is Model and partial_model is not model:
+                prepared_roots = rendered_active_delta_roots(partial_model, active_delta_file_ids)
+            authorization = (
+                ActiveDeltaAuthorization.STALE_TIMESTAMP if timestamp_overlay_rejected
+                else ActiveDeltaAuthorization.UNRENDERED
+            )
+            replacement_roots = []
             with controller._Controller__model_lock:
-                authorization_rejection_diagnostics: object = {}
-                authorization_called = partial_build is not None and partial_model is not None
-                authorization_outcome: Optional[str] = None
-                if authorization_called:
+                if partial_build is not None and partial_model is not None:
                     try:
                         authorized = bool(active_delta_authorizer(
                             model_contains_root, active_delta_file_ids, partial_build, model,
                         ))
                     except Exception:
-                        authorized = False
-                        authorization_outcome = "exception"
+                        authorization = ActiveDeltaAuthorization.ERROR
                     else:
-                        authorization_outcome = "ok"
+                        authorization = (
+                            ActiveDeltaAuthorization.ACCEPTED if authorized else ActiveDeltaAuthorization.REJECTED
+                        )
                     _record_progress_lineage(
                         controller, lftp_status_poll_correlation, "active_delta_authorization",
-                        {"outcome": authorization_outcome},
+                        {"outcome": authorization.lineage_outcome},
                     )
-                else:
-                    authorized = False
-                if not authorized:
+                if authorization is not ActiveDeltaAuthorization.ACCEPTED:
                     # A progressive partial may be eligible only because it
                     # carries active status. If its timestamp overlay differs
                     # from the live model, it cannot publish selected roots
                     # and must not suppress the established full-build path.
                     active_transfer_delta_rejected = True
-                    active_delta_authorization_rejected = timestamp_overlay_rejected or (
-                        authorization_called and authorization_outcome == "ok"
-                    )
-                    partial_model = None
-                    if _active_delta_rejection_trace_enabled(controller):
-                        diagnostics_reader = getattr(model_builder, "active_transfer_delta_diagnostics", None)
-                        authorization_rejection_diagnostics = _active_delta_diagnostics_snapshot(
-                            diagnostics_reader, active_delta_file_ids,
-                        )
-                if partial_model is None:
-                    replacement_roots = []
+                    active_delta_authorization_rejected = authorization.requires_full_build
                 else:
-                    publication = StructuralRootInstall(model)
-                    replacement_roots: list[tuple[ModelFile, ModelFile]] = []
-                    for file_id in active_delta_file_ids:
-                        try:
-                            old_file = model.get_file(file_id)
-                            new_file = partial_model.get_file(file_id)
-                        except ModelError:
-                            replacement_roots = []
-                            break
-                        replacement_roots.append((old_file, new_file))
+                    if prepared_roots is None:
+                        prepared_roots = rendered_active_delta_roots(partial_model, active_delta_file_ids)
+                    replacement_roots = active_delta_replacement_roots(model, prepared_roots)
                 if replacement_roots:
+                    publication = StructuralRootInstall(model)
+
                     def apply_replacement_roots() -> None:
                         for old_file, new_file in replacement_roots:
                             annotate_folder_move(new_file)
@@ -10850,6 +10844,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     active_delta_adopter(model, active_delta_file_ids, partial_build)
                     active_transfer_delta_adopted = True
             if active_transfer_delta_rejected:
+                authorization_rejection_diagnostics = _active_delta_diagnostics_snapshot(
+                    getattr(model_builder, "active_transfer_delta_diagnostics", None), active_delta_file_ids,
+                ) if _active_delta_rejection_trace_enabled(controller) else {}
                 _record_active_delta_rejection_summary(
                     controller, model, "active_delta_authorization_rejected",
                     authorization_rejection_diagnostics, active_delta_file_ids,

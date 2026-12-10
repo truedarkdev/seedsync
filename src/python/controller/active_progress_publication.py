@@ -1,13 +1,48 @@
 """Root status evidence for active overlays and authoritative replacement."""
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import AbstractSet, Iterable, Literal, Mapping, Sequence, TypeVar
 
 from lftp.job_status import LftpJobStatus
-from model import ActiveProgressOverlay
+from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 
 _Row = TypeVar("_Row")
 _AMBIGUOUS_COUNTERS = object()
+
+
+def selected_active_delta_roots(candidate: object, *, diagnostics_only: bool) -> set[str] | None:
+    if diagnostics_only or not isinstance(candidate, set) or not candidate:
+        return None
+    return candidate if all(isinstance(file_id, str) for file_id in candidate) else None
+
+
+class ActiveDeltaAuthorization(Enum):
+    UNRENDERED = (None, False)
+    STALE_TIMESTAMP = (None, True)
+    ACCEPTED = ("ok", False)
+    REJECTED = ("ok", True)
+    ERROR = ("exception", False)
+
+    def __init__(self, lineage_outcome: str | None, requires_full_build: bool):
+        self.lineage_outcome = lineage_outcome
+        self.requires_full_build = requires_full_build
+
+
+def rendered_active_delta_roots(model: Model, file_ids: AbstractSet[str]) -> dict[str, ModelFile]:
+    try:
+        return {file_id: model.get_file(file_id) for file_id in file_ids}
+    except ModelError:
+        return {}
+
+
+def active_delta_replacement_roots(
+        model: Model, rendered_roots: Mapping[str, ModelFile],
+) -> list[tuple[ModelFile, ModelFile]]:
+    try:
+        return [(model.get_file(file_id), new_file) for file_id, new_file in rendered_roots.items()]
+    except ModelError:
+        return []
 
 
 def direct_root_status_rejection(
