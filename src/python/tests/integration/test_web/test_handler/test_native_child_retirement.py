@@ -54,6 +54,46 @@ def _inode_hash(path):
     return [info.st_dev, info.st_ino, hashlib.sha256(path.read_bytes()).hexdigest()]
 
 
+def test_native_child_requires_a_settlement_owner_before_writing_an_intent(tmp_path):
+    controller, scans, roots, _, _, _, _, _ = _collision_controller(tmp_path, PAIR)
+    stage, remote, final = roots[PAIR]
+    source = stage / ROOT / CHILD
+    destination = final / ROOT / CHILD
+    remote_file = (remote / ROOT / "remaining.bin").rename(remote / ROOT / CHILD)
+    marker = _native_marker(tmp_path)
+    try:
+        for scanner in scans:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.process()
+        assert controller.is_path_pair_reconciled(PAIR)
+        shutil.copy2(remote_file, source)
+        expected = _inode_hash(source)
+
+        with patch.object(controller, "_Controller__copy_ownership", None):
+            result = controller._finalize_staging_child(ROOT, CHILD, PAIR)
+            assert result is Controller.MoveFromStagingResult.DEFERRED
+            assert _inode_hash(source) == expected
+            assert not destination.exists() and not marker.exists()
+            assert CHILD_ID not in controller._Controller__persist.final_move_succeeded_file_names
+
+        assert controller._finalize_staging_child(ROOT, CHILD, PAIR) is Controller.MoveFromStagingResult.DEFERRED
+        owner = controller._Controller__native_children
+        assert owner.find(CHILD_ID) is not None
+        deadline = time.monotonic() + 3
+        while owner.find(CHILD_ID) is not None and time.monotonic() < deadline:
+            controller.process()
+            time.sleep(0.005)
+        assert owner.find(CHILD_ID) is None
+        assert _inode_hash(destination) == expected
+        assert not source.exists() and not marker.exists()
+        assert CHILD_ID in controller._Controller__persist.final_move_succeeded_file_names
+    finally:
+        controller.exit()
+        for scanner in scans:
+            scanner.close_queues()
+
+
 def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tmp_path):
     controller, scans, roots, _, _, _, _, _ = _collision_controller(tmp_path, PAIR)
     stage, remote, final = roots[PAIR]

@@ -755,22 +755,22 @@ class NativeRenameBinding:
             witness = StagingArtifactWitness(tuple(directories), tuple(files))
         marker = os.lstat(self.path)
         receipt = NativeRenameReceipt(self, settled, final, marker, witness)
-        if read(self.path) != settled or not receipt.is_current():
-            return False
-        # A directory must still prove its exact namespace before publication,
-        # with its marker present. Handoff only retires acknowledged custody.
-        if self.directory and (not self._matches(self.final, settled) or not receipt.is_current()):
+        # The post-sync directory walk still proves exact names and mount
+        # topology. Check the original receipt once after that walk to catch
+        # changes while it ran and confirm that the settled marker is current.
+        if (read(self.path) != settled
+                or (self.directory and not self._matches(self.final, settled))
+                or not receipt.is_current()):
             return False
         return receipt
 
-    def handoff(self, receipt: NativeRenameReceipt | None = None, *,
+    def handoff(self, receipt: NativeRenameReceipt, *,
                 directory_publication_accepted: bool = False) -> None:
         """Retire the exact receipt after the caller has accepted publication."""
         record = read(self.path)
-        if (record is None or record["phase"] != "settled" or not self._binding_current(record)
-                or path_exists(self.source) or (not self.directory and not self._matches(self.final, record))
-                or (self.directory and (receipt is None or not directory_publication_accepted))
-                or (receipt is not None and (receipt.record != record or not receipt.is_current()))):
+        if (record is None or record["phase"] != "settled"
+                or (self.directory and not directory_publication_accepted)
+                or receipt.binding != self or receipt.record != record or not receipt.is_current()):
             raise OSError(errno.EAGAIN, "native retirement handoff is not proved", self.path)
         os.unlink(self.path)
         sync_directory(os.path.dirname(self.path))

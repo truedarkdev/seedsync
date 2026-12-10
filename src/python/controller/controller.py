@@ -9446,8 +9446,6 @@ class Controller:
             final_verifier=automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
             native_retirement=automatic_move_boundary.native_retirement
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
-            defer_native_settlement=isinstance(automatic_move_boundary, _ChildPublicationBoundary)
-            and automatic_move_boundary.defer_native_settlement,
             prepared_native=automatic_move_boundary.native_placement.prepared
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
             rejected_native=automatic_move_boundary.native_placement.fallback
@@ -9655,15 +9653,12 @@ class Controller:
             if not stat.S_ISREG(source_stat.st_mode):
                 return Controller.MoveFromStagingResult.FAILED
 
-            native_binding = None
+            native_binding, native_peers = None, None
             if sys.platform.startswith("linux") and native_scope is not None and self.__retirement_config_path() and \
                     source_stat.st_dev == os.fstat(destination_parent_fd).st_dev:
+                if self.__copy_ownership is None or not isinstance(self.__local_scan_process, ScannerProcess):
+                    return Controller.MoveFromStagingResult.DEFERRED
                 native_binding = self.__native_child_binding(native_scope, resolved), source_stat
-
-            native_peers = None
-            defer_native_settlement = (self.__copy_ownership is not None and isinstance(path_pair_id, str)
-                                       and isinstance(self.__local_scan_process, ScannerProcess))
-            if native_binding is not None and defer_native_settlement:
                 native_peers = tuple(
                     path for key, pair in self.__path_pairs_by_id.items()
                     if key != path_pair_id and getattr(pair, "enabled", True)
@@ -9703,7 +9698,6 @@ class Controller:
                     defer_completed_scan=defer_completed_scan,
                     batch_authority_current=batch_authority_current,
                     native_retirement=native_binding,
-                    defer_native_settlement=defer_native_settlement,
                     native_peer_roots=native_peers,
                 ),
             )
@@ -9755,14 +9749,6 @@ class Controller:
             if result is not MoveFromStagingResult.COMPLETED and native_scope is not None and isinstance(preparation, tuple) and \
                     boundary.native_retirement is not None and retirement_journal.path_exists(boundary.native_retirement[0].path):
                 self.__native_children.remember(native_scope)
-            if result is MoveFromStagingResult.COMPLETED and isinstance(preparation, tuple) and boundary.native_retirement is not None:
-                binding, _ = boundary.native_retirement
-                try:
-                    if retirement_journal.path_exists(binding.path):
-                        binding.handoff()
-                    self.__native_children.release(child_file_id)
-                except OSError:
-                    self.logger.warning("Verified native child retirement handoff remains pending")
             return result
         finally:
             if not handed_off:

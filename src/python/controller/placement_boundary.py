@@ -58,7 +58,6 @@ class ChildPublicationBoundary:
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None,
                  native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-                 defer_native_settlement: bool = False,
                  native_peer_roots: tuple[str | None, ...] | None = None) -> None:
         self._fence = fence
         self._stopped_parent_authorized = stopped_parent_authorized
@@ -72,7 +71,6 @@ class ChildPublicationBoundary:
         self._defer_completed_scan = defer_completed_scan
         self._batch_authority_current = batch_authority_current
         self.native_retirement = native_retirement
-        self.defer_native_settlement = defer_native_settlement
         self.native_sync_invalidation: int | None = None
         self.native_continuation: NativeChildMoveDeferred | None = None
         self.native_placement: NativeChildPlacement | None = None

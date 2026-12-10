@@ -4,7 +4,7 @@ import errno
 import os
 import json
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import shutil
 import stat
 import threading
@@ -15663,7 +15663,7 @@ class TestController(unittest.TestCase):
             leaf = "missing.bin" if disappears else "complete.bin"
             child = f"{parent}/{leaf}"
             parent_id, child_id = (ModelFile.build_file_id(name, pair_id) for name in (parent, child))
-            with self.subTest(disappears=disappears), tempfile.TemporaryDirectory() as root:
+            with self.subTest(disappears=disappears), tempfile.TemporaryDirectory() as root, ExitStack() as cleanup:
                 staging, final, remote = (Path(root, name) for name in ("stage", "final", "remote"))
                 source = staging / child
                 source.parent.mkdir(parents=True)
@@ -15676,14 +15676,27 @@ class TestController(unittest.TestCase):
                 info = source.stat()
                 source_identity = (info.st_size, info.st_mtime_ns // 1_000_000_000)
                 now = datetime.now()
-                local = controller._Controller__local_scan_process
-                local.generation = 2
+                local = ScannerProcess(
+                    LocalScanner(str(final), use_temp_file=False, staging_path=str(staging), path_pair_id=pair_id),
+                    interval_in_ms=0, verbose=False,
+                )
+                cleanup.callback(local.close_queues)
+                cleanup.enter_context(patch.object(controller, "_Controller__local_scan_process", local))
+                cleanup.enter_context(patch.object(
+                    controller._Controller__context.config, "file_path", str(Path(root, "settings.cfg")),
+                ))
+                cleanup.enter_context(patch.object(controller, "_Controller__copy_ownership", None))
+                controller._Controller__sync_private_move_copies()
+                cleanup.callback(controller._Controller__copy_ownership.close)
+                local.run_init()
+                local.run_loop()
+                self.assertGreater(local.generation, 0)
                 local_token, remote_token = (local.session_token, local.generation), ("remote-session", 2)
                 dispatch = PendingQueueDispatch(
                     time.monotonic(), name=child, path_pair_id=pair_id, operation_sequence=1,
                     child_resume_parent=parent, child_resume_parent_epoch=0, child_resume_refresh_generation=0,
                     child_resume_source_identity=source_identity,
-                    child_resume_scan_tokens=((local.session_token, 1), remote_token),
+                    child_resume_scan_tokens=((local.session_token, local.generation - 1), remote_token),
                     child_resume_phase="retired", child_resume_retired_at=now - timedelta(seconds=2),
                 )
                 controller._Controller__accepted_child_resumes = {child_id: dispatch}
@@ -15699,6 +15712,7 @@ class TestController(unittest.TestCase):
                 controller._Controller__lftp_status_cache_expires_at = now + timedelta(seconds=10)
                 controller._Controller__progressive_local_scan_state = SimpleNamespace(
                     current_root_scan_source_with_started_at=lambda *_: ("local-proof", now - timedelta(seconds=1)),
+                    set_session_token=lambda _: None,
                 )
                 builder = controller._Controller__model_builder
                 builder.get_remote_resume_source_identity.return_value = source_identity
@@ -15717,6 +15731,15 @@ class TestController(unittest.TestCase):
                         patch("controller.controller._private_terminal_target", return_value=(child_id, pair_id, child)), \
                         patch("controller.controller._private_terminal_emit") as terminal:
                     result = controller._finalize_staging_child(parent, leaf, pair_id)
+                    if not disappears:
+                        self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
+                        native = controller._Controller__native_children
+                        self.assertIsNotNone(native.find(child_id))
+                        deadline = time.monotonic() + 3
+                        while native.find(child_id) is not None and time.monotonic() < deadline:
+                            controller._Controller__recover_native_child_renames()
+                            time.sleep(0.005)
+                        self.assertIsNone(native.find(child_id))
                 if disappears:
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
                     self.assertEqual(b"complete fixture", retained.read_bytes())
@@ -15726,7 +15749,7 @@ class TestController(unittest.TestCase):
                     self.assertEqual({parent_id}, controller._Controller__persist.stopped_file_names)
                     terminal.assert_not_called()
                     continue
-                self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+                self.assertIn(child_id, controller._Controller__persist.final_move_succeeded_file_names)
                 move_begin = next(call.args[3] for call in terminal.call_args_list if call.args[2] == "move_begin")
                 self.assertEqual("_finalize_staging_child", move_begin["owner"])
                 self.assertFalse(source.exists())

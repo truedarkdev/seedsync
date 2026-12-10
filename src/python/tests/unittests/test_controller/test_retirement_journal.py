@@ -1,3 +1,4 @@
+from dataclasses import replace
 import errno
 from pathlib import Path
 import os
@@ -26,8 +27,8 @@ def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):
 
 
 @pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux directory retirement")
-@pytest.mark.parametrize("leaf_updated", [False, True])
-def test_native_directory_retires_only_after_publication_is_accepted(tmp_path, monkeypatch, leaf_updated):
+@pytest.mark.parametrize("change", [None, "before-handoff", "late-metadata", "late-name", "late-mount", "other-marker"])
+def test_native_directory_retires_only_after_publication_is_accepted(tmp_path, monkeypatch, change):
     settings, stage, final = (tmp_path / name for name in ("config", "stage", "final"))
     for path in (settings, stage, final):
         path.mkdir()
@@ -35,7 +36,9 @@ def test_native_directory_retires_only_after_publication_is_accepted(tmp_path, m
     source.mkdir()
     leaf = source / "nested" / "file.bin"
     leaf.parent.mkdir()
-    leaf.write_bytes(b"fixture data")
+    leaves = [leaf, *(leaf.parent / f"part-{index}.bin" for index in range(31))]
+    for payload in leaves:
+        payload.write_bytes(b"fixture data")
     root_stat, leaf_stat = source.stat(), leaf.stat()
     file_id = '["pair-a","folder"]'
     marker = settings / journal.native_marker_name(file_id, file_id)
@@ -47,16 +50,82 @@ def test_native_directory_retires_only_after_publication_is_accepted(tmp_path, m
     assert prepared.record["version"] == 5 and prepared.record["phase"] == "intent"
     assert journal.read(str(marker)) == prepared.record
     source.rename(destination)
+    final_leaf = destination / leaf.relative_to(source)
+    final_leaves = {str(destination / staged.relative_to(source)) for staged in leaves}
+    enumerate_directory, stat_path = os.scandir, os.lstat
+    inventories = []
+    late_change = change in ("late-metadata", "late-name", "late-mount")
+    directory_stat = final_leaf.parent.stat()
+    namespace_changed = False
+    leaf_stat_reads = 0
+
+    def observe_receipt_stat(path, *, dir_fd=None):
+        nonlocal leaf_stat_reads
+        if dir_fd is None:
+            candidate = os.path.normpath(path)
+            if candidate in final_leaves:
+                leaf_stat_reads += 1
+            if change == "late-name" and namespace_changed and candidate == str(final_leaf.parent):
+                # A cached directory attribute must not hide a new entry.
+                return directory_stat
+        return stat_path(path, dir_fd=dir_fd)
+
+    def observe_directory_inventory(path):
+        if isinstance(path, int):
+            opened = Path(os.readlink(f"/proc/self/fd/{path}"))
+            if opened == destination or opened.is_relative_to(destination):
+                inventories.append(opened)
+        return enumerate_directory(path)
+
+    monkeypatch.setattr(os, "scandir", observe_directory_inventory)
+    monkeypatch.setattr(os, "lstat", observe_receipt_stat)
+    if late_change:
+        finish_marker = journal._confirm_settled
+
+        def finish_then_change(path, record):
+            nonlocal namespace_changed
+            finish_marker(path, record)
+            if change == "late-metadata":
+                os.utime(final_leaf, ns=(leaf_stat.st_atime_ns, leaf_stat.st_mtime_ns + 2_000_000_000))
+            elif change == "late-name":
+                (final_leaf.parent / "new.bin").write_bytes(b"another ordinary file")
+                namespace_changed = True
+            else:
+                mounts = journal.linux_mountinfo_roots()
+                monkeypatch.setattr(
+                    journal, "linux_mountinfo_roots",
+                    lambda: [*mounts, ("0:1", "/", str(final_leaf.parent))],
+                )
+
+        monkeypatch.setattr(journal, "_confirm_settled", finish_then_change)
 
     receipt = binding.settle_pending()
-    assert isinstance(receipt, journal.NativeRenameReceipt) and receipt.is_current()
+    if late_change:
+        assert receipt is False
+        assert journal.read(str(marker))["phase"] == "settled"
+        assert not source.exists() and os.path.samestat(destination.stat(), root_stat)
+        assert final_leaf.read_bytes() == b"fixture data"
+        return
+    assert isinstance(receipt, journal.NativeRenameReceipt)
+    if change == "other-marker":
+        other = replace(binding, path=str(settings / "other-marker"))
+        journal.write(other.path, receipt.record)
+        with pytest.raises(OSError, match="handoff is not proved"):
+            other.handoff(receipt, directory_publication_accepted=True)
+        assert journal.read(other.path) == receipt.record
+        assert journal.read(binding.path) == receipt.record
+        return
+
+    print(f"native Final descriptor enumerations: {len(inventories)}, leaf receipt stats: {leaf_stat_reads}")
+    assert inventories == [destination, final_leaf.parent] * 2
+    assert leaf_stat_reads == len(leaves)
+    assert receipt.is_current()
     assert journal.read(str(marker))["phase"] == "settled"
     with pytest.raises(OSError, match="handoff is not proved"):
         binding.handoff(receipt)
     assert journal.read(str(marker)) == receipt.record
 
-    final_leaf = destination / leaf.relative_to(source)
-    if leaf_updated:
+    if change == "before-handoff":
         os.utime(final_leaf, ns=(leaf_stat.st_atime_ns, leaf_stat.st_mtime_ns + 2_000_000_000))
         assert os.path.samestat(destination.stat(), root_stat)
         assert not receipt.is_current()

@@ -1271,7 +1271,7 @@ def _record_publication(
 def _try_publish_native_stage(
         src: str, dst: str, parent: str, tracker: _MoveMutationTracker | None, boundary: PublicationFence | None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-        *, defer_native_settlement: bool = False, prepared_native: PreparedNativeRename | None = None,
+        *, prepared_native: PreparedNativeRename | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
         retry_stage: RetryStageRename | None = None,
         directory: _DirectoryNativePublication | None = None,
@@ -1282,9 +1282,7 @@ def _try_publish_native_stage(
         if native_retirement is not None:
             binding, expected_source = native_retirement
             if prepared_native is None:
-                if defer_native_settlement:
-                    raise NativeChildMoveDeferred(NativeChildPublishStep.PREPARE)
-                prepared_native = binding.prepare(expected_source)
+                raise NativeChildMoveDeferred(NativeChildPublishStep.PREPARE)
             intent = prepared_native.record
         # A v4 regular-file receipt already binds mode, size and mtime plus
         # the source inode. Use the independent manifest only on the legacy route.
@@ -1333,15 +1331,9 @@ def _try_publish_native_stage(
             try:
                 unavailable = _attempt_no_replace(rename, boundary)
             except (MovePublicationDeferred, FileExistsError):
-                if defer_native_settlement:
-                    raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED)
-                binding.clear_rejected(intent)
-                raise
+                raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED)
             if unavailable is not None:
-                if defer_native_settlement:
-                    raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED, unavailable)
-                if not binding.clear_rejected(intent):
-                    raise OSError(errno.EAGAIN, "native retirement is still pending", binding.path) from unavailable
+                raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED, unavailable)
         if unavailable is not None:
             return unavailable
         if tracker is not None:
@@ -1349,17 +1341,14 @@ def _try_publish_native_stage(
         record("publish")
         if directory is not None and directory.published:
             raise NativeDirectorySettlementDeferred()
-        if intent is not None and defer_native_settlement:
+        if intent is not None:
             raise NativeChildMoveDeferred(NativeChildPublishStep.SETTLE)
         try:
             if os.path.lexists(src) or not os.path.lexists(dst):
                 raise OSError(errno.EIO, "native publication did not reach the expected final state", dst)
             published_stat = os.lstat(dst)
-            if intent is None:
-                sync_directory_if_supported(parent)
-                sync_directory_if_supported(os.path.dirname(src))
-            elif binding.recover(intent) is not True:
-                raise OSError(errno.EAGAIN, "native retirement publication is unverified", dst)
+            sync_directory_if_supported(parent)
+            sync_directory_if_supported(os.path.dirname(src))
             _require_final_tree(dst, published_stat, manifest, changed="final target changed during native publication")
         except BaseException as error:
             record("verify", error)
@@ -1410,7 +1399,6 @@ def publish_staging_no_replace(
         *, retirement: RetirementBinding | None = None,
         final_verifier: FinalVerificationOwner | None = None,
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-        defer_native_settlement: bool = False,
         prepared_native: PreparedNativeRename | None = None,
         rejected_native: OSError | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
@@ -1499,7 +1487,7 @@ def publish_staging_no_replace(
             native_retirement = None
         native_error = _try_publish_native_stage(
             src, dst, destination_parent, mutation_tracker, automatic_move_boundary, native_retirement,
-            defer_native_settlement=defer_native_settlement, prepared_native=prepared_native,
+            prepared_native=prepared_native,
             submit_native_rename=submit_native_rename if source_kind is not None and source_stat.st_nlink == 1 else None,
             retry_stage=captured_rename,
             directory=directory,
