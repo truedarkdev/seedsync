@@ -1074,7 +1074,7 @@ def _record_scan_adoption_breadcrumb(
 def _cached_mirror_replacement_owners(
         ownership_index: Callable[[], dict[str, tuple[int, str]]], *,
         source: str, now: datetime, expires_at: Optional[datetime],
-        healthy_cache: Optional[tuple[datetime, int]], snapshot_epoch: int, current_epoch: object,
+        healthy_cache: Optional[tuple[Optional[datetime], int]], snapshot_epoch: int, current_epoch: object,
 ) -> dict[str, tuple[int, str]]:
     """Use a healthy cache only to confirm an already-owned running mirror."""
     if source not in {"cached_inflight", "cached_retry"} or expires_at is None or now > expires_at or \
@@ -1099,6 +1099,17 @@ def _cached_mirror_ownership_index(
     }
 
 
+@dataclass(frozen=True)
+class _HealthyLftpStatusCache:
+    lease: tuple[Optional[datetime], int]
+    mirror_sources: dict[str, SystemFile]
+
+
+def _is_running_structural_folder(file: ModelFile) -> bool:
+    return (file.parent is None and file.is_dir and file.state == ModelFile.State.DOWNLOADING
+            and file.is_stoppable is True and not file.explicitly_stopped)
+
+
 def _accepted_structural_mirror_identity(
         file: ModelFile, status: object, *, publication_current: bool,
 ) -> Optional[tuple[int, str]]:
@@ -1106,9 +1117,7 @@ def _accepted_structural_mirror_identity(
     if publication_current is not True or not isinstance(status, LftpJobStatus):
         return None
     transfer = status.total_transfer_state
-    if file.parent is not None or not file.is_dir or \
-            file.state != ModelFile.State.DOWNLOADING or file.explicitly_stopped or \
-            not file.is_stoppable or status.file_id != file.file_id or \
+    if not _is_running_structural_folder(file) or status.file_id != file.file_id or \
             status.name != file.full_path or status.path_pair_id != file.path_pair_id or \
             status.type != LftpJobStatus.Type.MIRROR or \
             status.state != LftpJobStatus.State.RUNNING or \
@@ -1117,6 +1126,29 @@ def _accepted_structural_mirror_identity(
             type(getattr(transfer, "percent_local", None)) is not int or transfer.percent_local <= 0:
         return None
     return status.id, status.type.value
+
+
+def _retained_structural_mirror_identity(
+        candidate: ModelFile, previous: Optional[ModelFile], previous_identity: Optional[tuple[int, str]],
+        cached_identity: Optional[tuple[int, str]],
+        cached_source: Optional[SystemFile], candidate_source: Optional[SystemFile],
+) -> Optional[tuple[int, str]]:
+    """Keep committed provenance for a scoped, positive, near-terminal running row."""
+    if (cached_identity is None or cached_identity != previous_identity or cached_source is None
+            or candidate_source is not cached_source or previous is None or candidate.path_pair_id is None
+            or previous.file_id != candidate.file_id
+            or not _is_running_structural_folder(candidate) or not _is_running_structural_folder(previous)
+            or candidate.complete_local_coverage or not candidate.remote_present or not previous.remote_present
+            or type(candidate.remote_size) is not int or candidate.remote_size <= 0
+            or previous.remote_size != candidate.remote_size
+            or previous.remote_modified_timestamp != candidate.remote_modified_timestamp
+            or candidate.download_progress != 100 or previous.download_progress != 100
+            or type(candidate.local_size) is not int or type(previous.local_size) is not int
+            or not candidate.local_size >= previous.local_size > 0
+            or type(candidate.transferred_size) is not int or type(previous.transferred_size) is not int
+            or not candidate.transferred_size >= previous.transferred_size > 0):
+        return None
+    return previous_identity
 
 
 def _active_delta_rejection_correlation_identity(file_ids: set[str]) -> str:
@@ -4442,7 +4474,7 @@ class ModelUpdater(_ControllerCoreAccess):
         self.__active_scan_observed_generation = -1
         self.__fresh_lftp_ownership_witnesses: dict[str, _FreshLftpOwnershipWitness] = {}
         self.__pending_fresh_lftp_ownership_witnesses: Optional[dict[str, _FreshLftpOwnershipWitness]] = None
-        self.__healthy_status_retry_cache: Optional[tuple[datetime, int]] = None
+        self.__healthy_status_retry_cache: Optional[_HealthyLftpStatusCache] = None
         breadcrumb_trace = getattr(
             getattr(self._controller, "_Controller__context", None),
             "breadcrumb_trace", None,
@@ -7886,11 +7918,14 @@ class ModelUpdater(_ControllerCoreAccess):
         # Native status consumption may settle an operation. Read the cache after that handoff.
         expires_at = controller._Controller__lftp_status_cache_expires_at
         retry_in_progress = controller._Controller__lftp_status_poll_retry_active
+        healthy_cache = self.__healthy_status_retry_cache
         intake = select_status_intake(observation, LftpStatusCachePolicy(
             controller._Controller__last_lftp_statuses, controller._Controller__lftp_idle_status_authoritative,
             retry_in_progress, expires_at, controller._Controller__lftp_status_cache_max_age_seconds,
             controller._Controller__lftp_status_poll_retry_seconds,
-            self.__healthy_status_retry_cache == (expires_at, getattr(controller, "_Controller__progress_publication_epoch", 0)),
+            healthy_cache is not None and healthy_cache.lease == (
+                expires_at, getattr(controller, "_Controller__progress_publication_epoch", 0),
+            ),
         ))
         lftp_statuses = intake.rows
         lftp_status_source = intake.source
@@ -7918,8 +7953,21 @@ class ModelUpdater(_ControllerCoreAccess):
                 controller._Controller__lftp_status_cache_expires_at = cache_update.expires_at
             if fresh_healthy_status:
                 recovering_from_unhealthy_poll = retry_in_progress
-                self.__healthy_status_retry_cache = (
-                    cache_update.expires_at, lftp_status_publication_epoch,
+                # The builder's admitted source reference changes when Remote
+                # is replaced, even if the rendered root's size and time match.
+                # The native percentage can still be below 100 when verified
+                # resumed bytes put the published row near completion.
+                mirror_sources = {
+                    status.file_id: source for status in lftp_statuses
+                    if isinstance(status, LftpJobStatus) and status.path_pair_id is not None
+                    and status.type is LftpJobStatus.Type.MIRROR
+                    and status.state is LftpJobStatus.State.RUNNING
+                    and type(status.total_transfer_state.size_local) is int
+                    and status.total_transfer_state.size_local > 0
+                    and isinstance(source := model_builder.get_remote_source_root(status.file_id), SystemFile)
+                } if isinstance(model_builder, ModelBuilder) else {}
+                self.__healthy_status_retry_cache = _HealthyLftpStatusCache(
+                    (cache_update.expires_at, lftp_status_publication_epoch), mirror_sources,
                 )
                 controller._Controller__lftp_idle_status_authoritative = cache_update.idle_authoritative
                 if not lftp_statuses and pre_poll_active_lftp_file_ids:
@@ -8115,14 +8163,19 @@ class ModelUpdater(_ControllerCoreAccess):
                     return current()
             return {}
 
-        def cached_mirror_replacement_owners() -> dict[str, tuple[int, str]]:
+        def healthy_cached_mirror_owners() -> dict[str, tuple[int, str]]:
+            receipt = self.__healthy_status_retry_cache
             return _cached_mirror_replacement_owners(
                 cached_mirror_ownership_index,
                 source=lftp_status_source, now=datetime.now(),
                 expires_at=controller._Controller__lftp_status_cache_expires_at,
-                healthy_cache=self.__healthy_status_retry_cache, snapshot_epoch=lftp_status_publication_epoch,
+                healthy_cache=receipt.lease if receipt is not None else None,
+                snapshot_epoch=lftp_status_publication_epoch,
                 current_epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
-            ) | refreshing_mirror_owners()
+            )
+
+        def cached_mirror_replacement_owners() -> dict[str, tuple[int, str]]:
+            return healthy_cached_mirror_owners() | refreshing_mirror_owners()
 
         def publication_route_floor_context(
                 file: ModelFile, route: str, identity: object,
@@ -10884,6 +10937,29 @@ class ModelUpdater(_ControllerCoreAccess):
                             authoritative_pair_build.local_files.get(file.file_id))
                 return (model_builder.get_remote_source_root(file.file_id), model_builder.get_local_source_root(file.file_id))
 
+            def replacement_structural_identity(file: ModelFile) -> Optional[tuple[int, str]]:
+                identity = structural_identity_for(file)
+                if (identity is not None or not _is_running_structural_folder(file)
+                        or file.download_progress != 100
+                        or getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)
+                        or (file.path_pair_id, file.name) in progressive_remote_delta_keys
+                        or (isinstance(lifecycle_remote_incomplete, (set, frozenset))
+                            and file.path_pair_id in lifecycle_remote_incomplete)):
+                    return identity
+                receipt = self.__healthy_status_retry_cache
+                source = receipt.mirror_sources.get(file.file_id) if receipt is not None else None
+                if source is None or not isinstance(model, Model):
+                    return None
+                cached_identity = healthy_cached_mirror_owners().get(file.file_id)
+                if cached_identity is None or controller._Controller__is_explicitly_stopped(
+                        file.full_path, file.path_pair_id,
+                ):
+                    return None
+                previous, previous_identity = model.published_file_with_job_identity(file.file_id)
+                return _retained_structural_mirror_identity(
+                    file, previous, previous_identity, cached_identity, source, candidate_source_roots(file)[0],
+                )
+
             def candidate_local_source(
                     file_id: str, candidate_file: ModelFile,
             ) -> tuple[str, Optional[int]]:
@@ -12176,7 +12252,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     elif diff.change == ModelDiff.Change.UPDATED:
                         assert new_file is not None
                         try:
-                            structural_identity = structural_identity_for(new_file)
+                            structural_identity = replacement_structural_identity(new_file)
                             publication_context = publication_route_floor_context(
                                 new_file, "full_diff", structural_identity, floor_disposition,
                             )

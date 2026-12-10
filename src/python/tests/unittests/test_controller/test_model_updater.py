@@ -20183,6 +20183,107 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([latest_bytes], witnessed)
         self.assertEqual(latest_bytes, model.published_file(file_id).transferred_size)
 
+    def test_scoped_cached_mirror_retains_only_committed_terminal_owner(self):
+        name, pair = "active-folder", "pair-a"
+        file_id = ModelFile.build_file_id(name, pair)
+        remote_size = 62_924_288
+        identity = (41, "mirror")
+
+        def system_root(size, stamp=1, *, stage=False, child="payload.bin"):
+            root = SystemFile(name, size, True, is_staging=stage, mtime_ns=stamp)
+            root.path_pair_id = pair
+            leaf = SystemFile(child, size, False, is_staging=stage, mtime_ns=stamp)
+            leaf.status_sidecar_ready = stage
+            root.add_child(leaf)
+            return root
+
+        for control in ("current", "overlay", "resumed_rounded", "missing", "wrong_job", "wrong_epoch", "expired", "stopped",
+                        "remote_same_shape", "previously_replaced_remote", "zero_local"):
+            with self.subTest(control=control):
+                remote = system_root(remote_size)
+                builder = ModelBuilder()
+                builder.set_remote_files([remote])
+                builder.set_local_files([system_root(9_728, stage=True)])
+                model = builder.build_model()
+                controller, _ = self._make_progressive_update_controller(None, model_builder=builder, model=model)
+                controller._Controller__progress_publication_epoch = 1
+                controller._Controller__transfer_lifecycle_epochs = {file_id: 7}
+                status = LftpJobStatus(identity[0], LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+                status.path_pair_id = pair
+                published_bytes = remote_size
+                if control == "resumed_rounded":
+                    published_bytes = 62_906_020
+                    status.total_transfer_state = LftpJobStatus.TransferState(56_000_000, 63_000_000, 88, 100, None)
+                    builder.set_startup_folder_progress(file_id, remote, "source-digest", 6_906_020)
+                    builder.confirm_startup_folder_progress(file_id, status)
+                else:
+                    status.total_transfer_state = LftpJobStatus.TransferState(remote_size, remote_size, 100, 100, None)
+                controller._get_lftp_status_snapshot = MagicMock(side_effect=[([status], True), None, ([], True)])
+                updater = ModelUpdater(controller)
+                updater.update()
+                first, first_identity = model.published_file_with_job_identity(file_id)
+                self.assertEqual((ModelFile.State.DOWNLOADING, True, False, 9_728, published_bytes, 100, identity),
+                                 (first.state, first.is_stoppable, first.explicitly_stopped, first.local_size,
+                                  first.transferred_size, first.download_progress, first_identity))
+                self.assertIsNone(model.active_progress_overlay(file_id))
+                if control == "overlay":
+                    self.assertEqual(({file_id}, "accepted"), model.publish_active_lftp_root_counters(
+                        {file_id: ActiveProgressOverlay(100, remote_size, 100, None)},
+                        {file_id: identity}, lambda _: True, lambda _: 7,
+                    ))
+                    self.assertIsNotNone(model.active_progress_overlay(file_id))
+                if control == "missing":
+                    self.assertTrue(model.clear_published_file_job_identity_if_matches(file_id, identity))
+                if control == "wrong_job":
+                    model.update_file(model.get_file(file_id), structural_job_identity=(40, "mirror"))
+                if control == "wrong_epoch":
+                    controller._Controller__progress_publication_epoch = 2
+                    controller._Controller__transfer_lifecycle_epochs[file_id] = 8
+                if control == "expired":
+                    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                if control == "stopped":
+                    controller._Controller__persist.stopped_file_names.add(file_id)
+                    controller._Controller__is_explicitly_stopped = lambda path, scope: (path, scope) == (name, pair)
+                if control == "remote_same_shape":
+                    replacement = system_root(remote_size, child="replacement.bin")
+                    controller._Controller__remote_scan_process.pop_latest_result.return_value = ScannerResult(
+                        datetime.now(), [replacement], scanned_path_pair_ids={pair}, is_scan_final=True,
+                    )
+                elif control == "previously_replaced_remote":
+                    builder.set_remote_files([system_root(remote_size, child="replacement.bin")])
+                builder.set_local_files([system_root(0 if control == "zero_local" else 20_000, stamp=2, stage=True)])
+                builder.request_rebuild()
+                controller._Controller__next_lftp_status_poll_at = None
+                boundary = MagicMock(wraps=model.apply_authoritative_root_replacement)
+                model.apply_authoritative_root_replacement = boundary
+                updater.update()
+                second, retained_identity = model.published_file_with_job_identity(file_id)
+                self.assertTrue(boundary.called)
+                self.assertTrue(all(not call.args[1] for call in boundary.call_args_list))
+                expected = identity if control in ("current", "overlay", "resumed_rounded") else None
+                if expected is not None:
+                    self.assertTrue(all(call.kwargs["cached_mirror_owners"] == {file_id: identity}
+                                        for call in boundary.call_args_list))
+                    self.assertEqual((ModelFile.State.DOWNLOADING, True, 20_000, published_bytes, 100),
+                                     (second.state, second.is_stoppable, second.local_size,
+                                      second.transferred_size, second.download_progress))
+                    self.assertIsNone(model.active_progress_overlay(file_id))
+                current_remote = builder.get_remote_source_root(file_id)
+                if control in ("remote_same_shape", "previously_replaced_remote"):
+                    self.assertIsNot(remote, current_remote)
+                    self.assertEqual(["replacement.bin"], [leaf.name for leaf in current_remote.iter_children()])
+                if control == "zero_local":
+                    self.assertEqual(0, second.local_size)
+                controller._Controller__remote_scan_process.pop_latest_result.return_value = None
+                controller._Controller__next_lftp_status_poll_at = None
+                updater.update()
+                self.assertTrue(controller._Controller__lftp_idle_status_authoritative)
+                publication = controller._Controller__pending_completion_progress.record(file_id).publication
+                self.assertEqual(expected, retained_identity)
+                self.assertEqual(expected, publication.job_identity if publication is not None else None)
+                if publication is not None:
+                    self.assertEqual(published_bytes, publication.overlay.transferred_size)
+
     def test_identical_active_scan_does_not_repeat_idle_wakeup_after_empty_poll(self):
         builder = ModelBuilder()
         builder.set_remote_files([SystemFile("active.bin", 100, False)])

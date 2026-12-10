@@ -3,9 +3,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from controller.model_updater import _cached_mirror_ownership_index, _cached_mirror_replacement_owners
+from controller.model_updater import (
+    _cached_mirror_ownership_index, _cached_mirror_replacement_owners, _retained_structural_mirror_identity,
+)
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelFile
+from system import SystemFile
 
 
 REMOTE_BYTES = 1_381_318_918_144
@@ -174,3 +177,34 @@ def test_cached_mirror_owner_requires_current_healthy_unique_previous_row(bounda
         now=now, expires_at=expiry, healthy_cache=None if boundary == "no-healthy-receipt" else (expiry, EPOCH),
         snapshot_epoch=EPOCH, current_epoch=EPOCH + 1 if boundary == "epoch" else EPOCH,
     ) == {}
+
+
+@pytest.mark.parametrize("boundary", [
+    "same_owner", "same_name_other_pair", "unknown_owner", "other_job", "replaced_source", "stopped",
+    "zero_local", "zero_transfer", "completed",
+])
+def test_cached_terminal_structural_owner_needs_current_committed_scope(boundary):
+    size, transferred = 62_924_288, 62_906_020
+    previous, candidate = active_folder(9_728, transferred), active_folder(20_000, transferred)
+    for root in (previous, candidate):
+        root.remote_size = size
+        root.remote_present = True
+        root.download_progress = 100
+    source = SystemFile("folder", size, True, mtime_ns=1)
+    candidate_source = SystemFile("folder", size, True, mtime_ns=1) if boundary == "replaced_source" else source
+    published = None if boundary == "unknown_owner" else (JOB_ID, "mirror")
+    cached = (JOB_ID + 1 if boundary == "other_job" else JOB_ID, "mirror")
+    if boundary == "same_name_other_pair":
+        candidate.path_pair_id = "other"
+    elif boundary == "stopped":
+        candidate.explicitly_stopped = True
+    elif boundary == "zero_local":
+        candidate.local_size = 0
+    elif boundary == "zero_transfer":
+        candidate.transferred_size = 0
+    elif boundary == "completed":
+        candidate.complete_local_coverage = True
+
+    retained = _retained_structural_mirror_identity(candidate, previous, published, cached, source, candidate_source)
+
+    assert retained == (published if boundary == "same_owner" else None)
