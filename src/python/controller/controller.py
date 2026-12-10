@@ -7840,6 +7840,7 @@ class Controller:
                 })
             return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
         local_root_invalidation: Optional[tuple[str, int]] = None
+        directory_admission_current = None
         move_completed_at: Optional[datetime] = None
         if pending_final is None:
             mutation_tracker.retirement_journal_path = journal_path
@@ -8022,9 +8023,11 @@ class Controller:
                 else:
                     force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
             return Controller.MoveFromStagingResult.COMPLETED
-        except placement_publication.NativeDirectorySettlementDeferred:
+        except placement_publication.NativeDirectorySettlementDeferred as continuation:
             assert manual_move is not None
             manual_move.directory_settlement_pending = True
+            if continuation.used_owned_reservation:
+                directory_admission_current = manual_move.native_directory_admission_current
             return Controller.MoveFromStagingResult.DEFERRED
         except placement_publication.NativeDirectoryFallbackDeferred:
             assert manual_move is not None
@@ -8086,6 +8089,7 @@ class Controller:
                 assert attempt is not None and attempt.placement is native_owner
                 native_owner.mark_directory_renamed()
                 attempt.directory_command = manual_move.command
+                attempt.directory_admission_current = directory_admission_current
                 scanner = self.__local_scan_process
                 if local_root_invalidation is not None and isinstance(scanner, ScannerProcess):
                     attempt.fence = NativeChildScanFence(scanner, scanner.session_token, local_root_invalidation[1])

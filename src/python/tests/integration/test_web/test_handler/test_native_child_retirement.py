@@ -940,6 +940,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
 
     make_temp = test_web_app.tempfile.mkdtemp
     native_rename = placement_publication.strict_placement_rename
+    owned_rename = os.rename
     native_fsync = os.fsync
     native_write = retirement_journal.write
     write_folder_intent = ControllerPersist.write_folder_intent
@@ -998,19 +999,20 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             os._exit(CRASH_EXIT)
         return result
 
-    def cut_at_rename(src, dst):
-        if (Path(os.path.realpath(src)), Path(os.path.realpath(dst))) != (stage, final):
-            return native_rename(src, dst)
+    def observe_rename_boundary(rename, *, reserved=False):
         original = _inode_hash(stage / "volume/one.bin")
         directory = stage.stat().st_ino
         record = retirement_journal.read(str(marker))
         assert durability == {"file", "directory"}
         assert record["version"] == 5 and record["phase"] == "intent"
         assert record["source_identity"][1] == directory
-        if phase == "before-rename":
-            assert stage.exists() and not final.exists()
+        if reserved:
+            assert final.is_dir() and not list(final.iterdir())
+            observed["reservation_inode"] = final.stat().st_ino
+        if phase in ("before-rename", "owned-after-reservation"):
+            assert stage.exists() and final.exists() is reserved
         else:
-            assert native_rename(src, dst) is None
+            assert rename() is None
             assert not stage.exists() and final.stat().st_ino == directory
             assert _inode_hash(final / "volume/one.bin") == original
         observed.update({
@@ -1021,8 +1023,26 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
         os._exit(CRASH_EXIT)
 
+    def cut_at_rename(src, dst):
+        if (Path(os.path.realpath(src)), Path(os.path.realpath(dst))) != (stage, final):
+            return native_rename(src, dst)
+        if phase.startswith("owned-"):
+            return OSError(errno.ENOSYS, "fixture requires the owned-directory fallback", dst)
+        return observe_rename_boundary(lambda: native_rename(src, dst))
+
+    def cut_at_owned_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        def rename():
+            return owned_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        if (phase.startswith("owned-") and src_dir_fd is not None and dst_dir_fd is not None
+                and (Path(os.path.realpath(f"/proc/self/fd/{src_dir_fd}")) / src,
+                     Path(os.path.realpath(f"/proc/self/fd/{dst_dir_fd}")) / dst) == (stage, final)):
+            return observe_rename_boundary(rename, reserved=True)
+        return rename()
+
     with patch.object(test_web_app.tempfile, "mkdtemp", fixed_fixture_dir), \
             patch.object(placement_publication, "strict_placement_rename", cut_at_rename), \
+            patch.object(os, "rename", cut_at_owned_rename), \
             patch.object(retirement_journal, "write", exit_after_settled), \
             patch.object(ControllerPersist, "write_folder_intent", exit_after_retirement), \
             patch.object(Controller, "_Controller__try_native_publication_commit", exit_after_native_commit), \
@@ -1041,6 +1061,8 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
     ("after-settled", None), ("after-rename", "held-recovery"),
     ("after-resume-retirement", None), ("after-resume-retirement", "leaf"),
     ("after-native-commit", None), ("after-native-commit", "leaf"),
+    ("owned-after-reservation", None), ("owned-after-rename", None),
+    ("owned-after-rename", "root"), ("owned-after-rename", "leaf"),
 ])
 def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, phase, replacement):
     spawned = multiprocessing.get_context("spawn").Process(
@@ -1060,12 +1082,13 @@ def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, pha
     scope = NativeChildScope(PAIR, target)
     marker = tmp_path / "config" / scope.marker_name
     stage, final = (tmp_path / role / target for role in ("stage-root", "finalized-root"))
-    moved = phase != "before-rename"
-    conflicts = replacement in ("root", "leaf", "parent", "damaged")
+    reserved = phase == "owned-after-reservation"
+    moved = phase != "before-rename" and not reserved
+    conflicts = reserved or replacement in ("root", "leaf", "parent", "damaged")
     sibling = stage.parent / "Held sibling/keep.bin"
     untouched = _inode_hash(sibling)
     physical = final if moved else stage
-    assert stage.exists() is not moved and final.exists() is moved
+    assert stage.exists() is not moved and final.exists() is (moved or reserved)
     assert physical.stat().st_ino == crash["directory_inode"]
     assert _inode_hash(physical / "volume/one.bin") == crash["identity"]
     if replacement == "root":
@@ -1168,7 +1191,11 @@ def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, pha
         persist = controller._Controller__persist
         assert _inode_hash(physical / "volume/one.bin") == present_at_restart
         assert _inode_hash(sibling) == untouched
-        assert stage.exists() is not moved and final.exists() is moved
+        assert stage.exists() is not moved and final.exists() is (moved or reserved)
+        if reserved:
+            assert final.stat().st_ino == crash["reservation_inode"] and not list(final.iterdir())
+            assert retirement_journal.read(str(marker))["phase"] == "intent"
+            assert owner.unresolved_root(PAIR, target)
         assert marker.exists() is conflicts
         expected_marker = moved and (not conflicts or phase == "after-native-commit")
         assert (scope.file_id in persist.final_move_succeeded_file_names) is expected_marker

@@ -14,7 +14,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from typing import Callable, Optional, Protocol, Tuple, cast
+from typing import Callable, Literal, Optional, Protocol, Tuple, cast
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
@@ -38,6 +38,10 @@ class MovePublicationDeferred(Exception):
 
 class NativeDirectorySettlementDeferred(MovePublicationDeferred):
     """The directory has been renamed; the durable intent owns settlement."""
+
+    def __init__(self, *, used_owned_reservation: bool):
+        super().__init__()
+        self.used_owned_reservation = used_owned_reservation
 
 
 class NativeDirectoryFallbackDeferred(MovePublicationDeferred):
@@ -1013,17 +1017,24 @@ def prepare_native_directory(
 class _DirectoryNativePublication:
     placement: NativeChildPlacement
     stage: RetryStageRename
-    published: bool = False
+    published: Literal["strict", "owned"] | None = None
+
+    def require_current_intent(self, src: str, dst: str, source_parent: int, final_parent: int) -> None:
+        binding, prepared = self.placement.binding, self.placement.prepared
+        assert prepared is not None and prepared.record is not None
+        source_parent_stat, final_parent_stat = os.fstat(source_parent), os.fstat(final_parent)
+        if (not prepared.marker_is_current(binding.path)
+                or not same_path_identity(os.path.dirname(src), source_parent_stat)
+                or not same_path_identity(os.path.dirname(dst), final_parent_stat)
+                or not binding.parents_are_current(prepared.record, source_parent_stat, final_parent_stat)):
+            raise MovePublicationDeferred()
 
     def attempt(self, src: str, dst: str) -> tuple[bool, OSError | None]:
-        """Return a capability rejection only after proving the intent untouched."""
-        if (fallback := self.placement.settled_fallback) is not None:
-            return True, fallback
-        binding, prepared = self.placement.binding, self.placement.prepared
+        """Try the strict rename while retaining the exact intent for the owned fallback."""
+        prepared = self.placement.prepared
         if prepared is None:
             raise MovePublicationDeferred()
-        record = prepared.record
-        if record is None:
+        if prepared.record is None:
             return False, None
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as anchors:
@@ -1038,11 +1049,9 @@ class _DirectoryNativePublication:
                     or file_stamp(expected_source) != self.stage.source.directories[0][1]):
                 raise MovePublicationDeferred()
             _require_retry_stage_rename(src, dst, self.stage)
-            if (not prepared.marker_is_current(binding.path) or not same_path_identity(src, os.fstat(source))
-                    or not same_path_identity(os.path.dirname(src), os.fstat(source_parent))
-                    or not same_path_identity(os.path.dirname(dst), os.fstat(final_parent))
-                    or not binding.parents_are_current(record, os.fstat(source_parent), os.fstat(final_parent))):
+            if not same_path_identity(src, os.fstat(source)):
                 raise MovePublicationDeferred()
+            self.require_current_intent(src, dst, source_parent, final_parent)
             anchored_source = f"/proc/self/fd/{source_parent}/{os.path.basename(src)}"
             anchored_final = f"/proc/self/fd/{final_parent}/{os.path.basename(dst)}"
             try:
@@ -1051,18 +1060,37 @@ class _DirectoryNativePublication:
                 self.placement.reject_rename(confirmed_destination_conflict=True)
                 self.placement.clear_rejection()
                 raise
-            if unavailable is not None:
-                self.placement.reject_rename(unavailable)
-                self.placement.clear_rejection()
-                raise NativeDirectoryFallbackDeferred() from unavailable
-            self.published = True
-            return True, None
+            if unavailable is None:
+                self.published = "strict"
+            return True, unavailable
+
+    def attempt_owned(self, src: str, dst: str, tracker: _MoveMutationTracker | None) -> None:
+        try:
+            unavailable = rename_owned_directory(src, dst, tracker, retry_stage=self.stage, native=self)
+        except FileExistsError:
+            self.placement.reject_rename(confirmed_destination_conflict=True)
+            self.placement.clear_rejection()
+            raise
+        except MovePublicationDeferred:
+            self.placement.reject_rename(confirmed_before_directory_rename=True)
+            self.placement.clear_rejection()
+            raise
+        except OSError:
+            # An uncertain syscall result belongs to journal recovery. Do not
+            # keep trying to withdraw an intent whose Stage may have moved.
+            self.placement.finish_rename()
+            raise
+        if unavailable is not None:
+            self.placement.reject_rename(unavailable)
+            self.placement.clear_rejection()
+            raise NativeDirectoryFallbackDeferred() from unavailable
+        self.published = "owned"
 
 
 def rename_owned_directory(
         src: str, dst: str,
         mutation_tracker: Optional[_MoveMutationTracker] = None,
-        *, retry_stage: RetryStageRename | None = None,
+        *, retry_stage: RetryStageRename | None = None, native: _DirectoryNativePublication | None = None,
 ) -> Optional[OSError]:
     """Move a real directory over our empty, exclusively created directory.
 
@@ -1142,6 +1170,8 @@ def rename_owned_directory(
                     if stamp[0] != source_stat.st_dev or os.path.ismount(directory):
                         raise OSError(errno.EXDEV, "nested mount in staging tree", directory)
             _require_retry_stage_rename(src, dst, retry_stage)
+        if native is not None:
+            native.require_current_intent(src, dst, source_parent_fd, destination_parent_fd)
         try:
             os.rename(source_name, destination_name,
                       src_dir_fd=source_parent_fd, dst_dir_fd=destination_parent_fd)
@@ -1149,6 +1179,10 @@ def rename_owned_directory(
             if is_no_replace_capability_error(error):
                 rename_error = error
             raise
+        if native is not None:
+            # The retained intent verifies exact Final and both parents on
+            # the placement worker before it publishes completion.
+            return None
         published = os.stat(destination_name, dir_fd=destination_parent_fd, follow_symlinks=False)
         if not os.path.samestat(published, source_stat) or \
                 not same_path_identity(source_parent, os.fstat(source_parent_fd)) or \
@@ -1225,6 +1259,8 @@ def rename_staging_no_replace(
         directory_publication: _DirectoryNativePublication | None = None,
 ) -> Optional[OSError]:
     """Try strict native rename, then the explicitly bounded directory move."""
+    if directory_publication is not None and (fallback := directory_publication.placement.settled_fallback) is not None:
+        return fallback
     enabled = mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled()
 
     def record(method: str, attempt: int, started: Optional[int], error: Optional[BaseException],
@@ -1258,7 +1294,10 @@ def rename_staging_no_replace(
         return unavailable
     started = publication_clock(enabled)
     try:
-        if retry_stage is None:
+        if directory_publication is not None and attempted:
+            directory_publication.attempt_owned(src, dst, mutation_tracker)
+            unavailable = None
+        elif retry_stage is None:
             unavailable = rename_owned_directory(src, dst, mutation_tracker)
         else:
             unavailable = rename_owned_directory(src, dst, mutation_tracker, retry_stage=retry_stage)
@@ -1357,7 +1396,7 @@ def _try_publish_native_stage(
             tracker.mutated()
         record("publish")
         if directory is not None and directory.published:
-            raise NativeDirectorySettlementDeferred()
+            raise NativeDirectorySettlementDeferred(used_owned_reservation=directory.published == "owned")
         if intent is not None:
             raise NativeChildMoveDeferred(NativeChildPublishStep.SETTLE)
         try:

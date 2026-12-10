@@ -228,6 +228,9 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
     def continuation_is_current(self) -> bool:
         return self._scope_epoch_current() and self.admission_is_current()
 
+    def native_directory_admission_current(self) -> bool:
+        return self._scope_epoch_current()
+
     def private_copy_root(self, source: str, dest: str, source_kind: int) -> Optional[str]:
         if self._copy is None or not self._copy.available() or not stat.S_ISDIR(source_kind):
             return None

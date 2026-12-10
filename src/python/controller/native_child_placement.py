@@ -227,11 +227,13 @@ class NativeChildPlacement:
         self.fallback = None
         self.close_anchors()
 
-    def reject_rename(self, fallback: OSError | None = None, *, confirmed_destination_conflict: bool = False) -> None:
+    def reject_rename(self, fallback: OSError | None = None, *, confirmed_destination_conflict: bool = False,
+                      confirmed_before_directory_rename: bool = False) -> None:
         prepared = self.prepared
         if prepared is not None and prepared.record is not None:
             self._clear_rejected = lambda: self.binding.clear_rejected(
                 prepared, confirmed_destination_conflict=confirmed_destination_conflict,
+                confirmed_before_directory_rename=confirmed_before_directory_rename,
             )
         self.prepared = None
         self.fallback = fallback

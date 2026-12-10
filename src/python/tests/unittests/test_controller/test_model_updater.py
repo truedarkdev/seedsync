@@ -186,17 +186,25 @@ class TestModelUpdater(unittest.TestCase):
         boundary.bind_move_invalidation(pair_id, name, 1, fence)
         completed_at = datetime.now()
         accumulator.finish_root_invalidation(pair_id, name, fence, True, completed_at)
-        self.assertIsNone(boundary.completed_folder_presentation(remote, None))
+        move = boundary.completed_folder_move()
+        self.assertIsNotNone(move)
+        holds = updater._ModelUpdater__final_folder_presentations
+        holds.record_completed(file_id, model.published_file(file_id), remote, None, move, accumulator)
+        self.assertNotIn(file_id, holds)
 
         terminal = copy(candidate)
         terminal.state = ModelFile.State.DOWNLOADED
         terminal.complete_local_coverage = True
         model.add_file(terminal)
-        retained = boundary.completed_folder_presentation(remote, None)
-        self.assertIsNotNone(retained)
-        updater._ModelUpdater__final_folder_presentations[file_id] = retained
+        holds.record_completed(file_id, model.published_file(file_id), remote, None, move, accumulator)
+        self.assertIn(file_id, holds)
+
         def preserve(row=candidate, source=remote, local=None):
-            return updater._keep_final_folder_presentation(model, terminal, row, source, local, retained)
+            return holds.should_keep(
+                terminal, row, model.published_file(file_id), source, local,
+                scans=accumulator, current_binding=updater._completed_folder_move_binding,
+                explicitly_stopped=False,
+            )
         self.assertTrue(preserve())
         self.assertFalse(preserve(source=copy(remote)))
         replaced_remote = SystemFile(name, 100, True)
@@ -233,8 +241,8 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(accumulator.awaits_post_move_scan(pair_id, name, 1, fence))
         self.assertTrue(preserve())
         self.assertFalse(preserve(local=fresh_local))
-        updater._retire_final_folder_presentations(builder)
-        self.assertIn(file_id, updater._ModelUpdater__final_folder_presentations)
+        self.assertFalse(holds.retire(accumulator, updater._completed_folder_move_binding))
+        self.assertIn(file_id, holds)
 
         # A fresh complete result can confirm absence without changing the
         # old raw source bucket. A previously held row still needs a rebuild.
@@ -247,11 +255,9 @@ class TestModelUpdater(unittest.TestCase):
         )], {pair_id})
         self.assertFalse(preserve())
         self.assertFalse(builder.has_changes())
-        with patch.object(builder, "request_rebuild", wraps=builder.request_rebuild) as rebuild:
-            updater._retire_final_folder_presentations(builder)
-            updater._retire_final_folder_presentations(builder)
-        rebuild.assert_called_once_with()
-        self.assertTrue(builder.has_changes())
+        self.assertTrue(holds.retire(accumulator, updater._completed_folder_move_binding))
+        self.assertFalse(holds.retire(accumulator, updater._completed_folder_move_binding))
+        self.assertNotIn(file_id, holds)
 
     def test_malformed_first_marker_during_inflight_uses_prior_fresh_witness(self):
         from controller.scan import ActiveScanner

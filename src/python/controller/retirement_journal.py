@@ -699,10 +699,20 @@ class NativeRenameBinding:
                                              and not path_exists(final)))
                 and (not require_single_link or leaf_current(os.lstat(source))))
 
-    def clear_rejected(self, prepared: PreparedNativeRename, *, confirmed_destination_conflict: bool = False) -> bool:
+    def clear_rejected(self, prepared: PreparedNativeRename, *, confirmed_destination_conflict: bool = False,
+                       confirmed_before_directory_rename: bool = False) -> bool:
         record, marker = prepared.record, prepared.marker
-        if (record is None or marker is None or not self._binding_current(record) or not self._matches(self.source, record)
-                or (not confirmed_destination_conflict and path_exists(self.final)) or read(self.path) != record):
+        if record is None or marker is None or not self._binding_current(record):
+            return False
+        # A live owned fallback can prove it stopped before the rename. Its
+        # exact Stage directory may have acquired a new child in that interval.
+        if confirmed_before_directory_rename:
+            if not self.directory or path_identity(self.source) != record["source_identity"]:
+                return False
+        elif not self._matches(self.source, record):
+            return False
+        if ((confirmed_before_directory_rename or not confirmed_destination_conflict) and path_exists(self.final)
+                or read(self.path) != record):
             return False
         self._retire_marker(marker)
         return True

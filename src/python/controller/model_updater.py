@@ -106,6 +106,7 @@ from .root_publication import (
 )
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
+from .final_folder_presentation import CompletedFolderMove, FinalFolderPresentationHolds, MoveBinding, MoveFence
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
     ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
@@ -3244,14 +3245,13 @@ class _ModelUpdateTimedModelLock:
         return suppressed
 
 
-def _move_publication_binding(controller: object, file: ModelFile) -> tuple[object, ...]:
+def _move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:
     epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
     pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
     paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
-    pair_id = file.path_pair_id
     pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
     return (
-        epochs.get(file.file_id, 0) if isinstance(epochs, dict) else None,
+        epochs.get(file_id, 0) if isinstance(epochs, dict) else None,
         getattr(controller, "_Controller__path_pair_refresh_generation", None),
         getattr(pair, "local_path", None) if pair_id is not None else
             getattr(controller, "_Controller__legacy_local_path", None),
@@ -3262,25 +3262,6 @@ def _move_publication_binding(controller: object, file: ModelFile) -> tuple[obje
 
 def _copy_publication_source(file: object) -> tuple[object, ...]:
     return getattr(file, "remote_size", None), getattr(file, "remote_modified_timestamp", None)
-
-
-def _published_folder_complete(file: object, file_id: str) -> bool:
-    return (
-        isinstance(file, ModelFile) and file.file_id == file_id and file.parent is None and file.is_dir
-        and file.state == ModelFile.State.DOWNLOADED and file.complete_local_coverage
-        and file.remote_present and not file.explicitly_stopped
-    )
-
-
-@dataclass(slots=True)
-class _FinalFolderPresentation:
-    published: ModelFile
-    remote: SystemFile
-    local: Optional[SystemFile]
-    fence: tuple[Optional[str], str, int, int]
-    local_session: str
-    binding: tuple[object, ...]
-    withheld_update: bool = False
 
 
 class _AutomaticMoveBoundary:
@@ -3299,11 +3280,11 @@ class _AutomaticMoveBoundary:
         self.__poll_correlation = poll_correlation
         self.__requires_pending_regular = require_pending_regular
         self.native_only = native_only
-        self.__own_fence: Optional[tuple[Optional[str], str, int, int]] = None
+        self.__own_fence: Optional[MoveFence] = None
         self.__final_publication: Optional[tuple] = None
         self.__pending_regular = _pending_regular_proof_current(controller, file.file_id)
         pair_id = file.path_pair_id
-        self.__publication_binding = _move_publication_binding(controller, file)
+        self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
         provider = getattr(controller, "_automatic_root_copy_attempt", None)
         attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
         self.__private_copy = attempt if isinstance(attempt, MoveCopyAttempt) else None
@@ -3550,25 +3531,10 @@ class _AutomaticMoveBoundary:
     def final_publication(self) -> Optional[tuple]:
         return self.__final_publication
 
-    def completed_folder_presentation(
-            self, remote: Optional[SystemFile], local: Optional[SystemFile],
-    ) -> Optional[_FinalFolderPresentation]:
-        """Associate an existing terminal presentation with this completed root move."""
-        file_id = self.__file.file_id
-        if self.__own_fence is None or self.__file.parent is not None or not self.__file.is_dir or \
-                not isinstance(remote, SystemFile) or not remote.is_dir:
+    def completed_folder_move(self) -> Optional[CompletedFolderMove]:
+        if self.__own_fence is None:
             return None
-        accumulator = getattr(self.__controller, "_Controller__progressive_local_scan_state", None)
-        model = getattr(self.__controller, "_Controller__model", None)
-        if not isinstance(accumulator, _ProgressiveScanAccumulator) or not isinstance(model, Model) or \
-                not accumulator.awaits_post_move_scan(*self.__own_fence):
-            return None
-        session = accumulator.session_token
-        published = model.published_file(file_id)
-        if not session or published is None or not _published_folder_complete(published, file_id):
-            return None
-        return _FinalFolderPresentation(published, remote, local, self.__own_fence, session,
-                                        self.__publication_binding)
+        return CompletedFolderMove(self.__own_fence, self.__publication_binding)
 
     def copy_private(self, operation: Callable[[], object]) -> object:
         started_ns = time.monotonic_ns()
@@ -4463,7 +4429,7 @@ class ModelUpdater(_ControllerCoreAccess):
             tuple[str, int, int, int, bool]
         ] = None
         self.__publication_retry_pending = False
-        self.__final_folder_presentations: dict[str, _FinalFolderPresentation] = {}
+        self.__final_folder_presentations = FinalFolderPresentationHolds()
         self.__local_addition_render = OrdinaryLocalAdditionRender()
         self.__child_reconcile_batches: dict[str, _ChildReconcileBatch] = {}
         self.__child_reconcile_requested_this_cycle: set[str] = set()
@@ -4487,58 +4453,13 @@ class ModelUpdater(_ControllerCoreAccess):
             self.__scan_pair_join_emitter = None
         self.__active_progress_trace = ActiveProgressTrace(self.__scan_pair_join_emitter)
 
-    def _final_folder_presentation_current(
-            self, file_id: str, retained: _FinalFolderPresentation, accumulator: object,
-    ) -> bool:
+    def _completed_folder_move_binding(self, file_id: str, pair_id: Optional[str]) -> Optional[MoveBinding]:
         controller = self._controller
-        if not (
-            file_id in controller._Controller__current_process_final_publication_file_ids
-            and file_id in controller._Controller__persist.final_move_succeeded_file_names
-            and not getattr(controller, "_Controller__path_pair_refresh_requested", False)
-            and _move_publication_binding(controller, retained.published) == retained.binding
-            and isinstance(accumulator, _ProgressiveScanAccumulator)
-            and accumulator.session_token == retained.local_session
-        ):
-            return False
-        if accumulator.awaits_post_move_scan(*retained.fence):
-            return True
-        pair_id, root_name, move_generation, _ = retained.fence
-        if not retained.withheld_update or accumulator.has_root_move_invalidation(pair_id, root_name):
-            return False
-        # A root-only scan can release the move fence before Builder adopts
-        # its Local source. An established hold can still cover the old input.
-        completed = accumulator.completed_pair_token(pair_id)
-        return completed is None or completed[1] <= move_generation
-
-    def _retire_final_folder_presentations(self, builder: ModelBuilder) -> None:
-        accumulator = getattr(self._controller, "_Controller__progressive_local_scan_state", None)
-        rebuild = False
-        for file_id, retained in tuple(self.__final_folder_presentations.items()):
-            if not self._final_folder_presentation_current(file_id, retained, accumulator):
-                self.__final_folder_presentations.pop(file_id)
-                rebuild = rebuild or retained.withheld_update
-        if rebuild:
-            # Fresh Local can be byte-for-byte identical to the pre-move partial
-            # scan. Render it even if the scanner comparison would be a no-op.
-            builder.request_rebuild()
-
-    def _keep_final_folder_presentation(
-            self, model: Model, old_file: ModelFile, candidate: ModelFile,
-            admitted_remote: Optional[SystemFile], local: Optional[SystemFile], retained: _FinalFolderPresentation,
-    ) -> bool:
-        file_id = candidate.file_id
-        accumulator = getattr(self._controller, "_Controller__progressive_local_scan_state", None)
-        if (candidate.state != ModelFile.State.DEFAULT or not candidate.is_dir or candidate.parent is not None
-                or not candidate.remote_present or candidate.complete_local_coverage or candidate.explicitly_stopped
-                or admitted_remote is not retained.remote or local is not retained.local
-                or not self._final_folder_presentation_current(file_id, retained, accumulator)
-                or not _published_folder_complete(old_file, file_id)
-                or not _published_folder_complete(model.published_file(file_id), file_id)
-                or _copy_publication_source(candidate) != _copy_publication_source(retained.published)
-                or self._controller._Controller__is_explicitly_stopped(candidate.full_path, candidate.path_pair_id)):
-            return False
-        retained.withheld_update = True
-        return True
+        if (file_id in controller._Controller__current_process_final_publication_file_ids
+                and file_id in controller._Controller__persist.final_move_succeeded_file_names
+                and not getattr(controller, "_Controller__path_pair_refresh_requested", False)):
+            return _move_publication_binding(controller, file_id, pair_id)
+        return None
 
     @staticmethod
     def _current_pair_scan_token(process: ScannerProcess, pair_id: str, token: object) -> bool:
@@ -7122,8 +7043,24 @@ class ModelUpdater(_ControllerCoreAccess):
                 return
             moving = getattr(controller, "_has_active_root_copy", None)
             if callable(moving):
-                file.final_move_active = moving(file, _move_publication_binding(controller, file),
-                                                _copy_publication_source(file)) is True
+                file.final_move_active = moving(
+                    file, _move_publication_binding(controller, file.file_id, file.path_pair_id),
+                    _copy_publication_source(file),
+                ) is True
+
+        def local_move_scans() -> Optional[_ProgressiveScanAccumulator]:
+            scans = getattr(controller, "_Controller__progressive_local_scan_state", None)
+            return scans if isinstance(scans, _ProgressiveScanAccumulator) else None
+
+        def keep_completed_folder(old: ModelFile, candidate: ModelFile,
+                                  remote: Optional[SystemFile], local: Optional[SystemFile]) -> bool:
+            return self.__final_folder_presentations.should_keep(
+                old, candidate, model.published_file(candidate.file_id), remote, local,
+                scans=local_move_scans(), current_binding=self._completed_folder_move_binding,
+                explicitly_stopped=controller._Controller__is_explicitly_stopped(
+                    candidate.full_path, candidate.path_pair_id,
+                ),
+            )
 
         def aggregate_id_set(value: object) -> set[object]:
             if not isinstance(value, (set, frozenset, list, tuple)):
@@ -7223,8 +7160,12 @@ class ModelUpdater(_ControllerCoreAccess):
         _sync_transient_final_sources(controller)
         latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
         latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
-        if self.__final_folder_presentations:
-            self._retire_final_folder_presentations(model_builder)
+        if self.__final_folder_presentations and self.__final_folder_presentations.retire(
+            local_move_scans(), self._completed_folder_move_binding,
+        ):
+            # Fresh Local can match the pre-move partial scan. Render it even
+            # when the scanner comparison would otherwise be a no-op.
+            model_builder.request_rebuild()
         _private_terminal_scan(controller, latest_remote_scan, "remote")
         _private_terminal_scan(controller, latest_local_scan)
         latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
@@ -9865,10 +9806,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 ModelFile.build_file_id(name, path_pair_id)
                 for path_pair_id, name in progressive_joint_delta_keys
             }
-            held_delta_keys = {
-                (record.published.path_pair_id, record.published.name)
-                for file_id, record in self.__final_folder_presentations.items() if file_id in delta_file_ids
-            }
+            held_delta_keys = self.__final_folder_presentations.selected_keys(delta_file_ids)
             held_local_sources = {
                 (file.path_pair_id, file.name): file for file in progressive_local_delta_files
                 if (file.path_pair_id, file.name) in held_delta_keys
@@ -9919,15 +9857,14 @@ class ModelUpdater(_ControllerCoreAccess):
                             publication.add(new_file, structural_identity_for(new_file))
                         else:
                             old_file = model.get_file(file_id)
-                            retained = self.__final_folder_presentations.get(file_id)
-                            if retained is not None:
+                            if file_id in self.__final_folder_presentations:
                                 key = (new_file.path_pair_id, new_file.name)
                                 # A presence-only delta can carry a filtered
                                 # clone. Only completed Remote adoption can
                                 # supersede the admitted terminal source.
-                                if self._keep_final_folder_presentation(
-                                    model, old_file, new_file, model_builder.get_remote_source_root(file_id),
-                                    held_local_sources.get(key), retained,
+                                if keep_completed_folder(
+                                    old_file, new_file, model_builder.get_remote_source_root(file_id),
+                                    held_local_sources.get(key),
                                 ):
                                     continue
                             floor_disposition, _ = apply_candidate_completion_floor(new_file)
@@ -11688,11 +11625,15 @@ class ModelUpdater(_ControllerCoreAccess):
                             except Exception:
                                 # Presentation metadata is optional after a successful move.
                                 pass
-                            if file.is_dir:
+                            if file.is_dir and file.parent is None and isinstance(model, Model):
                                 try:
-                                    presentation = boundary.completed_folder_presentation(*candidate_source_roots(file))
-                                    if presentation is not None:
-                                        self.__final_folder_presentations[file.file_id] = presentation
+                                    move = boundary.completed_folder_move()
+                                    scans = local_move_scans()
+                                    if move is not None and scans is not None:
+                                        remote, local = candidate_source_roots(file)
+                                        self.__final_folder_presentations.record_completed(
+                                            file.file_id, model.published_file(file.file_id), remote, local, move, scans,
+                                        )
                                 except Exception:
                                     controller.logger.debug("Ignoring completed folder presentation failure", exc_info=True)
                         if trace_pending_decision or file.file_id == selected_pending_id:
@@ -12073,12 +12014,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 for diff in timed_model_diff_application():
                     old_file = getattr(diff, "old_file", None)
                     new_file = getattr(diff, "new_file", None)
-                    if (self.__final_folder_presentations and diff.change == ModelDiff.Change.UPDATED
+                    if (diff.change == ModelDiff.Change.UPDATED
                             and isinstance(old_file, ModelFile) and isinstance(new_file, ModelFile)
-                            and (terminal := self.__final_folder_presentations.get(new_file.file_id)) is not None
-                            and self._keep_final_folder_presentation(
-                                model, old_file, new_file, *candidate_source_roots(new_file), terminal,
-                            )):
+                            and new_file.file_id in self.__final_folder_presentations
+                            and keep_completed_folder(old_file, new_file, *candidate_source_roots(new_file))):
                         # The scan still owns the candidate facts. Keep the
                         # already committed terminal row until Local catches up.
                         continue
