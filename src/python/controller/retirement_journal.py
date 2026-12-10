@@ -40,7 +40,8 @@ _MARKER_NAME = re.compile(r"\.seedsync-retirement-[0-9a-f]{64}\.json")
 _NATIVE_PENDING_NAME = re.compile(r"\.seedsync-retirement-native-([0-9a-f]{64})-[0-9a-f]{64}\.pending")
 _CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 NATIVE_DIRECTORY_MANIFEST_LIMIT = 128
-MAX_COPY_RECOVERY_FINAL_ENTRIES = 2048
+MAX_COPY_RECOVERY_FINAL_ENTRIES = 16_384
+MAX_COPY_RECOVERY_PENDING_ENTRIES = 2_048
 
 
 class RetirementRecord(TypedDict):
@@ -460,13 +461,45 @@ class PreparedCopyRecovery:
 
     def confirm(self, *, max_entries: int | None = None, layout_is_disjoint: Callable[[], bool] | None = None) -> bool:
         # Always verify Final in the publishing operation that uses this proof.
-        observed = [] if max_entries is not None else None
-        return (self.namespace_is_current()
-                and source_tree_snapshot(self.destination, max_entries=max_entries,
-                                         observed=observed).hex() == self.record["final_snapshot"]
+        if not self.namespace_is_current():
+            return False
+        matches, observed = self._observe_final(max_entries, stream_large=max_entries is not None)
+        return (matches
                 and (layout_is_disjoint is None or layout_is_disjoint())
                 and self.namespace_is_current()
-                and (observed is None or all(file_stamp(os.lstat(path)) == stamp for path, stamp in observed)))
+                and (max_entries is None or self._observations_are_current(observed, max_entries)))
+
+    def _observe_final(
+            self, max_entries: int | None, *, stream_large: bool,
+    ) -> tuple[bool, list[tuple[str, tuple[int, ...]]] | None]:
+        limit = max_entries
+        if stream_large:
+            assert max_entries is not None
+            limit = min(max_entries, MAX_COPY_RECOVERY_PENDING_ENTRIES)
+        observed = [] if limit is not None else None
+        try:
+            snapshot = source_tree_snapshot(self.destination, max_entries=limit, observed=observed)
+        except _CopyRecoveryTreeLimit:
+            if not stream_large or limit == max_entries:
+                raise
+        else:
+            return snapshot.hex() == self.record["final_snapshot"], observed
+        # Existing small proofs retain exact stamps. Larger trees reuse the
+        # legacy sorted digest and repeat the walk for late verification.
+        observed = None
+        snapshot = source_tree_snapshot(self.destination, max_entries=max_entries,
+                                        max_pending_entries=MAX_COPY_RECOVERY_PENDING_ENTRIES)
+        return snapshot.hex() == self.record["final_snapshot"], observed
+
+    def _observations_are_current(self, observed: list[tuple[str, tuple[int, ...]]] | None, max_entries: int) -> bool:
+        if observed is not None:
+            return all(file_stamp(os.lstat(path)) == stamp for path, stamp in observed)
+        try:
+            snapshot = source_tree_snapshot(self.destination, max_entries=max_entries,
+                                            max_pending_entries=MAX_COPY_RECOVERY_PENDING_ENTRIES)
+        except _CopyRecoveryTreeLimit:
+            return False
+        return snapshot.hex() == self.record["final_snapshot"]
 
     def confirm_bounded(self, layout_is_disjoint: Callable[[], bool]) -> bool | None:
         """A larger tree stays on the legacy route, independently of a failed proof."""
@@ -556,10 +589,10 @@ def prepare_copy_recovery(
                                     detached_confirmation=detached)
     if detached and not deleting:
         return prepared
-    entries: list[tuple[str, tuple[int, ...]]] = []
+    limit = MAX_COPY_RECOVERY_FINAL_ENTRIES if detached else NATIVE_DIRECTORY_MANIFEST_LIMIT
 
     def require_entries_current() -> None:
-        if any(file_stamp(os.lstat(candidate)) != stamp for candidate, stamp in entries):
+        if not prepared._observations_are_current(entries, limit):
             raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
 
     def require_rename_current() -> None:
@@ -567,18 +600,13 @@ def prepare_copy_recovery(
         if not layout_is_disjoint():
             raise OSError(errno.EAGAIN, "copy retirement layout changed during settlement", dst)
 
-    def verify_final() -> None:
-        entries.clear()
-        limit = MAX_COPY_RECOVERY_FINAL_ENTRIES if detached else NATIVE_DIRECTORY_MANIFEST_LIMIT
-        if source_tree_snapshot(destination, max_entries=limit,
-                                observed=entries).hex() != record["final_snapshot"]:
-            raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
-        require_entries_current()
-
     try:
-        verify_final()
+        matches, entries = prepared._observe_final(limit, stream_large=detached)
     except _CopyRecoveryTreeLimit:
         return None
+    if not matches:
+        raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
+    require_entries_current()
     if deleting:
         # A successor belongs to this worker only after the parent sync and
         # exact record check. Its fresh Final proof precedes the final permit.
@@ -1163,9 +1191,10 @@ class SourceTreeDigest:
 
 def _read_source_tree(
         path: str, record: Callable[[str, os.stat_result, str | None], None], *, max_entries: int | None = None,
+        max_pending_entries: int | None = None,
 ) -> os.stat_result:
-    # Charge discovered children before sorting. The proof and pending work
-    # share one entry budget even for a single very wide directory.
+    # Charge discovered children before sorting, including any siblings already
+    # pending. Total work and transient traversal storage have separate bounds.
     remaining = max_entries - 1 if max_entries is not None else None
     if remaining is not None and remaining < 0:
         raise _CopyRecoveryTreeLimit()
@@ -1182,6 +1211,8 @@ def _read_source_tree(
             with os.scandir(candidate) as entries:
                 names = []
                 for entry in entries:
+                    if max_pending_entries is not None and len(pending) + len(names) >= max_pending_entries:
+                        raise _CopyRecoveryTreeLimit()
                     if remaining is not None:
                         if remaining == 0:
                             raise _CopyRecoveryTreeLimit()
@@ -1195,6 +1226,7 @@ def _read_source_tree(
 
 def source_tree_snapshot(
         path: str, ignore_root_ctime: bool = False, *, max_entries: int | None = None,
+        max_pending_entries: int | None = None,
         observed: list[tuple[str, tuple[int, ...]]] | None = None,
 ) -> bytes:
     """Return stable, no-follow source evidence before source deletion."""
@@ -1205,7 +1237,7 @@ def source_tree_snapshot(
             observed.append((path if relative == "." else os.path.join(path, relative), file_stamp(info)))
         digest.update(retirement_entry(relative, info, target, ignore_root_ctime=ignore_root_ctime))
 
-    _read_source_tree(path, record, max_entries=max_entries)
+    _read_source_tree(path, record, max_entries=max_entries, max_pending_entries=max_pending_entries)
     return digest.digest()
 
 

@@ -10,8 +10,9 @@ import pytest
 from controller import retirement_journal as journal
 
 
-def test_retirement_tree_budget_stops_during_wide_directory_enumeration(tmp_path, monkeypatch):
-    limit = journal.MAX_COPY_RECOVERY_FINAL_ENTRIES
+@pytest.mark.parametrize("budget", ["max_entries", "max_pending_entries"])
+def test_retirement_tree_budget_stops_during_wide_directory_enumeration(tmp_path, monkeypatch, budget):
+    limit = journal.MAX_COPY_RECOVERY_PENDING_ENTRIES
     for index in range(limit + 64):
         (tmp_path / f"child_{index}").touch()
     original = os.scandir
@@ -32,8 +33,8 @@ def test_retirement_tree_budget_stops_during_wide_directory_enumeration(tmp_path
     with monkeypatch.context() as patch:
         patch.setattr(journal.os, "scandir", observe_scan)
         with pytest.raises(journal._CopyRecoveryTreeLimit):
-            journal.source_tree_snapshot(str(tmp_path), max_entries=limit, observed=observed)
-    assert discovered == limit
+            journal.source_tree_snapshot(str(tmp_path), observed=observed, **{budget: limit})
+    assert discovered == limit + (budget == "max_pending_entries")
     assert [path for path, _ in observed] == [str(tmp_path)]
 
 
@@ -50,6 +51,9 @@ def test_retirement_tree_snapshot_preserves_sorted_depth_first_digest(tmp_path):
         expected.update(journal.retirement_entry(native_relative, (tmp_path / relative).lstat(), None))
     path = str(tmp_path)
     assert journal.source_tree_snapshot(path, max_entries=len(relative_paths)) == expected.digest()
+    assert journal.source_tree_snapshot(path, max_pending_entries=4) == expected.digest()
+    with pytest.raises(journal._CopyRecoveryTreeLimit):
+        journal.source_tree_snapshot(path, max_pending_entries=3)
     assert journal.source_tree_witness(path).snapshot == expected.digest()
 
 
