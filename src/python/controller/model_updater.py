@@ -5964,7 +5964,8 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
         accumulator = _ensure_progressive_scan_state(controller, side, bind_current_session=False)
         setattr(controller, "_Controller__progressive_{}_scan_state_eager".format(side), False)
         session_token = getattr(process, "session_token", None)
-        session_changed = accumulator.session_token is not None and accumulator.session_token != session_token
+        binding_changed = accumulator.session_token != session_token
+        session_changed = accumulator.session_token is not None and binding_changed
         before_details: Optional[dict[str, object]] = None
         before_authority_state: Optional[object] = None
         if trace_enabled:
@@ -6072,6 +6073,12 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
             terminal_observer=terminal_observer if terminal_selected is not None else None,
             publication_observer=resolve_final_publications if side == "local" else None,
         )
+        # Stage digests after applying queued authority. The scanner retains these
+        # hints across admissions, so an idle tick has nothing to republish.
+        if side == "remote" and (events or binding_changed):
+            process.set_accepted_root_fingerprints(
+                accumulator.accepted_root_fingerprints() if accumulator.session_token == session_token else {},
+            )
         if terminal_selected is not None:
             try:
                 target, selected_pair, selected_name = terminal_selected
@@ -6166,27 +6173,6 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
                 )
         return result
     return None
-
-
-def _sync_remote_scan_root_fingerprint_hints(controller: "Controller") -> None:
-    """Publish digests only after queued remote authority has been drained.
-
-    A remote scan can begin as soon as its previous result is queued.  Sending
-    hints before that result is applied can therefore bind the next scan to an
-    older committed tree while the accumulator advances to a newer one in the
-    same update.  The returned unchanged marker would then be valid for the
-    hint it received but (correctly) fail the newer authority check.
-    """
-    accumulator = getattr(controller, "_Controller__progressive_remote_scan_state", None)
-    process = getattr(controller, "_Controller__remote_scan_process", None)
-    setter = getattr(process, "set_accepted_root_fingerprints", None)
-    if not isinstance(accumulator, _ProgressiveScanAccumulator) or not callable(setter):
-        return
-    process_session = getattr(process, "session_token", None)
-    setter(
-        accumulator.accepted_root_fingerprints()
-        if accumulator.session_token == process_session else {}
-    )
 
 
 def _merge_targeted_legacy_scan_files(
@@ -9563,16 +9549,11 @@ class ModelUpdater(_ControllerCoreAccess):
         controller._Controller__progressive_remote_scan_session_changed = False
 
         stage_timer.switch(DURATION_MODEL_UPDATE_SCAN_INTAKE)
-        # Drain the latest scan results before publishing derived hints for a
-        # future scan.  Otherwise a queued full snapshot can advance the
-        # committed authority after its successor has already received an old
-        # digest (see _sync_remote_scan_root_fingerprint_hints).
         _sync_transient_final_sources(controller)
         latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
         latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
         _private_terminal_scan(controller, latest_remote_scan, "remote")
         _private_terminal_scan(controller, latest_local_scan)
-        _sync_remote_scan_root_fingerprint_hints(controller)
         latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
         try:
             selected = _private_terminal_target()
