@@ -12595,7 +12595,7 @@ class Controller:
             self, file: ModelFile, command: "Controller.Command",
             intent: Optional[DeferredQueueIntent],
     ) -> tuple[DeferredQueueIntent, bool]:
-        """Create a candidate intent, fencing an unavailable stop read."""
+        """Check Stop before a new intent can acquire or restore a physical claim."""
         if intent is not None:
             return intent, False
         candidate = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
@@ -12761,19 +12761,19 @@ class Controller:
     def __queue_collision_preflight(
             self, file: ModelFile, command: "Controller.Command",
             intent: Optional[DeferredQueueIntent],
-            *, known_clear_file_id: str | None = None,
-    ) -> tuple[str, str, Optional[DeferredQueueIntent]]:
+            *, collision: QueueCollisionObservation | None = None,
+    ) -> tuple[str, str, Optional[DeferredQueueIntent], QueueCollisionObservation | None]:
         """Settle a stopped-root collision before exclusions or LFTP."""
         preparation = getattr(self, "_Controller__collision_preparation", None)
         if preparation is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id):
             if isinstance(preparation.intent, DeferredQueueIntent) and preparation.intent.file_id == file.file_id:
-                return self.__queue_collision_wait(preparation.intent, command)
-            return "reject", "collision_claim_identity_unknown", intent
+                return (*self.__queue_collision_wait(preparation.intent, command), collision)
+            return "reject", "collision_claim_identity_unknown", intent, collision
         cancellation = getattr(self, "_Controller__collision_settlement", None)
         if cancellation is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id):
             if intent is not None and self.__deferred_collision_claim_match(intent) is True:
-                return self.__queue_collision_wait(intent, command)
-            return "reject", "collision_claim_identity_unknown", intent
+                return (*self.__queue_collision_wait(intent, command), collision)
+            return "reject", "collision_claim_identity_unknown", intent, collision
         active_claim = getattr(self, "_Controller__collision_compare_claim", None)
         claim_match: Optional[bool] = False
         if active_claim is not None:
@@ -12781,23 +12781,23 @@ class Controller:
                 file, command, intent,
             )
             if stop_state_unknown:
-                return "reject", "stop_state_unknown", candidate_intent
+                return "reject", "stop_state_unknown", candidate_intent, collision
             claim_match = self.__deferred_collision_claim_match(candidate_intent)
             if claim_match is None:
-                return "reject", "collision_claim_identity_unknown", candidate_intent
+                return "reject", "collision_claim_identity_unknown", candidate_intent, collision
             if claim_match:
                 intent = candidate_intent
         elif getattr(self, "_Controller__collision_compare_future", None) is not None:
             # A future without its owner claim is stale/ambiguous; never
             # admit Queue against that unknown collision worker state.
-            return "reject", "collision_claim_identity_unknown", intent
+            return "reject", "collision_claim_identity_unknown", intent, collision
         if intent is not None and intent.phase in ("rescan", "initial_rescan"):
             rescan_handoff = self.__queue_scoped_rescan_handoff(
                 intent,
                 allow_recoverable_local_root_proof=intent.phase == "rescan",
             )
             if rescan_handoff is None:
-                return "deferred", "scoped_rescan_pending", intent
+                return "deferred", "scoped_rescan_pending", intent, collision
             if intent.phase == "initial_rescan":
                 # Initial readiness is only a model-authority gate. Remove
                 # that intent before collision preflight so cleanup cannot
@@ -12816,65 +12816,57 @@ class Controller:
         # A scan can report no collision while a completed comparison still owns
         # its private claim. Settle the claim before trusting that snapshot.
         if intent is not None and intent.collision_leaf_batch is not None and intent.phase == "collision":
-            return self.__queue_collision_leaf_batch(file, intent)
+            return (*self.__queue_collision_leaf_batch(file, intent), collision)
         if intent is not None and intent.phase == "collision" and claim_match is True:
             claim = getattr(self, "_Controller__collision_compare_claim", None)
             future = getattr(self, "_Controller__collision_compare_future", None)
             if claim is not None or future is not None:
                 if future is not None and not future.done():
-                    return self.__queue_collision_wait(intent, command)
-                return self.__queue_collision_move(file, command, intent)
-        if intent is None and known_clear_file_id == file.file_id:
-            # A resumed Stage wait already checked this exact model root in
-            # the same work turn. The claim and rescan fences above still run.
-            unresolved, terminalizable_ids = False, frozenset()
-        else:
-            try:
-                unresolved = self.__model_builder.has_unresolved_staging_collision(file.file_id)
-                terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-                if type(unresolved) is not bool or not isinstance(terminalizable_ids, (set, frozenset)):
-                    raise TypeError("collision authority unavailable")
-            except Exception:
-                return "reject", "collision_authority_unknown", intent
-        if not unresolved:
+                    return (*self.__queue_collision_wait(intent, command), collision)
+                return (*self.__queue_collision_move(file, command, intent), collision)
+        # A resumed Stage wait can already have checked this model root in
+        # the same work turn. Private claims still take precedence.
+        if collision is None or collision.verified_file_id != file.file_id:
+            collision = observe_queue_collision(file.file_id, self.__model_builder)
+        if collision.verified_file_id != file.file_id:
+            return "reject", "collision_authority_unknown", intent, collision
+        if not collision.unresolved:
             batch = intent.collision_leaf_batch if intent is not None else None
             if batch is not None:
                 if not batch.rescan_requested or not batch.all_retired:
-                    return "reject", "collision_authority_stale", intent
+                    return "reject", "collision_authority_stale", intent, collision
                 try:
                     resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
                     if resolved is None or not batch.is_current(self.__queue_collision_readers(
                             file.file_id, resolved[0], resolved[2], resolved[3], self.__reconciled_remote_path_pair_ids,
                     )):
-                        return "reject", "collision_authority_stale", intent
+                        return "reject", "collision_authority_stale", intent, collision
                 except Exception:
-                    return "reject", "collision_authority_stale", intent
+                    return "reject", "collision_authority_stale", intent, collision
             if intent is not None and intent.phase == "collision":
                 if intent.scoped_rescan_attempts >= 1:
-                    return "reject", "collision_authority_stale", intent
-                return self.__queue_collision_rescan(intent, "collision_state_rescan_required")
+                    return "reject", "collision_authority_stale", intent, collision
+                return (*self.__queue_collision_rescan(intent, "collision_state_rescan_required"), collision)
             self.__queue_collision_observe(file.file_id, command, "clear", "no_unresolved_collision")
-            return "clear", "no_unresolved_collision", intent
+            return "clear", "no_unresolved_collision", intent, collision
         if intent is None:
-            intent, stop_state_unknown = self.__queue_preflight_intent_with_stop_state(
-                file, command, None,
-            )
+            intent, stop_state_unknown = self.__queue_preflight_intent_with_stop_state(file, command, None)
             if stop_state_unknown:
-                return "reject", "stop_state_unknown", intent
+                return "reject", "stop_state_unknown", intent, collision
         try:
             active_compare = self._has_active_collision_comparison(file.full_path, file.path_pair_id)
         except Exception:
             active_compare = False
         future = getattr(self, "_Controller__collision_compare_future", None)
         if active_compare and future is not None and not future.done():
-            return self.__queue_collision_wait(intent, command)
-        if file.file_id in terminalizable_ids:
-            return self.__queue_collision_move(file, command, intent)
+            return (*self.__queue_collision_wait(intent, command), collision)
+        if collision.terminalizable:
+            return (*self.__queue_collision_move(file, command, intent), collision)
         if intent.scoped_rescan_attempts < 1:
-            return self.__queue_collision_rescan(intent, "collision_scan_not_terminalizable")
+            return (*self.__queue_collision_rescan(intent, "collision_scan_not_terminalizable"), collision)
         if file.is_dir:
-            return self.__queue_collision_leaf_batch(file, intent)
-        return "reject", "collision_not_terminalizable", intent
+            return (*self.__queue_collision_leaf_batch(file, intent), collision)
+        return "reject", "collision_not_terminalizable", intent, collision
 
     def __queue_collision_observe(self, file_id: str, command: Command, outcome: str, reason: str) -> None:
         self.__record_queue_readiness_trace(file_id, "queue_preflight_outcome", {
@@ -14418,16 +14410,22 @@ class Controller:
         # A waiting staging Queue uses this early authority check. Ordinary
         # Queue reads collision authority later, in preflight.
         collision = observe_queue_collision(file.file_id, self.__model_builder) \
-            if staging_owner is not None or self.queue_http_wait_trace_enabled() else QueueCollisionObservation()
+            if staging_owner is not None else QueueCollisionObservation()
+        is_dir = file.is_dir
+        remote_available = file.remote_size is not None
+        remote_transferable = file.remote_has_transferable_content
         local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
-        if command.origin == "manual" and not local_root_scan_proof_current and file.is_dir and \
-                not self.is_path_pair_reconciled(file.path_pair_id):
-            local_root_scan_proof_current = self.__queue_missing_root_token(file, probe=True) is not None
+        directory_ready = trace_origin == "auto_queue" or local_root_scan_proof_current
+        if is_dir and not directory_ready:
+            directory_ready = self.is_path_pair_reconciled(file.path_pair_id)
+            if command.origin == "manual" and not directory_ready:
+                local_root_scan_proof_current = self.__queue_missing_root_token(file, probe=True) is not None
+                directory_ready = local_root_scan_proof_current
         self.__record_queue_readiness_trace(file.file_id, "queue_model_boundary", {
             "schema": "queue_readiness.v1",
             "phase": "model_boundary",
             "origin": trace_origin,
-            "is_dir": file.is_dir,
+            "is_dir": is_dir,
             "explicit_stop": stopped_marked,
             "stop_boundary": stop_boundary,
             "already_active": already_active,
@@ -14437,18 +14435,16 @@ class Controller:
             "collision_unresolved": collision.unresolved,
             "collision_terminalizable": collision.terminalizable,
             "local_root_scan_proof_current": local_root_scan_proof_current,
-            "remote_available": file.remote_size is not None,
-            "transferable_remote_content": file.remote_has_transferable_content,
+            "remote_available": remote_available,
+            "transferable_remote_content": remote_transferable,
         })
         route = plan_queue(
-            file,
             already_active=already_active,
             already_dispatched=already_dispatched,
             stop_boundary=stop_boundary,
             retry_after_ambiguity=retry_after_ambiguity,
-            auto_queue=trace_origin == "auto_queue",
-            local_root_proven=local_root_scan_proof_current,
-            path_pair_reconciled=self.is_path_pair_reconciled,
+            remote_available=remote_available, remote_transferable=remote_transferable,
+            is_dir=is_dir, root_directory=is_dir and file.full_path == file.name, directory_ready=directory_ready,
         )
         if staging_owner is not None and (route is not QueueRoute.COLLISION_PREFLIGHT or stop_boundary or
                                           collision.state != "absent" or
@@ -14488,14 +14484,20 @@ class Controller:
                 file,
             )
             return None
-        preflight_outcome, preflight_reason, deferred_queue_intent = self.__queue_collision_preflight(
+        preflight_outcome, preflight_reason, deferred_queue_intent, observed_collision = self.__queue_collision_preflight(
             file, command, None if staging_owner is not None else deferred_queue_intent,
-            known_clear_file_id=file.file_id if staging_owner is not None and collision.authoritative_clear else None,
+            collision=collision,
         )
+        collision = observed_collision or collision
         if preflight_outcome == "deferred":
             assert deferred_queue_intent is not None
             self.__deferred_queue_intents[file.file_id] = deferred_queue_intent
-            self.__trace_queue_admission(file, trace_origin, "deferred", preflight_reason)
+            self.__trace_queue_admission(
+                file, trace_origin, "deferred", preflight_reason,
+                collision_observation=collision.state,
+                collision_unresolved=collision.unresolved if collision.state != "unknown" else None,
+                collision_terminalizable=collision.terminalizable if collision.state != "unknown" else None,
+            )
             return None
         if preflight_outcome == "reject":
             intent_map = self.__deferred_queue_intents
@@ -14907,7 +14909,8 @@ class Controller:
                 )
                 if asynchronous and file.is_dir and file.full_path == file.name and \
                         file.path_pair_id is not None and isinstance(self.__lftp, Lftp):
-                    folder_source = self.__model_builder.get_remote_source_root(file.file_id)
+                    folder_source = staging_guard.remote_root if staging_guard is not None else \
+                        self.__model_builder.get_remote_source_root(file.file_id)
                     if isinstance(folder_source, SystemFile):
                         accepted = self.__progressive_remote_scan_state.accepted_root_source(
                             file.path_pair_id, file.name,

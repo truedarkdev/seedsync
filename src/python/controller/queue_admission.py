@@ -7,10 +7,10 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from lftp import LftpError
-from model import ModelFile
 from transfer import RcloneTransferError
 
 if TYPE_CHECKING:
+    from model import ModelFile
     from system import SystemFile
 
     from .controller import Controller, _FolderQueueAuthority
@@ -93,11 +93,11 @@ class QueueCollisionObservation(NamedTuple):
     state: Literal["unknown", "present", "absent"] = "unknown"
     unresolved: bool = False
     terminalizable: bool = False
-    authoritative_clear: bool = False
+    verified_file_id: str | None = None
 
 
 def observe_queue_collision(file_id: str, builder: ModelBuilder) -> QueueCollisionObservation:
-    """Keep useful diagnostics while distinguishing an exact cleared model root."""
+    """Capture the collision verdict and its exact model identity."""
     unresolved = False
     try:
         raw_unresolved = builder.has_unresolved_staging_collision(file_id)
@@ -108,7 +108,7 @@ def observe_queue_collision(file_id: str, builder: ModelBuilder) -> QueueCollisi
         return QueueCollisionObservation(unresolved=unresolved)
     return QueueCollisionObservation(
         "present" if unresolved else "absent", unresolved, terminalizable,
-        raw_unresolved is False and isinstance(terminalizable_ids, (set, frozenset)),
+        file_id if type(raw_unresolved) is bool and isinstance(terminalizable_ids, (set, frozenset)) else None,
     )
 
 
@@ -159,21 +159,18 @@ def submit_queue(
 
 
 def plan_queue(
-        file: ModelFile, *, already_active: bool, already_dispatched: bool,
-        stop_boundary: bool, retry_after_ambiguity: bool, auto_queue: bool,
-        local_root_proven: bool, path_pair_reconciled: Callable[[str | None], bool],
+        *, already_active: bool, already_dispatched: bool, stop_boundary: bool, retry_after_ambiguity: bool,
+        remote_available: bool, remote_transferable: bool, is_dir: bool, root_directory: bool, directory_ready: bool,
 ) -> QueueRoute:
     if already_dispatched or (already_active and not stop_boundary and not retry_after_ambiguity):
         return QueueRoute.ALREADY_ACCEPTED
-    if file.remote_size is None:
+    if not remote_available:
         return QueueRoute.REMOTE_MISSING
-    if not file.remote_has_transferable_content:
+    if not remote_transferable:
         return QueueRoute.REMOTE_EMPTY
-    if file.is_dir:
-        # Manual Queue requires scan authority. AutoQueue has already selected
-        # the same model authority within this controller turn.
-        if not auto_queue and not path_pair_reconciled(file.path_pair_id) and not local_root_proven:
+    if is_dir:
+        if not directory_ready:
             return QueueRoute.NEEDS_SCAN
-        if file.full_path != file.name:
+        if not root_directory:
             return QueueRoute.NESTED_DIRECTORY
     return QueueRoute.COLLISION_PREFLIGHT

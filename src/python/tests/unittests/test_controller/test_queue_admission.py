@@ -3,16 +3,16 @@ from unittest.mock import Mock
 import pytest
 
 from controller.queue_admission import (
-    QueueCollisionObservation, QueueStagingAuthority, QueueSubmission, invoke_queue, observe_queue_collision,
-    queue_transport_refusal,
+    QueueCollisionObservation, QueueRoute, QueueStagingAuthority, QueueSubmission, invoke_queue,
+    observe_queue_collision, plan_queue, queue_transport_refusal,
 )
 from lftp import LftpError
 from transfer import RcloneTransferError
 
 
 @pytest.mark.parametrize(("unresolved", "terminalizable_ids", "expected"), [
-    (False, set(), QueueCollisionObservation("absent", False, False, True)),
-    (True, {"owned"}, QueueCollisionObservation("present", True, True)),
+    (False, set(), QueueCollisionObservation("absent", False, False, "owned")),
+    (True, {"owned"}, QueueCollisionObservation("present", True, True, "owned")),
     (0, set(), QueueCollisionObservation("absent")),
     (False, [], QueueCollisionObservation("absent")),
     (False, RuntimeError("unavailable"), QueueCollisionObservation()),
@@ -31,6 +31,23 @@ def test_queue_collision_observation_distinguishes_authority_from_diagnostics(
     assert observe_queue_collision("owned", builder) == expected
     builder.has_unresolved_staging_collision.assert_called_once_with("owned")
     builder.get_terminalizable_staging_collision_file_ids.assert_called_once_with()
+
+
+def test_plan_queue_uses_captured_authority_in_route_order():
+    facts = dict(already_active=True, already_dispatched=True, stop_boundary=True, retry_after_ambiguity=True,
+                 remote_available=False, remote_transferable=False, is_dir=True, root_directory=False,
+                 directory_ready=False)
+    assert plan_queue(**facts) is QueueRoute.ALREADY_ACCEPTED
+    facts.update(already_dispatched=False)
+    assert plan_queue(**facts) is QueueRoute.REMOTE_MISSING
+    facts.update(remote_available=True)
+    assert plan_queue(**facts) is QueueRoute.REMOTE_EMPTY
+    facts.update(remote_transferable=True)
+    assert plan_queue(**facts) is QueueRoute.NEEDS_SCAN
+    facts.update(directory_ready=True)
+    assert plan_queue(**facts) is QueueRoute.NESTED_DIRECTORY
+    facts.update(root_directory=True)
+    assert plan_queue(**facts) is QueueRoute.COLLISION_PREFLIGHT
 
 
 @pytest.mark.parametrize(("asynchronous", "returned", "expected"), [

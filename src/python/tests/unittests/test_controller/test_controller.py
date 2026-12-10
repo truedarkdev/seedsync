@@ -38,6 +38,7 @@ from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import LftpOperationOwner, lftp_executor_exception_family
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
+from controller.queue_admission import QueueCollisionObservation
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
 from controller.queue_retry import DeferredQueueRetirement, InitialScanHandoff, InitialScanWait
 from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
@@ -17955,8 +17956,11 @@ class TestController(unittest.TestCase):
         self.assertEqual({correlation}, {entry["corr_id"] for entry in entries})
         model_boundary = next(entry for entry in entries if entry["message"] == "queue_model_boundary")
         self.assertTrue(model_boundary["details"]["explicit_stop"])
-        self.assertTrue(model_boundary["details"]["collision_unresolved"])
-        self.assertFalse(model_boundary["details"]["collision_terminalizable"])
+        self.assertEqual("unknown", model_boundary["details"]["collision_observation"])
+        decision = next(entry for entry in entries if entry["message"] == "queue_final_decision")
+        self.assertTrue(decision["details"]["collision_unresolved"])
+        self.assertFalse(decision["details"]["collision_terminalizable"])
+        self.controller._Controller__model_builder.has_unresolved_staging_collision.assert_called_once_with(root.file_id)
         self.controller._Controller__lftp.queue.assert_not_called()
         for entry in entries:
             self.assertIsNone(entry["file_id"])
@@ -17995,6 +17999,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__deferred_queue_intents[root.file_id] = intent
         self.controller._Controller__queue_collision_preflight = lambda _file, _command, current, **_: (
             "reject", "collision_not_terminalizable", current,
+            QueueCollisionObservation("present", True, False, root.file_id),
         )
 
         self.controller.queue_command(command)
@@ -18085,6 +18090,7 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__deferred_queue_intents[root.file_id] = intent
                 self.controller._Controller__queue_collision_preflight = lambda _file, _command, current, **_: (
                     "reject", "collision_not_terminalizable", current,
+                    QueueCollisionObservation("present", True, False, root.file_id),
                 )
 
                 self.controller.queue_command(command)
@@ -18097,14 +18103,12 @@ class TestController(unittest.TestCase):
                     self.controller._Controller__command_queue.empty(),
                 )
                 self.assertEqual((1, False, 0, True), outcomes[mode])
-                # This fixture replaces collision preflight, so these calls
-                # come from the earlier model-boundary observation only.
+                # This fixture replaces the authoritative collision read.
+                # The diagnostic recorder must never initiate its own read.
                 builder = self.controller._Controller__model_builder
                 for observe in (builder.has_unresolved_staging_collision,
                                 builder.get_terminalizable_staging_collision_file_ids):
-                    self.assertEqual(0 if mode == "off" else 1, observe.call_count)
-                if mode != "off":
-                    builder.has_unresolved_staging_collision.assert_called_once_with(root.file_id)
+                    observe.assert_not_called()
                 if mode == "record_fault":
                     self.assertTrue(faults)
                 elif mode == "on":
@@ -18338,6 +18342,46 @@ class TestController(unittest.TestCase):
         }
         self.controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
         self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+
+    def test_manual_directory_queue_reuses_model_reads_with_diagnostics(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
+        controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        controller._Controller__lftp.queue.return_value = True
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+
+        with patch.object(controller, "queue_http_wait_trace_enabled", return_value=True), patch.object(
+                controller, "is_path_pair_reconciled", wraps=controller.is_path_pair_reconciled,
+        ) as reconciled:
+            controller.queue_command(command)
+            controller._Controller__process_commands()
+
+        controller._Controller__model_builder.has_unresolved_staging_collision.assert_called_once_with(file.file_id)
+        self.assertEqual([file.path_pair_id, file.path_pair_id], [call.args[0] for call in reconciled.call_args_list])
+        controller._Controller__lftp.queue.assert_called_once()
+        callback.on_success.assert_called_once_with()
+
+    def test_manual_directory_queue_collision_read_failure_does_not_retry_for_diagnostics(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
+        controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        read_collision = controller._Controller__model_builder.has_unresolved_staging_collision
+        read_collision.side_effect = [OSError("collision evidence unavailable"), False]
+        callback = MagicMock()
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        command.add_callback(callback)
+
+        with patch.object(controller, "queue_http_wait_trace_enabled", return_value=True):
+            controller.queue_command(command)
+            controller._Controller__process_commands()
+
+        read_collision.assert_called_once_with(file.file_id)
+        controller._Controller__lftp.queue.assert_not_called()
+        callback.on_failure.assert_called_once_with("Queue preflight is not safe", 409)
 
     def test_manual_directory_queue_sync_rejection_preserves_subtree_stops(self):
         root = self._seed_manual_directory_scan_readiness_fixture()
@@ -19658,9 +19702,8 @@ class TestController(unittest.TestCase):
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
-        self.controller._Controller__model_builder.has_unresolved_staging_collision.side_effect = [
-            True, True, False, False,
-        ]
+        collision = self.controller._Controller__model_builder.has_unresolved_staging_collision
+        collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = {
             file.file_id,
         }
@@ -19701,6 +19744,7 @@ class TestController(unittest.TestCase):
             "local": {"pair-a": ("local-test-session", 2)},
             "remote": {"pair-a": ("remote-test-session", 2)},
         }
+        collision.return_value = False
         self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
         self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
         self.controller._Controller__process_commands()
@@ -21197,9 +21241,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
             self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
             self.controller._Controller__persist.stopped_file_names.add(file.file_id)
-            self.controller._Controller__model_builder.has_unresolved_staging_collision.side_effect = [
-                True, True, True, False, False,
-            ]
+            collision = self.controller._Controller__model_builder.has_unresolved_staging_collision
+            collision.return_value = True
             self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = {
                 file.file_id,
             }
@@ -21233,6 +21276,7 @@ class TestController(unittest.TestCase):
             )
             self.assertEqual("rescan", deferred_intent.phase)
 
+            collision.return_value = False
             self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
             self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
             self.controller._Controller__scan_authority_tokens = {
@@ -21698,20 +21742,22 @@ class TestController(unittest.TestCase):
         read_collision = builder.has_unresolved_staging_collision
         read_collision.side_effect = RuntimeError("authority unavailable")
         preflight = self.controller._Controller__queue_collision_preflight
+        clear = QueueCollisionObservation("absent", verified_file_id=root.file_id)
 
-        self.assertEqual(("clear", "no_unresolved_collision", None),
-                         preflight(root, command, None, known_clear_file_id=root.file_id))
+        self.assertEqual(("clear", "no_unresolved_collision", None, clear),
+                         preflight(root, command, None, collision=clear))
         read_collision.assert_not_called()
         peer = ModelFile.build_file_id(root.name, "peer")
         self.assertEqual(("reject", "collision_authority_unknown", None),
-                         preflight(root, command, None, known_clear_file_id=peer))
+                         preflight(root, command, None,
+                                   collision=clear._replace(verified_file_id=peer))[:3])
         read_collision.assert_called_once_with(root.file_id)
 
         # A newly pending private comparison can invalidate clear model
         # evidence even though it has yet to produce a scan-visible collision.
         self.controller._Controller__collision_compare_future = Future()
-        self.assertEqual(("reject", "collision_claim_identity_unknown", None),
-                         preflight(root, command, None, known_clear_file_id=root.file_id))
+        self.assertEqual(("reject", "collision_claim_identity_unknown", None, clear),
+                         preflight(root, command, None, collision=clear))
         read_collision.assert_called_once_with(root.file_id)
 
     def test_queue_stop_failed_restore_stays_terminal_when_already_stopped(self):
