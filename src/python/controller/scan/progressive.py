@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -27,6 +28,16 @@ def _bounded_scan_marker_count(value: object) -> int:
     return max(0, min(value, _SCAN_MARKER_TRACE_COUNT_LIMIT))
 
 
+@dataclass
+class _PairScan:
+    """Uncommitted inventory and outcome for one pair's current generation."""
+
+    generation: int
+    files: dict[str, SystemFile]
+    manifest: Optional[set[str]] = None
+    failed: bool = False
+
+
 class _ProgressiveScanAccumulator:
     """Reconcile manifest/root events without exposing unknown absence."""
 
@@ -42,10 +53,7 @@ class _ProgressiveScanAccumulator:
         # Local scans publish full roots and require no wire serialization.
         self.__retain_remote_fingerprints = retain_remote_fingerprints
         self.__committed_root_fingerprints: dict[Optional[str], dict[str, str]] = {}
-        self.__working: dict[int, dict[Optional[str], dict[str, SystemFile]]] = {}
-        self.__manifests: dict[int, dict[Optional[str], Optional[set[str]]]] = {}
-        self.__active_generation: dict[Optional[str], int] = {}
-        self.__failed_pairs: set[tuple[int, Optional[str]]] = set()
+        self.__scans: dict[Optional[str], _PairScan] = {}
         self.__authoritative_by_pair: dict[Optional[str], dict[str, Optional[SystemFile]]] = {}
         # Accepted regular-root evidence binds timing to the exact admitted object.
         self.__regular_root_observations: dict[tuple[Optional[str], str], tuple[SystemFile, str, int, datetime]] = {}
@@ -217,12 +225,9 @@ class _ProgressiveScanAccumulator:
             except Exception:
                 pass
         self.__session_token = session_token
-        self.__working.clear()
-        self.__manifests.clear()
-        self.__active_generation.clear()
+        self.__scans.clear()
         self.__committed_by_pair.clear()
         self.__committed_pairs.clear()
-        self.__failed_pairs.clear()
         self.__incomplete_pairs.clear()
         self.__recoverable_incomplete_pairs.clear()
         self.__authoritative_by_pair.clear()
@@ -382,10 +387,9 @@ class _ProgressiveScanAccumulator:
         committed = self.__committed_by_pair.get(path_pair_id)
         if committed is not None:
             prune_root(committed)
-        for generation_files in self.__working.values():
-            pair_files = generation_files.get(path_pair_id)
-            if pair_files is not None:
-                prune_root(pair_files)
+        scan = self.__scans.get(path_pair_id)
+        if scan is not None:
+            prune_root(scan.files)
         authoritative = self.__authoritative_by_pair.get(path_pair_id)
         if authoritative is not None:
             prune_root(authoritative)
@@ -461,6 +465,10 @@ class _ProgressiveScanAccumulator:
             and pair_id not in event.unknown_path_pair_ids
         )
 
+    def __generation(self, pair_id: Optional[str]) -> Optional[int]:
+        scan = self.__scans.get(pair_id)
+        return scan.generation if scan is not None else None
+
     def __authoritative_completed_pair_ids_after(
             self, events: Sequence[ScannerResult],
     ) -> set[str]:
@@ -470,14 +478,16 @@ class _ProgressiveScanAccumulator:
         generation or accepted failure revokes an earlier completion before
         anonymous evidence is attributed.
         """
-        generation_by_pair = dict(self.__active_generation)
+        generation_by_pair: dict[str, int] = {}
         completed: set[str] = set()
         for event in events:
             generation = int(getattr(event, "generation", 0))
             for pair_id in set(event.scanned_path_pair_ids).union(event.completed_path_pair_ids):
                 if not isinstance(pair_id, str):
                     continue
-                previous_generation = generation_by_pair.get(pair_id, -1)
+                previous_generation = generation_by_pair.get(pair_id)
+                if previous_generation is None:
+                    previous_generation = self.__generation(pair_id) or 0
                 if generation < previous_generation:
                     continue
                 if generation > previous_generation:
@@ -536,7 +546,7 @@ class _ProgressiveScanAccumulator:
             self, events: Sequence[ScannerResult], session_reset: bool,
     ) -> tuple[dict[str, object], ...]:
         """Build only bounded, fixed-enum marker provenance while tracing is on."""
-        reference_generations = tuple(self.__active_generation.values())
+        reference_generations = tuple(scan.generation for scan in self.__scans.values())
         accepted_hint_count = _bounded_scan_marker_count(sum(
             len(fingerprints)
             for fingerprints in self.__committed_root_fingerprints.values()
@@ -760,7 +770,8 @@ class _ProgressiveScanAccumulator:
                         completed_at is None or datetime_strictly_after(started_at, completed_at) is True
                     )
 
-                previous_generation = self.__active_generation.get(pair_id, -1)
+                scan = self.__scans.get(pair_id)
+                previous_generation = scan.generation if scan is not None else 0
                 event_outcomes = getattr(event, "root_scan_outcomes_by_pair", {})
                 pair_outcomes = event_outcomes.get(pair_id) if isinstance(event_outcomes, dict) else None
                 event_root_names = set()
@@ -888,26 +899,14 @@ class _ProgressiveScanAccumulator:
                         pass
                 if publication_observer is not None:
                     publication_observer(event, pair_id, protected_root_names)
-                if generation > previous_generation:
-                    self.__active_generation[pair_id] = generation
+                if scan is None or generation > previous_generation:
+                    previous = dict(self.__committed_by_pair.get(pair_id, {}))
+                    scan = self.__scans[pair_id] = _PairScan(generation, previous)
                     failed_local_namespaces.pop(pair_id, None)
                     full_snapshot_completed.discard(pair_id)
                     self.__incomplete_pairs.add(pair_id)
                     self.__completed_pairs.discard(pair_id)
                     completed.discard(pair_id)
-                    for old_generation in list(self.__working):
-                        if old_generation < generation:
-                            self.__working[old_generation].pop(pair_id, None)
-                            self.__manifests.get(old_generation, {}).pop(pair_id, None)
-                            self.__failed_pairs.discard((old_generation, pair_id))
-                            if not self.__working[old_generation]:
-                                self.__working.pop(old_generation, None)
-                            if not self.__manifests.get(old_generation):
-                                self.__manifests.pop(old_generation, None)
-                    previous = dict(self.__committed_by_pair.get(pair_id, {}))
-                    self.__working.setdefault(generation, {})[pair_id] = previous
-                    self.__manifests.setdefault(generation, {})[pair_id] = None
-                    self.__failed_pairs.discard((generation, pair_id))
                     self.__authoritative_by_pair.pop(pair_id, None)
                     self.__root_scan_outcomes_by_pair.pop(pair_id, None)
                     self.__regular_root_observations = {
@@ -992,7 +991,7 @@ class _ProgressiveScanAccumulator:
                     # tree authority, but force the next scan to send full
                     # roots by dropping only this pair's derived hints.
                     self.__committed_root_fingerprints.pop(pair_id, None)
-                    self.__failed_pairs.add((generation, pair_id))
+                    scan.failed = True
                     self.__authoritative_by_pair.pop(pair_id, None)
                     self.__completed_pairs.discard(pair_id)
                     completed.discard(pair_id)
@@ -1000,7 +999,7 @@ class _ProgressiveScanAccumulator:
                         previous_file = self.__committed_by_pair.get(pair_id, {}).get(root_name)
                         if previous_file is not None:
                             self.__authoritative_by_pair.setdefault(pair_id, {})[root_name] = previous_file
-                    working = self.__working.get(generation, {}).get(pair_id, {})
+                    working = scan.files
                     root_evidence = self.__root_scan_outcomes_by_pair.get(pair_id)
                     if root_evidence is not None and root_evidence[0] == generation:
                         for root_name, outcome_and_start in root_evidence[1].items():
@@ -1020,7 +1019,7 @@ class _ProgressiveScanAccumulator:
                     error_message = event.error_message
                     self.__incomplete_pairs.add(pair_id)
                     continue
-                working = self.__working.setdefault(generation, {}).setdefault(pair_id, {})
+                working = scan.files
                 previous_committed = self.__committed_by_pair.get(pair_id, {})
                 previous_fingerprints = self.__committed_root_fingerprints.get(pair_id, {})
                 retained_fingerprints: dict[str, str] = {}
@@ -1041,7 +1040,7 @@ class _ProgressiveScanAccumulator:
                         root_shape_trace["working_root_count_post_full_snapshot_clear"] += len(working)
                 manifest = getattr(event, "root_names", None)
                 if manifest is not None:
-                    self.__manifests.setdefault(generation, {})[pair_id] = set(manifest)
+                    scan.manifest = set(manifest)
                     # Progress manifests are bounded/lossy transport hints.
                     # They can establish that a root is present, but must not
                     # establish that a previously committed root is absent.
@@ -1078,7 +1077,7 @@ class _ProgressiveScanAccumulator:
                         # hints so the next scan must return full roots. A
                         # successful full snapshot derives fresh hints again.
                         self.__committed_root_fingerprints.pop(pair_id, None)
-                        self.__failed_pairs.add((generation, pair_id))
+                        scan.failed = True
                         self.__incomplete_pairs.add(pair_id)
                         failed = True
                         drain_terminal_path_pair_ids.add(pair_id)
@@ -1127,14 +1126,14 @@ class _ProgressiveScanAccumulator:
                         self.__last_touched_keys.add((pair_id, file.name))
                 if full_snapshot:
                     full_snapshot_completed.add(pair_id)
-                    self.__manifests.setdefault(generation, {})[pair_id] = set(working)
+                    scan.manifest = set(working)
                 # A progressive completion marker can arrive after earlier
                 # root batches were evicted from the bounded queue.  Do not
                 # let it complete a pair or prove absence; the same scan's
                 # lossless full snapshot is the authority boundary.
                 if healthy_post_move_snapshot:
                     failed_local_namespaces.pop(pair_id, None)
-                    manifest_names = self.__manifests.get(generation, {}).get(pair_id)
+                    manifest_names = scan.manifest
                     if manifest_names is not None:
                         for name in list(working):
                             if name not in manifest_names:
@@ -1214,12 +1213,11 @@ class _ProgressiveScanAccumulator:
         published_incomplete = set(self.__incomplete_pairs)
         if configured_ids:
             published_incomplete.discard(None)
-        terminal_failure_path_pair_ids = {
-            path_pair_id
-            for generation, path_pair_id in self.__failed_pairs
-            if self.__active_generation.get(path_pair_id) == generation
-            and path_pair_id in published_incomplete
-        }.difference(self.__recoverable_incomplete_pairs)
+        failed_generations = {
+            pair_id: scan.generation for pair_id, scan in self.__scans.items()
+            if scan.failed and pair_id in published_incomplete
+        }
+        terminal_failure_path_pair_ids = set(failed_generations).difference(self.__recoverable_incomplete_pairs)
         aggregate_full_snapshot_path_pair_ids = completed.intersection(full_snapshot_completed)
         aggregate_is_full_snapshot = bool(completed) and \
             not published_incomplete and not failed and \
@@ -1270,7 +1268,7 @@ class _ProgressiveScanAccumulator:
         )
         result.failure_origin = (failure_origin_candidates[0][2]
                                  if len(failure_origin_candidates) == 1 and
-                                 self.__active_generation.get(failure_origin_candidates[0][0]) ==
+                                 self.__generation(failure_origin_candidates[0][0]) ==
                                  failure_origin_candidates[0][1] and
                                  (terminal_failure_path_pair_ids.union(
                                      self.__recoverable_incomplete_pairs.intersection(published_incomplete)
@@ -1286,20 +1284,18 @@ class _ProgressiveScanAccumulator:
         result._scan_authority_tokens_by_pair = {
             pair_id: (self.__session_token, generation)
             for pair_id in completed
-            for generation in (self.__active_generation.get(pair_id),)
+            for generation in (self.__generation(pair_id),)
             if isinstance(self.__session_token, str) and type(generation) is int
         }
         # ``failed`` and ``generation`` describe the whole drain.  Keep the
         # exact current failed generation for each pair alongside that
         # aggregate so a newer incomplete event for one pair cannot make an
-        # older failure look fresh to Queue.  __failed_pairs is already
-        # session-scoped and drops failures when that pair advances.
+        # older failure look fresh to Queue. Each scan drops its failure when
+        # its own pair advances.
         result._scan_failure_tokens_by_pair = {
             path_pair_id: (self.__session_token, generation)
-            for generation, path_pair_id in self.__failed_pairs
-            if path_pair_id in published_incomplete
-            and self.__active_generation.get(path_pair_id) == generation
-            and isinstance(self.__session_token, str)
+            for path_pair_id, generation in failed_generations.items()
+            if isinstance(self.__session_token, str)
             and type(generation) is int and 0 <= generation <= 2**63 - 1
         }
         result._failed_local_namespaces = {
@@ -1314,22 +1310,16 @@ class _ProgressiveScanAccumulator:
     def snapshot_for_pairs(
             self, pair_ids: Optional[set[Optional[str]]],
     ) -> dict[tuple[Optional[str], str], SystemFile]:
-        visible: dict[tuple[Optional[str], str], SystemFile] = {
-            (pair_id, name): file
-            for pair_id, files in self.__committed_by_pair.items()
-            if pair_ids is None or pair_id in pair_ids
-            for name, file in files.items()
+        committed_pairs = self.__committed_by_pair.keys() if pair_ids is None else pair_ids
+        visible = {
+            (pair_id, name): file for pair_id in committed_pairs
+            for name, file in self.__committed_by_pair.get(pair_id, {}).items()
         }
-        for generation, pair_maps in self.__working.items():
-            for pair_id, files in pair_maps.items():
-                if pair_ids is not None and pair_id not in pair_ids:
-                    continue
-                if self.__active_generation.get(pair_id) != generation:
-                    continue
-                if (generation, pair_id) in self.__failed_pairs:
-                    continue
-                for name, file in files.items():
-                    visible[(pair_id, name)] = file
+        scan_pairs = self.__scans.keys() if pair_ids is None else pair_ids
+        for pair_id in scan_pairs:
+            scan = self.__scans.get(pair_id)
+            if scan is not None and not scan.failed:
+                visible.update(((pair_id, name), file) for name, file in scan.files.items())
         return visible
 
     def authority(self) -> dict[tuple[Optional[str], str], Optional[SystemFile]]:
@@ -1338,11 +1328,10 @@ class _ProgressiveScanAccumulator:
     def authority_for_pairs(
             self, pair_ids: Optional[set[Optional[str]]],
     ) -> dict[tuple[Optional[str], str], Optional[SystemFile]]:
+        selected_pairs = self.__authoritative_by_pair.keys() if pair_ids is None else pair_ids
         return {
-            (pair_id, name): file
-            for pair_id, files in self.__authoritative_by_pair.items()
-            if pair_ids is None or pair_id in pair_ids
-            for name, file in files.items()
+            (pair_id, name): file for pair_id in selected_pairs
+            for name, file in self.__authoritative_by_pair.get(pair_id, {}).items()
         }
 
     def current_root_scan_sources(self, *, max_outcomes=None):
@@ -1357,7 +1346,7 @@ class _ProgressiveScanAccumulator:
             outcome_count += len(outcomes)
             if max_outcomes is not None and outcome_count > max_outcomes:
                 return None
-            if self.__active_generation.get(pair_id) != generation:
+            if self.__generation(pair_id) != generation:
                 continue
             authoritative_roots = self.__authoritative_by_pair.get(pair_id, {})
             for root_name, outcome_and_start in outcomes.items():
@@ -1379,7 +1368,7 @@ class _ProgressiveScanAccumulator:
         proof = self.__regular_root_observations.get(key)
         if not isinstance(proof, tuple) or len(proof) != 4 or \
                 not isinstance(session, str) or not session or type(generation) is not int or \
-                session != self.__session_token or generation != self.__active_generation.get(pair_id) or \
+                session != self.__session_token or generation != self.__generation(pair_id) or \
                 proof[1] != session or proof[2] != generation or self.__move_invalidations_by_root.get(key):
             return None
         root, _, _, started_at = proof
@@ -1398,7 +1387,7 @@ class _ProgressiveScanAccumulator:
                 not isinstance(expected_session, str) or not expected_session or \
                 type(expected_generation) is not int or expected_generation < 0 or \
                 expected_session != self.__session_token or \
-                self.__active_generation.get(path_pair_id) != expected_generation:
+                self.__generation(path_pair_id) != expected_generation:
             return None
         evidence = self.__root_scan_outcomes_by_pair.get(path_pair_id)
         if evidence is None or evidence[0] != expected_generation:
@@ -1489,7 +1478,7 @@ class _ProgressiveScanAccumulator:
             if diagnostic is not None:
                 self.__record_current_root_scan_source_gate(diagnostic, "invalid_root")
             return None
-        generation = self.__active_generation.get(path_pair_id)
+        generation = self.__generation(path_pair_id)
         if type(generation) is not int or generation < 0:
             if diagnostic is not None:
                 self.__record_current_root_scan_source_gate(diagnostic, "no_active_generation")
@@ -1604,7 +1593,7 @@ class _ProgressiveScanAccumulator:
         return set(self.__incomplete_pairs)
 
     def completed_pair_token(self, pair_id) -> Optional[tuple[str, int]]:
-        generation = self.__active_generation.get(pair_id)
+        generation = self.__generation(pair_id)
         if (isinstance(self.__session_token, str) and type(generation) is int and generation >= 0
                 and pair_id in self.__completed_pairs and pair_id not in self.incomplete_pairs()):
             return self.__session_token, generation
@@ -1650,9 +1639,7 @@ class _ProgressiveScanAccumulator:
     def lifecycle_trace_counts(self) -> dict[str, int]:
         """Return bounded aggregate state for opt-in lifecycle diagnostics."""
         return {
-            "accumulator_working_root_count": sum(
-                len(files) for pair_maps in self.__working.values() for files in pair_maps.values()
-            ),
+            "accumulator_working_root_count": sum(len(scan.files) for scan in self.__scans.values()),
             "accumulator_committed_root_count": sum(
                 len(files) for files in self.__committed_by_pair.values()
             ),
@@ -1665,9 +1652,9 @@ class _ProgressiveScanAccumulator:
     def lifecycle_trace_transition_token(self) -> tuple[object, ...]:
         """Compare authority transitions locally without exporting identities."""
         return (
-            frozenset(self.__active_generation.items()),
+            frozenset((pair_id, scan.generation) for pair_id, scan in self.__scans.items()),
             frozenset(self.__completed_pairs),
             frozenset(self.__incomplete_pairs),
             frozenset(self.__recoverable_incomplete_pairs),
-            frozenset(self.__failed_pairs),
+            frozenset((scan.generation, pair_id) for pair_id, scan in self.__scans.items() if scan.failed),
         )

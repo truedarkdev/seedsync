@@ -4489,10 +4489,9 @@ class TestModelUpdater(unittest.TestCase):
         assert_pruned(accumulator.authority()[(pair_id, "root")])
         committed_root = accumulator._ProgressiveScanAccumulator__committed_by_pair[pair_id]["root"]
         assert_pruned(committed_root)
-        for generation_files in accumulator._ProgressiveScanAccumulator__working.values():
-            pair_files = generation_files.get(pair_id, {})
-            if "root" in pair_files:
-                assert_pruned(pair_files["root"])
+        working_root = accumulator._ProgressiveScanAccumulator__scans[pair_id].files.get("root")
+        if working_root is not None:
+            assert_pruned(working_root)
         self.assertNotIn(root_id, accumulator.current_root_scan_sources())
 
         old_root = SystemFile("root", 15, True)

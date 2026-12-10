@@ -272,7 +272,7 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
         ModelUpdater(controller).update()
         accumulator = controller._Controller__progressive_local_scan_state
         assert process._ScannerProcess__last_recoverable_error_message is not None
-        assert accumulator._ProgressiveScanAccumulator__active_generation.get(pair) == process.generation
+        assert accumulator._ProgressiveScanAccumulator__scans[pair].generation == process.generation
         assert pair in accumulator._ProgressiveScanAccumulator__incomplete_pairs
         assert accumulator.current_regular_root_observation(pair, name, process.session_token, process.generation) is None
         controller._Controller__move_from_staging.assert_not_called()
