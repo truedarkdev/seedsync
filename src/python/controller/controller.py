@@ -7832,6 +7832,18 @@ class Controller:
                 return Controller.MoveFromStagingResult.DEFERRED
             if anchored_paths is None and not self.__ensure_safe_final_move_parent(final_path, name):
                 return Controller.MoveFromStagingResult.FAILED
+            if native_scope is not None and native_directory is not None:
+                assert manual_move is not None and isinstance(captured_stage, RetryStageRename)
+                if native_owner is None:
+                    if not manual_move.run_if_scope_current():
+                        return Controller.MoveFromStagingResult.DEFERRED
+                    move = NativeChildPlacement(native_directory)
+                    manual_move.prepare_native_directory(move, captured_stage)
+                    if manual_move.native_placement is move:
+                        native_children.register(NativeChildAttempt(native_scope, move))
+                    return Controller.MoveFromStagingResult.DEFERRED
+                if native_owner.binding != native_directory or native_owner.poll() is not NativeChildStep.PREPARED:
+                    return Controller.MoveFromStagingResult.DEFERRED
             local_generation = getattr(self.__local_scan_process, "generation", None)
             updater = getattr(self, "_Controller__updater", None)
             invalidate = getattr(updater, "begin_final_move_local_root_invalidation", None)
@@ -7893,7 +7905,7 @@ class Controller:
                     src, dst, mutation_tracker, automatic_move_boundary,
                     retirement_journal_enabled=retirement_journal_enabled,
                     retirement_roots=(staging_path, final_path),
-                    **({"native_directory": native_directory} if native_directory is not None else {}),
+                    **({"native_directory": native_owner} if native_directory is not None else {}),
                 )
                 # The production primitive marks at each physical mutation;
                 # retaining this successful-return mark keeps lightweight
@@ -8013,23 +8025,16 @@ class Controller:
                 })
             return Controller.MoveFromStagingResult.FAILED
         finally:
-            if native_scope is not None and native_directory is not None:
-                command = (manual_move.command if manual_move is not None and
-                           manual_move.directory_settlement_pending else None)
-                try:
-                    journal_pending = command is not None or retirement_journal.path_exists(native_directory.path)
-                except OSError:
-                    journal_pending = True
-                if journal_pending:
-                    attempt = NativeChildAttempt(
-                        native_scope, NativeChildPlacement(native_directory, directory_renamed=command is not None),
-                        directory_command=command,
-                    )
-                    scanner = self.__local_scan_process
-                    if local_root_invalidation is not None and isinstance(scanner, ScannerProcess):
-                        attempt.fence = NativeChildScanFence(scanner, scanner.session_token, local_root_invalidation[1])
-                        local_root_invalidation = None
-                    native_children.register(attempt)
+            if manual_move is not None and manual_move.directory_settlement_pending:
+                assert native_owner is not None and native_scope is not None
+                attempt = native_children.find(native_scope.file_id)
+                assert attempt is not None and attempt.placement is native_owner
+                native_owner.mark_directory_renamed()
+                attempt.directory_command = manual_move.command
+                scanner = self.__local_scan_process
+                if local_root_invalidation is not None and isinstance(scanner, ScannerProcess):
+                    attempt.fence = NativeChildScanFence(scanner, scanner.session_token, local_root_invalidation[1])
+                    local_root_invalidation = None
             if local_root_invalidation is not None:
                 finish = getattr(
                     getattr(self, "_Controller__updater", None),
@@ -8128,14 +8133,14 @@ class Controller:
             self.__native_child_recovery = owner = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
         return owner
 
-    def __native_child_io_blocks_file(self, file: ModelFile) -> bool:
+    def __native_child_io_blocks_file(self, file: ModelFile, ignore: NativeChildPlacement | None = None) -> bool:
         owner = self.__native_children
-        if owner.unresolved_root(file.path_pair_id, file.full_path):
+        if owner.unresolved_root(file.path_pair_id, file.full_path, ignore=ignore):
             return True
         if not owner.has_attempts():
             return False
         paths = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-        return paths is not None and owner.overlaps(paths[2], paths[3])
+        return paths is not None and owner.overlaps(paths[2], paths[3], ignore)
 
     def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list) -> list:
         owner = self.__native_children
@@ -8179,6 +8184,8 @@ class Controller:
         with self.__work_state_lock:
             for file_id, attempt in owner.snapshot():
                 scope = attempt.scope
+                if attempt.placement is not None and attempt.placement.directory_admitting:
+                    continue
                 if not attempt.preparing() and not getattr(self.__get_path_pair(scope.pair_id), "enabled", False):
                     self.__reply_to_native_directory(
                         attempt, CommandReply("Move retry is temporarily unavailable", 409),
@@ -8244,6 +8251,9 @@ class Controller:
                     or move.binding != self.__native_child_binding(scope, paths)
                     or not move.directory_final_is_current()):
                 return NativeChildStep.UNTOUCHED
+        if step is NativeChildStep.PREPARED and scope.directory:
+            assert move is not None
+            return move.discard_uncommitted()
         if step is NativeChildStep.RENAME_READY:
             assert move is not None
             return self.__harvest_prepared_native_child(file_id, attempt, move)
@@ -9409,7 +9419,7 @@ class Controller:
             automatic_move_boundary: placement_publication.CopyPlacementBoundary | None = None,
             *, retirement_journal_enabled: bool = False,
             retirement_roots: Optional[tuple[str, str]] = None,
-            native_directory: retirement_journal.NativeRenameBinding | None = None,
+            native_directory: NativeChildPlacement | None = None,
     ) -> None:
         retirement = (placement_publication.RetirementBinding(
             getattr(mutation_tracker, "retirement_journal_path", None),
@@ -14079,10 +14089,13 @@ class Controller:
                 # reserved writes finish. Later Queue actions use that mapping.
                 deferred_commands.append(command)
                 continue
+            retry_copy = command.retry_move_copy
+            own_native = retry_copy.native_placement if retry_copy is not None and \
+                self.__move_attempt_reservations.get(file.file_id) is retry_copy else None
             if command.action in (Controller.Command.Action.QUEUE, Controller.Command.Action.RETRY_MOVE,
                                   Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE,
                                   Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE) and \
-                    self.__native_child_io_blocks_file(file):
+                    self.__native_child_io_blocks_file(file, own_native):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)
                 continue
             if not self.__begin_command_dispatch(file.file_id, file.path_pair_id):

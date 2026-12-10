@@ -57,6 +57,7 @@ class RetryStageRename:
 
     source: StagingArtifactWitness
     artifacts: StagingArtifactScope
+    stage_parent: os.stat_result
     final_parent: os.stat_result
     manifest: TreeManifest | None = None
     directory_digest: str | None = None
@@ -147,6 +148,7 @@ def inspect_completed_root(
     stage_directories: list[tuple[str, tuple[int, int, int, int, int, int]]] | None = None
     stage_entries: list[tuple[str, os.stat_result]] = []
     placement_parent: os.stat_result | None = None
+    stage_parent: os.stat_result | None = None
     clean_stage = True
 
     def reserve_entry() -> bool:
@@ -266,7 +268,13 @@ def inspect_completed_root(
                             if stage_mount != final_mount:
                                 stage_witness = SourceTreeDigest()
                             else:
-                                stage_directories = []
+                                source_parent = open_parent(target.staging_root, [], False)
+                                if source_parent is not None:
+                                    try:
+                                        stage_parent = os.fstat(source_parent)
+                                        stage_directories = []
+                                    finally:
+                                        os.close(source_parent)
                     finally:
                         os.close(final_parent)
         if not inspect(target.remote, final_fd, staging_fd, 0, ".") or not files_seen:
@@ -277,7 +285,8 @@ def inspect_completed_root(
         if clean_stage and placement_parent is not None:
             if stage_witness is not None:
                 stage_placement = RetryStageCopy(stage_witness.witness(os.fstat(staging_fd)), placement_parent)
-            elif stage_directories is not None and len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES:
+            elif stage_parent is not None and stage_directories is not None and \
+                    len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES:
                 manifest = None
                 file_stamps = ()
                 directory_digest = None
@@ -289,6 +298,7 @@ def inspect_completed_root(
                 stage_placement = RetryStageRename(
                     StagingArtifactWitness(tuple(stage_directories), file_stamps),
                     StagingArtifactScope(target.staging_root, staging, target.remote),
+                    stage_parent,
                     placement_parent,
                     manifest,
                     directory_digest,

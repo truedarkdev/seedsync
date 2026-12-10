@@ -53,6 +53,8 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-fallback-unresolved",
     "held-native-payload-same-mount-refresh",
     "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
+    "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
+    "held-native-payload-same-mount-intent-sync-stop", "held-native-payload-same-mount-intent-sync-refresh",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
     "held-native-payload-final-sync", "held-native-payload-final-sync-stop",
     "held-native-payload-final-sync-replaced", "held-native-payload-final-sync-rewritten",
@@ -97,6 +99,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         same_mount_stop = case == "held-native-payload-same-mount-stop"
         same_mount_refresh = case == "held-native-payload-same-mount-refresh"
         directory_final_proof = case.startswith("held-native-payload-same-mount-final-proof")
+        directory_intent_sync = case.startswith("held-native-payload-same-mount-intent-sync")
+        intent_stop = directory_intent_sync and case.endswith("-stop")
+        intent_refresh = directory_intent_sync and case.endswith("-refresh")
         same_mount_status = case == "held-native-payload-same-mount-status-sidecar"
         same_mount_late_leaf = case == "held-native-payload-same-mount-late-leaf"
         same_mount_limit = case == "held-native-payload-same-mount-manifest-limit"
@@ -432,7 +437,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         stage_manifest_hook = nullcontext()
         native_admission_hook = nullcontext()
         directory_handoff_hook = nullcontext()
-        check_directory_handoff = directory_final_proof or case in (
+        check_directory_handoff = directory_final_proof or (directory_intent_sync and not (intent_stop or intent_refresh)) or case in (
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
         )
         if check_stage_retry:
@@ -551,6 +556,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             raise OSError(errno.EIO, "synthetic Final directory sync failure")
                     return fsync(descriptor)
 
+                def held_directory_intent_sync(descriptor):
+                    frame = sys._getframe(1)
+                    if (not entered.is_set() and frame.f_globals.get("__name__") == "controller.retirement_journal"
+                            and frame.f_code.co_name == "write"):
+                        record = frame.f_locals["record"]
+                        if record["version"] == 5 and record["phase"] == "intent" and record["source"] == str(stage):
+                            entered.set()
+                            assert release.wait(5), "native directory intent write barrier expired"
+                    return fsync(descriptor)
+
                 def held_scandir(path):
                     if directory_final_proof:
                         if (isinstance(path, int) and not entered.is_set() and
@@ -653,7 +668,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         return digest
 
                     journal_patch = patch.object(retirement_journal, "source_tree_snapshot", arrive_before_owned_rename)
-                if held_final_sync:
+                if directory_intent_sync:
+                    hold_native = patch.object(os, "fsync", held_directory_intent_sync)
+                elif held_final_sync:
                     hold_native = patch.object(os, "fsync", held_final_parent_sync)
                 elif held_payload and not (held_artifact or held_manifest or held_final_tree):
                     hold_native = patch.object(shutil, "copyfile", held_copyfile)
@@ -681,7 +698,17 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             dequeued.clear()
                             started_at = time.monotonic()
                             queue = requests.submit(app.post, peer_url, expect_errors=True)
-                            assert dequeued.wait(1), "peer Queue did not reach command admission during the manifest"
+                            if not dequeued.wait(1):
+                                if directory_intent_sync:
+                                    assert not queue.done(), "peer Queue replied during the old intent write"
+                                    for lock in (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
+                                                 persist._ControllerPersist__lock):
+                                        assert not lock.acquire(blocking=False), "legacy intent write released a shared lock"
+                                    print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
+                                pytest.fail("peer Queue did not reach command admission during the manifest")
+                        if directory_intent_sync:
+                            assert stage.stat().st_ino == original_inode and not final.exists()
+                            assert file_id not in persist.final_move_succeeded_file_names
                         if cleanup_entered.is_set():
                             assert stage.is_dir() and not final.exists()
                             with pytest.raises(TimeoutError):
@@ -855,7 +882,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 assert not retry.done() and not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
-                        if directory_final_proof:
+                        if directory_final_proof or directory_intent_sync:
                             dequeued.clear()
                             overlapping = requests.submit(
                                 app.post, url.replace("/retry_move/", "/queue/"), expect_errors=True,
@@ -865,21 +892,30 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert overlap_response.status_code == 409
                             assert overlap_response.text == "A child move is awaiting durable settlement"
                             assert not retry.done() and not release.is_set()
-                        if same_mount_stop:
+                        if same_mount_stop or intent_stop:
                             dequeued.clear()
                             stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
                             assert dequeued.wait(1)
                             assert _settle_request(stop, controller.process).status_code == 200
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert not release.is_set()
-                        if same_mount_refresh:
+                        if same_mount_refresh or intent_refresh:
                             generation = controller._Controller__path_pair_refresh_generation
                             controller.refresh_path_pairs()
                             assert controller._Controller__path_pair_refresh_generation == generation + 1
                     finally:
                         release.set()
-                    turn = controller._Controller__process_commands if same_mount_refresh else controller.process
+                    turn = controller._Controller__process_commands if (same_mount_refresh or intent_refresh) else controller.process
                     response = _settle_request(retry, turn)
+                    if intent_stop or intent_refresh:
+                        recovery = controller._Controller__native_children
+                        cleanup_deadline = time.monotonic() + 2
+                        while recovery.find(file_id) is not None and time.monotonic() < cleanup_deadline:
+                            controller._Controller__recover_native_child_renames()
+                            time.sleep(0.005)
+                        assert recovery.find(file_id) is None
+                        assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+                        assert stage.stat().st_ino == original_inode and not final.exists()
                     if check_directory_handoff:
                         recovery = controller._Controller__native_children
                         cleanup_deadline = time.monotonic() + 2
@@ -967,6 +1003,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
             "held-native-payload-same-mount-fallback", "held-native-payload-same-mount-manifest-limit",
             "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
+    "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",

@@ -53,9 +53,10 @@ class NativeChildPlacement:
     never waits for filesystem I/O on the caller's thread.
     """
 
-    def __init__(self, binding: NativeRenameBinding, *, directory_renamed: bool = False) -> None:
+    def __init__(self, binding: NativeRenameBinding) -> None:
         self.binding = binding
-        self._directory_renamed = directory_renamed
+        self._directory_renamed = False
+        self.directory_admitting = False
         self._preparation: Future[PreparedNativeRename] | None = None
         self._preparation_lane: MoveCopyAttempt | None = None
         self._rename: Future[NativeChildRenameResult] | None = None
@@ -114,6 +115,28 @@ class NativeChildPlacement:
         self._anchors = anchors.pop_all()
         self.paths = paths
         return True
+
+    def prepare_directory(self, lane: MoveCopyAttempt, operation: Callable[[], PreparedNativeRename]) -> bool:
+        self._preparation = lane.run_native_child(operation)
+        if self._preparation is None:
+            return False
+        self._preparation_lane = lane
+        self.directory_admitting = True
+        return True
+
+    def directory_preparation_ready(self) -> bool:
+        return self.directory_admitting and (self.prepared is not None or
+                                            self._preparation is not None and self._preparation.done())
+
+    def clear_prepared_directory_intent(self) -> None:
+        # The exact rejection has already durably retired the intent.
+        # Preserve the admitted legacy fallback without starting another write.
+        self.prepared = PreparedNativeRename(None)
+
+    def mark_directory_renamed(self) -> None:
+        self._directory_renamed = True
+        self.directory_admitting = False
+        self.finish_rename()
 
     def has_rename_to_commit(self) -> bool:
         return self.paths is not None
@@ -176,7 +199,8 @@ class NativeChildPlacement:
         return NativeChildStep.WAITING if self.clear_rejection() else NativeChildStep.UNTOUCHED
 
     def owns_preparation(self) -> bool:
-        return self.has_rename_to_commit() or self._rejected is not None
+        return (self.has_rename_to_commit() or self._rejected is not None or
+                self._preparation is not None or self.prepared is not None)
 
     def clear_rejection(self) -> bool:
         rejected, lane = self._rejected, self._preparation_lane
@@ -549,14 +573,16 @@ class NativeChildRecovery(Generic[_Authority]):
         self._inventory_due = now + 1.0 if result.damaged else float("inf")
         return NativeChildInventoryChange.DAMAGED if newly_damaged else NativeChildInventoryChange.NONE
 
-    def unresolved_root(self, pair_id: str | None, path: str) -> bool:
+    def unresolved_root(
+            self, pair_id: str | None, path: str, *, ignore: NativeChildPlacement | None = None,
+    ) -> bool:
         if not self._damaged and not self._unparsed and not self._attempts:
             return False
         parts = move_path_parts(path)
         if parts is None:
             return bool(self._damaged or self._unparsed)
         if any(attempt.scope.directory and attempt.scope.pair_id == pair_id and attempt.scope.root == parts[0]
-               for attempt in self._attempts.values()):
+               and (ignore is None or attempt.placement is not ignore) for attempt in self._attempts.values()):
             return True
         return self._needs_inventory(DamagedNativeRoot(pair_id, parts[0]), parts)
 

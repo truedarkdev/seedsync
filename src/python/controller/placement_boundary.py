@@ -14,7 +14,9 @@ from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .native_child_placement import NativeChildPlacement
 from .placement_commands import PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
-from .placement_publication import MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep
+from .placement_publication import (
+    MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep, prepare_native_directory,
+)
 from .private_move_copy import PreparedMoveCopy
 from .retry_root_proof import RetryStageCopy, RetryStageRename, RootProof, RootProofAuthority
 from .storage_geometry import retry_root_logical_scopes
@@ -226,6 +228,12 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
     def copy_lane_idle(self) -> bool:
         return self._copy is not None and self._copy.idle()
 
+    def prepare_native_directory(self, move: NativeChildPlacement, stage: RetryStageRename) -> None:
+        assert self._copy is not None
+        self.waiting_for_copy = True
+        if move.prepare_directory(self._copy, lambda: prepare_native_directory(move.binding, stage)):
+            self.native_placement = move
+
     def captured_stage_placement(self, source: str, dest: str) -> RetryStageCopy | RetryStageRename | None:
         receipt = self.command.retry_root_result
         if (receipt is None or receipt[0] is not self.authority or receipt[1] is None or
@@ -283,6 +291,8 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
     def finish_prepared_copy(self) -> None:
         pending = self.pending_final_verification
         self.pending_final_verification = None
+        if self.native_placement is not None:
+            self.native_placement.directory_admitting = False
         super().finish_prepared_copy()
         if pending is not None and pending.invalidation is not None:
             # On cancellation Final may already exist, but Stage is still

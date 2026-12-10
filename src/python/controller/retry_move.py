@@ -287,6 +287,9 @@ class RetryMoveCoordinator:
                 if attempt.pending_final_verification is not None:
                     if not attempt.pending_final_verification.future.done():
                         continue
+                elif attempt.native_placement is not None and not attempt.copy_started:
+                    if not attempt.native_placement.directory_preparation_ready():
+                        continue
                 else:
                     attempt.copy_ready |= take_copy_ready(target.pair_id, target.file_id)
                     if not attempt.copy_ready:
