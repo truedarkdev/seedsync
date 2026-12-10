@@ -389,7 +389,7 @@ class Seedsync:
         # Create controller
         controller = Controller(
             self.context, self.controller_persist,
-            persist_controller_state=lambda: self.controller_persist.to_file(self.controller_persist_path),
+            controller_persist_path=self.controller_persist_path,
         )
 
         # Create auto queue

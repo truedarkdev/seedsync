@@ -7,8 +7,9 @@ import os
 import re
 import uuid
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
 from itertools import count
-from threading import Lock
+from threading import Event, Lock
 from typing import Iterator, cast
 
 from common import Constants, Persist, PersistError, overrides
@@ -16,6 +17,22 @@ from model import ModelFile
 
 from .observed_lock import ObservedLock, lock_caller_site
 from .persist_keys import KEY_SEP
+
+
+@dataclass(eq=False, frozen=True)
+class FolderQueueWrite:
+    file_id: str
+    identity: tuple[str, str]
+    settled: Event = field(default_factory=Event)
+
+
+@dataclass(frozen=True)
+class _PersistReplacement:
+    order: int = 0
+    unjoined_folders: tuple[FolderQueueWrite, ...] = ()
+
+
+_NO_REPLACEMENT = _PersistReplacement()
 
 
 class ControllerPersist(Persist):
@@ -38,7 +55,7 @@ class ControllerPersist(Persist):
         self.__lock = ObservedLock("persist_state", logging.getLogger(__name__), reentrant=True)
         self.__write_order = count(1)
         self.__replace_lock = Lock()
-        self.__replaced_orders: dict[str, int] = {}
+        self.__replacements: dict[str, _PersistReplacement] = {}
         self.downloaded_file_names: set[str] = set()
         self.downloaded_timestamps: dict[str, float] = {}
         self.extracted_file_names: set[str] = set()
@@ -88,29 +105,56 @@ class ControllerPersist(Persist):
 
     @overrides(Persist)
     def to_file(self, file_path: str) -> None:
+        self.__write_file(file_path)
+
+    def write_folder_queue_intent(
+            self, file_path: str, file_id: str, identity: tuple[str, str],
+    ) -> FolderQueueWrite:
+        """Return only after the selected intent has reached the state file."""
+        folder = FolderQueueWrite(file_id, identity)
+        self.__write_file(file_path, folder)
+        return folder
+
+    def join_folder_queue_intent(self, folder: FolderQueueWrite) -> None:
+        with self.state_transaction():
+            self.folder_resume_intents[folder.file_id] = folder.identity
+            folder.settled.set()
+
+    def discard_folder_queue_write(self, folder: FolderQueueWrite) -> None:
+        # A later ordered replacement excludes this unjoined receipt. The
+        # caller owns the scoped reservation until that replacement settles.
+        with self.state_transaction():
+            folder.settled.set()
+
+    def __write_file(self, file_path: str, folder: FolderQueueWrite | None = None) -> None:
         file_path = os.path.abspath(file_path)
         destination = os.path.normcase(file_path)
-        with self.state_transaction():
-            order = next(self.__write_order)
-            snapshot = self.__snapshot()
-        # A periodic writer owns no controller lock during physical
-        # preparation. A durable mutation can still write synchronously in
-        # its existing transaction and supersede an older periodic snapshot.
-        with self._prepare_file(file_path, lambda: self.__encode(snapshot)) as prepared:
-            while True:
-                with self.__replace_lock:
-                    previous = self.__replaced_orders.get(destination, 0)
-                    if order <= previous:
+        while True:
+            with self.state_transaction():
+                order = next(self.__write_order)
+                published = self.__replacements.get(destination, _NO_REPLACEMENT).unjoined_folders
+                carried = tuple(receipt for receipt in published if not receipt.settled.is_set())
+                snapshot = self.__snapshot(carried + (folder,) if folder is not None else carried)
+            # The Controller joins successful writes on a later tick. Carry
+            # that exact record across periodic saves until the join, and
+            # rebuild if a different writer committed a folder since capture.
+            with self._prepare_file(file_path, lambda: self.__encode(snapshot)) as prepared:
+                while True:
+                    with self.__replace_lock:
+                        previous = self.__replacements.get(destination, _NO_REPLACEMENT)
+                        if folder is None and order <= previous.order:
+                            return
+                        if order <= previous.order or published != previous.unjoined_folders:
+                            break
+                    self._backup_before_replace(file_path)
+                    with self.__replace_lock:
+                        if previous is not self.__replacements.get(destination, _NO_REPLACEMENT):
+                            continue
+                        os.replace(prepared, file_path)
+                        self.__replacements[destination] = _PersistReplacement(
+                            order, carried + (folder,) if folder is not None else carried,
+                        )
                         return
-                self._backup_before_replace(file_path)
-                # Only rename and ordering share this lock. If the backup's
-                # predecessor moved, repeat it or let the newer save win.
-                with self.__replace_lock:
-                    if previous != self.__replaced_orders.get(destination, 0):
-                        continue
-                    os.replace(prepared, file_path)
-                    self.__replaced_orders[destination] = order
-                    return
 
     @staticmethod
     def _read_string_set(value: object, field_name: str) -> set[str]:
@@ -346,7 +390,7 @@ class ControllerPersist(Persist):
     def __encode(snapshot: dict[str, object]) -> str:
         return json.dumps(snapshot, indent=Constants.JSON_PRETTY_PRINT_INDENT)
 
-    def __snapshot(self) -> dict[str, object]:
+    def __snapshot(self, unjoined_folders: tuple[FolderQueueWrite, ...] = ()) -> dict[str, object]:
         snapshot: dict[str, object] = {
             self.__KEY_DOWNLOADED_FILE_NAMES: list(self.downloaded_file_names),
             self.__KEY_EXTRACTED_FILE_NAMES: list(self.extracted_file_names),
@@ -360,11 +404,14 @@ class ControllerPersist(Persist):
                 key: {"size": identity[0], "mtime": identity[1]}
                 for key, identity in self.resume_source_identities.items()
             }
-        if self.folder_resume_intents:
-            snapshot[self.__KEY_FOLDER_RESUME_INTENTS] = {
+        if self.folder_resume_intents or unjoined_folders:
+            folder_intents = {
                 key: {"source": identity[0], "scope": identity[1]}
                 for key, identity in self.folder_resume_intents.items()
             }
+            for folder in unjoined_folders:
+                folder_intents[folder.file_id] = {"source": folder.identity[0], "scope": folder.identity[1]}
+            snapshot[self.__KEY_FOLDER_RESUME_INTENTS] = folder_intents
         if self.display_progress_floors:
             snapshot[self.__KEY_DISPLAY_PROGRESS_FLOORS] = {
                 key: {"bytes": value[0], "percent": value[1], "size": value[2],

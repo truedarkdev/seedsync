@@ -11,6 +11,7 @@ import unittest
 import shlex
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from contextlib import contextmanager
 from pathlib import Path
 from multiprocessing.process import BaseProcess
 from threading import Event
@@ -202,6 +203,100 @@ class TestControllerMultiPath(unittest.TestCase):
     def _start_controller(self):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
+
+    def test_prepared_folder_queue_write_allows_peer_progress_before_release(self):
+        self._assert_prepared_folder_write_allows_peer_progress(superseded=False)
+
+    def test_prepared_folder_queue_write_refuses_superseded_remote_root(self):
+        self._assert_prepared_folder_write_allows_peer_progress(superseded=True)
+
+    def _assert_prepared_folder_write_allows_peer_progress(self, *, superseded):
+        name, leaf, size = "durable-folder", "part.bin", 2 * 1024 * 1024
+        first, peer = self.movies_pair_id, self.tv_pair_id
+        first_id, peer_id = (ModelFile.build_file_id(name, pair) for pair in (first, peer))
+        for parent in (self.remote_movies, self.remote_tv):
+            folder = Path(parent, name)
+            folder.mkdir()
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(parent)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        destination = Path(self.work_dir, "controller-state.json")
+        persist = self.controller_persist
+        self.controller = Controller(self.context, persist, controller_persist_path=str(destination))
+        controller = self.controller
+        controller.start()
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (first, peer)),
+                            "Both path pairs must reconcile before Queue")
+        app = self._authenticated_delete_app()
+        stage = Path(controller._Controller__get_staging_path(peer), name, leaf)
+        prepared, release = Event(), Event()
+        observed_dispatch = []
+        prepare = persist._prepare_file
+        submit = controller._Controller__submit_lftp_operation
+
+        @contextmanager
+        def held_prepare(path, serialize):
+            with prepare(path, serialize) as temporary:
+                disk = ControllerPersist.from_file(temporary)
+                if Path(path) == destination and first_id in disk.folder_resume_intents and not prepared.is_set():
+                    prepared.set()
+                    self.assertTrue(release.wait(10))
+                yield temporary
+
+        def action(verb, pair):
+            query = urlencode({"file_id": ModelFile.build_file_id(name, pair), "path_pair_id": pair})
+            return app.post(f"/server/command/{verb}/{name}?{query}", expect_errors=True)
+
+        def verify_durable_dispatch(operation, run, file_id=None, *args, **kwargs):
+            if operation == "queue":
+                observed_dispatch.append((file_id, file_id in ControllerPersist.from_file(destination).folder_resume_intents))
+            return submit(operation, run, file_id, *args, **kwargs)
+
+        def peer_is_growing():
+            row = controller.get_model_root_updates(peer, [peer_id])["records"][0]
+            return (row["state"] == "downloading" and 0 < (row["transferred_size"] or 0) < size
+                    and stage.is_file() and stage.stat().st_size > 0)
+
+        with ThreadPoolExecutor(max_workers=3) as pool, patch.object(persist, "_prepare_file", held_prepare), \
+                patch.object(controller, "_Controller__submit_lftp_operation", verify_durable_dispatch):
+            selected = pool.submit(action, "queue", first)
+            try:
+                self._process_until(prepared.is_set, "The selected folder save did not reach native preparation")
+                unselected = pool.submit(action, "queue", peer)
+                self._process_until(unselected.done, "Disjoint Queue did not settle during the selected write")
+                self.assertEqual(200, unselected.result().status_int)
+                self._process_until(peer_is_growing, "The disjoint scope did not publish physical progress while held")
+                self.assertFalse(selected.done())
+                self.assertEqual([(peer_id, True)], observed_dispatch)
+                self.assertEqual({peer_id}, set(ControllerPersist.from_file(destination).folder_resume_intents))
+                if superseded:
+                    Path(self.remote_movies, name).rename(Path(self.temp_dir, "removed-source"))
+                    self._process_until(lambda: controller._Controller__model_builder.get_remote_source_root(first_id) is None,
+                                        "The scanner did not publish removal of the selected Remote root")
+                    self.assertFalse(selected.done())
+                else:
+                    stop = pool.submit(action, "stop", first)
+                    owner = controller._Controller__pending_folder_queue_writes[first_id]
+                    self._process_until(lambda: bool(owner.waiters), "Same-scope Stop did not join the selected owner")
+                    self.assertFalse(stop.done())
+            finally:
+                release.set()
+                self._process_until(selected.done, "Selected Queue did not settle after release")
+            if superseded:
+                self.assertEqual(409, selected.result().status_int)
+                self.assertEqual([(peer_id, True)], observed_dispatch)
+            else:
+                self._process_until(stop.done, "Selected Stop did not settle")
+                self.assertEqual((200, 200), (selected.result().status_int, stop.result().status_int))
+                self.assertEqual([(peer_id, True), (first_id, True)], observed_dispatch)
+        saved = ControllerPersist.from_file(destination)
+        self.assertEqual(not superseded, first_id in saved.stopped_file_names)
+        self.assertNotIn(first_id, saved.folder_resume_intents)
+        final = Path(self.local_tv, name, leaf)
+        self._process_until(lambda: final.is_file(), "The disjoint folder did not reach Final")
+        self.assertEqual(bytes([255]) * size, final.read_bytes())
 
     def test_authenticated_queue_reports_overdue_persistent_state_before_release(self):
         name, leaf, size = "persist-fenced-folder", "part.bin", 256 * 1024

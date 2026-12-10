@@ -11,10 +11,81 @@ from unittest.mock import MagicMock, patch
 
 from common import PersistError
 from controller import ControllerPersist
+from controller.controller_persist import FolderQueueWrite
 from controller.persist_keys import KEY_SEP, persist_key, strip_persist_key
 
 
 class TestControllerPersist(unittest.TestCase):
+    def test_prepared_folder_write_rebases_and_carries_only_committed_peers(self):
+        persist = ControllerPersist()
+        first = FolderQueueWrite('["a","folder"]', ("a" * 64, "b" * 64))
+        peer = FolderQueueWrite('["b","folder"]', ("c" * 64, "d" * 64))
+        held, release = threading.Event(), threading.Event()
+        prepare = persist._prepare_file
+
+        @contextmanager
+        def held_prepare(path, serialize):
+            with prepare(path, serialize) as pending:
+                if threading.current_thread().name.startswith("first") and not held.is_set():
+                    held.set()
+                    self.assertTrue(release.wait(5))
+                yield pending
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1, thread_name_prefix="first") as pool:
+            file_path = str(Path(directory, "state.json"))
+            with patch.object(persist, "_prepare_file", held_prepare):
+                request = pool.submit(persist.write_folder_queue_intent, file_path, first.file_id, first.identity)
+                try:
+                    self.assertTrue(held.wait(2))
+                    peer = persist.write_folder_queue_intent(file_path, peer.file_id, peer.identity)
+                    with persist.state_transaction():
+                        persist.stopped_file_names.add("another-path")
+                    persist.to_file(file_path)
+                    before = ControllerPersist.from_file(file_path)
+                    self.assertEqual({peer.file_id: peer.identity}, before.folder_resume_intents)
+                    self.assertEqual({}, persist.folder_resume_intents)
+                finally:
+                    release.set()
+                first = request.result(timeout=3)
+            after = ControllerPersist.from_file(file_path)
+            self.assertEqual({first.file_id: first.identity, peer.file_id: peer.identity}, after.folder_resume_intents)
+            self.assertEqual({"another-path"}, after.stopped_file_names)
+            with persist.state_transaction():
+                persist.join_folder_queue_intent(first)
+                persist.join_folder_queue_intent(peer)
+                persist.folder_resume_intents.pop(first.file_id)
+            persist.to_file(file_path)
+            self.assertEqual({peer.file_id: peer.identity}, ControllerPersist.from_file(file_path).folder_resume_intents)
+
+    def test_failed_folder_write_cannot_be_reported_by_unrelated_save(self):
+        persist = ControllerPersist()
+        failed = FolderQueueWrite('["a","folder"]', ("a" * 64, "b" * 64))
+        with tempfile.TemporaryDirectory() as directory:
+            file_path = str(Path(directory, "state.json"))
+            persist.to_file(file_path)
+            with patch.object(persist, "_prepare_file", side_effect=OSError("failed write")):
+                with self.assertRaisesRegex(OSError, "failed write"):
+                    persist.write_folder_queue_intent(file_path, failed.file_id, failed.identity)
+            persist.to_file(file_path)
+            self.assertFalse(ControllerPersist.from_file(file_path).folder_resume_intents)
+
+    def test_discarding_unjoined_folder_write_preserves_previous_and_peer_intents(self):
+        persist = ControllerPersist()
+        file_id, peer_id = '["a","folder"]', '["b","folder"]'
+        previous, superseded, peer = ((value * 64, "f" * 64) for value in ("a", "b", "c"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory, "state.json"))
+            persist.folder_resume_intents[file_id] = previous
+            stale = persist.write_folder_queue_intent(path, file_id, superseded)
+            current = persist.write_folder_queue_intent(path, peer_id, peer)
+            self.assertEqual({file_id: superseded, peer_id: peer}, ControllerPersist.from_file(path).folder_resume_intents)
+            persist.discard_folder_queue_write(stale)
+            persist.to_file(path)
+            expected = {file_id: previous, peer_id: peer}
+            self.assertEqual(expected, ControllerPersist.from_file(path).folder_resume_intents)
+            persist.join_folder_queue_intent(current)
+            self.assertEqual(expected, persist.folder_resume_intents)
+
     def test_state_transactions_remain_reentrant_when_lock_logging_fails(self):
         persist = ControllerPersist()
         logger = MagicMock()
