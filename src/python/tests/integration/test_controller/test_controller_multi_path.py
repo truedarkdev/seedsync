@@ -17,7 +17,7 @@ from pathlib import Path
 from multiprocessing.process import BaseProcess
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from wsgiref.util import setup_testing_defaults
 from zipfile import ZipFile
 
@@ -584,11 +584,11 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertTrue(commands.not_empty.wait_for(
                         lambda: any(command.filename == file_id for command in commands.queue), timeout=3,
                     ))
-                self._process_until(lambda: request.done() or file_id in controller._Controller__deferred_queue_intents_map(),
+                self._process_until(lambda: request.done() or file_id in controller._Controller__deferred_queue_intents,
                                     "Selected Queue neither settled nor reserved its scan wait")
                 if mode != "conflict":
                     self.assertFalse(request.done(), request.result().text if request.done() else "")
-                    waiting = controller._Controller__deferred_queue_intents_map()[file_id]
+                    waiting = controller._Controller__deferred_queue_intents[file_id]
                     self.assertIsNotNone(getattr(waiting, "staging_scan_wait", None))
                     self.assertNotIn(file_id, controller._pending_queue_attempts())
                     after = peer_stage.stat().st_size
@@ -1391,6 +1391,31 @@ class TestControllerMultiPath(unittest.TestCase):
         self.controller.process()
         self.assertNotIn(operation, self.controller._Controller__lftp_owner._operations)
 
+    def test_authenticated_queue_refuses_unsafe_transfer_path_before_admission(self):
+        # Linux can store this literal name, but Queue interprets backslashes
+        # as transfer path separators and must reject the parent component.
+        name = r"sample\..\leaf.bin"
+        self._write_file(self.remote_movies, name, 1024)
+        self._allow_group_access(self.remote_movies)
+        self._start_controller()
+        controller = self.controller
+        pair = self.movies_pair_id
+        file_id = ModelFile.build_file_id(name, pair)
+        self._process_until(lambda: controller.is_path_pair_reconciled(pair) and any(
+            identity[0] == file_id for identity in controller.get_model_file_command_identities()
+        ), "The unsafe transfer name must be visible to the normal Queue endpoint")
+        app = self._authenticated_delete_app()
+        encoded = quote(quote(name, safe=""), safe="")
+        url = f"/server/command/queue/{encoded}?{urlencode({'file_id': file_id})}"
+        with ThreadPoolExecutor(max_workers=1) as http:
+            request = http.submit(app.post, url, expect_errors=True)
+            self._process_until(request.done, "Queue path refusal did not return")
+        self.assertEqual(500, request.result().status_int)
+        self.assertEqual("Transfer backend error: Model file path must be a safe relative path", request.result().text)
+        self.assertEqual(0, controller._Controller__pending_queues.sequence(file_id))
+        self.assertNotIn(file_id, controller._pending_queue_attempts())
+        self.assertNotIn(file_id, self.controller_persist.folder_resume_intents)
+
     def test_authenticated_folder_stop_preserves_same_name_peer_during_native_kill(self):
         name, leaf = "stop-folder", "part.bin"
         size = 3 * 1024 * 1024
@@ -1410,9 +1435,11 @@ class TestControllerMultiPath(unittest.TestCase):
         peer_final = os.path.join(self.local_tv, name, leaf)
         entered, release = Event(), Event()
         kill = Lftp.kill
+        kills = []
 
         def held_kill(backend, target, path_pair_id=None, **kwargs):
             self.assertEqual((name, selected), (target, path_pair_id))
+            kills.append((target, path_pair_id))
             entered.set()
             self.assertTrue(release.wait(10))
             return kill(backend, target, path_pair_id=path_pair_id, **kwargs)
@@ -1425,7 +1452,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
         self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (selected, peer)),
                             "Both path pairs must reconcile before Queue")
-        with ThreadPoolExecutor(max_workers=1) as http:
+        with ThreadPoolExecutor(max_workers=2) as http:
             def post(action, pair):
                 query = urlencode({"file_id": ModelFile.build_file_id(name, pair), "path_pair_id": pair})
                 return http.submit(app.post, f"/server/command/{action}/{name}?{query}", expect_errors=True)
@@ -1448,6 +1475,13 @@ class TestControllerMultiPath(unittest.TestCase):
                 stopped = post("stop", selected)
                 try:
                     self._process_until(entered.is_set, "Native kill did not enter the selected hold")
+                    repeated_stop = post("stop", selected)
+                    self._process_until(lambda: any(
+                        operation.file_id == selected_id and operation.stop is not None and
+                        len(operation.stop.callbacks or ()) == 2
+                        for operation in controller._Controller__lftp_owner.operations()
+                    ), "Readmitted Stop did not join the exact first native operation")
+                    self.assertFalse(repeated_stop.done())
                     before = staged_bytes()
                     self.assertLess(before, size)
                     self._process_until(lambda: staged_bytes() > before, "Disjoint peer did not write during held kill")
@@ -1455,8 +1489,11 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertFalse(model(peer).explicitly_stopped)
                 finally:
                     release.set()
-                self._process_until(stopped.done, "Selected Stop did not return after native release")
+                self._process_until(lambda: stopped.done() and repeated_stop.done(),
+                                    "Both selected Stops must return after native release")
             self.assertEqual(200, stopped.result().status_int)
+            self.assertEqual(200, repeated_stop.result().status_int)
+            self.assertEqual([(name, selected)], kills)
             self._process_until(lambda: model(selected).explicitly_stopped and
                                 model(peer).state == ModelFile.State.DOWNLOADED,
                                 "Selected Stop and disjoint Final did not settle")

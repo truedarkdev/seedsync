@@ -3671,6 +3671,41 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(tree.get_children()[0].remote_has_transferable_content)
         self.assertEqual(2, tree_model.tree_file_count)
 
+    def test_private_reconciliation_renders_only_publish_through_the_live_model(self):
+        remote = []
+        for pair_id, size in (("pair-a", 5), ("pair-b", 7)):
+            root = SystemFile("same-name", size, True)
+            root.path_pair_id = pair_id
+            root.add_child(SystemFile("leaf.bin", size, False))
+            remote.append(root)
+
+        standalone = ModelBuilder()
+        standalone.set_remote_files(remote)
+        expected = standalone.build_model()
+        builder = ModelBuilder(publish_rendered_roots=False)
+        builder.set_remote_files(remote)
+        candidate = builder.build_model()
+        root_ids = [file.file_id for file in expected.iter_files()]
+        self.assertEqual(root_ids, [file.file_id for file in candidate.iter_files()])
+        self.assertEqual(expected.version, candidate.version)
+        self.assertEqual(expected.tree_file_count, candidate.tree_file_count)
+        live = Model()
+        for file_id in root_ids:
+            root = candidate.get_file(file_id)
+            self.assertEqual(expected.get_file(file_id), root)
+            self.assertIsNotNone(expected.published_file(file_id))
+            self.assertIsNone(candidate.published_file(file_id))
+            self.assertEqual(expected.scope_version(root.path_pair_id), candidate.scope_version(root.path_pair_id))
+            live.add_file(root)
+            self.assertEqual(root.remote_size, live.published_file(file_id).remote_size)
+
+        selected = ModelFile.build_file_id(remote[-1].name, remote[-1].path_pair_id)
+        partial = builder.build_progressive_roots([], [remote[-1]], set())
+        self.assertEqual(candidate.get_file(selected), partial.get_file(selected))
+        self.assertIsNone(partial.published_file(selected))
+        builder.adopt_applied_model(candidate, live)
+        self.assertIs(live, builder.build_model())
+
     def test_adopt_applied_model_reuses_live_model_for_unchanged_partial_roots(self):
         self.model_builder.set_remote_files([
             SystemFile("updated-root", 10, False),

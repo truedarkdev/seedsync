@@ -769,6 +769,11 @@ class Model:
             self.__notify_versioned_change(root, global_version, scope_version, isolated_failures=scoped_failures)
         return {"version_hook": version_failures, "legacy": legacy_failures, "scoped": scoped_failures[0]}
 
+    def add_unpublished_candidate_root(self, file: ModelFile) -> None:
+        """Insert a private render root while preserving its build version."""
+        self.__insert_candidate_file(file)
+        self.__advance_version(file)
+
     def __insert_candidate_file(self, file: ModelFile) -> None:
         """Insert a root reference without notifications/version mutation."""
         file_id = file.file_id

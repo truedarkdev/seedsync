@@ -8349,9 +8349,6 @@ class TestModelUpdater(unittest.TestCase):
             Controller._record_path_pair_scan_tokens.__get__(controller, Controller)
         )
         controller._Controller__deferred_queue_intents = {}
-        controller._Controller__deferred_queue_intents_map = (
-            Controller._Controller__deferred_queue_intents_map.__get__(controller, Controller)
-        )
 
         local_root = SystemFile("selected", 10, True)
         local_root.path_pair_id = pair_id
@@ -9414,7 +9411,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__path_pair_relocation_reservations = {}
             queued_child_id = ModelFile.build_file_id("queued/payload", pair_id)
             controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
-            controller._Controller__deferred_queue_intents_map = dict
+            controller._Controller__deferred_queue_intents = {}
             controller._Controller__accepted_child_resumes = {}
             controller._Controller__lftp_owner._status_future = None
             controller._Controller__lftp_owner._operations = []

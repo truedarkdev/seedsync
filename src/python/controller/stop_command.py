@@ -25,13 +25,12 @@ def plan_stop(
 ) -> StopRoute:
     if deferred_queue and not pending_dispatch:
         return StopRoute.DEFERRED_QUEUE
-    pending = pending_dispatch or deferred_queue
     if pending_completion:
         if deletion_pending():
             return StopRoute.DELETE_PENDING
-        if not pending and idle_proven():
+        if not pending_dispatch and idle_proven():
             return StopRoute.PENDING_COMPLETION
-    if pending or pending_completion or retry_stopped:
+    if pending_dispatch or pending_completion or retry_stopped:
         return StopRoute.TRANSFER
     if file.state not in (ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED):
         return StopRoute.NOT_ACTIVE
@@ -56,6 +55,7 @@ class StopDispatch(Enum):
     INLINE = ("success", "none", None, None)
     EXECUTOR_UNAVAILABLE = ("rejected", "executor_unavailable", "Transfer backend is shutting down", 503)
     BACKEND_REJECTED = ("rejected", "backend_rejected", StopRoute.NOT_STOPPABLE.value, 409)
+    BACKEND_ERROR = ("error", "backend_error", "Transfer backend error: {}", 500)
 
 
 def dispatch_stop(

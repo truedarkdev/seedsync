@@ -247,8 +247,10 @@ class ModelBuilder:
     __MIXED_ROOT_TRACE_COUNT_MAX = 4096
     __LOCAL_SOURCE_ADOPTION_TRACE_SCHEMA = "model_builder.local_source_adoption.v1"
 
-    def __init__(self):
+    def __init__(self, *, publish_rendered_roots: bool = True):
         self.logger = logging.getLogger("ModelBuilder")
+        # Controller renders are private candidates for its separate live Model.
+        self.__publish_rendered_roots = publish_rendered_roots
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
         if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
@@ -5305,7 +5307,7 @@ class ModelBuilder:
 
     def __new_partial_builder(self) -> "ModelBuilder":
         """Use the same ownership and tracing context for each partial render."""
-        partial = ModelBuilder()
+        partial = ModelBuilder(publish_rendered_roots=self.__publish_rendered_roots)
         partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
@@ -7199,7 +7201,7 @@ class ModelBuilder:
         captured.active_stat_witness = witness
         pair = source.path_pair_id
         file_id = ModelFile.build_file_id(source.name, pair)
-        renderer = ModelBuilder()
+        renderer = ModelBuilder(publish_rendered_roots=self.__publish_rendered_roots)
         renderer.logger = self.__build_dummy_model_logger()
         renderer.__target_archive_trace_logger = renderer.logger
         renderer.__local_root_paths = dict(self.__local_root_paths)
@@ -7994,10 +7996,11 @@ class ModelBuilder:
                 self.__record_model_presentation_anomaly(built_root_file.model_file)
 
         seen_file_ids: set[str] = set()
+        add_root = model.add_file if self.__publish_rendered_roots else model.add_unpublished_candidate_root
         for built_root_file in visible_root_files:
             seen_file_ids.add(built_root_file.model_file.file_id)
             seen_file_ids.update(built_root_file.seen_file_ids)
-            model.add_file(built_root_file.model_file)
+            add_root(built_root_file.model_file)
             if model_publication_trace_enabled:
                 self.__record_published_model_tree(built_root_file.model_file)
 
