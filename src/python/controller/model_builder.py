@@ -69,7 +69,8 @@ from .final_leaf_inventory import (
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
-    LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, normalize_download_progress,
+    LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, evict_scoped_transfer_snapshots,
+    normalize_download_progress,
     retained_progress_without_counters, snapshot_matches_job,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
@@ -7132,17 +7133,9 @@ class ModelBuilder:
             return
         for file_id in ambiguous_file_ids:
             self.clear_startup_folder_progress(file_id)
-        removed = False
-        for snapshots in (
-                self.__recent_live_transfer_snapshots,
-                self.__retained_stopped_transfer_snapshots,
+        if evict_scoped_transfer_snapshots(
+                ambiguous_file_ids, self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots,
         ):
-            for snapshot_id, snapshot in list(snapshots.items()):
-                if snapshot_id in ambiguous_file_ids or \
-                        snapshot.root_file_id in ambiguous_file_ids:
-                    snapshots.pop(snapshot_id, None)
-                    removed = True
-        if removed:
             self.__invalidate_cache(
                 MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
                 touched_lftp_root_file_ids=ambiguous_file_ids,
@@ -7185,9 +7178,7 @@ class ModelBuilder:
         root_snapshots: dict[str, _RecentLiveTransferSnapshot] = {}
         for snapshot in self.__recent_live_transfer_snapshots.values():
             root_snapshots.setdefault(snapshot.root_file_id, snapshot)
-        canonical_claims_by_legacy_root = self.__completion_snapshot_canonical_claims(
-            completed_file_ids,
-        )
+        canonical_claims_by_legacy_root = None
         preserved_file_ids = {
             file_id for file_id in (preserve_file_ids or set())
             if isinstance(file_id, str)
@@ -7207,16 +7198,18 @@ class ModelBuilder:
             root_file_id = snapshot.root_file_id
             if completed_file_id in preserved_file_ids or root_file_id in preserved_file_ids:
                 continue
-            if (self.__file_id_path_pair_id(completed_file_id) is not None and
-                    root_file_id == completed_file_id) or \
-                    canonical_claims_by_legacy_root.get(root_file_id) == {completed_file_id}:
-                root_file_ids_to_evict.add(root_file_id)
-                if retired_job_identities is not None:
-                    identity = retired_job_identities.get(completed_file_id)
-                    if isinstance(identity, tuple) and len(identity) == 2 and \
-                            type(identity[0]) is int and identity[0] >= 0 and \
-                            isinstance(identity[1], str) and identity[1]:
-                        retired_identities_by_root.setdefault(root_file_id, set()).add(identity)
+            if root_file_id != completed_file_id or self.__file_id_path_pair_id(completed_file_id) is None:
+                if canonical_claims_by_legacy_root is None:
+                    canonical_claims_by_legacy_root = self.__completion_snapshot_canonical_claims(completed_file_ids)
+                if canonical_claims_by_legacy_root.get(root_file_id) != {completed_file_id}:
+                    continue
+            root_file_ids_to_evict.add(root_file_id)
+            if retired_job_identities is not None:
+                identity = retired_job_identities.get(completed_file_id)
+                if isinstance(identity, tuple) and len(identity) == 2 and \
+                        type(identity[0]) is int and identity[0] >= 0 and \
+                        isinstance(identity[1], str) and identity[1]:
+                    retired_identities_by_root.setdefault(root_file_id, set()).add(identity)
 
         removed = False
         for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
@@ -7300,19 +7293,13 @@ class ModelBuilder:
         """
         if not file_ids:
             return
-        removed = False
         for file_id in file_ids:
             status = self.__lftp_statuses.get(file_id)
             if status is not None and status.state == LftpJobStatus.State.RUNNING:
                 self.__lifecycle_revoked_status_identities[file_id] = (status.id, status.type.value)
-        for snapshots in (
-                self.__recent_live_transfer_snapshots,
-                self.__retained_stopped_transfer_snapshots,
-        ):
-            for snapshot_id, snapshot in list(snapshots.items()):
-                if snapshot_id in file_ids or snapshot.root_file_id in file_ids:
-                    snapshots.pop(snapshot_id, None)
-                    removed = True
+        removed = evict_scoped_transfer_snapshots(
+            file_ids, self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots,
+        )
         for file_id in file_ids:
             self.clear_startup_folder_progress(file_id)
             if self.__persisted_display_progress_floors.pop(file_id, None) is not None:
@@ -7328,21 +7315,16 @@ class ModelBuilder:
             completed_file_ids: Set[str],
     ) -> dict[str, set[str]]:
         """Build one completion-local census of canonical legacy-alias claims."""
-        authoritative_file_ids = set(completed_file_ids)
-        authoritative_file_ids.update(self.__local_files())
-        authoritative_file_ids.update(self.__remote_files())
-        authoritative_file_ids.update(self.__active_files)
-        authoritative_file_ids.update(self.__lftp_statuses)
-        authoritative_file_ids.update(self.__stopped_files)
+        authoritative_file_ids = completed_file_ids.union(
+            self.__active_files, self.__lftp_statuses, self.__stopped_files,
+            *self.__local_files_by_pair.values(), *self.__remote_files_by_pair.values(),
+        )
         candidate_file_ids = set(authoritative_file_ids)
-        for file_id, snapshot in self.__recent_live_transfer_snapshots.items():
-            candidate_file_ids.add(file_id)
-            if self.__file_id_path_pair_id(snapshot.root_file_id) is not None:
-                candidate_file_ids.add(snapshot.root_file_id)
-        for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items():
-            candidate_file_ids.add(file_id)
-            if self.__file_id_path_pair_id(snapshot.root_file_id) is not None:
-                candidate_file_ids.add(snapshot.root_file_id)
+        for snapshots in (self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots):
+            for file_id, snapshot in snapshots.items():
+                candidate_file_ids.add(file_id)
+                if self.__file_id_path_pair_id(snapshot.root_file_id) is not None:
+                    candidate_file_ids.add(snapshot.root_file_id)
 
         claims_by_legacy_root: dict[str, set[str]] = {}
         for file_id in candidate_file_ids:

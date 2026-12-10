@@ -1,10 +1,10 @@
-"""Transfer counter retention decisions without snapshot storage or scan I/O."""
+"""Transfer counter retention and snapshot eviction without scan I/O."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import NamedTuple, TYPE_CHECKING
+from typing import AbstractSet, NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from lftp.job_status import LftpJobStatus
@@ -23,6 +23,18 @@ class _RecentLiveTransferSnapshot:
     subset_size_remote: int | None = None
     # Dict insertion order does not identify which alias was updated last.
     updated_at_ns: int = 0
+
+
+def evict_scoped_transfer_snapshots(
+        file_ids: AbstractSet[str], *stores: dict[str, _RecentLiveTransferSnapshot],
+) -> bool:
+    removed = False
+    for snapshots in stores:
+        keys = [key for key, snapshot in snapshots.items() if key in file_ids or snapshot.root_file_id in file_ids]
+        for key in keys:
+            del snapshots[key]
+        removed |= bool(keys)
+    return removed
 
 
 class _TransferState(NamedTuple):

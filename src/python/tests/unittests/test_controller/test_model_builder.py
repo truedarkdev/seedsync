@@ -8975,6 +8975,31 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids({file_id})
         self.assertNotIn(file_id, self.model_builder._ModelBuilder__recent_live_transfer_snapshots)
 
+    def test_exact_scoped_completion_retires_matching_job_without_legacy_census(self):
+        root = ModelFile.build_file_id("release", "movies")
+        peer = ModelFile.build_file_id("release", "tv")
+        child = ModelFile.build_file_id("release/part", "movies")
+        replacement = ModelFile.build_file_id("release/replacement", "movies")
+        mirror = LftpJobStatus.Type.MIRROR.value
+
+        def snapshot(root_file_id, job):
+            return _RecentLiveTransferSnapshot(root_file_id, 750, 75, 14, 123, job, mirror)
+
+        recent = self.model_builder._ModelBuilder__recent_live_transfer_snapshots
+        recent.update({root: snapshot(root, 7), child: snapshot(root, 7),
+                       replacement: snapshot(root, 8), peer: snapshot(peer, 7)})
+        stopped = self.model_builder._ModelBuilder__retained_stopped_transfer_snapshots
+        stopped[root] = snapshot(root, 7)
+
+        with patch.object(self.model_builder, "_ModelBuilder__completion_snapshot_canonical_claims",
+                          side_effect=AssertionError("Exact scoped completion must not count legacy claims")):
+            self.model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids(
+                {root}, retired_job_identities={root: (7, mirror)},
+            )
+
+        self.assertEqual({replacement, peer}, set(recent))
+        self.assertIn(root, stopped)
+
     def test_completed_handoff_cleans_replacement_stop_and_zero_reset_snapshots(self):
         """Replacement and explicit reset boundaries retire the old PGET floor."""
         file_id = "active.bin"
