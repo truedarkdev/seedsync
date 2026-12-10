@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from controller.effective_local_source import merge_split_local_tree
+from controller.effective_local_source import inspect_split_source_presence, merge_split_local_tree
 from controller.model_builder import ModelBuilder
 from controller.scan import LocalScanner, MultiPathActiveScanner
 from lftp import LftpJobStatus
@@ -14,6 +14,22 @@ from system import SystemFile
 
 
 EPOCH = 1_700_000_000_000_000_000
+
+
+def test_split_source_presence_records_collision_only_when_stage_is_absent():
+    root = SystemFile("folder", 3, True)
+    branch = SystemFile("nested", 3, True)
+    leaf = SystemFile("leaf.bin", 3)
+    root.add_child(branch)
+    branch.add_child(leaf)
+    assert inspect_split_source_presence(root) == (False, False, None, False)
+
+    leaf.has_staging_collision = True
+    assert inspect_split_source_presence(root) == (False, True, None, False)
+
+    stage = SystemFile("stage.bin", 0, is_staging=True)
+    branch.add_child(stage)
+    assert inspect_split_source_presence(root) == (True, None, None, False)
 
 
 def test_split_merge_preserves_unshadowed_final_and_exact_overlap_identity():

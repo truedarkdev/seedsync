@@ -84,7 +84,7 @@ from .queue_trace import (
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
-from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
+from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
 from .path_pair_runtime import (
     PathPairProgressHandoff, PathPairRelocation, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners,
 )
@@ -611,6 +611,17 @@ class _NativeFolderRetirement:
     identity: tuple[str, str]
     refresh_generation: int
     endpoint: tuple[object, ...]
+
+
+@dataclass(frozen=True)
+class _NativeDirectoryPublication:
+    runtime: NativeChildRuntime
+    fence: _PlacementFence
+    controls: PlacementCommandScope
+    reservation: object
+    command: Controller.Command | None
+    local_scan: NativeChildScanFence | None
+    resume_intent: tuple[str, str] | None
 
 
 _FolderWriteCommand = _QueueLaunch | _AcceptedGuardedFolderQueue | _FolderStop | _StopRestore | _NativeFolderRetirement
@@ -1538,8 +1549,8 @@ class Controller:
         self.__process_wake_condition = Condition()
         self.__process_wake_generation = 0
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
-        self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
-        self.__queue_registry = QueueDispatchRegistry()
+        self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
+        self.__pending_queues = QueueDispatchRegistry()
         self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
@@ -1979,13 +1990,6 @@ class Controller:
         except Exception:
             # Queue diagnostics cannot affect executor admission or ownership.
             return
-
-    @property
-    def __lftp_owner(self) -> LftpOperationOwner:
-        owner = getattr(self, "_Controller__transport_owner", None)
-        if owner is None:
-            owner = self.__transport_owner = LftpOperationOwner(lambda: self.wake_process())
-        return owner
 
     def __submit_lftp_operation(
             self,
@@ -4917,6 +4921,7 @@ class Controller:
         except Exception:
             started_at = None
         try:
+            native_publications: list[Callable[[], None]] = []
             persist_wait_started = time.monotonic()
             with self.__persist.state_transaction():
                 persist_wait_ms = int((time.monotonic() - persist_wait_started) * 1000)
@@ -4928,7 +4933,9 @@ class Controller:
                         event_type="diagnostic",
                         corr_id="controller-persist",
                     )
-                self.__process_persist_transaction()
+                self.__process_persist_transaction(native_publications)
+            for submit in native_publications:
+                submit()
         finally:
             trace = getattr(self.__context, "breadcrumb_trace", None)
             recorder = getattr(trace, "record_progress_lineage", None)
@@ -4951,7 +4958,7 @@ class Controller:
                 except Exception:
                     pass
 
-    def __process_persist_transaction(self):
+    def __process_persist_transaction(self, native_publications: list[Callable[[], None]]):
         """
         Advance the controller state
         This method should return relatively quickly as the heavy lifting is done by concurrent tasks
@@ -5007,7 +5014,7 @@ class Controller:
                         self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
             self.__sync_private_move_copies()
-            self.__recover_native_child_renames()
+            self.__recover_native_child_renames(native_publications)
             trace = getattr(self.__context, "breadcrumb_trace", None)
             diagnostic_roots = (self.__incoming_recovery_downloading_roots()
                                 if _breadcrumb_effectively_enabled(trace, QUEUE_LIFECYCLE_CATEGORY, "info")
@@ -5073,6 +5080,8 @@ class Controller:
         self.logger.debug("Exiting controller")
         if self.__started or getattr(self, "_Controller__startup_failed", False):
             self.__command_processes.begin_close(self.__command_state_lock(), self.__clear_cancelled_delete_stop)
+        with self.__work_state_lock:
+            self.__native_children.stop_admitting()
         self.__close_folder_queue_writes()
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
         if lock_monitor is not None:
@@ -5903,11 +5912,14 @@ class Controller:
         self.__persist.display_progress_floors.pop(file.file_id, None)
         if file.is_dir and not resume_retirement_handled:
             self.__retire_folder_resume(file.file_id)
+        self.__backfill_download_completion_timestamp(file.file_id)
+        self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
+
+    def __backfill_download_completion_timestamp(self, file_id: str) -> None:
         if not isinstance(getattr(self.__persist, "downloaded_timestamps", None), dict):
             self.__persist.downloaded_timestamps = {}
-        if file.file_id not in self.__persist.downloaded_timestamps:
-            self.__persist.downloaded_timestamps[file.file_id] = self._download_timestamp_clock().timestamp()
-        self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
+        if file_id not in self.__persist.downloaded_timestamps:
+            self.__persist.downloaded_timestamps[file_id] = self._download_timestamp_clock().timestamp()
 
     def _mark_successful_final_move_handoff(self, file_id: str) -> None:
         """Quarantine a stale active-scan root while a completed move settles."""
@@ -5931,7 +5943,13 @@ class Controller:
         """Return move markers that represent a user-selected staging workflow."""
         if not self.__explicit_staging_path_configured:
             return set()
-        return set(self.__persist.final_move_succeeded_file_names)
+        markers = set(self.__persist.final_move_succeeded_file_names)
+        recovery = getattr(self, "_Controller__native_child_recovery", None)
+        if recovery is not None:
+            # The durable v5 marker authorizes journal handoff. It becomes a
+            # model completion only after that exact handoff has been checked.
+            markers.difference_update(recovery.unconfirmed_directories())
+        return markers
 
     def _sync_final_move_succeeded_files_to_model(self) -> None:
         self.__model_builder.set_final_move_succeeded_files(
@@ -8160,7 +8178,9 @@ class Controller:
     def __native_child_binding(
             self, scope: NativeChildScope, paths: tuple[str, str, str, str],
     ) -> retirement_journal.NativeRenameBinding:
-        return scope.bind(self.__retirement_config_path(), self.__retirement_remote_path(scope.pair_id), paths)
+        config_path = self.__retirement_config_path()
+        assert config_path
+        return scope.bind(config_path, self.__retirement_remote_path(scope.pair_id), paths)
 
     @property
     def __native_children(self) -> NativeChildRecovery[_NativeChildAuthority]:
@@ -8194,7 +8214,7 @@ class Controller:
                 owner.install_damage_fence(root, NativeChildScanFence(scanner, session, token))
         return events
 
-    def __recover_native_child_renames(self) -> None:
+    def __recover_native_child_renames(self, publications: list[Callable[[], None]] | None = None) -> None:
         owner = self.__native_children
         pairs = getattr(self, "_Controller__path_pairs_by_id", {})
         configured_roots = tuple((pair_id, self.__get_staging_path(pair_id), pair.local_path)
@@ -8207,13 +8227,8 @@ class Controller:
         scanner = self.__local_scan_process
         if not isinstance(scanner, ScannerProcess):
             return
-        if owner.rescan_due(time.monotonic()):
-            try:
-                force_scan_with_caller(scanner, caller="final_move")
-            except Exception:
-                owner.rescan_failed(time.monotonic())
-            else:
-                owner.rescan_sent()
+        if not owner.poll_rescan(scanner, time.monotonic()):
+            self.logger.warning("Could not request the post-retirement child scan")
         if not owner.has_attempts():
             return
         session = scanner.session_token
@@ -8241,31 +8256,45 @@ class Controller:
                 if time.monotonic() < attempt.retry_at:
                     continue
                 try:
-                    result = self.__advance_native_child_rename(file_id, attempt)
+                    result = self.__advance_native_child_rename(file_id, attempt, publications)
                 except (OSError, ValueError, TypeError, KeyError):
                     result = NativeChildStep.RETRY
                 if result is NativeChildStep.WAITING:
+                    continue
+                if result is NativeChildStep.SUPERSEDED:
+                    self.__reply_to_native_directory(
+                        attempt, CommandReply("Move retry is temporarily unavailable", 409),
+                    )
+                    attempt.retry(time.monotonic())
                     continue
                 if result is NativeChildStep.RETRY:
                     self.__reply_to_native_directory(attempt, CommandReply("Final move failed", 500))
                     if attempt.retry(time.monotonic()):
                         self.logger.warning("Automatic child retirement awaits verified custody")
                     continue
+                if result in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.HANDOFF_SUPERSEDED) and \
+                        attempt.directory_projection_due:
+                    # Leave the live path to the next scoped Local scan.
+                    self.__persist.final_move_succeeded_file_names.discard(file_id)
                 owner.release(file_id)
                 if attempt.reservation is not None:
                     self._release_move_attempt(file_id, attempt.reservation)
                 completed = result is NativeChildStep.COMPLETED
+                if result is NativeChildStep.HANDOFF_SUPERSEDED:
+                    self.__reply_to_native_directory(
+                        attempt, CommandReply("Move retry is temporarily unavailable", 409),
+                    )
+                elif not completed:
+                    self.__reply_to_native_directory(attempt, CommandReply("Final move failed", 500))
                 if attempt.fence is not None and attempt.fence.token is not None:
                     self.__updater.finish_final_move_local_root_invalidation(
                         scope.root, scope.pair_id, attempt.fence.token, completed, datetime.now(),
                     )
                 # The invalidation may have hidden the only post-restart
                 # observation even when we proved that the native rename did not run.
-                try:
-                    force_scan_with_caller(scanner, scope.pair_id, caller="final_move")
-                except Exception:
-                    self.logger.warning("Could not request the post-retirement child scan")
-                    owner.rescan_failed(time.monotonic())
+                owner.request_rescan(scope.pair_id)
+        if not owner.poll_rescan(scanner, time.monotonic()):
+            self.logger.warning("Could not request the post-retirement child scan")
 
     def __reply_to_native_directory(self, attempt: NativeChildAttempt, reply: CommandReply) -> None:
         if (command := attempt.take_directory_command()) is not None:
@@ -8282,8 +8311,68 @@ class Controller:
             except Exception:
                 self.logger.warning("Could not request the post-retirement active scan", exc_info=True)
 
+    def __finish_native_directory_effects(
+            self, attempt: NativeChildAttempt, scanner: ScannerProcess | None, file: ModelFile | None,
+    ) -> None:
+        command = attempt.take_directory_command()
+        if command is not None:
+            try:
+                CommandReply().publish_dispatch(
+                    command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+                )
+            except Exception:
+                self.logger.warning("Could not reply to completed native directory move", exc_info=True)
+        if scanner is not None:
+            self.__wake_native_directory_active_scan(scanner)
+
+    def __try_native_directory_commit(
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: _NativeDirectoryPublication,
+    ) -> NativeChildStep:
+        with defer_lock_observations(), self.__persist.try_state_transaction() as acquired, ExitStack() as held:
+            if not acquired:
+                return NativeChildStep.WAITING
+            for lock in (self.__work_state_lock, self.__path_pair_refresh_lock, self.__command_flow_lock,
+                         self.__command_queue.mutex, self.__move_attempt_lock):
+                if not lock.acquire(blocking=False):
+                    return NativeChildStep.WAITING
+                held.callback(lock.release)
+            scope = attempt.scope
+            pair = self.__get_path_pair(scope.pair_id)
+            current = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
+                                         self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
+            if (not self.__native_children.is_current(attempt) or not expected.fence.is_current()
+                    or attempt.fence is not expected.local_scan
+                    or expected.local_scan is None
+                    or not expected.local_scan.matches(self.__local_scan_process, self.__local_scan_process.session_token)
+                    or not getattr(pair, "enabled", False) or current != expected.runtime
+                    or attempt.directory_command is not expected.command
+                    or self.__persist.folder_resume_intents.get(scope.file_id) != expected.resume_intent
+                    or self.__move_attempt_reservations.get(scope.file_id) is not expected.reservation):
+                return NativeChildStep.SUPERSEDED
+            queued = self.__command_queue.queue
+            if (len(queued) > 64 or any(expected.controls.overlaps(PlacementCommand.observe(command)) for command in queued)
+                    or scope.file_id in getattr(self, "_Controller__pending_folder_queue_writes", {})):
+                return NativeChildStep.WAITING
+            live_retry = expected.command is not None
+            persist = self.__persist
+            file_id = scope.file_id
+            if live_retry or file_id not in persist.final_move_succeeded_file_names:
+                if live_retry:
+                    persist.display_progress_floors.pop(file_id, None)
+                    self.__backfill_download_completion_timestamp(file_id)
+                    persist.extracted_file_names.discard(file_id)
+                persist.downloaded_file_names.add(file_id)
+                persist.resume_source_identities.pop(file_id, None)
+                persist.final_move_succeeded_file_names.add(file_id)
+            # A restart can already have the durable marker while the model
+            # handoff and removal of the earlier failure are still pending.
+            attempt.directory_projection_due = True
+            attempt.directory_commit_current = expected.fence.is_current
+            return NativeChildStep.PUBLISHED
+
     def __advance_native_child_rename(
             self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority],
+            publications: list[Callable[[], None]] | None,
     ) -> NativeChildStep:
         move = attempt.placement
         scope = attempt.scope
@@ -8295,7 +8384,8 @@ class Controller:
             return self.__harvest_prepared_native_child(file_id, attempt, move)
         if step in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
             return self.__commit_prepared_native_child(file_id, attempt, move)
-        if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED):
+        if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED, NativeChildStep.PUBLISHED,
+                        NativeChildStep.HANDED_OFF):
             return step
         if attempt.reservation is None:
             attempt.reservation = self._reserve_move_attempt(file_id)
@@ -8308,32 +8398,10 @@ class Controller:
         if step is NativeChildStep.IDLE:
             move.verify(lane, scope, runtime)
             return NativeChildStep.WAITING
-        if scope.directory and file_id in getattr(self, "_Controller__pending_folder_queue_writes", {}):
-            return NativeChildStep.WAITING
+        if scope.directory:
+            return self.__advance_native_directory_publication(attempt, lane, runtime, step, publications)
         if not move.receipt_is_current():
             return NativeChildStep.RETRY
-        if scope.directory:
-            if self.__path_pair_refresh_requested:
-                return NativeChildStep.WAITING
-            live_retry = attempt.directory_command is not None
-            if live_retry and not attempt.resume_retirement_handled and self.__park_native_folder_retirement(attempt):
-                return NativeChildStep.WAITING
-            if live_retry or file_id not in self.__persist.final_move_succeeded_file_names:
-                root_file = self.__model.get_file(file_id)
-                if root_file is None:
-                    root_file = ModelFile(scope.root, True)
-                    root_file.path_pair_id = scope.pair_id
-                self.__publish_retry_move_completion(
-                    root_file, MoveFromStagingResult.COMPLETED, already_proved_final=not live_retry,
-                    resume_retirement_handled=attempt.resume_retirement_handled,
-                    request_scans=False,
-                )
-                # The Local scan can accept this root after the exact
-                # invalidation is finished at handoff.
-                attempt.wake_active_scan = partial(self.__wake_native_directory_active_scan, self.__active_scan_process)
-            self.__reply_to_native_directory(attempt, CommandReply())
-            move.handoff(lane, directory_publication_accepted=True, wake_active_scan=attempt.wake_active_scan)
-            return NativeChildStep.WAITING
         # Stop or refresh after the rename may supersede completion tracking.
         # Exact custody still needs durability and handoff, without reviving that lifecycle.
         authority = attempt.authority
@@ -8345,6 +8413,87 @@ class Controller:
             self.__record_native_child_result(file_id, attempt, MoveFromStagingResult.COMPLETED)
         move.handoff(lane)
         return NativeChildStep.WAITING
+
+    def __advance_native_directory_publication(
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], lane: MoveCopyAttempt,
+            runtime: NativeChildRuntime, step: NativeChildStep, publications: list[Callable[[], None]] | None,
+    ) -> NativeChildStep:
+        scope, move = attempt.scope, attempt.placement
+        file_id = scope.file_id
+        if step is NativeChildStep.HANDED_OFF:
+            return self.__finish_native_directory_publication(attempt, lane)
+        if step is NativeChildStep.PUBLISHED:
+            move.handoff(lane, directory_publication_accepted=True)
+            return NativeChildStep.WAITING
+
+        live_retry = attempt.directory_command is not None
+        if live_retry and attempt.directory_admission_current is not None and not attempt.directory_admission_current():
+            return NativeChildStep.SUPERSEDED
+        if self.__path_pair_refresh_requested or file_id in getattr(self, "_Controller__pending_folder_queue_writes", {}):
+            return NativeChildStep.WAITING
+        prior = self.__persist.folder_resume_intents.get(file_id)
+        if live_retry and not attempt.resume_retirement_handled and prior is not None:
+            # The ordered writer verifies the exact receipt on both sides
+            # of the disk edit. No shared lock needs the same proof.
+            if self.__park_native_folder_retirement(attempt):
+                return NativeChildStep.WAITING
+        expected = _NativeDirectoryPublication(
+            runtime, self._placement_fence(PlacementCommandScope(scope.root, scope.child, scope.pair_id)),
+            PlacementCommandScope.retry(scope.root, scope.pair_id,
+                                        retry_root_logical_scopes(scope.root, *move.binding.roots)),
+            attempt.reservation, attempt.directory_command, attempt.fence, prior,
+        )
+        if live_retry and attempt.directory_admission_current is None:
+            attempt.directory_admission_current = expected.fence.is_current
+        submit = partial(move.publish_directory, lane, partial(self.__try_native_directory_commit, attempt, expected))
+        if publications is None:
+            submit()
+        else:
+            # The proof must not race the transaction that requested it.
+            publications.append(submit)
+        return NativeChildStep.WAITING
+
+    def __finish_native_directory_publication(
+            self, attempt: NativeChildAttempt, lane: MoveCopyAttempt,
+    ) -> NativeChildStep:
+        with self.__path_pair_refresh_lock:
+            if not attempt.directory_publication_confirmed:
+                current = attempt.directory_commit_current
+                if current is not None and not current():
+                    return NativeChildStep.HANDOFF_SUPERSEDED
+                attempt.directory_commit_current = None
+                attempt.directory_publication_confirmed = True
+        effects = attempt.directory_publication_effects
+        if effects is None:
+            effects = self.__project_native_directory_completion(attempt)
+            attempt.directory_publication_effects = effects
+        attempt.placement.complete_handoff(lane, effects)
+        return NativeChildStep.WAITING
+
+    def __project_native_directory_completion(self, attempt: NativeChildAttempt) -> Callable[[], None]:
+        scope = attempt.scope
+        file_id = scope.file_id
+        live_retry = attempt.directory_command is not None
+        project, attempt.directory_projection_due = attempt.directory_projection_due, False
+        root_file = None
+        if project or live_retry:
+            try:
+                root_file = self.__model.get_file(file_id)
+            except ModelError:
+                root_file = None
+            if root_file is None:
+                root_file = ModelFile(scope.root, True)
+                root_file.path_pair_id = scope.pair_id
+            if project:
+                self.__persist.move_failure_counts.pop(file_id, None)
+                self.__publish_retry_move_completion(
+                    root_file, MoveFromStagingResult.COMPLETED, already_proved_final=not live_retry,
+                    resume_retirement_handled=attempt.resume_retirement_handled, request_scans=False,
+                    markers_committed=True,
+                )
+        # The Local scan accepts this root after handoff finishes its invalidation.
+        scanner = self.__active_scan_process if project else None
+        return partial(self.__finish_native_directory_effects, attempt, scanner, root_file)
 
     def __harvest_prepared_native_child(
             self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority], move: NativeChildPlacement,
@@ -9782,10 +9931,9 @@ class Controller:
                 self.__persist.final_move_succeeded_file_names.add(child_file_id)
                 self._mark_successful_final_move_handoff(child_file_id)
                 self._mark_current_process_final_publication(child_file_id)
-                registry = getattr(self, "_Controller__queue_registry", None)
-                if registry:
+                if self.__pending_queues:
                     root_file_id = ModelFile.build_file_id(child_name.split("/", 1)[0], path_pair_id)
-                    registry.record_final_folder_child(root_file_id)
+                    self.__pending_queues.record_final_folder_child(root_file_id)
             self._sync_final_move_succeeded_files_to_model()
             record_completion_arbitration = getattr(
                 self.__model_builder, "record_lifecycle_completion_arbitration", None,
@@ -10553,25 +10701,32 @@ class Controller:
     def __publish_retry_move_completion(
             self, file: ModelFile, result: MoveFromStagingResult, already_proved_final: bool,
             *, resume_retirement_handled: bool = False, request_scans: bool = True,
+            markers_committed: bool = False,
     ) -> None:
-        self.__persist.move_failure_counts.pop(file.file_id, None)
+        if not markers_committed:
+            self.__persist.move_failure_counts.pop(file.file_id, None)
         self._reset_move_retry_rebuild_gate(file.file_id)
         self.__deferred_move_file_ids.discard(file.file_id)
         self.__move_retry_due.pop(file.file_id, None)
         if not already_proved_final:
-            if resume_retirement_handled:
+            if markers_committed:
+                self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
+            elif resume_retirement_handled:
                 self._record_download_completion(file, resume_retirement_handled=True)
             else:
                 self._record_download_completion(file)
-        self.__persist.downloaded_file_names.add(file.file_id)
+        if not markers_committed:
+            self.__persist.downloaded_file_names.add(file.file_id)
         if file.parent is None:
             self._record_completion_scan_join_breadcrumb(
                 file.file_id, "downloaded_marker_added",
                 {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
             )
-        self.__persist.resume_source_identities.pop(file.file_id, None)
+        if not markers_committed:
+            self.__persist.resume_source_identities.pop(file.file_id, None)
         if result == MoveFromStagingResult.COMPLETED:
-            self.__persist.final_move_succeeded_file_names.add(file.file_id)
+            if not markers_committed:
+                self.__persist.final_move_succeeded_file_names.add(file.file_id)
             self._mark_successful_final_move_handoff(file.file_id)
             if request_scans:
                 self._mark_current_process_final_publication(file.file_id)
@@ -10579,7 +10734,10 @@ class Controller:
                 self.__record_current_process_final_publication(file.file_id)
         self._complete_download_start_lifecycle(file.file_id)
         if not already_proved_final:
-            self.clear_extracted_marker(file)
+            if markers_committed:
+                self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
+            else:
+                self.clear_extracted_marker(file)
         self.__pending_completion_file_names = {
             entry for entry in self.__pending_completion_file_names
             if ModelFile.build_file_id(entry[0], entry[1]) != file.file_id
@@ -11226,13 +11384,6 @@ class Controller:
             len(scopes), dispatched, stopped, owned,
             len(enabled_scopes - self.__startup_recovered_path_pair_ids),
         )
-
-    @property
-    def __pending_queues(self) -> QueueDispatchRegistry:
-        registry = getattr(self, "_Controller__queue_registry", None)
-        if registry is None:
-            registry = self.__queue_registry = QueueDispatchRegistry()
-        return registry
 
     def _pending_queue_attempts(self) -> Mapping[str, PendingQueueDispatch]:
         return MappingProxyType(self.__pending_queues)
@@ -13951,17 +14102,21 @@ class Controller:
         already_dispatched = (startup_recovery_owns_request and not stop_boundary) or (
             pending_dispatch is not None and not retry_after_ambiguity
         )
+        staging_owner = deferred_queue_intent if deferred_queue_intent is not None and \
+            deferred_queue_intent.staging_scan_wait is not None else None
+        # A waiting staging Queue uses this early authority check. Ordinary
+        # Queue reads collision authority later, in preflight.
+        collision_observation = "unknown"
         collision_observed = False
         collision_terminalizable = False
-        try:
-            collision_observed = bool(
-                self.__model_builder.has_unresolved_staging_collision(file.file_id)
-            )
-            terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-            collision_terminalizable = file.file_id in terminalizable_ids
-            collision_observation = "present" if collision_observed else "absent"
-        except Exception:
-            collision_observation = "unknown"
+        if staging_owner is not None or self.queue_http_wait_trace_enabled():
+            try:
+                collision_observed = bool(self.__model_builder.has_unresolved_staging_collision(file.file_id))
+                terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
+                collision_terminalizable = file.file_id in terminalizable_ids
+                collision_observation = "present" if collision_observed else "absent"
+            except Exception:
+                collision_observation = "unknown"
         local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
         if command.origin == "manual" and not local_root_scan_proof_current and file.is_dir and \
                 not self.is_path_pair_reconciled(file.path_pair_id):
@@ -13993,8 +14148,6 @@ class Controller:
             local_root_proven=local_root_scan_proof_current,
             path_pair_reconciled=self.is_path_pair_reconciled,
         )
-        staging_owner = deferred_queue_intent if deferred_queue_intent is not None and \
-            deferred_queue_intent.staging_scan_wait is not None else None
         if staging_owner is not None and (route is not QueueRoute.COLLISION_PREFLIGHT or stop_boundary or
                                           collision_observation != "absent" or
                                           self._has_active_collision_comparison(file.full_path, file.path_pair_id)):

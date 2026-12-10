@@ -10,7 +10,7 @@ import json
 import os
 import posixpath
 import stat
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Callable, Generic, Iterable, Literal, TypeVar
 
 from model import ModelFile
@@ -18,6 +18,7 @@ from model import ModelFile
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
 from .retirement_journal import NativeRenameBinding, NativeRenameReceipt, PreparedNativeRename
+from .scan.scanner_process import ScannerProcess, force_scan_with_caller
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
     safe_local_candidate,
@@ -35,8 +36,13 @@ class NativeChildStep(Enum):
     RENAME_READY = auto()
     FALLBACK = auto()
     RETRY = auto()
+    SUPERSEDED = auto()
     UNTOUCHED = auto()
     VERIFIED = auto()
+    PUBLISHED = auto()
+    HANDED_OFF = auto()
+    HANDOFF_SUPERSEDED = auto()
+    HANDOFF_UNCONFIRMED = auto()
     COMPLETED = auto()
 
 
@@ -69,7 +75,8 @@ class NativeChildPlacement:
         self.paths: tuple[str, str, str, str] | None = None
         self._verification: Future[NativeRenameReceipt | Literal[False] | None] | None = None
         self._receipt: NativeRenameReceipt | None = None
-        self._handoff: Future[None] | None = None
+        self._publication: Future[NativeChildStep] | NativeChildStep | None = None
+        self._handoff: Future[NativeChildStep] | None = None
 
     @property
     def custody_paths(self) -> tuple[str, str]:
@@ -95,8 +102,23 @@ class NativeChildPlacement:
             if not self._handoff.done():
                 return NativeChildStep.WAITING
             finished, self._handoff = self._handoff, None
-            finished.result()
-            return NativeChildStep.COMPLETED
+            step = finished.result()
+            if step is NativeChildStep.HANDED_OFF:
+                # Keep the checked handoff until the same lane takes the effects.
+                self._handoff = finished
+            return step
+        if self._publication is NativeChildStep.PUBLISHED:
+            return NativeChildStep.PUBLISHED
+        if isinstance(self._publication, Future):
+            if not self._publication.done():
+                return NativeChildStep.WAITING
+            finished, self._publication = self._publication, None
+            outcome = finished.result()
+            if outcome is NativeChildStep.PUBLISHED:
+                self._publication = outcome
+            elif outcome is NativeChildStep.RETRY:
+                self._receipt = None
+            return outcome
         if self._verification is not None:
             if not self._verification.done():
                 return NativeChildStep.WAITING
@@ -150,6 +172,9 @@ class NativeChildPlacement:
 
     def has_rename_permit(self) -> bool:
         return self._rename is not None
+
+    def directory_commit_harvested(self) -> bool:
+        return self._publication is NativeChildStep.PUBLISHED
 
     def permits_detached_rename(self) -> bool:
         return not self._inline_rename and self.prepared is not None and self.prepared.record is not None
@@ -264,25 +289,42 @@ class NativeChildPlacement:
         assert self._receipt is not None
         return self._receipt
 
-    def directory_final_is_current(self) -> bool:
-        try:
-            return self._receipt is not None and self._receipt.final_is_current()
-        except OSError:
-            return False
+    def publish_directory(self, lane: MoveCopyAttempt, commit: Callable[[], NativeChildStep]) -> None:
+        receipt = self._receipt
+        if receipt is None or self._publication is not None:
+            return
 
-    def handoff(
-            self, lane: MoveCopyAttempt, *, directory_publication_accepted: bool = False,
-            wake_active_scan: Callable[[], None] | None = None,
-    ) -> None:
+        def verify_and_commit() -> NativeChildStep:
+            return commit() if receipt.is_current() else NativeChildStep.RETRY
+
+        publication = lane.run_native_child(verify_and_commit)
+        if publication is not None:
+            self._publication = publication
+
+    def handoff(self, lane: MoveCopyAttempt, *, directory_publication_accepted: bool = False) -> None:
         receipt = self._receipt
         assert receipt is not None
 
-        def finish_handoff() -> None:
-            if wake_active_scan is not None:
-                wake_active_scan()
+        def finish_handoff() -> NativeChildStep:
             self.binding.handoff(receipt, directory_publication_accepted=directory_publication_accepted)
+            if directory_publication_accepted:
+                try:
+                    if not receipt.final_is_current():
+                        return NativeChildStep.HANDOFF_UNCONFIRMED
+                except OSError:
+                    return NativeChildStep.HANDOFF_UNCONFIRMED
+                return NativeChildStep.HANDED_OFF
+            return NativeChildStep.COMPLETED
 
         self._handoff = lane.run_native_child(finish_handoff)
+
+    def complete_handoff(self, lane: MoveCopyAttempt, effects: Callable[[], None]) -> None:
+        def finish() -> NativeChildStep:
+            effects()
+            return NativeChildStep.COMPLETED
+
+        if (completed := lane.run_native_child(finish)) is not None:
+            self._handoff = completed
 
 
 @dataclass(frozen=True)
@@ -306,16 +348,15 @@ class NativeChildScope:
     def marker_name(self) -> str:
         return retirement_journal.native_marker_name(ModelFile.build_file_id(self.root, self.pair_id), self.file_id)
 
-    def marker_path(self, config_path: str | None, source: str) -> str:
-        parent = os.path.dirname(retirement_journal.marker_path(config_path, self.file_id, source))
-        return os.path.join(parent, self.marker_name)
+    def marker_path(self, config_path: str) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(config_path)), self.marker_name)
 
-    def bind(self, config_path: str | None, remote: str | None,
+    def bind(self, config_path: str, remote: str | None,
              paths: tuple[str, str, str, str]) -> NativeRenameBinding:
         stage, final, source, destination = paths
         roots = os.path.abspath(stage), os.path.abspath(final)
         context = retirement_journal.placement_context(self.file_id, remote, source, destination, roots)
-        return NativeRenameBinding(self.marker_path(config_path, source), context,
+        return NativeRenameBinding(self.marker_path(config_path), context,
                                    source, destination, roots, self.directory)
 
     @classmethod
@@ -366,7 +407,7 @@ class NativeChildRuntime:
     final: str | None
 
     def binding(self, scope: NativeChildScope) -> NativeRenameBinding | None:
-        if not self.staging or not self.final:
+        if not self.config_path or not self.staging or not self.final:
             return None
         source = safe_local_candidate(self.staging, scope.child)
         destination = safe_local_candidate(self.final, scope.child)
@@ -377,17 +418,14 @@ class NativeChildRuntime:
     def matches_receipt(self, scope: NativeChildScope, binding: NativeRenameBinding) -> bool:
         """Check configuration; the receipt's fresh proof checks the filesystem."""
         parts = move_path_parts(scope.child)
-        if not self.staging or not self.final or parts is None:
+        if not self.config_path or not self.staging or not self.final or parts is None:
             return False
-        if not isinstance(self.config_path, str) or not self.config_path:
-            # Source-local marker paths depend on the resolved source.
-            return self.binding(scope) == binding
         roots = self.staging, self.final
         paths = tuple(os.path.normpath(os.path.join(root, *parts)) for root in roots)
         return (binding.directory == scope.directory and binding.context[:2] == [scope.file_id, self.remote]
                 and binding.roots == tuple(map(os.path.abspath, roots))
                 and (binding.source, binding.final) == paths
-                and binding.path == scope.marker_path(self.config_path, binding.source))
+                and binding.path == scope.marker_path(self.config_path))
 
 
 @dataclass(frozen=True)
@@ -413,11 +451,18 @@ class NativeChildAttempt(Generic[_Authority]):
     retry_at: float = 0.0
     directory_command: Controller.Command | None = None
     resume_retirement_handled: bool = False
-    wake_active_scan: Callable[[], None] | None = None
+    directory_publication_effects: Callable[[], None] | None = None
+    directory_projection_due: bool = False
+    directory_publication_confirmed: bool = False
+    directory_admission_current: Callable[[], bool] | None = None
+    directory_commit_current: Callable[[], bool] | None = None
+    _directory_command_lock: Lock = field(default_factory=Lock, repr=False)
 
     def take_directory_command(self) -> Controller.Command | None:
-        command, self.directory_command = self.directory_command, None
-        return command
+        with self._directory_command_lock:
+            command, self.directory_command = self.directory_command, None
+            self.directory_admission_current = None
+            return command
 
     def preparing(self) -> bool:
         return self.placement.owns_preparation()
@@ -440,10 +485,11 @@ class NativeChildAttempt(Generic[_Authority]):
     def recovery_step(self, runtime: NativeChildRuntime, *, refreshing: bool) -> NativeChildStep:
         move = self.placement
         step = move.poll()
-        if step is NativeChildStep.COMPLETED and self.scope.directory:
-            if (refreshing or not runtime.matches_receipt(self.scope, move.binding)
-                    or not move.directory_final_is_current()):
-                return NativeChildStep.UNTOUCHED
+        if step in (NativeChildStep.HANDED_OFF, NativeChildStep.HANDOFF_UNCONFIRMED,
+                    NativeChildStep.COMPLETED) and self.scope.directory:
+            if refreshing or not runtime.matches_receipt(self.scope, move.binding):
+                return (NativeChildStep.UNTOUCHED if step is NativeChildStep.COMPLETED
+                        else NativeChildStep.HANDOFF_SUPERSEDED)
         elif step is NativeChildStep.VERIFIED:
             if not runtime.matches_receipt(self.scope, move.binding):
                 return NativeChildStep.RETRY
@@ -558,7 +604,15 @@ class NativeChildRecovery(Generic[_Authority]):
         self._damaged_backing: _BackingRoots | None = None
         self._damage_fences: dict[DamagedNativeRoot, NativeChildScanFence] = {}
         self._rescan_at: float | None = None
+        self._rescan_pair: str | None = None
+        self._rescan: tuple[ScannerProcess, str, Future[None]] | None = None
         self._closed = False
+
+    def is_current(self, attempt: NativeChildAttempt[_Authority]) -> bool:
+        return not self._closed and self.find(attempt.scope.file_id) is attempt
+
+    def stop_admitting(self) -> None:
+        self._closed = True
 
     def snapshot(self) -> tuple[tuple[str, NativeChildAttempt[_Authority]], ...]:
         return tuple(self._attempts.items())
@@ -578,14 +632,19 @@ class NativeChildRecovery(Generic[_Authority]):
             self._inventory.retired.add(attempt.placement.binding.path)
 
     def close(self) -> None:
-        self._closed = True
+        self.stop_admitting()
         if self._inventory is not None:
             self._inventory.cancelled.set()
         for attempt in self._attempts.values():
             attempt.placement.close()
 
     def has_rename_permits(self) -> bool:
-        return any(attempt.placement.has_rename_permit() for attempt in self._attempts.values())
+        # Once the controller has harvested the provisional commit, a
+        # refresh can supersede projection while its journal I/O settles.
+        return any(attempt.placement.has_rename_permit() or (
+                       attempt.directory_commit_current is not None
+                       and not attempt.placement.directory_commit_harvested()
+                   ) for attempt in self._attempts.values())
 
     def retained_preparations(self, pair_id: str) -> int:
         return sum(attempt.scope.pair_id == pair_id and attempt.placement.has_rename_to_commit()
@@ -593,6 +652,10 @@ class NativeChildRecovery(Generic[_Authority]):
 
     def has_attempts(self) -> bool:
         return bool(self._attempts)
+
+    def unconfirmed_directories(self) -> set[str]:
+        return {file_id for file_id, attempt in self._attempts.items()
+                if attempt.scope.directory and not attempt.directory_publication_confirmed}
 
     def overlaps(self, source: str, final: str, ignore: NativeChildPlacement | None = None) -> bool:
         if not self._attempts:
@@ -683,7 +746,7 @@ class NativeChildRecovery(Generic[_Authority]):
         if not damaged or backing is not None:
             if (self.inventory_unavailable or self._withheld_local or cleared_damage or
                     any(not self._needs_inventory(root, damaged) for root in self._damage_fences)):
-                self._rescan_at = 0.0
+                self.request_rescan()
             self._withheld_local = False
         self.inventory_unavailable = False
         self._inventory_due = now + 1.0 if damaged else float("inf")
@@ -727,11 +790,54 @@ class NativeChildRecovery(Generic[_Authority]):
     def rescan_due(self, now: float) -> bool:
         return self._rescan_at is not None and now >= self._rescan_at
 
-    def rescan_failed(self, now: float) -> None:
-        self._rescan_at = now + 1.0
+    def request_rescan(self, pair_id: str | None = None) -> None:
+        if self._rescan_at is None:
+            self._rescan_at = 0.0
+            self._rescan_pair = pair_id
+        elif pair_id != self._rescan_pair:
+            self._rescan_pair = None
 
-    def rescan_sent(self) -> None:
-        self._rescan_at = None
+    def poll_rescan(self, scanner: ScannerProcess, now: float) -> bool:
+        # Coalesce requests and keep the scanner wake off the controller turn.
+        if self._closed:
+            return True
+        if self._rescan is not None:
+            prior, session, receipt = self._rescan
+            if not receipt.done():
+                return True
+            self._rescan = None
+            try:
+                receipt.result()
+            except Exception:
+                self._rescan_at, self._rescan_pair = now + 1.0, None
+                return False
+            if prior is not scanner or session != scanner.session_token:
+                self.request_rescan()
+        if not self.rescan_due(now):
+            return True
+
+        pair_id = self._rescan_pair
+        receipt: Future[None] = Future()
+        self._rescan = scanner, scanner.session_token, receipt
+        self._rescan_at = self._rescan_pair = None
+
+        def request() -> None:
+            args = () if pair_id is None else (pair_id,)
+            try:
+                force_scan_with_caller(scanner, *args, caller="final_move")
+            except Exception as error:
+                receipt.set_exception(error)
+            else:
+                receipt.set_result(None)
+            finally:
+                if not self._closed:
+                    self._wake()
+
+        try:
+            Thread(target=request, name="SeedSyncNativeRetirementScan", daemon=True).start()
+        except (OSError, RuntimeError) as error:
+            receipt.set_exception(error)
+        return True
 
     def has_damage_fences(self) -> bool:
         return bool(self._damage_fences or self._unresolved_roots())

@@ -831,12 +831,14 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
     from tests.integration.test_web.test_handler.test_retry_move_finalized_root import (
         test_normal_retry_move_clears_only_proven_stale_folder_marker,
     )
+    from controller.native_child_placement import NativeChildStep
 
     make_temp = test_web_app.tempfile.mkdtemp
     native_rename = placement_publication.strict_placement_rename
     native_fsync = os.fsync
     native_write = retirement_journal.write
     write_folder_intent = ControllerPersist.write_folder_intent
+    try_commit = Controller._Controller__try_native_directory_commit
     stage = sandbox / "stage-root" / "Already finalized"
     final = sandbox / "finalized-root" / stage.name
     scope = NativeChildScope(PAIR, stage.name)
@@ -877,6 +879,20 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             os._exit(CRASH_EXIT)
         return written
 
+    def exit_after_native_commit(controller, attempt, expected):
+        result = try_commit(controller, attempt, expected)
+        if phase == "after-native-commit" and attempt.scope == scope and result is NativeChildStep.PUBLISHED:
+            persist = controller._Controller__persist
+            assert attempt.directory_projection_due and attempt.directory_command is not None
+            assert scope.file_id in persist.final_move_succeeded_file_names
+            assert retirement_journal.read(str(marker))["phase"] == "settled"
+            assert _inode_hash(final / "volume/one.bin") == observed["identity"]
+            persist.to_file(str(persist_path))
+            assert scope.file_id in ControllerPersist.from_file(str(persist_path)).final_move_succeeded_file_names
+            (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
+            os._exit(CRASH_EXIT)
+        return result
+
     def cut_at_rename(src, dst):
         if (Path(os.path.realpath(src)), Path(os.path.realpath(dst))) != (stage, final):
             return native_rename(src, dst)
@@ -895,7 +911,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         observed.update({
             "identity": original, "directory_inode": directory, "phase": phase,
         })
-        if phase in ("after-settled", "after-resume-retirement"):
+        if phase in ("after-settled", "after-resume-retirement", "after-native-commit"):
             return None
         (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
         os._exit(CRASH_EXIT)
@@ -904,9 +920,13 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             patch.object(placement_publication, "strict_placement_rename", cut_at_rename), \
             patch.object(retirement_journal, "write", exit_after_settled), \
             patch.object(ControllerPersist, "write_folder_intent", exit_after_retirement), \
+            patch.object(Controller, "_Controller__try_native_directory_commit", exit_after_native_commit), \
             patch.object(os, "fsync", record_sync):
-        case = ("held-native-payload-same-mount-final-proof-retirement" if phase == "after-resume-retirement"
-                else "held-native-payload-same-mount-same-pair")
+        case = (
+            "held-native-payload-same-mount-final-proof-retirement-native-commit" if phase == "after-native-commit"
+            else "held-native-payload-same-mount-final-proof-retirement" if phase == "after-resume-retirement"
+            else "held-native-payload-same-mount-same-pair"
+        )
         test_normal_retry_move_clears_only_proven_stale_folder_marker(case, persist_path)
 
 
@@ -915,6 +935,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
     ("after-rename", "leaf"), ("after-rename", "parent"), ("after-rename", "damaged"),
     ("after-settled", None), ("after-rename", "held-recovery"),
     ("after-resume-retirement", None), ("after-resume-retirement", "leaf"),
+    ("after-native-commit", None), ("after-native-commit", "leaf"),
 ])
 def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, phase, replacement):
     spawned = multiprocessing.get_context("spawn").Process(
@@ -1044,7 +1065,8 @@ def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, pha
         assert _inode_hash(sibling) == untouched
         assert stage.exists() is not moved and final.exists() is moved
         assert marker.exists() is conflicts
-        assert (scope.file_id in persist.final_move_succeeded_file_names) is (moved and not conflicts)
+        expected_marker = moved and (not conflicts or phase == "after-native-commit")
+        assert (scope.file_id in persist.final_move_succeeded_file_names) is expected_marker
         assert scope.file_id in persist.stopped_file_names
         assert model is not None
         if moved:

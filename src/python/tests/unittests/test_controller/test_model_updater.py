@@ -2260,8 +2260,12 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__model_builder=SimpleNamespace(set_downloaded_timestamps=MagicMock()),
             _download_timestamp_clock=lambda: datetime.now(),
         )
+        controller._Controller__backfill_download_completion_timestamp = (
+            Controller._Controller__backfill_download_completion_timestamp.__get__(controller, Controller)
+        )
         Controller._record_download_completion(controller, file)
         self.assertEqual({}, persist.display_progress_floors)
+        self.assertIn(file.file_id, persist.downloaded_timestamps)
 
     def test_new_queue_lifecycle_clears_same_source_floor_before_next_harvest(self):
         file_id = ModelFile.build_file_id("queued.bin", None)
@@ -12236,6 +12240,8 @@ class TestModelUpdater(unittest.TestCase):
     def test_lftp_status_authority_context_distinguishes_pending_done_and_idle(self):
         controller = Controller.__new__(Controller)
         controller._Controller__work_state_lock = RLock()
+        controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
+        controller._Controller__pending_queues = QueueDispatchRegistry()
         pending_status_future = Future()
         pending_queue_future = Future()
         done_queue_future = Future()
@@ -12284,6 +12290,8 @@ class TestModelUpdater(unittest.TestCase):
     def test_lftp_status_authority_context_bounds_counts_and_omits_identity(self):
         controller = Controller.__new__(Controller)
         controller._Controller__work_state_lock = RLock()
+        controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
+        controller._Controller__pending_queues = QueueDispatchRegistry()
         controller._Controller__lftp_owner._status_future = None
         controller._Controller__pending_queues._pending = {
             "private-file-{}".format(index): PendingQueueDispatch(0.0, "private-name-{}".format(index))

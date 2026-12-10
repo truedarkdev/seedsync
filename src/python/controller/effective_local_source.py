@@ -65,6 +65,25 @@ def has_staging_descendant(source: SystemFile) -> bool:
     )
 
 
+def inspect_split_source_presence(source: SystemFile) -> SplitSourceEvidence:
+    """Observe Stage first, retaining collision evidence for a Final-only tree."""
+    collision = False
+
+    def contains_stage(file: SystemFile) -> bool:
+        nonlocal collision
+        if file.is_staging:
+            return True
+        collision = collision or file.has_staging_collision
+        for child in file.iter_children():
+            if contains_stage(child):
+                return True
+        return False
+
+    if contains_stage(source):
+        return SplitSourceEvidence(staging_descendant=True)
+    return SplitSourceEvidence(staging_descendant=False, collision_descendant=collision)
+
+
 def matches_exact_remote_leaf(remote: SystemFile, other: SystemFile) -> bool:
     """Require equal raw scanner mtimes and sizes for two regular leaves."""
     remote_mtime, other_mtime = remote.mtime_ns, other.mtime_ns

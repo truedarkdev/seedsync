@@ -1,12 +1,30 @@
 """Controller lock timing independent of the protected state."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import sys
-from threading import Event, Lock, RLock, Thread, get_ident
+from threading import Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic_ns
 
 
 HOLD_LIMIT_NS = 1_000_000_000
+_deferred_observations = local()
+
+
+@contextmanager
+def defer_lock_observations():
+    """Deliver observations after a nonblocking multi-lock attempt releases its locks."""
+    if getattr(_deferred_observations, "events", None) is not None:
+        yield
+        return
+    events = []
+    _deferred_observations.events = events
+    try:
+        yield
+    finally:
+        del _deferred_observations.events
+        for lock, level, format_string, values in events:
+            lock._log(level, format_string, *values)
 
 
 @dataclass(frozen=True)
@@ -98,6 +116,10 @@ class ObservedLock:
             )
 
     def _log(self, level, format_string, *values):
+        events = getattr(_deferred_observations, "events", None)
+        if events is not None:
+            events.append((self, level, format_string, values))
+            return
         try:
             getattr(self._logger, level)(format_string, *values)
         except Exception:

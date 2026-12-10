@@ -14,6 +14,8 @@ from common.breadcrumb_trace import BreadcrumbDurableSpool
 from controller.command_cleanup import CommandProcesses
 from controller import Controller
 from controller.controller_persist import ControllerPersist
+from controller.lftp_operation_owner import LftpOperationOwner
+from controller.queue_dispatch_registry import QueueDispatchRegistry
 from lftp import LftpJobStatus
 from web.auth_store import ApiKeyStore
 from web.handler.performance_diagnostics import PerformanceDiagnosticsHandler
@@ -31,7 +33,7 @@ def _controller() -> Controller:
     controller._Controller__process_wake_condition = Condition()
     controller._Controller__process_wake_generation = 0
     controller._Controller__work_state_lock = RLock()
-    controller._Controller__pending_queues._pending = {}
+    controller._Controller__pending_queues = QueueDispatchRegistry()
     controller._Controller__deferred_queue_intents = {}
     controller._Controller__pending_command_dispatch_file_ids = set()
     controller._Controller__command_flow_lock = Lock()
@@ -39,8 +41,7 @@ def _controller() -> Controller:
     controller._Controller__last_lftp_statuses = []
     controller._Controller__lftp_status_cache_expires_at = None
     controller._Controller__lftp_status_poll_retry_active = False
-    controller._Controller__lftp_owner._status_future = None
-    controller._Controller__lftp_owner._operations = []
+    controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
     controller._Controller__lftp_reconfigure_lock = Lock()
     controller._Controller__lftp_reconfigure_requested = False
     controller._Controller__started = True

@@ -60,8 +60,8 @@ from .child_transfer_projection import (
 )
 from .effective_local_source import (
     EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
-    effective_local_covers_completion, has_staging_descendant, matches_exact_remote_leaf,
-    merge_split_local_tree, select_effective_local_source,
+    effective_local_covers_completion, has_staging_descendant, inspect_split_source_presence,
+    matches_exact_remote_leaf, merge_split_local_tree, select_effective_local_source,
     staged_source_covers_completion,
 )
 from .extract import ExtractStatus, Extract
@@ -4780,10 +4780,9 @@ class ModelBuilder:
             self, file_id: str, existing: SystemFile, remote: SystemFile, active: SystemFile,
             authority: Optional[_LocalScanAuthority], observations: Optional[EffectiveLocalObservations],
     ) -> SplitSourceEvidence:
-        staging = has_staging_descendant(existing)
-        collision = None if staging else self.__has_staging_collision_descendant(existing)
-        if not staging and not collision:
-            return SplitSourceEvidence(staging, collision)
+        presence = inspect_split_source_presence(existing)
+        if not presence.staging_descendant and not presence.collision_descendant:
+            return presence
         pair_id = self.__file_id_path_pair_id(file_id)
         allow_portable = pair_id not in self.__unknown_local_path_pair_ids
         if not allow_portable and authority is not None:
@@ -4794,9 +4793,12 @@ class ModelBuilder:
         proof = self.__split_root_leaf_proof(
             existing, remote, active, allow_portable=allow_portable, observations=observations,
         )
+        collision = presence.collision_descendant
         if not proof.strict_final and collision is None:
             collision = self.__has_staging_collision_descendant(existing)
-        return SplitSourceEvidence(staging, collision, proof.strict_final, proof.portable_unshadowed_final)
+        return SplitSourceEvidence(
+            presence.staging_descendant, collision, proof.strict_final, proof.portable_unshadowed_final,
+        )
 
     def __effective_local_retained_evidence(
             self, file_id: str, existing: SystemFile, remote: Optional[SystemFile], active: SystemFile,

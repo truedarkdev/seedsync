@@ -7,6 +7,7 @@ import stat
 import sys
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +19,43 @@ from controller.native_child_placement import (
     NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
 from controller.private_move_copy import PrivateMoveCopy
+
+
+def test_retirement_scan_coalesces_new_requests_onto_the_replacement_scanner():
+    entered, release, wake = Event(), Event(), Event()
+    requests = []
+
+    def hold(*target):
+        requests.append(("old", target))
+        entered.set()
+        assert release.wait(2)
+
+    old = SimpleNamespace(session_token="old", force_scan=hold)
+    current = SimpleNamespace(
+        session_token="new", force_scan=lambda *target: requests.append(("new", target)),
+    )
+    recovery = NativeChildRecovery(wake.set)
+    try:
+        recovery.request_rescan("pair-a")
+        assert recovery.poll_rescan(old, 1)
+        assert entered.wait(1)
+        recovery.request_rescan("pair-b")
+        assert recovery.poll_rescan(current, 2)
+        assert requests == [("old", ("pair-a",))]
+        release.set()
+        assert wake.wait(1)
+        wake.clear()
+        assert recovery.poll_rescan(current, 3)
+        assert wake.wait(1)
+        assert recovery.poll_rescan(current, 4)
+        assert requests == [("old", ("pair-a",)), ("new", ())]
+        recovery.close()
+        recovery.request_rescan("pair-a")
+        assert recovery.poll_rescan(current, 5)
+        assert requests == [("old", ("pair-a",)), ("new", ())]
+    finally:
+        release.set()
+        recovery.close()
 
 
 def _record(scope, directory):
@@ -445,7 +483,7 @@ def test_native_attempt_retry_and_overlap_use_the_exact_live_owner(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native journal and directory sync")
-@pytest.mark.parametrize("change", [None, "symlink-parent", "configured-root", "leaf", "marker", "runtime"])
+@pytest.mark.parametrize("change", [None, "symlink-parent", "configured-root", "leaf", "marker", "runtime", "missing-config"])
 def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp_path, change):
     child = "folder/leaf.bin" if change == "symlink-parent" else "folder"
     scope = NativeChildScope("pair-a", child)
@@ -489,11 +527,13 @@ def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp
             retirement_journal.write(binding.path, settled)
         elif change == "runtime":
             runtime = replace(runtime, remote="/replacement-remote")
+        elif change == "missing-config":
+            runtime = replace(runtime, config_path=None)
         with patch.object(NativeChildRuntime, "binding", side_effect=AssertionError("duplicate path resolution")):
             step = attempt.recovery_step(runtime, refreshing=False)
             assert os.path.samestat(original, moved.stat()) and moved.read_bytes() == b"fixture"
             assert retirement_journal.read(binding.path) == settled
-            if change == "runtime":
+            if change in ("runtime", "missing-config"):
                 assert step is NativeChildStep.RETRY
             else:
                 assert step is NativeChildStep.VERIFIED
@@ -502,7 +542,13 @@ def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp
                 ready.clear()
                 attempt.placement.handoff(lane, directory_publication_accepted=True)
                 assert ready.wait(2)
-                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.COMPLETED
+                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.HANDED_OFF
                 assert retirement_journal.read(binding.path) is None
+                effects = Event()
+                ready.clear()
+                attempt.placement.complete_handoff(lane, effects.set)
+                assert ready.wait(2)
+                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.COMPLETED
+                assert effects.is_set()
     finally:
         owner.close()

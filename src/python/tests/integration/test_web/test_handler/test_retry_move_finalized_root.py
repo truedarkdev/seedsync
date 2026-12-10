@@ -1,7 +1,7 @@
 """Exercise the normal Retry Move of an already-finalized, stopped folder."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 import errno
@@ -24,11 +24,15 @@ from controller import placement_publication
 from controller import Controller, retirement_journal
 from controller import controller as controller_module
 from controller.controller_persist import ControllerPersist
+from controller.model_updater import _PendingCompletionPublication
 from controller.move_copy_ownership import MoveCopyAttempt
+from controller.native_child_placement import NativeChildStep
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp, LftpJobStatus
 from model import Model, ModelFile
+from model.model import ActiveProgressOverlay
 from tests.integration.test_web.test_handler import test_controller as controller_tests
+from tests.pending_completion_fixture import seed_completion_progress
 from web.handler.controller import ControllerHandler
 
 
@@ -68,6 +72,23 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-final-proof-retirement-active-scan-error",
     "held-native-payload-same-mount-final-proof-retirement-local-scan",
     "held-native-payload-same-mount-final-proof-retirement-local-scan-cross-pair",
+    "held-native-payload-same-mount-final-proof-retirement-post-handoff",
+    "held-native-payload-same-mount-final-proof-retirement-post-handoff-cross-pair",
+    "held-native-payload-same-mount-final-proof-retirement-post-handoff-changed",
+    "held-native-payload-same-mount-final-proof-retirement-final-local",
+    "held-native-payload-same-mount-final-proof-retirement-final-local-cross-pair",
+    "held-native-payload-same-mount-final-proof-retirement-handoff-changed",
+    "held-native-payload-same-mount-final-proof-retirement-handoff-stop",
+    "held-native-payload-same-mount-final-proof-retirement-handoff-refresh",
+    "held-native-payload-same-mount-final-proof-retirement-final-local-retry",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-cross-pair",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-changed",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-busy",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-busy-stale",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-stop",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-refresh",
+    "held-native-payload-same-mount-final-proof-retirement-native-commit-admission-changed",
     "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
     "held-native-payload-same-mount-intent-sync-stop", "held-native-payload-same-mount-intent-sync-refresh",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
@@ -116,16 +137,33 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         directory_final_proof = case.startswith("held-native-payload-same-mount-final-proof")
         directory_recovery_binding = case.startswith("held-native-payload-same-mount-final-proof-binding")
         resume_retirement = case.startswith("held-native-payload-same-mount-final-proof-retirement")
-        resume_stop = resume_retirement and case.endswith("-stop")
-        resume_changed = resume_retirement and case.endswith("-changed")
-        resume_refresh = resume_retirement and case.endswith("-refresh")
+        resume_native_commit = resume_retirement and "-native-commit" in case
+        native_commit_busy = resume_native_commit and case.endswith("-busy")
+        native_commit_busy_stale = resume_native_commit and case.endswith("-busy-stale")
+        native_commit_stop = resume_native_commit and case.endswith("-stop")
+        native_commit_admission = resume_native_commit and "native-commit-admission" in case
+        handoff_stop = resume_retirement and case.endswith("-retirement-handoff-stop")
+        handoff_refresh = resume_retirement and case.endswith("-retirement-handoff-refresh")
+        handoff_superseded = handoff_stop or handoff_refresh
+        resume_stop = resume_retirement and not (resume_native_commit or handoff_stop) and case.endswith("-stop")
+        changed_handoff = resume_retirement and case.endswith("-retirement-handoff-changed")
+        hold_before_handoff = changed_handoff or handoff_superseded
+        resume_changed = resume_retirement and not (changed_handoff or "-post-handoff" in case) and case.endswith("-changed")
+        resume_refresh = resume_retirement and not handoff_refresh and case.endswith("-refresh")
         resume_endpoint = resume_retirement and case.endswith("-endpoint")
         resume_active_scan = resume_retirement and "-active-scan" in case
         resume_local_scan = resume_retirement and "-local-scan" in case
-        terminal_scan = resume_active_scan or resume_local_scan
+        post_handoff = resume_retirement and "-post-handoff" in case
+        changed_post_handoff = post_handoff and case.endswith("-changed")
+        final_local = resume_retirement and "-final-local" in case
+        local_scan_retry = final_local and case.endswith("-retry")
+        terminal_scan = resume_active_scan or resume_local_scan or post_handoff or final_local or hold_before_handoff
+        handed_off = terminal_scan and not (hold_before_handoff or resume_local_scan)
+        reply_pending_during_handoff = post_handoff or hold_before_handoff or resume_local_scan
         resume_error = resume_retirement and not resume_active_scan and case.endswith("-error")
         active_scan_error = resume_active_scan and case.endswith("-error")
-        resume_unconfirmed = resume_changed or resume_refresh or resume_endpoint
+        resume_unconfirmed = (resume_changed or resume_refresh or resume_endpoint
+                              or native_commit_stop or native_commit_busy_stale)
         directory_intent_sync = case.startswith("held-native-payload-same-mount-intent-sync")
         intent_stop = directory_intent_sync and case.endswith("-stop")
         intent_refresh = directory_intent_sync and case.endswith("-refresh")
@@ -552,11 +590,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         if check_directory_handoff:
             handoff = retirement_journal.NativeRenameBinding.handoff
             directory_cleanup = Event()
+            handoff_entered, handoff_release = Event(), Event()
 
             def observe_directory_handoff(binding, *args, **kwargs):
                 if binding.directory and binding.source == str(stage):
                     assert file_id in persist.final_move_succeeded_file_names
                     assert retirement_journal.read(binding.path)["phase"] == "settled"
+                    if hold_before_handoff:
+                        handoff_entered.set()
+                        assert handoff_release.wait(5), "journal handoff barrier expired"
                     handoff(binding, *args, **kwargs)
                     directory_cleanup.set()
                 else:
@@ -575,7 +617,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 controller._FINALIZED_RETRY_INSPECTION_SECONDS = 5.0
                 controller._Controller__started = True
                 controller._Controller__mp_logger = Mock()
-                entered, release = Event(), Event()
+                entered, release = ((handoff_entered, handoff_release) if hold_before_handoff else (Event(), Event()))
                 cleanup_entered = Event()
                 nested_stage = (stage / "volume").stat()
                 scandir = os.scandir
@@ -630,11 +672,37 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 scan_mutex_held = False
                 scan_request_finished = Event()
                 late_local_scan_requested = Event()
+                busy_commit = Event()
+                native_commit_observed = []
+
+                def hold_prepublication_final_stat(path, *args, **kwargs):
+                    if (os.path.normpath(path) == str(final / "volume/one.bin") and not entered.is_set()
+                            and (file_id in persist.folder_resume_intents) == native_commit_admission
+                            and file_id not in persist.final_move_succeeded_file_names):
+                        frame = sys._getframe(1)
+                        while frame is not None:
+                            if frame.f_code.co_name in ("receipt_is_current", "verify_and_commit", "__write_folder_record"):
+                                entered.set()
+                                assert release.wait(5), "prepublication Final stat barrier expired"
+                                break
+                            frame = frame.f_back
+                    return lstat(path, *args, **kwargs)
+
+                def observe_native_commit(attempt, expected):
+                    outcome = try_native_commit(attempt, expected)
+                    if attempt.scope.file_id == file_id:
+                        native_commit_observed.append(outcome)
+                        if outcome is NativeChildStep.WAITING:
+                            busy_commit.set()
+                    return outcome
 
                 def held_terminal_scan(*args, **kwargs):
                     nonlocal scan_mutex_held
                     selected_request = (file_id in persist.final_move_succeeded_file_names and not entered.is_set()
-                                        and (resume_active_scan or kwargs.get("caller") == "manual_move_retry"))
+                                        and (resume_active_scan
+                                             or (resume_local_scan and kwargs.get("caller") == "manual_move_retry")
+                                             or (final_local and args == (pair,) and directory_cleanup.is_set()
+                                                 and kwargs.get("caller") == "final_move")))
                     if selected_request:
                         scan_mutex.acquire()
                         scan_mutex_held = True
@@ -642,9 +710,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     result = force_terminal_scan(*args, **kwargs)
                     if selected_request:
                         scan_request_finished.set()
-                        if active_scan_error:
-                            raise OSError(errno.EIO, "active scan wake failed")
-                    if (resume_local_scan and args == (pair,) and kwargs.get("caller") == "final_move"
+                        if active_scan_error or local_scan_retry:
+                            raise OSError(errno.EIO, "scanner wake failed")
+                    if ((resume_local_scan and args == (pair,) or local_scan_retry and not args)
+                            and kwargs.get("caller") == "final_move"
                             and controller._Controller__native_children.find(file_id) is None):
                         late_local_scan_requested.set()
                     return result
@@ -656,6 +725,17 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             if frame.f_code is handoff.__code__:
                                 entered.set()
                                 assert release.wait(5), "handoff Final stat barrier expired"
+                                break
+                            frame = frame.f_back
+                    return lstat(path, *args, **kwargs)
+
+                def hold_post_handoff_stat(path, *args, **kwargs):
+                    if path == str(final) and directory_cleanup.is_set() and not entered.is_set():
+                        frame = sys._getframe(1)
+                        while frame is not None:
+                            if frame.f_code is retirement_journal.NativeRenameReceipt.final_is_current.__code__:
+                                entered.set()
+                                assert release.wait(5), "post-handoff Final stat barrier expired"
                                 break
                             frame = frame.f_back
                     return lstat(path, *args, **kwargs)
@@ -774,7 +854,19 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
                     journal_patch = patch.object(retirement_journal, "source_tree_snapshot", arrive_before_owned_rename)
                 hold_handoff = nullcontext()
-                if terminal_scan:
+                commit_hook = nullcontext()
+                if resume_native_commit:
+                    hold_native = patch.object(os, "lstat", hold_prepublication_final_stat)
+                    if native_commit_busy or native_commit_busy_stale or native_commit_stop:
+                        try_native_commit = controller._Controller__try_native_directory_commit
+                        commit_hook = patch.object(
+                            controller, "_Controller__try_native_directory_commit", observe_native_commit,
+                        )
+                elif hold_before_handoff:
+                    hold_native = nullcontext()
+                elif post_handoff:
+                    hold_native = patch.object(os, "lstat", hold_post_handoff_stat)
+                elif terminal_scan:
                     scanner = active if resume_active_scan else local
                     force_terminal_scan = scanner.force_scan
                     scan_mutex = scanner._ScannerProcess__scan_target_queue.mutex
@@ -793,10 +885,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     hold_native = patch.object(shutil, "copyfile", held_copyfile)
                 else:
                     hold_native = patch.object(os, "scandir", held_scandir)
-                with hold_native, hold_handoff, journal_patch, \
-                        patch.object(ControllerHandler, "_queue_action_timeout", return_value=3), \
-                        patch.object(controller, "_Controller__source_has_lftp_temp_artifact", check_artifacts_before_publish), \
-                        ThreadPoolExecutor(max_workers=1) as processing:
+                with ExitStack() as guards, ThreadPoolExecutor(max_workers=1) as processing:
+                    for guard in (
+                            hold_native, hold_handoff, journal_patch, commit_hook,
+                            patch.object(ControllerHandler, "_queue_action_timeout", return_value=3),
+                            patch.object(controller, "_Controller__source_has_lftp_temp_artifact",
+                                         check_artifacts_before_publish),
+                    ):
+                        guards.enter_context(guard)
                     retry = requests.submit(app.post, url, expect_errors=True)
                     try:
                         assert dequeued.wait(1), "Retry Move did not reach command admission"
@@ -853,6 +949,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 phase = ("directory recovery binding" if directory_recovery_binding else
                                          "active scan request" if resume_active_scan else
                                          "early local scan request" if resume_local_scan else
+                                         "post-handoff Final stat" if post_handoff else
+                                         "post-retirement Local scan request" if final_local else
+                                         "prepublication Final stat" if resume_native_commit else
                                          "folder resume retirement" if resume_retirement else
                                          "directory Final proof" if directory_final_proof else
                                          "metadata manifest" if same_mount else "artifact proof")
@@ -860,12 +959,20 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         else:
                             work.result(timeout=0.5)
                         if terminal_scan:
-                            assert retry.result(timeout=1).status_code == 200
+                            if reply_pending_during_handoff:
+                                assert not retry.done(), "Retry Move acknowledged before exact journal handoff"
+                            else:
+                                assert retry.result(timeout=1).status_code == 200
                             assert not stage.exists() and final.stat().st_ino == original_inode
                             assert file_id in persist.final_move_succeeded_file_names
                             assert file_id not in ControllerPersist.from_file(persist_path).folder_resume_intents
                             attempt = controller._Controller__native_children.find(file_id)
-                            assert retirement_journal.read(attempt.placement.binding.path)["phase"] == "settled"
+                            if handed_off:
+                                assert (attempt is None) is final_local
+                                assert directory_cleanup.is_set()
+                                assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+                            else:
+                                assert retirement_journal.read(attempt.placement.binding.path)["phase"] == "settled"
                             if resume_local_scan:
                                 local_scans = controller._Controller__progressive_local_scan_state
                                 assert local_scans.has_root_move_invalidation(pair, name)
@@ -879,7 +986,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 "settled" if resume_retirement else "intent"
                             )
                             if resume_retirement:
-                                assert ControllerPersist.from_file(persist_path).folder_resume_intents[file_id] == identity
+                                before_commit = ControllerPersist.from_file(persist_path).folder_resume_intents
+                                already_retired = resume_native_commit and not native_commit_admission
+                                assert before_commit.get(file_id) == (None if already_retired else identity)
                         elif held_payload:
                             assert not retry.done(), "Retry Move replied before its physical proof"
                             assert final.exists() is final_published
@@ -1020,7 +1129,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 assert (terminal_scan or not retry.done()) and not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
-                        if directory_final_proof or directory_intent_sync:
+                        if (directory_final_proof or directory_intent_sync) and not final_local:
                             dequeued.clear()
                             overlapping = requests.submit(
                                 app.post, url.replace("/retry_move/", "/queue/"), expect_errors=True,
@@ -1053,10 +1162,77 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert dequeued.wait(1)
                             controller.process()
                             assert not stop_after_retirement.done() and not release.is_set()
+                        if handoff_stop:
+                            epochs = controller._Controller__transfer_lifecycle_epochs
+                            prior_epoch = epochs.get(file_id, 0)
+                            controller._Controller__pending_completion_file_names.add((name, pair, pair))
+                            seed_completion_progress(controller, file_id, publications=_PendingCompletionPublication(
+                                ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
+                            ))
+                            stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
+                            assert _settle_request(stop, controller.process).status_code == 200
+                            assert epochs[file_id] == prior_epoch + 1
+                            assert controller._Controller__is_explicitly_stopped(name, pair)
+                            assert not release.is_set()
+                        if handoff_refresh:
+                            generation = controller._Controller__path_pair_refresh_generation
+                            controller.refresh_path_pairs()
+                            # Exercise the actual generation cutover without
+                            # replacing the mounted fixture's test scanners.
+                            with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                                controller.process()
+                            assert controller._Controller__path_pair_refresh_generation == generation + 1
+                            assert not controller._Controller__path_pair_refresh_requested
+                            assert not release.is_set()
+                        if changed_handoff:
+                            assert controller._Controller__model.get_file(file_id).state is not ModelFile.State.DOWNLOADED
+                            leaf = final / "volume/one.bin"
+                            saved = leaf.stat()
+                            os.utime(leaf, ns=(saved.st_atime_ns, saved.st_mtime_ns + 2_000_000_000))
+                            assert leaf.stat().st_ino == saved.st_ino
+                        if changed_post_handoff:
+                            previous = final.stat()
+                            os.utime(final, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+                            assert final.stat().st_ino == original_inode
                         if resume_changed:
                             leaf = final / "volume/one.bin"
-                            os.utime(leaf, ns=(leaf.stat().st_atime_ns, leaf.stat().st_mtime_ns + 2_000_000_000))
+                            previous = leaf.stat()
+                            if resume_native_commit:
+                                replacement = leaf.with_suffix(".replacement")
+                                shutil.copy2(leaf, replacement)
+                                replacement.replace(leaf)
+                                assert not os.path.samestat(previous, leaf.stat())
+                                assert leaf.stat().st_mtime_ns == previous.st_mtime_ns
+                            else:
+                                os.utime(leaf, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
                             before = tuple(map(topology, observed_roots))
+                        if native_commit_busy:
+                            with persist.state_transaction():
+                                release.set()
+                                assert busy_commit.wait(1), "native commit waited for the held persistence state"
+                                assert file_id not in persist.final_move_succeeded_file_names and not retry.done()
+                        if native_commit_busy_stale:
+                            with controller._Controller__work_state_lock:
+                                release.set()
+                                assert busy_commit.wait(1), "native commit waited for the held work state"
+                                assert file_id not in persist.final_move_succeeded_file_names and not retry.done()
+                                leaf = final / "volume/one.bin"
+                                replacement = leaf.with_suffix(".replacement")
+                                shutil.copy2(leaf, replacement)
+                                replacement.replace(leaf)
+                                before = tuple(map(topology, observed_roots))
+                        if native_commit_stop:
+                            dequeued.clear()
+                            stop_after_retirement = requests.submit(
+                                app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True,
+                            )
+                            assert dequeued.wait(1)
+                            release.set()
+                            assert busy_commit.wait(1), "native commit overtook a queued Stop"
+                            assert file_id not in persist.final_move_succeeded_file_names and not retry.done()
+                            assert _settle_request(stop_after_retirement, controller.process).status_code == 200
+                            before = tuple(map(topology, observed_roots))
+                            stop_after_retirement = None
                         if resume_endpoint:
                             controller._Controller__context.config.lftp.remote_port += 1
                             before = tuple(map(topology, observed_roots))
@@ -1067,7 +1243,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     turn = (controller._Controller__process_commands if (
                         same_mount_refresh or intent_refresh or resume_refresh or resume_endpoint)
                             else controller.process)
-                    response = _settle_request(retry, turn)
+                    if resume_native_commit and resume_refresh:
+                        with patch.object(controller, "_Controller__consume_path_pair_refresh_request", return_value=None):
+                            response = _settle_request(retry, controller.process)
+                    else:
+                        response = _settle_request(retry, turn)
                     if intent_stop or intent_refresh:
                         recovery = controller._Controller__native_children
                         cleanup_deadline = time.monotonic() + 2
@@ -1077,7 +1257,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         assert recovery.find(file_id) is None
                         assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
                         assert stage.stat().st_ino == original_inode and not final.exists()
-                    if check_directory_handoff:
+                    if check_directory_handoff and not changed_handoff:
                         recovery = controller._Controller__native_children
                         cleanup_deadline = time.monotonic() + 2
                         while recovery.find(file_id) is not None and time.monotonic() < cleanup_deadline:
@@ -1085,18 +1265,48 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             time.sleep(0.005)
                         assert directory_cleanup.is_set() and recovery.find(file_id) is None
                         assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+                    if handoff_superseded:
+                        projected = controller.has_current_process_final_publication(controller._Controller__model.get_file(file_id))
+                        assert (response.status_code, projected) == (409, False)
+                        assert not stage.exists() and final.stat().st_ino == original_inode
+                        assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+                    if changed_post_handoff:
+                        assert not stage.exists() and final.stat().st_ino == original_inode
+                        assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+                        assert file_id not in persist.final_move_succeeded_file_names
+                        assert controller._Controller__model.get_file(file_id).state is not ModelFile.State.DOWNLOADED
+                    if changed_handoff:
+                        attempt = controller._Controller__native_children.find(file_id)
+                        assert not stage.exists() and final.stat().st_ino == original_inode
+                        assert (final / "volume/one.bin").read_bytes() == b"one.bin"
+                        assert retirement_journal.read(attempt.placement.binding.path)["phase"] == "settled"
+                        assert not directory_cleanup.is_set()
+                        assert controller._Controller__model.get_file(file_id).state is not ModelFile.State.DOWNLOADED
                     if resume_retirement:
-                        expected_resume = identity if (resume_error or resume_unconfirmed) else None
+                        expected_resume = identity if (
+                            resume_error or (resume_unconfirmed and (not resume_native_commit or native_commit_admission))
+                        ) else None
                         assert persist.folder_resume_intents.get(file_id) == expected_resume
                         assert ControllerPersist.from_file(persist_path).folder_resume_intents.get(file_id) == expected_resume
                     if resume_active_scan:
                         assert scan_request_finished.is_set()
-                    if resume_local_scan:
-                        assert not scan_request_finished.is_set()
+                    if resume_local_scan or local_scan_retry:
+                        if resume_local_scan:
+                            assert not scan_request_finished.is_set()
+                        deadline = time.monotonic() + 2
+                        while not late_local_scan_requested.is_set() and time.monotonic() < deadline:
+                            controller.process()
+                            late_local_scan_requested.wait(0.005)
                         assert late_local_scan_requested.is_set()
                         local.run_loop()
                         controller.process()
-                        assert not local_scans.has_root_move_invalidation(pair, name)
+                        assert not controller._Controller__progressive_local_scan_state.has_root_move_invalidation(pair, name)
+                    if native_commit_busy:
+                        assert native_commit_observed[0] is NativeChildStep.WAITING
+                        assert native_commit_observed[-1] is NativeChildStep.PUBLISHED
+                    if native_commit_stop or native_commit_busy_stale:
+                        assert native_commit_observed[0] is NativeChildStep.WAITING
+                        assert NativeChildStep.PUBLISHED not in native_commit_observed
                     if stop_after_retirement is not None:
                         assert _settle_request(stop_after_retirement, controller.process).status_code == 200
                     if resume_unconfirmed:
@@ -1176,7 +1386,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 move.assert_called_once_with(name, pair)
             else:
                 move.assert_not_called()
-        success = peer_alias or long_payload or case in (
+        success = peer_alias or long_payload or (post_handoff and not changed_post_handoff) or final_local or case in (
             "empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner", "verified-staged",
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
             "held-native-payload-artifact-proof",
@@ -1193,6 +1403,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-same-mount-final-proof-retirement-active-scan-error",
             "held-native-payload-same-mount-final-proof-retirement-local-scan",
             "held-native-payload-same-mount-final-proof-retirement-local-scan-cross-pair",
+            "held-native-payload-same-mount-final-proof-retirement-native-commit",
+            "held-native-payload-same-mount-final-proof-retirement-native-commit-cross-pair",
+            "held-native-payload-same-mount-final-proof-retirement-native-commit-busy",
             "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
@@ -1208,8 +1421,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert fallback_observations == [True]
         if case in ("shutdown-while-held", "held-native-payload-shutdown", "held-native-payload-final-sync-shutdown", "held-native-payload-final-tree-shutdown"):
             assert (response.status_code, response.text) == (503, "Move retry outcome unavailable during shutdown")
+        elif changed_handoff or changed_post_handoff:
+            assert (response.status_code, response.text) == (500, "Final move failed")
         elif long_payload:
             assert (response.status_code, response.text) == (504, "Operation timed out")
+        elif resume_native_commit and not native_commit_admission and (resume_changed or native_commit_busy_stale):
+            assert (response.status_code, response.text) == (500, "Final move failed")
         elif (aliased_payload or mismatch_receipt or case in (
                 "held-native-payload-copy-failure", "held-native-payload-manifest-fallback-foreign-final",
                 "held-native-payload-final-sync-error", "held-native-payload-final-sync-rewritten",
@@ -1229,7 +1446,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 time.sleep(0.005)
             assert not list(final_root.glob(".seedsync-publish-*"))
             reservations = controller._Controller__move_attempt_reservations
-            assert set(reservations) <= ({file_id} if unresolved_fallback or resume_unconfirmed else set())
+            assert set(reservations) <= ({file_id} if unresolved_fallback or resume_unconfirmed or changed_handoff else set())
         if final_published and not success:
             assert (stage / "volume/one.bin").read_bytes() == b"one.bin"
             assert file_id not in persist.final_move_succeeded_file_names
@@ -1254,6 +1471,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             if same_mount:
                 assert final.stat().st_ino == original_inode
                 assert native_reads == ([(True, True)] if same_mount_limit else [])
+        elif changed_handoff or changed_post_handoff or handoff_superseded:
+            assert (file_id in persist.final_move_succeeded_file_names) is changed_handoff
         elif case == "verified-staged":
             assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert (final / "volume/two.bin").read_bytes() == b"two.bin"

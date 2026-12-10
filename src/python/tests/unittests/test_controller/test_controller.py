@@ -35,10 +35,10 @@ from controller.model_updater import (
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
 )
 from controller.extract import ExtractRequest, ExtractStatus
-from controller.lftp_operation_owner import lftp_executor_exception_family
+from controller.lftp_operation_owner import LftpOperationOwner, lftp_executor_exception_family
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
-from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueStatusRows
+from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
 from controller.queue_retry import InitialScanWait
 from controller.startup_resume import StartupCheckpoint
 from controller.stop_settlement import StopAdmission, StopSettlement
@@ -96,8 +96,10 @@ from tests.pending_completion_fixture import completion_progress_field, new_comp
 
 class TestController(unittest.TestCase):
     def setUp(self):
-        self.controller = Controller.__new__(Controller)
+        controller = self.controller = Controller.__new__(Controller)
         self.controller.logger = MagicMock()
+        self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
+        self.controller._Controller__pending_queues = QueueDispatchRegistry()
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = {}
@@ -4554,8 +4556,14 @@ class TestController(unittest.TestCase):
         continue_process = threading.Event()
         serialization_started = threading.Event()
         serialization_finished = threading.Event()
+        submission_after_transaction = []
 
-        def process_tick():
+        def submit_native_publication():
+            owner = persist._ControllerPersist__lock._hold
+            submission_after_transaction.append(owner is None or owner.thread_id != threading.get_ident())
+
+        def process_tick(native_publications):
+            native_publications.append(submit_native_publication)
             process_started.set()
             self.assertTrue(continue_process.wait(2))
 
@@ -4577,6 +4585,7 @@ class TestController(unittest.TestCase):
 
         process_thread.join(2)
         serialization_thread.join(2)
+        self.assertEqual(submission_after_transaction, [True])
         self.assertFalse(process_thread.is_alive())
         self.assertFalse(serialization_thread.is_alive())
 
@@ -17942,6 +17951,14 @@ class TestController(unittest.TestCase):
                     self.controller._Controller__command_queue.empty(),
                 )
                 self.assertEqual((1, False, 0, True), outcomes[mode])
+                # This fixture replaces collision preflight, so these calls
+                # come from the earlier model-boundary observation only.
+                builder = self.controller._Controller__model_builder
+                for observe in (builder.has_unresolved_staging_collision,
+                                builder.get_terminalizable_staging_collision_file_ids):
+                    self.assertEqual(0 if mode == "off" else 1, observe.call_count)
+                if mode != "off":
+                    builder.has_unresolved_staging_collision.assert_called_once_with(root.file_id)
                 if mode == "record_fault":
                     self.assertTrue(faults)
                 elif mode == "on":
@@ -26657,7 +26674,7 @@ class TestController(unittest.TestCase):
                 self.scans += 1
                 return super().__iter__()
 
-        pending = controller._Controller__queue_registry = CountingPendingQueues()
+        pending = controller._Controller__pending_queues = CountingPendingQueues()
         selected, peer = (ModelFile.build_file_id("same/child", pair) for pair in ("pair-a", "pair-b"))
         for file_id in (selected, peer, "legacy/child"):
             pending.admit(file_id, PendingQueueDispatch(time.monotonic()))

@@ -73,7 +73,7 @@ class LocalLibraryInventory:
 
     def observe(
             self, scanned: Set[Scope], completed: Set[Scope], unknown: Set[Scope], failed: bool,
-            recoverable: Set[Scope], terminal: Set[Scope] | None, access_denied: Set[Scope],
+            recoverable: Set[Scope], terminal: Set[Scope] | None, access_denied: Set[Scope] = frozenset(),
     ) -> None:
         affected = set(scanned).union(completed, unknown) or {None}
         updated = dict(self._snapshot[1])
