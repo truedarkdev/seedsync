@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 import posixpath
+import stat
 from threading import Condition, Thread
 import time
 from typing import TYPE_CHECKING, Callable
 
-from common import PathPair
+from common import PathPair, PathPairError
 from lftp import LftpJobStatus
 
 if TYPE_CHECKING:
@@ -20,6 +22,48 @@ if TYPE_CHECKING:
     from .bounded_render import _PositiveStatusRows
     from .controller import ActiveScannerRuntime, LocalScannerRuntime, RemoteScannerRuntime
     from .scan import ScannerProcess
+
+
+def relocation_directory_identity(path: str) -> tuple[int, int] | None:
+    result = os.stat(path)
+    return (result.st_dev, result.st_ino) if stat.S_ISDIR(result.st_mode) else None
+
+
+@dataclass(frozen=True)
+class PathPairRelocation:
+    """One enabled pair's same-directory proof at the time of reservation."""
+
+    old_path: str
+    new_path: str
+    identity: tuple[int, int]
+
+    @classmethod
+    def prove(cls, existing: PathPair, updated: PathPair) -> PathPairRelocation | None:
+        old_path, new_path = existing.local_path, updated.local_path
+        if not existing.enabled or old_path == new_path:
+            return None
+        try:
+            identity = relocation_directory_identity(old_path)
+            if identity is not None and relocation_directory_identity(new_path) == identity:
+                return cls(old_path, new_path, identity)
+        except OSError:
+            pass
+        raise PathPairError(
+            "Enabled path pair local-path relocation requires existing old and new directories that resolve to the same directory"
+        )
+
+    def verify_activation(self, pair: PathPair | None) -> None:
+        if pair is None or pair.local_path not in (self.old_path, self.new_path):
+            raise PathPairError("Path pair relocation activation no longer matches its reserved path")
+        try:
+            # Compensation restores the exact old directory even if the
+            # rejected new alias can no longer be resolved.
+            if (relocation_directory_identity(self.old_path) != self.identity
+                    or pair.local_path == self.new_path and
+                    relocation_directory_identity(self.new_path) != self.identity):
+                raise PathPairError("Path pair relocation directory identity changed before activation")
+        except OSError as exc:
+            raise PathPairError("Path pair relocation directory identity could not be re-verified: {}".format(exc))
 
 
 @dataclass(frozen=True)

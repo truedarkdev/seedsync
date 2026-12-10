@@ -155,8 +155,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_command_dispatch_file_ids = set()
         self.controller._Controller__auxiliary_starts = PendingAuxiliaryStarts()
         self.controller._Controller__work_state_lock = threading.RLock()
-        self.controller._Controller__path_pair_relocation_reservations = set()
-        self.controller._Controller__path_pair_relocation_identities = {}
+        self.controller._Controller__path_pair_relocation_reservations = {}
         self.controller._Controller__current_process_final_publication_file_ids = set()
         self.controller._Controller__reconciled_local_path_pair_ids = set()
         self.controller._Controller__reconciled_remote_path_pair_ids = set()
@@ -14077,10 +14076,7 @@ class TestController(unittest.TestCase):
                 self.assertIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
                 existing = controller._Controller__path_pairs_by_id["selected"]
                 updated = PathPair("/remote/selected", "/local/selected-alias", id="selected")
-                with (
-                    patch("controller.controller.os.path.isdir", return_value=True),
-                    patch("controller.controller.os.path.samefile", return_value=True),
-                ):
+                with patch("controller.path_pair_runtime.relocation_directory_identity", return_value=(1, 2)):
                     with self.assertRaisesRegex(PathPairError, "is busy"):
                         controller.reserve_path_pair_relocation(existing, updated)
                 controller.queue_command(download)
@@ -27127,6 +27123,7 @@ class TestController(unittest.TestCase):
                 self.skipTest("symlink test unavailable: {}".format(exc))
             existing = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=original)
             updated = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=alias)
+            self.controller._Controller__path_pairs_by_id = {existing.id: existing}
             self.controller.reserve_path_pair_relocation(existing, updated)
             # Compensation persists the old pair while retaining the fence.
             self.controller._Controller__validate_reserved_relocation_identities({"movies": existing})
@@ -27134,6 +27131,8 @@ class TestController(unittest.TestCase):
             # old root while the reservation remains held.
             os.unlink(alias)
             os.symlink(replacement, alias, target_is_directory=True)
+            with self.assertRaisesRegex(PathPairError, "changed before activation"):
+                self.controller._Controller__validate_reserved_relocation_identities({"movies": updated})
             self.controller._Controller__validate_reserved_relocation_identities({"movies": existing})
             # Swap the old configured path after reservation; a compensating
             # old-path activation must reject it rather than restoring onto a
@@ -27170,6 +27169,7 @@ class TestController(unittest.TestCase):
             existing = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=local_path)
             updated = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=local_path + os.sep + ".")
             file_id = ModelFile.build_file_id("Release", "movies")
+            self.controller._Controller__path_pairs_by_id = {existing.id: existing}
 
             self.assertTrue(self.controller._Controller__begin_command_dispatch(file_id, "movies"))
             with self.assertRaises(PathPairError):
@@ -27179,6 +27179,42 @@ class TestController(unittest.TestCase):
             self.controller.reserve_path_pair_relocation(existing, updated)
             self.assertFalse(self.controller._Controller__begin_command_dispatch(file_id, "movies"))
             self.controller.release_path_pair_relocation("movies")
+
+    def test_relocation_admission_rechecks_selected_runtime_and_busy_state_after_held_stat(self):
+        for changed in ("new_work", "new_runtime"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as local_path:
+                controller = self.controller
+                existing = PathPair(id="movies", remote_path="/remote", local_path=local_path)
+                updated = PathPair(id="movies", remote_path="/remote", local_path=local_path + os.sep + ".")
+                controller._Controller__path_pairs_by_id = {existing.id: existing}
+                sampled, release = threading.Event(), threading.Event()
+                file_id = ModelFile.build_file_id("selected", "movies")
+                original_stat = os.stat
+
+                def held_stat(path, *args, **kwargs):
+                    result = original_stat(path, *args, **kwargs)
+                    if path == updated.local_path:
+                        sampled.set()
+                        self.assertTrue(release.wait(2))
+                    return result
+
+                with patch("controller.path_pair_runtime.os.stat", side_effect=held_stat), \
+                        ThreadPoolExecutor(max_workers=1) as pool:
+                    reservation = pool.submit(controller.reserve_path_pair_relocation, existing, updated)
+                    try:
+                        self.assertTrue(sampled.wait(2))
+                        if changed == "new_work":
+                            self.assertTrue(controller._Controller__begin_command_dispatch(file_id, existing.id))
+                        else:
+                            controller._Controller__path_pairs_by_id = {existing.id: updated}
+                    finally:
+                        release.set()
+                    try:
+                        with self.assertRaises(PathPairError):
+                            reservation.result(timeout=2)
+                    finally:
+                        controller._Controller__end_command_dispatch(file_id)
+                self.assertFalse(controller._Controller__path_pair_relocation_reserved(existing.id))
 
     def test_dequeued_delete_local_and_queue_are_fenced_against_relocation_in_both_orders(self):
         with tempfile.TemporaryDirectory() as local_path:

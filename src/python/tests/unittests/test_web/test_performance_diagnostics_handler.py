@@ -27,7 +27,7 @@ def _controller() -> Controller:
     controller._Controller__command_queue = Queue()
     controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
     controller._Controller__path_pair_runtime_error = None
-    controller._Controller__path_pair_relocation_reservations = set()
+    controller._Controller__path_pair_relocation_reservations = {}
     controller._Controller__process_wake_condition = Condition()
     controller._Controller__process_wake_generation = 0
     controller._Controller__work_state_lock = RLock()

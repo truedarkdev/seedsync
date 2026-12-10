@@ -81,7 +81,9 @@ from .queue_trace import (
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, equivalent_leaf
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
-from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners
+from .path_pair_runtime import (
+    PathPairProgressHandoff, PathPairRelocation, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners,
+)
 from .retry_move import (
     MoveFromStagingResult, RetainCollisionClaim, RetiredRetryCollision, RetryCollisionDecision, RetryCollisionSettlement,
     RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
@@ -1634,8 +1636,7 @@ class Controller:
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
         self.__retry_move_incarnation = secrets.token_hex(16)
         self.__retry_moves = self.__make_retry_moves()
-        self.__path_pair_relocation_reservations: frozenset[str] = frozenset()
-        self.__path_pair_relocation_identities: Dict[str, tuple[str, str, tuple[int, int]]] = {}
+        self.__path_pair_relocation_reservations: dict[str, PathPairRelocation] = {}
 
         # The model
         self.__model = Model(self.__persist.folder_resume_intents)
@@ -3588,6 +3589,9 @@ class Controller:
         path_pair_staging_paths = {pair.id: self.__build_path_pair_staging_path(pair) for pair in enabled_path_pairs}
 
         if getattr(self, "_Controller__started", False):
+            # Storage preparation creates staging directories and probes
+            # writability. Reject a repointed alias before either operation.
+            self.__validate_reserved_relocation_identities(path_pairs_by_id)
             self.__preflight_runtime_storage_roots(
                 enabled_path_pairs, path_pair_staging_paths, fallback_local_path, fallback_staging_path,
             )
@@ -4422,89 +4426,43 @@ class Controller:
 
     def validate_path_pair_relocation(self, existing: PathPair, updated: PathPair) -> None:
         """Preflight an enabled-pair alias switch without moving user data."""
-        if not existing.enabled or existing.local_path == updated.local_path:
-            return
-        try:
-            same_directory = os.path.isdir(existing.local_path) and os.path.isdir(updated.local_path) and \
-                os.path.samefile(existing.local_path, updated.local_path)
-        except OSError:
-            same_directory = False
-        if not same_directory:
-            raise PathPairError(
-                "Enabled path pair local-path relocation requires existing old and new directories that resolve to the same directory"
-            )
-        if self.__path_pair_busy_file_ids(existing.id):
-            raise PathPairError("Path pair '{}' is busy; wait for active work to finish before relocating".format(existing.name))
+        if PathPairRelocation.prove(existing, updated) is not None:
+            with self.__work_state_lock:
+                self.__require_idle_relocation_pair(existing)
 
     def reserve_path_pair_relocation(self, existing: PathPair, updated: PathPair) -> None:
-        """Atomically turn an idle alias-switch preflight into a work barrier."""
-        if not existing.enabled or existing.local_path == updated.local_path:
+        """Prove aliases outside shared state, then reserve the exact idle pair."""
+        proof = PathPairRelocation.prove(existing, updated)
+        if proof is None:
             return
-        self.validate_path_pair_relocation(existing, updated)
         with self.__work_state_lock:
-            try:
-                old_stat = os.stat(existing.local_path)
-                new_stat = os.stat(updated.local_path)
-                identity = (old_stat.st_dev, old_stat.st_ino)
-                if identity != (new_stat.st_dev, new_stat.st_ino):
-                    raise PathPairError("Enabled path pair relocation directory identity changed during preflight")
-            except OSError as exc:
-                raise PathPairError("Enabled path pair relocation directory identity could not be verified: {}".format(exc))
-            if self.__path_pair_busy_file_ids_locked(existing.id):
-                raise PathPairError("Path pair '{}' became busy during relocation preflight".format(existing.name))
-            if existing.id in self.__path_pair_relocation_reservations:
+            self.__require_idle_relocation_pair(existing)
+            reservations = self.__path_pair_relocation_reservations
+            if existing.id in reservations:
                 raise PathPairError("Path pair '{}' is already being relocated".format(existing.name))
-            self.__path_pair_relocation_reservations |= {existing.id}
-            self.__path_pair_relocation_identities[existing.id] = (
-                existing.local_path, updated.local_path, identity,
-            )
+            current = self.__path_pairs_by_id.get(existing.id)
+            if current is None or not current.enabled or current.local_path != proof.old_path:
+                raise PathPairError("Enabled path pair relocation directory identity changed during preflight")
+            self.__path_pair_relocation_reservations = {**reservations, existing.id: proof}
 
     def release_path_pair_relocation(self, pair_id: str) -> None:
         with self.__work_state_lock:
-            self.__path_pair_relocation_reservations -= {pair_id}
-            getattr(self, "_Controller__path_pair_relocation_identities", {}).pop(pair_id, None)
+            remaining = dict(self.__path_pair_relocation_reservations)
+            remaining.pop(pair_id, None)
+            self.__path_pair_relocation_reservations = remaining
 
     def __validate_reserved_relocation_identities(self, path_pairs_by_id: Dict[str, PathPair]) -> None:
-        with self.__work_state_lock:
-            reservations = dict(getattr(self, "_Controller__path_pair_relocation_identities", {}))
-        for pair_id, (old_path, new_path, identity) in reservations.items():
-            pair = path_pairs_by_id.get(pair_id)
-            # The handler retains the reservation while it compensates a
-            # failed activation by persisting the old pair again. Accept only
-            # that exact old path (never an arbitrary third path), and still
-            # re-bind both aliases below before any runtime collaborator sees
-            # them.
-            if pair is None or pair.local_path not in (new_path, old_path):
-                raise PathPairError("Path pair relocation activation no longer matches its reserved path")
-            try:
-                old_stat = os.stat(old_path)
-            except OSError as exc:
-                raise PathPairError("Path pair relocation directory identity could not be re-verified: {}".format(exc))
-            if (old_stat.st_dev, old_stat.st_ino) != identity:
-                raise PathPairError("Path pair relocation directory identity changed before activation")
-            if pair.local_path == new_path:
-                try:
-                    new_stat = os.stat(new_path)
-                except OSError as exc:
-                    raise PathPairError("Path pair relocation directory identity could not be re-verified: {}".format(exc))
-                if (new_stat.st_dev, new_stat.st_ino) != identity:
-                    raise PathPairError("Path pair relocation directory identity changed before activation")
+        for pair_id, proof in self.__path_pair_relocation_reservations.items():
+            proof.verify_activation(path_pairs_by_id.get(pair_id))
 
     def __path_pair_relocation_reserved(self, path_pair_id: Optional[str]) -> bool:
-        # Admission reads a published snapshot. Dispatch still checks the
-        # reservation atomically against work registration.
+        # Admission reads the copy-on-write reservation snapshot. Dispatch
+        # checks again atomically with work registration.
         return path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations
 
-    def __path_pair_busy_file_ids(self, pair_id: str) -> set[str]:
-        """Snapshot controller-owned work before changing a pair root.
-
-        Worker queues are intentionally not inspected: multiprocessing queue
-        internals do not provide a parent-side atomic snapshot. Dispatches are
-        registered here before handoff and cleared from worker result/status
-        observations, making unknown/in-flight work fail closed.
-        """
-        with self.__work_state_lock:
-            return self.__path_pair_busy_file_ids_locked(pair_id)
+    def __require_idle_relocation_pair(self, pair: PathPair) -> None:
+        if self.__path_pair_busy_file_ids_locked(pair.id):
+            raise PathPairError("Path pair '{}' is busy; wait for active work to finish before relocating".format(pair.name))
 
     __pending_completion_overlaps_scope = staticmethod(retry_paths_overlap)
 
@@ -4513,6 +4471,7 @@ class Controller:
             *, pending_completion_scope: Optional[str] = None,
             ignored_pending_completion_file_id: Optional[str] = None,
             ignored_move_attempt: Optional[_ManualRetryMove[Controller.Command]] = None) -> set[str]:
+        """Snapshot parent-owned dispatch and worker state without reading subprocess queues."""
         file_ids: set[str] = set()
         for name, entry_pair_id, _ in (
             list(self.__active_downloading_file_names) +
