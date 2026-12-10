@@ -17327,6 +17327,29 @@ class Controller:
                             local_path=local_path,
                             **trace_kwargs,
                         )
+
+                    def rollback_stop(backend_outcome: str, reason: str) -> None:
+                        if not stopped_marked:
+                            self.__persist.stopped_file_names.discard(file.file_id)
+                        if stopped_folder is not None:
+                            self.__write_folder_resume_intent(*stopped_folder)
+                        if previous_pending_dispatch is not None:
+                            pending_queue_dispatches[file.file_id] = previous_pending_dispatch
+                        self.__restore_failed_stop_lifecycle(file.file_id, lifecycle_before_stop)
+                        marker_after = file.file_id in self.__persist.stopped_file_names
+                        self.__record_transfer_stop_breadcrumb(
+                            file.file_id,
+                            source="rollback",
+                            marker_before=True,
+                            marker_after=marker_after,
+                            backend_outcome=backend_outcome,
+                            marker_observed=marker_after,
+                            operation_sequence=operation_sequence,
+                            rejection_reason=reason,
+                            message="transfer_stop_marker_rollback",
+                            stop_poll_correlation=stop_poll_correlation,
+                        )
+
                     if self.__uses_async_lftp_owner():
                         if not self.__submit_lftp_operation(
                                 "stop", kill_lftp, file.file_id, operation_sequence,
@@ -17338,28 +17361,7 @@ class Controller:
                                     pending_completion=pending_completion_recovery,
                                     marker_before=stopped_marked, folder_resume=stopped_folder,
                                 )):
-                            if not stopped_marked:
-                                self.__persist.stopped_file_names.discard(file.file_id)
-                            if stopped_folder is not None:
-                                self.__write_folder_resume_intent(*stopped_folder)
-                            if previous_pending_dispatch is not None:
-                                pending_queue_dispatches[file.file_id] = previous_pending_dispatch
-                            self.__restore_failed_stop_lifecycle(
-                                file.file_id,
-                                lifecycle_before_stop,
-                            )
-                            self.__record_transfer_stop_breadcrumb(
-                                file.file_id,
-                                source="rollback",
-                                marker_before=True,
-                                marker_after=file.file_id in self.__persist.stopped_file_names,
-                                backend_outcome="rejected",
-                                marker_observed=file.file_id in self.__persist.stopped_file_names,
-                                operation_sequence=operation_sequence,
-                                rejection_reason="executor_unavailable",
-                                message="transfer_stop_marker_rollback",
-                                stop_poll_correlation=stop_poll_correlation,
-                            )
+                            rollback_stop("rejected", "executor_unavailable")
                             _notify_failure(command, "Transfer backend is shutting down", 503, file)
                             continue
                         defer_stop_callback = True
@@ -17376,30 +17378,13 @@ class Controller:
                             stop_poll_correlation=stop_poll_correlation,
                         )
                     else:
-                        killed = kill_lftp()
+                        try:
+                            killed = kill_lftp()
+                        except (LftpError, LftpJobStatusParserError, RcloneTransferError):
+                            rollback_stop("error", "backend_error")
+                            raise
                         if not killed:
-                            if not stopped_marked:
-                                self.__persist.stopped_file_names.discard(file.file_id)
-                            if stopped_folder is not None:
-                                self.__write_folder_resume_intent(*stopped_folder)
-                            if previous_pending_dispatch is not None:
-                                pending_queue_dispatches[file.file_id] = previous_pending_dispatch
-                            self.__restore_failed_stop_lifecycle(
-                                file.file_id,
-                                lifecycle_before_stop,
-                            )
-                            self.__record_transfer_stop_breadcrumb(
-                                file.file_id,
-                                source="rollback",
-                                marker_before=True,
-                                marker_after=file.file_id in self.__persist.stopped_file_names,
-                                backend_outcome="rejected",
-                                marker_observed=file.file_id in self.__persist.stopped_file_names,
-                                operation_sequence=operation_sequence,
-                                rejection_reason="backend_rejected",
-                                message="transfer_stop_marker_rollback",
-                                stop_poll_correlation=stop_poll_correlation,
-                            )
+                            rollback_stop("rejected", "backend_rejected")
                             _notify_failure(
                                 command,
                                 "File '{}' could not be stopped".format(command.filename),
