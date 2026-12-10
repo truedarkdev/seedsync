@@ -17224,9 +17224,13 @@ class TestController(unittest.TestCase):
 
     def test_stale_callback_retains_durable_pair_for_owner_aware_recovery(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            original = os.path.join(temp_dir, "movie.mkv")
-            claimed = os.path.join(temp_dir, ".seedsync-retire-" + "e" * 48)
-            destination = os.path.join(temp_dir, "final.mkv")
+            stage = os.path.join(temp_dir, "stage")
+            final = os.path.join(temp_dir, "final")
+            os.makedirs(stage)
+            os.makedirs(final)
+            original = os.path.join(stage, "movie.mkv")
+            claimed = os.path.join(stage, ".seedsync-retire-" + "e" * 48)
+            destination = os.path.join(final, "final.mkv")
             Path(claimed).write_bytes(b"old-generation")
             Path(destination).write_bytes(b"final")
             collision_claim.write_sidecar(claimed + ".json", "movie.mkv", "movies")
@@ -17250,8 +17254,9 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(claimed + ".json"))
             self.assertIs(future_sentinel, self.controller._Controller__collision_compare_future)
             self.assertIs(claim_sentinel, self.controller._Controller__collision_compare_claim)
-            self.assertEqual((os.path.basename(original),), self._recover_merge_children(temp_dir, "movies"))
+            self.assertEqual((os.path.basename(original),), self._recover_merge_children(stage, "movies"))
             self.assertEqual(b"old-generation", Path(original).read_bytes())
+            self.assertEqual(b"final", Path(destination).read_bytes())
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(claimed + ".json"))
 
