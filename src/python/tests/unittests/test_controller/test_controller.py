@@ -107,6 +107,12 @@ def _bind_automatic_placement_controls(controller):
     controller._placement_command_controls = lambda: Controller._placement_command_controls(controller)
 
 
+def _entry_retirement(controller, source, destination, roots):
+    name = os.path.relpath(source, roots[0]).replace(os.sep, "/")
+    path, context = controller._Controller__retirement_binding(name, None, source, destination, roots)
+    return placement_publication.RetirementBinding(path, context, roots, replay_at_entry=True)
+
+
 class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
@@ -15733,7 +15739,10 @@ class TestController(unittest.TestCase):
 
             result = self.controller._Controller__move_from_staging("notes.lftp")
 
-        move.assert_called_once_with(source_file, os.path.join(final_root, "notes.lftp"), ANY, None, retirement_journal_enabled=True, retirement_roots=(staging_root, final_root))
+        destination = os.path.join(final_root, "notes.lftp")
+        move.assert_called_once_with(source_file, destination, ANY, None, retirement=_entry_retirement(
+            self.controller, source_file, destination, (staging_root, final_root),
+        ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
         self.controller.logger.warning.assert_not_called()
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
@@ -15756,7 +15765,10 @@ class TestController(unittest.TestCase):
 
             result = self.controller._Controller__move_from_staging("movie.mkv")
 
-        move.assert_called_once_with(source_file, os.path.join(final_root, "movie.mkv"), ANY, None, retirement_journal_enabled=True, retirement_roots=(staging_root, final_root))
+        destination = os.path.join(final_root, "movie.mkv")
+        move.assert_called_once_with(source_file, destination, ANY, None, retirement=_entry_retirement(
+            self.controller, source_file, destination, (staging_root, final_root),
+        ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
         self.controller.logger.warning.assert_not_called()
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
@@ -16663,7 +16675,10 @@ class TestController(unittest.TestCase):
 
             result = self.controller._Controller__move_from_staging("movie")
 
-        move.assert_called_once_with(source_tree, os.path.join(final_root, "movie"), ANY, None, retirement_journal_enabled=True, retirement_roots=(staging_root, final_root))
+        destination = os.path.join(final_root, "movie")
+        move.assert_called_once_with(source_tree, destination, ANY, None, retirement=_entry_retirement(
+            self.controller, source_tree, destination, (staging_root, final_root),
+        ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
@@ -24644,7 +24659,9 @@ class TestController(unittest.TestCase):
 
             result = self.controller._Controller__move_from_staging("nested/movie.mkv")
 
-        move.assert_called_once_with(source, destination, ANY, None, retirement_journal_enabled=True, retirement_roots=(staging_root, final_root))
+        move.assert_called_once_with(source, destination, ANY, None, retirement=_entry_retirement(
+            self.controller, source, destination, (staging_root, final_root),
+        ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
@@ -24745,12 +24762,11 @@ class TestController(unittest.TestCase):
                 patch.object(trace_logger, "info") as trace_info:
             self.controller._Controller__move_from_staging("movie.mkv")
 
-        move.assert_called_once_with(
-            os.path.normpath(os.path.join("/local/incomplete", "movie.mkv")),
-            os.path.normpath(os.path.join("/local", "movie.mkv")), ANY, None,
-            retirement_journal_enabled=True,
-            retirement_roots=(os.path.normpath("/local/incomplete"), os.path.normpath("/local")),
-        )
+        roots = os.path.normpath("/local/incomplete"), os.path.normpath("/local")
+        source, destination = (os.path.join(root, "movie.mkv") for root in roots)
+        move.assert_called_once_with(source, destination, ANY, None, retirement=_entry_retirement(
+            self.controller, source, destination, roots,
+        ))
         self.assertEqual(2, trace_info.call_count)
         attempt_payload = json.loads(trace_info.call_args_list[0][0][1])
         result_payload = json.loads(trace_info.call_args_list[1][0][1])
@@ -24762,12 +24778,11 @@ class TestController(unittest.TestCase):
     def test_move_from_staging_reports_move_failure_without_forcing_scan(self, _, move):
         result = self.controller._Controller__move_from_staging("movie.mkv")
 
-        move.assert_called_once_with(
-            os.path.normpath(os.path.join("/local/incomplete", "movie.mkv")),
-            os.path.normpath(os.path.join("/local", "movie.mkv")), ANY, None,
-            retirement_journal_enabled=True,
-            retirement_roots=(os.path.normpath("/local/incomplete"), os.path.normpath("/local")),
-        )
+        roots = os.path.normpath("/local/incomplete"), os.path.normpath("/local")
+        source, destination = (os.path.join(root, "movie.mkv") for root in roots)
+        move.assert_called_once_with(source, destination, ANY, None, retirement=_entry_retirement(
+            self.controller, source, destination, roots,
+        ))
         self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
         self.controller.logger.warning.assert_called_once_with(
             "Failed to move '%s' from staging '%s' to '%s': %s",
@@ -28903,8 +28918,9 @@ class TestController(unittest.TestCase):
                     with self.assertRaises(OSError) as caught:
                         Controller._Controller__publish_staging_no_replace(
                             str(source), str(destination), _MoveMutationTracker("private", trace),
-                            retirement_journal_enabled=True,
-                            retirement_roots=(str(source.parent), str(destination.parent)),
+                            retirement=placement_publication.RetirementBinding(
+                                None, None, (str(source.parent), str(destination.parent)),
+                            ),
                         )
                     self.assertIs(failure, caught.exception)
                     if mode == "off":

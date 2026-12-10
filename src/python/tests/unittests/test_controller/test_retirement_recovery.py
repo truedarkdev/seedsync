@@ -493,8 +493,9 @@ class TestRetirementRecovery(unittest.TestCase):
                     patch.object(retirement_journal, "read",
                                  side_effect=AssertionError("symlink journal read")):
                 Controller._Controller__publish_staging_no_replace(
-                    str(source), str(destination), retirement_journal_enabled=True,
-                    retirement_roots=(str(source.parent), str(destination.parent)),
+                    str(source), str(destination), retirement=placement_publication.RetirementBinding(
+                        None, None, (str(source.parent), str(destination.parent)),
+                    ),
                 )
             self.assertTrue(destination.is_symlink())
             self.assertEqual(target, os.readlink(destination))
@@ -618,7 +619,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     if entrypoint == "controller_root":
                         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
                                          self.controller._Controller__move_from_staging("item"))
-                        self.assertEqual(1, settle.call_count)
+                        settle.assert_not_called()
                     else:
                         self.assertTrue(self.controller._Controller__merge_staging_directory_no_replace(
                             str(source), str(destination), mutation_tracker=tracker,
@@ -807,8 +808,8 @@ class TestRetirementRecovery(unittest.TestCase):
                 with patch.object(placement_publication, "rename_no_replace") as rename:
                     with self.assertRaises(OSError):
                         Controller._Controller__publish_staging_no_replace(
-                            str(source), str(destination), retirement_journal_enabled=True,
-                            retirement_roots=supplied,
+                            str(source), str(destination),
+                            retirement=placement_publication.RetirementBinding(None, None, supplied),
                         )
                     rename.assert_not_called()
                 self.assertEqual(b"source", source.read_bytes())
@@ -1002,14 +1003,15 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.recover = placement_publication.settle_retirement_journal
         from controller.controller import _MoveMutationTracker
         self.tracker = _MoveMutationTracker("test", None)
-        self.tracker.retirement_journal_path = str(self.journal)
-        self.tracker.retirement_context = self.context
+
+    def retirement(self):
+        return placement_publication.RetirementBinding(str(self.journal), self.context, self.roots)
 
     def run_publish(self):
         with patch.object(placement_publication, "rename_staging_no_replace",
                           return_value=OSError(errno.ENOTSUP, "unsupported")):
             return self.publish(str(self.source), str(self.destination), self.tracker,
-                                retirement_journal_enabled=True, retirement_roots=self.roots)
+                                retirement=self.retirement())
 
     def run_recover(self):
         return self.recover(str(self.source), str(self.destination), str(self.journal),
@@ -1038,7 +1040,6 @@ class TestRegularLinkRecovery(unittest.TestCase):
                 self.source.write_bytes(b"payload")
                 self.journal = rootpath / "journal.json"
                 self.roots = (str(self.staging), str(self.final))
-                self.tracker.retirement_journal_path = str(self.journal)
                 def interrupt(path, record):
                     original(path, record)
                     if record["phase"] == phase:
@@ -1067,7 +1068,6 @@ class TestRegularLinkRecovery(unittest.TestCase):
                 self.source.write_bytes(b"payload")
                 self.journal = base / "journal.json"
                 self.roots = (str(self.staging), str(self.final))
-                self.tracker.retirement_journal_path = str(self.journal)
                 phase = "deleting" if replaced == "claim" else "linked"
                 original = retirement_journal.write
                 def interrupt(path, record):
@@ -1128,7 +1128,9 @@ class TestRegularLinkRecovery(unittest.TestCase):
                 source, destination = staging / "item", final / "item"
                 source.write_bytes(b"complete fixture")
                 journal = Path(root, "retirement.json")
-                self.tracker.retirement_journal_path = str(journal)
+                retirement = placement_publication.RetirementBinding(
+                    str(journal), self.context, (str(staging), str(final)),
+                )
                 failure = OSError(errno.ENOTSUP, f"synthetic {phase} observation failed")
                 fence_calls = proof_calls = 0
                 regular_matches = retirement_journal._regular_matches
@@ -1164,7 +1166,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
                     boundary = SimpleNamespace(publish_no_replace=fence, copy_private=lambda operation: operation())
                     with self.assertRaises(OSError) as caught:
                         self.publish(str(source), str(destination), self.tracker, boundary,
-                                     retirement_journal_enabled=True, retirement_roots=(str(staging), str(final)))
+                                     retirement=retirement)
                     self.assertIs(failure, caught.exception)
                     copy.assert_not_called()
                     self.assertEqual(1 if phase == "cleanup_sync" else 0, link.call_count)
@@ -1195,7 +1197,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
                           return_value=OSError(errno.EXDEV, "cross-device")), \
                 patch.object(retirement_journal, "publish_regular_link") as link:
             self.publish(str(self.source), str(self.destination), self.tracker,
-                         retirement_journal_enabled=True, retirement_roots=self.roots)
+                         retirement=self.retirement())
             link.assert_not_called()
         self.assertFalse(self.source.exists())
         self.assertEqual(b"payload", self.destination.read_bytes())
@@ -1213,7 +1215,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
                 patch.object(placement_publication, "copy_to_publish_temporary") as copy:
             with self.assertRaises(OSError):
                 self.publish(str(self.source), str(self.destination), self.tracker,
-                             retirement_journal_enabled=True, retirement_roots=self.roots)
+                             retirement=self.retirement())
             copy.assert_not_called()
         self.assertFalse(self.source.exists())
         self.assertEqual(b"payload", self.destination.read_bytes())
@@ -1230,7 +1232,6 @@ class TestRegularLinkRecovery(unittest.TestCase):
                 self.source.write_bytes(b"payload")
                 self.journal = base / "journal.json"
                 self.roots = (str(self.staging), str(self.final))
-                self.tracker.retirement_journal_path = str(self.journal)
                 original = getattr(os, operation)
                 def interrupt(*args, **kwargs):
                     result = original(*args, **kwargs)

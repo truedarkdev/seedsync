@@ -683,8 +683,8 @@ def test_regular_link_journal_recovery_retains_verified_destination_metadata(tmp
             patch.object(os, "unlink", side_effect=fail_first_claim):
         with pytest.raises(OSError):
             Controller._Controller__publish_staging_no_replace(
-                str(source), str(destination), tracker, retirement_journal_enabled=True,
-                retirement_roots=(str(staging), str(final)))
+                str(source), str(destination), tracker,
+                retirement=placement_publication.RetirementBinding(None, None, (str(staging), str(final))))
     assert rejected and destination.read_bytes() == b"payload"
     recovered = _MoveMutationTracker()
     assert placement_publication.settle_retirement_journal(

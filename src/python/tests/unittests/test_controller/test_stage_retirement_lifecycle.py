@@ -1,0 +1,214 @@
+import errno
+from hashlib import sha256
+from pathlib import Path
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from controller import Controller, placement_publication, retirement_journal
+from controller.model_updater import _AutomaticMoveBoundary, _ModelUpdateTimedModelLock
+from controller.placement_observation import LocalMovePublication, _MoveMutationOutcome, _MoveMutationTracker
+from controller.scan.progressive import _ProgressiveScanAccumulator
+from model import ModelFile
+from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
+
+
+requires_native_retirement = pytest.mark.skipif(sys.platform != "linux", reason="requires native hard-link recovery")
+
+
+def _leave_linked_retirement(source, destination, journal, context, roots, *, claimed=False):
+    operation = "unlink" if claimed else "rename"
+    original = getattr(os, operation)
+
+    def interrupt_claim(path, *args, **kwargs):
+        candidate = Path(path)
+        if (claimed and candidate.parent == source.parent and candidate.name.startswith(".seedsync-retire-")) or (
+                not claimed and candidate == source):
+            raise OSError(errno.EIO, "test stops after making the exact native link")
+        return original(path, *args, **kwargs)
+
+    with patch.object(os, operation, side_effect=interrupt_claim):
+        with pytest.raises(OSError, match="test stops after making the exact native link"):
+            retirement_journal.publish_regular_link(str(source), str(destination), journal, context, roots, None)
+
+
+@requires_native_retirement
+@pytest.mark.parametrize('arrival', ['entry_probe', 'lower_publisher', 'entry_claim'])
+def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, monkeypatch, arrival):
+    controller = _fixture_controller(tmp_path)
+    updater = controller._Controller__updater
+    stage, final = tmp_path / 'stage', tmp_path / 'final'
+    stage.mkdir()
+    final.mkdir()
+    controller._Controller__staging_path = str(stage)
+    controller._Controller__legacy_local_path = str(final)
+    controller._Controller__legacy_remote_path = '/synthetic-remote'
+    name = 'late-journal.bin'
+    src, dst = stage / name, final / name
+    src.write_bytes(b'late linked transfer')
+    expected = sha256(src.read_bytes()).hexdigest()
+    inode = src.stat().st_ino
+    candidate = ModelFile(name, False)
+    roots = (str(stage), str(final))
+    journal, context = controller._Controller__retirement_binding(name, None, str(src), str(dst), roots)
+    original_ensure_parent = controller._Controller__ensure_safe_final_move_parent
+    original_path_exists = retirement_journal.path_exists
+    injecting = False
+    before = []
+    stage_owner = src
+
+    def install_late_journal():
+        nonlocal injecting, stage_owner
+        injecting = True
+        assert not Path(journal).exists()
+        assert src.stat().st_ino == inode and not dst.exists()
+        claimed = arrival == "entry_claim"
+        _leave_linked_retirement(src, dst, journal, context, roots, claimed=claimed)
+        saved = retirement_journal.read(journal)
+        if claimed:
+            assert not src.exists()
+            stage_owner = Path(saved["claim"])
+        assert stage_owner.stat().st_ino == dst.stat().st_ino == inode
+        assert saved["phase"] == ("deleting" if claimed else "linked")
+        before.append(Path(journal).read_bytes())
+        controller.queue_command(Controller.Command(Controller.Command.Action.STOP, candidate.file_id))
+
+    def enter_publisher(final_root, filename):
+        install_late_journal()
+        return original_ensure_parent(final_root, filename)
+
+    def entry_probe(path):
+        present = original_path_exists(path)
+        if path == journal and not present and not injecting:
+            install_late_journal()
+        return present
+
+    if arrival != 'lower_publisher':
+        monkeypatch.setattr(retirement_journal, 'path_exists', entry_probe)
+    else:
+        monkeypatch.setattr(controller, '_Controller__ensure_safe_final_move_parent', enter_publisher)
+    lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
+    try:
+        with lock:
+            boundary = _AutomaticMoveBoundary(updater, controller, lock, candidate, None)
+            result = controller._Controller__move_from_staging(name, automatic_move_boundary=boundary)
+        assert before and not controller._Controller__command_queue.empty()
+        assert result is Controller.MoveFromStagingResult.DEFERRED
+        assert stage_owner.stat().st_ino == dst.stat().st_ino == inode
+        assert sha256(dst.read_bytes()).hexdigest() == expected
+        assert Path(journal).read_bytes() == before[0]
+    finally:
+        controller.exit()
+
+
+@requires_native_retirement
+@pytest.mark.parametrize("existing_journal", [False, True])
+def test_standalone_publisher_guards_owned_stage_with_or_without_a_journal(tmp_path, monkeypatch, existing_journal):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    source, destination = stage / "item", final / "item"
+    source.write_bytes(b"complete contents")
+    original = source.stat()
+    journal = str(tmp_path / "journal.json")
+    roots = str(stage), str(final)
+    retirement = placement_publication.RetirementBinding(journal, None, roots)
+    if existing_journal:
+        _leave_linked_retirement(source, destination, journal, None, roots)
+    else:
+        monkeypatch.setattr(retirement_journal, "read", lambda *_: pytest.fail("marker-free move opened a journal"))
+
+    boundary = SimpleNamespace(publish_no_replace=lambda operation: False)
+    with pytest.raises(placement_publication.MovePublicationDeferred):
+        placement_publication.publish_staging_no_replace(
+            str(source), str(destination), automatic_move_boundary=boundary, retirement=retirement,
+        )
+    assert os.path.samestat(original, source.stat())
+    assert destination.exists() is existing_journal
+
+    def permit(operation):
+        operation()
+        return True
+
+    boundary.publish_no_replace = permit
+    placement_publication.publish_staging_no_replace(
+        str(source), str(destination), automatic_move_boundary=boundary, retirement=retirement,
+    )
+    assert not source.exists() and os.path.samestat(original, destination.stat())
+    assert destination.read_bytes() == b"complete contents"
+
+
+def _publication(accumulator, *, bind=None, finish=None, record=None):
+    return LocalMovePublication(
+        "root/leaf", "pair", begin=lambda root, pair, generation: accumulator.begin_root_invalidation(pair, root, generation),
+        finish=finish or (lambda root, pair, token, changed, at=None:
+                          accumulator.finish_root_invalidation(pair, root, token, changed, at)),
+        pending=accumulator.has_pending_root_move, bind=bind, record=record,
+    )
+
+
+def test_local_completion_commits_the_exact_token_before_optional_projection(tmp_path):
+    destination = tmp_path / "final"
+    destination.write_bytes(b"verified")
+    saved = destination.stat()
+    tracker = _MoveMutationTracker()
+    tracker.capture_regular_destination(str(destination), saved)
+    accumulator = _ProgressiveScanAccumulator()
+    published = []
+
+    def record(info, at):
+        assert accumulator.awaits_post_move_scan("pair", "root", 5, token)
+        assert os.path.samestat(info, saved)
+        published.append(at)
+
+    publication = _publication(accumulator, record=record)
+    publication.begin(5)
+    root, token = publication.invalidation
+    assert root == "root" and accumulator.has_pending_root_move("pair", root, token)
+    publication.completed(tracker, str(destination))
+    assert len(published) == 1 and publication.take_invalidation() is None
+    assert accumulator.awaits_post_move_scan("pair", "root", 5, token)
+
+
+@pytest.mark.parametrize("outcome", [_MoveMutationOutcome.NO_MUTATION, _MoveMutationOutcome.UNCERTAIN])
+def test_unsettled_or_transferred_scan_token_keeps_its_physical_outcome(outcome):
+    accumulator = _ProgressiveScanAccumulator()
+    publication = _publication(accumulator)
+    publication.begin(5)
+    root, token = publication.invalidation
+    publication.finish_unsettled(outcome)
+    assert accumulator.has_root_move_invalidation("pair", root) is (outcome is _MoveMutationOutcome.UNCERTAIN)
+    assert publication.invalidation is None
+
+    publication.begin(6)
+    root, token = publication.take_invalidation()
+    publication.finish_unsettled(_MoveMutationOutcome.NO_MUTATION)
+    assert accumulator.has_pending_root_move("pair", root, token)
+
+
+@pytest.mark.parametrize("failure", ["bind", "after_commit"])
+def test_optional_recovery_failure_cancels_only_its_pending_scan_token(tmp_path, failure):
+    destination = tmp_path / "final"
+    destination.write_bytes(b"verified")
+    tracker = _MoveMutationTracker()
+    tracker.capture_regular_destination(str(destination), destination.stat())
+    accumulator = _ProgressiveScanAccumulator()
+
+    def bind(*_):
+        if failure == "bind":
+            raise RuntimeError("tool could not bind optional recovery metadata")
+
+    def finish(root, pair, token, changed, at=None):
+        accumulator.finish_root_invalidation(pair, root, token, changed, at)
+        if changed and failure == "after_commit":
+            raise RuntimeError("tool failed after committing the token")
+
+    def record(*_, **__):
+        pytest.fail("failed recovery projected a Final result")
+
+    publication = _publication(accumulator, bind=bind, finish=finish, record=record)
+    publication.recovered(tracker, str(destination), 5)
+    assert tracker.published_regular_stat is not None and publication.invalidation is None
+    assert accumulator.has_root_move_invalidation("pair", "root") is (failure == "after_commit")

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime
 from enum import Enum
 import errno
 import os
 import stat
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 
@@ -35,6 +36,79 @@ class _MoveMutationOutcome(Enum):
     NO_MUTATION = "no_mutation"
     MUTATED = "mutated"
     UNCERTAIN = "uncertain"
+
+
+class LocalMovePublication:
+    """Own one local scan invalidation until placement settles or transfers it."""
+
+    def __init__(self, name: str, pair_id: str | None, *,
+                 begin: Callable[[str, str | None, int], int | None] | None,
+                 finish: Callable[..., None] | None,
+                 pending: Callable[[str | None, str, int], bool] | None,
+                 bind: Callable[[str | None, str, int, int], None] | None,
+                 record: Callable[..., None] | None) -> None:
+        self.root = name.replace("\\", "/").split("/", 1)[0]
+        self.invalidation: tuple[str, int] | None = None
+        self._pair = pair_id
+        self._begin = begin
+        self._finish = finish
+        self._pending = pending
+        self._bind = bind
+        self._record = record
+
+    def begin(self, generation: object) -> None:
+        if not self.root or not isinstance(generation, int) or not callable(self._begin):
+            return
+        token = self._begin(self.root, self._pair, generation)
+        if isinstance(token, int):
+            self.invalidation = self.root, token
+            if callable(self._bind):
+                self._bind(self._pair, self.root, generation, token)
+
+    def take_invalidation(self) -> tuple[str, int] | None:
+        token, self.invalidation = self.invalidation, None
+        return token
+
+    def completed(self, tracker: _MoveMutationTracker, destination: str, *, recovered: bool = False) -> None:
+        at = datetime.now()
+        if self.invalidation is not None and callable(self._finish):
+            root, token = self.invalidation
+            self._finish(root, self._pair, token, True, at)
+            self.invalidation = None
+        if callable(self._record):
+            try:
+                folder = tracker.published_directory
+                if recovered:
+                    self._record(tracker.published_regular_stat, at, recovered=True)
+                elif folder is not None and folder[0] == destination:
+                    self._record(folder[1], at, directory_manifest=folder[2])
+                else:
+                    self._record(tracker.published_regular_stat, at)
+            except Exception:
+                pass
+
+    def recovered(self, tracker: _MoveMutationTracker, destination: str, generation: object) -> None:
+        if tracker.published_regular_stat is None or type(generation) is not int or \
+                not all(callable(part) for part in (self._bind, self._record, self._finish)):
+            return
+        try:
+            self.begin(generation)
+            if self.invalidation is not None:
+                self.completed(tracker, destination, recovered=True)
+        except Exception:
+            # A committed fence must survive a failure in optional projection.
+            token = self.take_invalidation()
+            if token is not None and callable(self._pending) and callable(self._finish):
+                try:
+                    if self._pending(self._pair, *token):
+                        self._finish(token[0], self._pair, token[1], False)
+                except Exception:
+                    pass
+
+    def finish_unsettled(self, outcome: _MoveMutationOutcome) -> None:
+        token = self.take_invalidation()
+        if token is not None and callable(self._finish):
+            self._finish(token[0], self._pair, token[1], outcome is not _MoveMutationOutcome.NO_MUTATION)
 
 
 _FINAL_MOVE_REMOVE_SOURCE_METRICS = (

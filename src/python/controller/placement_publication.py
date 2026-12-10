@@ -14,7 +14,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from typing import Callable, Literal, Optional, Protocol, Tuple, cast
+from typing import Callable, Literal, Optional, Protocol, Tuple, TypeVar, cast
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
@@ -88,6 +88,10 @@ class RetirementBinding:
     path: str | None
     context: list | None
     roots: tuple[str, str] | None
+    replay_at_entry: bool = False
+
+    def marker_present(self, source: str) -> bool:
+        return retirement_journal.path_exists(self.path or retirement_journal.source_marker_path(source))
 
 
 class PublicationFence(Protocol):
@@ -135,6 +139,27 @@ def settle_retirement_journal(
         src, dst, journal_path, context, retirement_roots, tracker,
         require_owned_directory=reject_nested_mounts_or_reparse_points,
     )
+
+
+def replay_stage_retirement(
+        src: str, dst: str, retirement: RetirementBinding, tracker: _MoveMutationTracker | None,
+        boundary: PublicationFence | None, *, defer: bool = False,
+        prepare: Callable[[], retirement_journal.PreparedCopyRecovery | None] | None = None,
+) -> bool | None:
+    """Route an existing journal through its current placement authority."""
+    if not retirement.marker_present(src):
+        return None
+    if defer:
+        raise MovePublicationDeferred()
+    recovery = prepare() if prepare is not None else None
+    if recovery is not None:
+        if recovery.published:
+            raise MovePublicationDeferred()
+        operation = recovery.confirm
+    else:
+        operation = partial(settle_retirement_journal, src, dst, retirement.path, retirement.context,
+                            retirement.roots, tracker)
+    return _publish_within_scope(operation, boundary)
 
 
 def remove_published_source(
@@ -1246,11 +1271,17 @@ def strict_placement_rename(src: str, dst: str) -> Optional[OSError]:
     return None
 
 
-def _publish_within_scope(operation: Callable[[], object], boundary: PublicationFence | None) -> None:
+_PublicationResult = TypeVar("_PublicationResult")
+
+
+def _publish_within_scope(operation: Callable[[], _PublicationResult],
+                          boundary: PublicationFence | None) -> _PublicationResult:
     if boundary is None:
-        operation()
-    elif boundary.publish_no_replace(operation) is not True:
+        return operation()
+    result: list[_PublicationResult] = []
+    if boundary.publish_no_replace(lambda: result.append(operation())) is not True or not result:
         raise MovePublicationDeferred()
+    return result[0]
 
 
 def _attempt_no_replace(
@@ -1530,16 +1561,19 @@ def publish_staging_no_replace(
     )
     root_authority = None
     if journal_eligible:
+        assert retirement is not None
         root_authority = retirement_journal.roots_proof(src, dst, retirement_roots)
         if pending_regular is not None and pending_regular.get("root_authority") != root_authority:
             raise OSError(errno.EAGAIN, "pending regular roots changed", src)
-        if getattr(automatic_move_boundary, "native_only", False) is True and \
-                retirement_journal.path_exists(journal_path or retirement_journal.source_marker_path(src)):
-            raise MovePublicationDeferred()
-        recovered = settle_retirement_journal(src, dst, journal_path, retirement_context, retirement_roots, mutation_tracker)
-        if recovered is not None:
-            if recovered:
-                return
+        # A journal discovered after the Controller's entry check must return
+        # to that same replay owner. Standalone callers still use their fence.
+        replay = replay_stage_retirement(
+            src, dst, retirement, mutation_tracker, automatic_move_boundary,
+            defer=retirement.replay_at_entry or getattr(automatic_move_boundary, "native_only", False) is True,
+        )
+        if replay is True:
+            return
+        if replay is False:
             raise OSError(errno.EAGAIN, "source retirement remains pending", src)
     destination_parent = os.path.dirname(dst)
     temporary_path: Optional[str] = None

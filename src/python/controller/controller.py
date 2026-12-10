@@ -72,6 +72,7 @@ from .placement_commands import (
 )
 from .placement_publication import MovePublicationDeferred as _MovePublicationDeferred
 from .placement_observation import (
+    LocalMovePublication,
     _MoveMutationOutcome, _MoveMutationTracker,
 )
 from .queue_admission import (
@@ -7515,7 +7516,6 @@ class Controller:
             except FileNotFoundError:
                 self.__publish_staging_no_replace(
                     source_child, destination_child, mutation_tracker, automatic_move_boundary,
-                    retirement_journal_enabled=False,
                 )
                 continue
             if stat.S_ISDIR(source_stat.st_mode) and not stat.S_ISLNK(source_stat.st_mode) and \
@@ -7808,79 +7808,56 @@ class Controller:
         mutation_tracker = pending_final.tracker if pending_final is not None else _MoveMutationTracker(
             trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
         )
-        journal_path, retirement_context = None, None
+        updater = getattr(self, "_Controller__updater", None)
+        scans = getattr(self, "_Controller__progressive_local_scan_state", None)
+        publication = LocalMovePublication(
+            name, path_pair_id, begin=getattr(updater, "begin_final_move_local_root_invalidation", None),
+            finish=getattr(updater, "finish_final_move_local_root_invalidation", None),
+            pending=getattr(scans, "has_pending_root_move", None),
+            bind=getattr(automatic_move_boundary, "bind_move_invalidation", None),
+            record=getattr(automatic_move_boundary, "record_final_publication", None),
+        )
+        retirement = None
         native_only = getattr(automatic_move_boundary, "native_only", False) is True
         if retirement_journal_enabled and pending_final is None:
             try:
+                roots = staging_path, final_path
                 journal_path, retirement_context = self.__retirement_binding(
-                    name, path_pair_id, src, dst, (staging_path, final_path),
+                    name, path_pair_id, src, dst, roots,
                 )
-                operation = partial(
-                    placement_publication.settle_retirement_journal, src, dst, journal_path, retirement_context,
-                    (staging_path, final_path), mutation_tracker,
+                retirement = placement_publication.RetirementBinding(
+                    journal_path, retirement_context, roots, replay_at_entry=True,
                 )
-                result_holder = []
-                if automatic_move_boundary is not None and retirement_journal.path_exists(journal_path):
-                    if native_only:
-                        return Controller.MoveFromStagingResult.DEFERRED
-                    recovery_lane = (automatic_move_boundary.directory_recovery_attempt()
-                                     if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None)
-                    if (path_pair_id is not None and recovery_lane is not None and os.path.basename(name) == name
-                            and isinstance(self.__local_scan_process, ScannerProcess)):
-                        recovery = self.__check_copy_retirement(
-                            recovery_lane, name, path_pair_id, CopyRecoveryPaths(
-                                source=src, final=dst, journal=journal_path, roots=(staging_path, final_path),
-                                context=retirement_context,
-                            ),
+                prepare = None
+                if (isinstance(automatic_move_boundary, _AutomaticMoveBoundary) and path_pair_id is not None
+                        and os.path.basename(name) == name and isinstance(self.__local_scan_process, ScannerProcess)):
+                    lane = automatic_move_boundary.directory_recovery_attempt()
+                    if lane is not None:
+                        prepare = lambda: self.__check_copy_retirement(
+                            lane, name, path_pair_id, CopyRecoveryPaths(src, dst, journal_path, roots, retirement_context),
                             automatic_move_boundary.directory_recovery_source(),
                         )
-                        if recovery is not None:
-                            if recovery.published:
-                                return Controller.MoveFromStagingResult.DEFERRED
-                            operation = recovery.confirm
-                    if automatic_move_boundary.publish_no_replace(lambda: result_holder.append(operation())) is not True:
-                        return Controller.MoveFromStagingResult.DEFERRED
-                    recovered = result_holder[0]
-                else:
-                    recovered = operation()
-            except (OSError, ValueError, TypeError, KeyError):
+                replay = placement_publication.replay_stage_retirement(
+                    src, dst, retirement, mutation_tracker, automatic_move_boundary,
+                    defer=native_only, prepare=prepare,
+                )
+            except (OSError, ValueError, TypeError, KeyError, _MovePublicationDeferred):
                 return Controller.MoveFromStagingResult.DEFERRED
-            if recovered is not None:
-                if recovered and mutation_tracker.published_regular_stat is not None and automatic_move_boundary is not None:
-                    # Recovery already proved the final path. Fence any scan
-                    # started before this recovered publication is observed.
-                    token = None
-                    finish = None
-                    try:
-                        updater = getattr(self, "_Controller__updater", None)
-                        generation = getattr(self.__local_scan_process, "generation", None)
-                        root_name = name.replace("\\", "/").split("/", 1)[0]
-                        begin = getattr(updater, "begin_final_move_local_root_invalidation", None)
-                        finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
-                        if callable(begin) and callable(finish) and type(generation) is int:
-                            token = begin(root_name, path_pair_id, generation)
-                            if type(token) is int:
-                                automatic_move_boundary.bind_move_invalidation(path_pair_id, root_name, generation, token)
-                                completed = datetime.now()
-                                finish(root_name, path_pair_id, token, True, completed)
-                                automatic_move_boundary.record_final_publication(
-                                    mutation_tracker.published_regular_stat, completed, recovered=True)
-                    except Exception:
-                        # Cancel only an optional fence that is still pending;
-                        # never remove one that may already have committed.
-                        try:
-                            accumulator = getattr(self, "_Controller__progressive_local_scan_state", None)
-                            fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-                            entry = fences.get((path_pair_id, root_name), {}).get(token)
-                            if type(token) is int and callable(finish) and isinstance(entry, tuple) and entry[1] == "pending":
-                                finish(root_name, path_pair_id, token, False)
-                        except Exception:
-                            pass
-                return Controller.MoveFromStagingResult.COMPLETED if recovered else Controller.MoveFromStagingResult.DEFERRED
+            if replay is True:
+                publication.recovered(mutation_tracker, dst, getattr(self.__local_scan_process, "generation", None))
+                return Controller.MoveFromStagingResult.COMPLETED
+            if replay is False:
+                return Controller.MoveFromStagingResult.DEFERRED
             if not native_only:
                 self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
         if not (pending_final is not None and pending_final.retiring) and not os.path.exists(src):
             if pending_final is not None:
+                return Controller.MoveFromStagingResult.DEFERRED
+            try:
+                # A late claim can hide Stage before the next journal replay.
+                if retirement is not None and retirement.marker_present(src):
+                    return Controller.MoveFromStagingResult.DEFERRED
+            except OSError:
                 return Controller.MoveFromStagingResult.DEFERRED
             if require_collision_proof:
                 if retired_collision is not None:
@@ -7918,12 +7895,7 @@ class Controller:
                     "result": "same_path",
                 })
             return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
-        local_root_invalidation: Optional[tuple[str, int]] = None
         directory_admission_current = None
-        move_completed_at: Optional[datetime] = None
-        if pending_final is None:
-            mutation_tracker.retirement_journal_path = journal_path
-            mutation_tracker.retirement_context = retirement_context
         try:
             # Re-resolve immediately before the mutation to narrow the window
             # for a path component to be replaced with a symlink.
@@ -7975,20 +7947,11 @@ class Controller:
                     return Controller.MoveFromStagingResult.DEFERRED
                 if native_step not in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
                     return Controller.MoveFromStagingResult.DEFERRED
-            local_generation = getattr(self.__local_scan_process, "generation", None)
-            updater = getattr(self, "_Controller__updater", None)
-            invalidate = getattr(updater, "begin_final_move_local_root_invalidation", None)
-            root_name = name.replace("\\", "/").split("/", 1)[0]
             if pending_final is not None:
-                local_root_invalidation = pending_final.invalidation
+                publication.invalidation = pending_final.invalidation
                 pending_final.invalidation = None
-            elif callable(invalidate) and isinstance(local_generation, int) and root_name:
-                token = invalidate(root_name, path_pair_id, local_generation)
-                if isinstance(token, int):
-                    local_root_invalidation = (root_name, token)
-                    bind_invalidation = getattr(automatic_move_boundary, "bind_move_invalidation", None)
-                    if callable(bind_invalidation):
-                        bind_invalidation(path_pair_id, root_name, local_generation, token)
+            else:
+                publication.begin(getattr(self.__local_scan_process, "generation", None))
             if pending_final is not None:
                 manual_move.settle_final_verification(src, dst)
             elif self.__safe_existing_directory(src) and self.__safe_existing_directory(dst):
@@ -8001,7 +7964,7 @@ class Controller:
                 merged = self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
                         automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
-                        defer_merge_sync=retired_collision is not None and local_root_invalidation is not None,
+                        defer_merge_sync=retired_collision is not None and publication.invalidation is not None,
                         merge_resume=dict(receipt.remaining_children) if receipt is not None else None,
                 )
                 if not merged:
@@ -8009,15 +7972,15 @@ class Controller:
                         return Controller.MoveFromStagingResult.DEFERRED
                     return Controller.MoveFromStagingResult.CONFLICT
                 if isinstance(merged, placement_publication.MergedDirectorySync):
-                    assert retired_collision is not None and local_root_invalidation is not None
+                    assert retired_collision is not None and publication.invalidation is not None
                     scope = RetryCollisionSettlement(
-                        root=root_name, pair_id=retired_collision.authority.target.pair_id,
-                        scanner=self.__local_scan_process, invalidation=local_root_invalidation[1],
+                        root=publication.root, pair_id=retired_collision.authority.target.pair_id,
+                        scanner=self.__local_scan_process, invalidation=publication.invalidation[1],
                         tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merged,
                     )
                     if not self.__start_collision_terminal(retired_collision.claim, scope):
                         raise OSError(errno.EAGAIN, "could not settle retry merge durability")
-                    local_root_invalidation = None
+                    publication.take_invalidation()
                     return Controller.MoveFromStagingResult.DEFERRED
             elif require_collision_proof and self.__staging_collision_is_verified_equivalent(
                     os.lstat(src), os.lstat(dst),
@@ -8034,40 +7997,14 @@ class Controller:
             else:
                 self.__publish_staging_no_replace(
                     src, dst, mutation_tracker, automatic_move_boundary,
-                    retirement_journal_enabled=retirement_journal_enabled,
-                    retirement_roots=(staging_path, final_path),
+                    retirement=retirement,
                     **({"native_directory": native_owner} if native_directory is not None else {}),
                 )
                 # The production primitive marks at each physical mutation;
                 # retaining this successful-return mark keeps lightweight
                 # adapters/mocks equally conservative.
                 mutation_tracker.mutated()
-            # Reaching this point means the complete file publication or
-            # directory merge returned successfully. Finish the exact token
-            # before force_scan can admit a scan whose start follows the move.
-            move_completed_at = datetime.now()
-            if local_root_invalidation is not None:
-                finish = getattr(
-                    getattr(self, "_Controller__updater", None),
-                    "finish_final_move_local_root_invalidation",
-                    None,
-                )
-                if callable(finish):
-                    invalidated_root, invalidation_token = local_root_invalidation
-                    finish(
-                        invalidated_root, path_pair_id, invalidation_token, True, move_completed_at,
-                    )
-                    local_root_invalidation = None
-            record_publication = getattr(automatic_move_boundary, "record_final_publication", None)
-            if callable(record_publication):
-                try:
-                    folder = mutation_tracker.published_directory
-                    if folder is not None and folder[0] == dst:
-                        record_publication(folder[1], move_completed_at, directory_manifest=folder[2])
-                    else:
-                        record_publication(mutation_tracker.published_regular_stat, move_completed_at)
-                except Exception:
-                    pass
+            publication.completed(mutation_tracker, dst)
             scan_deferred = isinstance(automatic_move_boundary, _ChildPublicationBoundary) and \
                 automatic_move_boundary.defer_completed_scan()
             self.logger.info("Moved '%s' from staging '%s' to '%s'", name, staging_path, final_path)
@@ -8116,14 +8053,13 @@ class Controller:
             assert isinstance(automatic_move_boundary, _ChildPublicationBoundary)
             automatic_move_boundary.native_continuation = continuation.with_traceback(None)
             if continuation.step in (placement_publication.NativeChildPublishStep.RENAME,
-                                     placement_publication.NativeChildPublishStep.SETTLE) and local_root_invalidation is not None:
-                automatic_move_boundary.native_sync_invalidation = local_root_invalidation[1]
-                local_root_invalidation = None
+                                      placement_publication.NativeChildPublishStep.SETTLE):
+                if (invalidation := publication.take_invalidation()) is not None:
+                    automatic_move_boundary.native_sync_invalidation = invalidation[1]
             return Controller.MoveFromStagingResult.DEFERRED
         except _MovePublicationDeferred:
             if manual_move is not None and manual_move.pending_final_verification is not None:
-                manual_move.pending_final_verification.invalidation = local_root_invalidation
-                local_root_invalidation = None
+                manual_move.pending_final_verification.invalidation = publication.take_invalidation()
             if should_trace:
                 self.__trace_target_archive_event("move_from_staging_result", {
                     "file_id": trace_file_id,
@@ -8170,20 +8106,10 @@ class Controller:
                 attempt.directory_command = manual_move.command
                 attempt.directory_admission_current = directory_admission_current
                 scanner = self.__local_scan_process
-                if local_root_invalidation is not None and isinstance(scanner, ScannerProcess):
-                    attempt.fence = NativeChildScanFence(scanner, scanner.session_token, local_root_invalidation[1])
-                    local_root_invalidation = None
-            if local_root_invalidation is not None:
-                finish = getattr(
-                    getattr(self, "_Controller__updater", None),
-                    "finish_final_move_local_root_invalidation",
-                    None,
-                )
-                if callable(finish):
-                    finish(
-                        local_root_invalidation[0], path_pair_id, local_root_invalidation[1],
-                        mutation_tracker.outcome != _MoveMutationOutcome.NO_MUTATION,
-                    )
+                if publication.invalidation is not None and isinstance(scanner, ScannerProcess):
+                    attempt.fence = NativeChildScanFence(scanner, scanner.session_token, publication.invalidation[1])
+                    publication.take_invalidation()
+            publication.finish_unsettled(mutation_tracker.outcome)
 
     @staticmethod
     def __ensure_safe_final_move_parent(final_root: str, name: str) -> bool:
@@ -9855,28 +9781,19 @@ class Controller:
             src: str, dst: str,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             automatic_move_boundary: placement_publication.CopyPlacementBoundary | None = None,
-            *, retirement_journal_enabled: bool = False,
-            retirement_roots: Optional[tuple[str, str]] = None,
+            *, retirement: placement_publication.RetirementBinding | None = None,
             native_directory: NativeChildPlacement | None = None,
     ) -> None:
-        retirement = (placement_publication.RetirementBinding(
-            getattr(mutation_tracker, "retirement_journal_path", None),
-            getattr(mutation_tracker, "retirement_context", None), retirement_roots,
-        ) if retirement_journal_enabled else None)
+        child = automatic_move_boundary if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None
+        manual = child if isinstance(child, _ManualRetryMove) else None
+        native = child.native_placement if child is not None else None
         return placement_publication.publish_staging_no_replace(
             src, dst, mutation_tracker, automatic_move_boundary, retirement=retirement,
-            final_verifier=automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
-            native_retirement=automatic_move_boundary.native_retirement
-            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
-            prepared_native=automatic_move_boundary.native_placement.prepared
-            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
-            rejected_native=automatic_move_boundary.native_placement.fallback
-            if native_directory is None and isinstance(automatic_move_boundary, _ChildPublicationBoundary)
-            and automatic_move_boundary.native_placement is not None else None,
-            submit_native_rename=automatic_move_boundary.submit_native_rename
-            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
-            captured_stage=automatic_move_boundary.captured_stage_placement(src, dst)
-            if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
+            final_verifier=manual, native_retirement=child.native_retirement if child is not None else None,
+            prepared_native=native.prepared if native is not None else None,
+            rejected_native=native.fallback if native is not None and native_directory is None else None,
+            submit_native_rename=child.submit_native_rename if child is not None else None,
+            captured_stage=manual.captured_stage_placement(src, dst) if manual is not None else None,
             native_directory=native_directory,
         )
 
