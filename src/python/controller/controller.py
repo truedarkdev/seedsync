@@ -8130,28 +8130,32 @@ class Controller:
         effective_level = level if level is not None else "info"
         if not _breadcrumb_effectively_enabled(breadcrumb_trace, effective_category, effective_level):
             return
-        if callable(details):
-            details = details()
-        metadata: dict[str, object] = {
-            "stage": stage,
-            "event_type": event_type,
-            "corr_id": corr_id if corr_id is not None else (file_id if file_id is not None else stage),
-            "flow_id": flow_id,
-            "file_id": file_id,
-            "path_pair_id": path_pair_id,
-            "path_pair_name": path_pair_name,
-            "trace_scope": trace_scope,
-        }
-        if category is not None:
-            metadata["category"] = category
-        if level is not None:
-            metadata["level"] = level
-        breadcrumb_trace.record(
-            "controller",
-            message,
-            {} if details is None else details,
-            **metadata,
-        )
+        try:
+            if callable(details):
+                details = details()
+            metadata: dict[str, object] = {
+                "stage": stage,
+                "event_type": event_type,
+                "corr_id": corr_id if corr_id is not None else (file_id if file_id is not None else stage),
+                "flow_id": flow_id,
+                "file_id": file_id,
+                "path_pair_id": path_pair_id,
+                "path_pair_name": path_pair_name,
+                "trace_scope": trace_scope,
+            }
+            if category is not None:
+                metadata["category"] = category
+            if level is not None:
+                metadata["level"] = level
+            breadcrumb_trace.record(
+                "controller",
+                message,
+                {} if details is None else details,
+                **metadata,
+            )
+        except Exception:
+            # Optional evidence must not interrupt lifecycle and progress work.
+            pass
 
     def _record_completion_scan_join_breadcrumb(
             self, file_id: str, message: str, details: dict[str, object],

@@ -4494,6 +4494,19 @@ class TestController(unittest.TestCase):
         ):
             self.assertEqual(1, durations[metric]["count"], metric)
 
+    def test_controller_tick_continues_when_breadcrumb_sink_fails(self):
+        controller = self.controller
+        controller._Controller__started = True
+        trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "info"})
+        trace.record = MagicMock(side_effect=RuntimeError("diagnostic sink failed"))
+        controller._Controller__context.breadcrumb_trace = trace
+        update = controller._Controller__updater.update = MagicMock()
+
+        controller.process()
+
+        trace.record.assert_called()
+        update.assert_called_once_with()
+
     def test_process_clears_blank_lftp_settings_during_reconfigure(self):
         self.controller._Controller__started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
