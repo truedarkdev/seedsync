@@ -26,6 +26,7 @@ class MoveCopyAdmission:
     parent: str
     stage: retirement_journal.SourceTreeWitness
     parent_stat: os.stat_result
+    source_mount_check: Callable[[str], object] | None = None
 
     @property
     def identity(self) -> tuple[bytes, int, int, int, int]:
@@ -67,7 +68,7 @@ class MoveCopyAttempt:
             admission.parent, copy_file,
             lambda: self._current() and source_is_current(),
             publication_source=publication_source, destination_parent=admission.parent_stat,
-            child_parents=child_parents,
+            child_parents=child_parents, source_mount_check=admission.source_mount_check,
         )
 
     def scratch_directory(self) -> Optional[str]:

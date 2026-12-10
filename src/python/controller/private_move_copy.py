@@ -408,7 +408,8 @@ class PrivateMoveCopy:
                 copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None = None,
                 *, publication_source: Optional[tuple[object, ...]] = None,
                 child_parents: Optional[tuple[int, int]] = None,
-                destination_parent: Optional[os.stat_result] = None) -> Optional[PreparedMoveCopy]:
+                destination_parent: Optional[os.stat_result] = None,
+                source_mount_check: Callable[[str], object] | None = None) -> Optional[PreparedMoveCopy]:
         """Schedule preparation, lending the already anchored child parents when supplied."""
         with self._lock:
             if self._closing or self._native_child is not None:
@@ -444,7 +445,8 @@ class PrivateMoveCopy:
                 job = _Copy(target, key, publication_source=publication_source)
                 job.thread = Thread(
                     target=self._prepare, name="SeedSyncPrivateMoveCopy", daemon=True,
-                    args=(job, source, source_stat, parent, destination_parent, anchors, copy_file, source_is_current),
+                    args=(job, source, source_stat, parent, destination_parent, anchors, copy_file, source_is_current,
+                          source_mount_check),
                 )
                 self._copy = job
                 try:
@@ -460,7 +462,8 @@ class PrivateMoveCopy:
 
     def _prepare(self, job: _Copy, source: str, source_stat: os.stat_result, parent: str,
                  destination_parent: Optional[os.stat_result], anchors: Optional[tuple[int, int]],
-                 copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None) -> None:
+                 copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool] | None,
+                 source_mount_check: Callable[[str], object] | None) -> None:
         error = None
         stale = False
         blocked_recovery = False
@@ -517,6 +520,14 @@ class PrivateMoveCopy:
                     stale = True
                     return
                 job.leaves, job.paths = leaves, paths
+            if source_mount_check is not None:
+                source_mount_check(source)
+                current = os.stat(leaf, dir_fd=source_parent, follow_symlinks=False)
+                if not os.path.samestat(opened, current) or current.st_ctime_ns != opened.st_ctime_ns:
+                    raise OSError(errno.EAGAIN, "copy source identity changed during mount inspection")
+                with self._lock:
+                    if job.discard:
+                        return
             temporary = tempfile.mkdtemp(prefix=_PREFIX, suffix=_SUFFIX, dir=f"/proc/self/fd/{parent_fd}")
             name = os.path.basename(temporary)
             child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)

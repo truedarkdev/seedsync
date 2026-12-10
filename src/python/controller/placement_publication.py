@@ -1646,10 +1646,15 @@ def publish_staging_no_replace(
         try:
             if copy_owner is not None:
                 parent = captured_stage.final_parent if captured_stage is not None else os.lstat(prepared_root)
-                admission = MoveCopyAdmission(src, dst, prepared_root, stage_witness, parent)
+                check_on_worker = captured_copy is not None and sys.platform.startswith("linux")
+                admission = MoveCopyAdmission(
+                    src, dst, prepared_root, stage_witness, parent,
+                    source_mount_check=reject_nested_mounts_or_reparse_points if check_on_worker else None,
+                )
                 copy_file = copy_regular_file_to_temporary
                 if stat.S_ISDIR(source_stat.st_mode):
-                    reject_nested_mounts_or_reparse_points(src)
+                    if not check_on_worker:
+                        reject_nested_mounts_or_reparse_points(src)
                 else:
                     copy_file = partial(copy_file, follow_source_descriptor=True)
                 try:
@@ -1660,6 +1665,10 @@ def publish_staging_no_replace(
                     raise
                 if prepared_copy is None:
                     raise MovePublicationDeferred()
+                # The worker checked the whole tree. Refresh mountinfo for an
+                # identical-inode bind made since then, including at the root.
+                if check_on_worker and has_linux_mountpoint_at_or_below(src):
+                    raise OSError(errno.EXDEV, "mounted path appeared before copy publication", src)
                 temporary_path = prepared_copy.path
 
                 def prepared_source_current() -> bool:
