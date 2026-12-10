@@ -2949,18 +2949,21 @@ class ModelBuilder:
 
     def __running_mirror_final_bytes(
             self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
+            *, verify_counterless: bool = False,
     ) -> Optional[int]:
         if status is None or status.type != LftpJobStatus.Type.MIRROR or \
                 status.state != LftpJobStatus.State.RUNNING or status.file_id != file_id or \
                 status.path_pair_id is None or not status.mirror_exclusion_patterns:
             return None
 
-        # A partial denominator can be a discovery counter. Only matching the
-        # literal exclusions on this running job establishes disjoint credit.
-        subset_total = status.total_transfer_state.size_remote
         scanned = self.__local_file(file_id)
-        if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir or \
-                subset_total is None or not 0 <= subset_total < remote.size:
+        if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir:
+            return 0
+        raw_size, reported_total = status.total_transfer_state[:2]
+        # A whole-root or rounded denominator cannot prove disjoint credit.
+        # Verify a lower bound only when the reported bytes could be below it.
+        if not (reported_total is not None and 0 <= reported_total < remote.size) and \
+                (raw_size is None and not verify_counterless or raw_size is not None and raw_size >= scanned.size):
             return 0
 
         local_refreshing = status.path_pair_id in self.__unknown_local_path_pair_ids
@@ -3036,6 +3039,7 @@ class ModelBuilder:
             return any(has_staging_descendant(child) for child in candidate.iter_children())
 
         raw_size_local = transfer_state.size_local
+        raw_size_remote = transfer_state.size_remote
         snapshot_job_type = lftp_job_type.value if isinstance(
             lftp_job_type, LftpJobStatus.Type,
         ) else lftp_job_type
@@ -3234,7 +3238,14 @@ class ModelBuilder:
         if verified_mirror_final_bytes is None and final_bytes == 0 and \
                 staged_bytes == (transfer_state.size_local or 0):
             return transfer_state
-        return ModelBuilder.__transfer_with_root_bytes(transfer_state, remote_file, final_bytes + staged_bytes)
+        if verified_mirror_final_bytes and remote_file is not None and \
+                not (raw_size_remote is not None and 0 <= raw_size_remote < remote_file.size):
+            # The live counter can already include Final leaves. Independently
+            # verified Final and physical Stage remain a safe minimum.
+            root_bytes = max(staged_bytes, final_bytes + max(resumed_mirror_stage_bytes, checkpoint_bytes))
+        else:
+            root_bytes = final_bytes + staged_bytes
+        return ModelBuilder.__transfer_with_root_bytes(transfer_state, remote_file, root_bytes)
 
     def adopt_local_root_scan_sources(self, sources: object) -> None:
         """Adopt current root data and bind directory proofs to exact source objects."""
@@ -6219,18 +6230,25 @@ class ModelBuilder:
                         remote_indicates_newer = self.__remote_indicates_newer_content(
                             existing_file, remote_file,
                         )
-                        # The active scanner sees only Stage. Once a mirror
-                        # retires, an empty Stage root cannot revoke the
-                        # retained Local scan's known Final directory.
-                        keep_final_after_retirement = remote_indicates_newer and retain_final_for_model and (
+                        # The active scanner sees only Stage. A placeholder
+                        # must not hide a known Final tree during a counterless
+                        # mirror with verified exclusions or after retirement.
+                        status = self.__lftp_statuses.get(file_id)
+                        keep_final_over_empty_stage = remote_indicates_newer and retain_final_for_model and (
                             existing_file.is_dir and existing_file.size > 0
                             and active_file.is_dir and active_file.size == 0
                             and next(active_file.iter_children(), None) is None
                             and staging_descendant is False and collision_descendant is False
                             and existing_file.path_pair_id is not None
                             and existing_file.path_pair_id not in self.__unknown_local_path_pair_ids
-                            and file_id not in self.__lftp_statuses
                             and not self.__is_stopped_file(file_id, remote_file, existing_file)
+                            and (status is None or (
+                                status.total_transfer_state.size_local is None
+                                and status.total_transfer_state.percent_local is None
+                                and bool(self.__running_mirror_final_bytes(
+                                    file_id, remote_file, status, verify_counterless=True,
+                                ))
+                            ))
                         )
                         if (
                             remote_indicates_newer and remote_file is not None
@@ -6241,9 +6259,9 @@ class ModelBuilder:
                         ):
                             record_selection(file_id, "selected_final_retained_over_empty_staging")
                             continue
-                        if not remote_indicates_newer or keep_final_after_retirement:
+                        if not remote_indicates_newer or keep_final_over_empty_stage:
                             record_selection(
-                                file_id, "local_retained_over_empty_active_staging" if keep_final_after_retirement
+                                file_id, "local_retained_over_empty_active_staging" if keep_final_over_empty_stage
                                 else "local_retained_over_active_staging",
                                 local_staging_descendant=staging_descendant,
                                 local_staging_collision_descendant=collision_descendant,
