@@ -40,7 +40,7 @@ from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
 from controller.queue_retry import DeferredQueueRetirement, InitialScanWait
-from controller.startup_resume import StartupCheckpoint, verify_folder_stage
+from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
@@ -982,6 +982,48 @@ class TestController(unittest.TestCase):
         finally:
             release.set()
             self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
+
+    def test_saved_folder_membership_consumes_only_its_completed_queue_receipt(self):
+        controller = self.controller
+        pair_id, name = "pair-a", "release"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        for boundary in ("accepted", "refused", "incomplete", "unrelated", "duplicate_receipt", "duplicate_status"):
+            with self.subTest(boundary=boundary):
+                controller._Controller__pending_queues = registry = QueueDispatchRegistry()
+                controller._Controller__startup_recovery_owners = {file_id: (name, pair_id)}
+                source = SystemFile(name, 100, True)
+                builder = controller._Controller__model_builder
+                builder.reset_mock()
+                builder.get_remote_source_root.return_value = source
+                dispatch = PendingQueueDispatch(0.0, name, pair_id, True, registry.next_sequence(file_id))
+                dispatch.startup_folder_progress = FolderResumeProgress(source, "source", 31, None, 0)
+                registry.admit(file_id, dispatch)
+                native = Future()
+                if boundary != "incomplete":
+                    native.set_result(boundary != "refused")
+                operation = _LftpOperation(
+                    "queue", native, file_id, dispatch.operation_sequence,
+                    None if boundary == "unrelated" else dispatch,
+                )
+                controller._Controller__lftp_owner._operations = [operation] * (
+                    2 if boundary == "duplicate_receipt" else 1
+                )
+                mirror = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+                mirror.path_pair_id = pair_id
+                raw = [mirror] * (2 if boundary == "duplicate_status" else 1)
+
+                controller._reconcile_pending_queue_dispatches_from_fresh_status([mirror], diagnostic_statuses=raw)
+                self.assertIsNone(registry.get(file_id))
+                if boundary == "accepted":
+                    builder.set_startup_folder_progress.assert_called_once_with(
+                        file_id, source, "source", 31, queued_final_bytes=0,
+                    )
+                    builder.confirm_startup_folder_progress.assert_called_once_with(file_id, mirror)
+                    self.assertIsNone(dispatch.startup_folder_progress)
+                    controller._Controller__publish_saved_folder_progress(file_id, dispatch)
+                    self.assertEqual(builder.set_startup_folder_progress.call_count, 1)
+                else:
+                    builder.set_startup_folder_progress.assert_not_called()
 
     def test_manual_queue_resumes_valid_sidecar_binding_once_after_idle_retirement(self):
         """A resumable DEFAULT row keeps the confirmed remote binding on Queue."""

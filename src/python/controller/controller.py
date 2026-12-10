@@ -113,7 +113,8 @@ from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_conf
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
     FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderReadResult, SavedFolderRequest,
-    SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
+    SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
+    VerifiedSavedFolderProgress,
     eligible_saved_folder, file_resume_permission, file_resume_queue_options, index_startup_sources,
     plan_startup_checkpoints, safe_recovery_staging_entry, startup_recovery_paths,
 )
@@ -132,6 +133,7 @@ from .model_updater import (
     _private_status_join_incomplete,
 )
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
+from .final_leaf_inventory import FinalLeafInventory
 from .model_builder import ModelBuilder, QueueStagingLeaf
 from .pending_completion_floor import PendingCompletionProgress
 from .memory_monitor import ControllerMemoryMonitor
@@ -541,6 +543,7 @@ class _QueueLaunch:
     new_lifecycle: bool
     transport: _QueueTransportAdmission
     exclude_patterns: str | Iterable[str | ExactPathExclusion]
+    startup_final: FinalLeafInventory | None = None
 
 
 @dataclass
@@ -1142,6 +1145,7 @@ class Controller:
             self, file_id: str, is_dir: bool, flow_id: Optional[str] = None,
             path_pair_id: Optional[str] = None,
             local_root_proof: Optional[tuple[SystemFile, str, int]] = None,
+            startup_final: FinalLeafInventory | None = None,
     ) -> str | list[str | ExactPathExclusion]:
         configured_patterns = Controller.__get_exclude_patterns(self)
         patterns = parse_exclude_patterns(configured_patterns)
@@ -1163,7 +1167,7 @@ class Controller:
         # A newer scan in another pair does not invalidate this admitted root.
         # Use the same scoped proof for exclusion that authorizes Queue.
         _, local_session, local_generation = local_root_proof or (None, None, None)
-        trusted_paths = self.__model_builder.get_trusted_final_leaf_paths(
+        trusted_paths = startup_final.paths if startup_final is not None else self.__model_builder.get_trusted_final_leaf_paths(
             file_id,
             local_scan_session=local_session,
             local_scan_generation=local_generation,
@@ -2857,7 +2861,7 @@ class Controller:
                     self.__pending_queues.acknowledge_final_folder(operation.file_id, dispatch)
                     if dispatch.startup_folder_progress is not None:
                         self.__publish_saved_folder_progress(operation.file_id, dispatch)
-                elif completion.prompt_timed_out and dispatch.startup_folder_progress is not None:
+                elif not completion.failed and completion.prompt_timed_out and dispatch.startup_folder_progress is not None:
                     dispatch.startup_folder_ack_pending = True
             recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence)
             if recorder is not None:
@@ -2879,7 +2883,11 @@ class Controller:
             accepted = self.__progressive_remote_scan_state.accepted_root_source(dispatch.path_pair_id, dispatch.name)
             if accepted is None or accepted[0] is not source or accepted[1] != resume.fingerprint:
                 return
-        self.__model_builder.set_startup_folder_progress(file_id, source, resume.fingerprint, resume.stage_bytes)
+        progress = Controller.__current_saved_folder_queue_progress(self, file_id, dispatch)
+        self.__model_builder.set_startup_folder_progress(
+            file_id, source, resume.fingerprint, resume.stage_bytes,
+            queued_final_bytes=progress.final_bytes if progress is not None else 0,
+        )
 
     def __report_lftp_completion(self, operation: _LftpOperation, completion: LftpCompletion,
                                  authority: Optional[_QueueStagingAuthority]) -> None:
@@ -3325,18 +3333,65 @@ class Controller:
         for file_id, dispatch in self.__pending_queues.items():
             if file_id in seen or self.__is_explicitly_stopped(dispatch.name, dispatch.path_pair_id):
                 continue
-            status = LftpJobStatus(
-                -dispatch.operation_sequence,
-                LftpJobStatus.Type.MIRROR if dispatch.is_dir else LftpJobStatus.Type.PGET,
-                LftpJobStatus.State.QUEUED,
-                dispatch.name,
-                "",
-            )
+            if dispatch.startup_folder_recovery:
+                progress = Controller.__current_saved_folder_queue_progress(self, file_id, dispatch)
+                status = SavedFolderQueueStatus(dispatch.operation_sequence, dispatch.name, progress)
+            else:
+                status = LftpJobStatus(
+                    -dispatch.operation_sequence,
+                    LftpJobStatus.Type.MIRROR if dispatch.is_dir else LftpJobStatus.Type.PGET,
+                    LftpJobStatus.State.QUEUED,
+                    dispatch.name,
+                    "",
+                )
             status.path_pair_id = dispatch.path_pair_id
             path_pair = self.__get_path_pair(dispatch.path_pair_id)
             status.path_pair_name = path_pair.name if path_pair is not None else None
             result.append(status)
         return result
+
+    def __current_saved_folder_queue_progress(
+            self, file_id: str, dispatch: PendingQueueDispatch,
+    ) -> VerifiedSavedFolderProgress | None:
+        progress = dispatch.startup_folder_verified_progress
+        if progress is None:
+            return None
+        if dispatch.path_pair_id is None and self.__model_builder.get_local_source_root(file_id) is not progress.local:
+            dispatch.startup_folder_verified_progress = None
+            return None
+        try:
+            file = self.__model.get_file(file_id)
+        except ModelError:
+            return None
+        current = self.__saved_folder_request(file, set())
+        if (current is None or not progress.request.matches_binding(current)
+                or progress.request.scans != self.__updater.saved_folder_scan_sessions()):
+            dispatch.startup_folder_verified_progress = None
+            return None
+        # A new scan can temporarily lose its completed token while the same
+        # exact Remote source, physical proof and scanner sessions still stand.
+        if current.scans is None:
+            return progress if current.source.source is progress.request.source.source else None
+        if current.source.source is not progress.request.source.source:
+            progress = replace(progress, request=current)
+            dispatch.startup_folder_verified_progress = progress
+        return progress
+
+    def __has_unharvested_saved_folder_acceptance(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
+        operations = [operation for operation in self.__lftp_owner.operations()
+                      if operation.action == "queue" and operation.file_id == file_id
+                      and operation.operation_sequence == dispatch.operation_sequence
+                      and operation.pending_dispatch is dispatch]
+        return len(operations) == 1 and operations[0].future.done() and not LftpCompletion.harvest(operations[0]).failed
+
+    def _revoke_changed_saved_folder_queue_progress(self, changed_roots: set[tuple[Optional[str], str]]) -> None:
+        if not changed_roots:
+            return
+        for dispatch in self.__pending_queues.values():
+            if dispatch.startup_folder_recovery and (dispatch.path_pair_id, dispatch.name) in changed_roots:
+                dispatch.startup_folder_source_changed = True
+                dispatch.startup_folder_verified_progress = None
+        self.__model_builder.revoke_changed_startup_folder_final_progress(changed_roots)
 
     def __get_enabled_path_pairs(self) -> List[PathPair]:
         if self.__context.path_pair_manager is None:
@@ -11632,7 +11687,12 @@ class Controller:
                     self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
                 if file_id in recovery_owners and status_counts.get(file_id) == 1:
                     status = operational_rows.by_id[file_id]
-                    if dispatch.startup_folder_ack_pending and status.type is LftpJobStatus.Type.MIRROR:
+                    if (dispatch.startup_folder_progress is not None and status.type is LftpJobStatus.Type.MIRROR
+                            and (dispatch.startup_folder_ack_pending
+                                 or Controller.__has_unharvested_saved_folder_acceptance(self, file_id, dispatch))):
+                        # The serialized native worker can return Queue and
+                        # its first status before the Controller harvest turn.
+                        # Transfer the exact receipt before membership retires dispatch.
                         self.__publish_saved_folder_progress(file_id, dispatch)
                     self.__model_builder.confirm_startup_folder_progress(file_id, status)
             elif disposition in (QueueDisposition.IDLE_COMPLETION, QueueDisposition.IDLE_FINAL_FOLDER,
@@ -13972,6 +14032,18 @@ class Controller:
             "collision_terminalizable": transport.collision.terminalizable,
             "exclusions_present": exclusions,
         })
+        if (resume := transport.folder_resume_progress) is not None:
+            dispatch.startup_folder_recovery = True
+            glob_exclusions, exact_exclusions = partition_transfer_exclusions(launch.exclude_patterns)
+            if not glob_exclusions:
+                excluded = {entry.relative_path for entry in exact_exclusions}
+                stage_bytes = sum(size for path, size in resume.stage.bytes_by_path if path not in excluded)
+                final = launch.startup_final
+                final_bytes = final.byte_count if final is not None and excluded == set(final.paths) else 0
+                dispatch.startup_folder_progress = FolderResumeProgress(
+                    resume.request.source.source, resume.request.saved_identity[0], stage_bytes,
+                    self.__model_builder.get_local_source_root(file.file_id), final_bytes,
+                )
         submission, error_text = invoke_queue(launch.invoke, asynchronous=launch.asynchronous)
         if not submission.submitted:
             self.__reject_queue_launch(command, file, submission, error_text, fail, launch=launch)
@@ -13982,17 +14054,12 @@ class Controller:
             self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
             return
         stopped_queue_ids.discard(file.file_id)
-        if (resume := transport.folder_resume_progress) is not None:
+        if transport.folder_resume_progress is not None:
             self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
-            glob_exclusions, exact_exclusions = partition_transfer_exclusions(launch.exclude_patterns)
-            if not glob_exclusions:
-                excluded = {entry.relative_path for entry in exact_exclusions}
-                stage_bytes = sum(size for path, size in resume.stage.bytes_by_path if path not in excluded)
-                source, fingerprint = resume.request.source.source, resume.request.saved_identity[0]
-                if launch.asynchronous:
-                    dispatch.startup_folder_progress = FolderResumeProgress(source, fingerprint, stage_bytes)
-                else:
-                    self.__model_builder.set_startup_folder_progress(file.file_id, source, fingerprint, stage_bytes)
+            if not launch.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
+                self.__model_builder.set_startup_folder_progress(
+                    file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
+                )
         self.__publish_accepted_queue(file, command, sequence, launch.stopped_marked, launch.new_lifecycle)
         self.__retire_deferred_queue_intent(file.file_id, "queue_dispatched")
         self.__trace_queue_admission(file, origin, "dispatched", "preflight_clear", dispatch_attempted=True)
@@ -14196,6 +14263,14 @@ class Controller:
             current = self.__saved_folder_request(file, stopped)
             if current is not None:
                 if proof.request.matches(current):
+                    progress = dispatch.startup_folder_progress
+                    if (progress is not None and progress.stage_bytes + progress.final_bytes > 0
+                            and not dispatch.startup_folder_source_changed
+                            and (pair is not None or self.__model_builder.get_local_source_root(file_id) is progress.local)):
+                        dispatch.startup_folder_verified_progress = VerifiedSavedFolderProgress(
+                            current, progress.local, progress.stage_bytes, progress.final_bytes,
+                        )
+                        self.wake_process()
                     return _QueueStagingAuthority.CURRENT
                 if current.scans is None and proof.request.matches_binding(current):
                     return _QueueStagingAuthority.SCAN_PENDING
@@ -14732,12 +14807,15 @@ class Controller:
                             # Fixed-slot callbacks may decline either optional correlation.
                             pass
                 local_root_proof = self.__current_local_root_scan_proof(file) if transport.local_root_proven else None
+                startup_final = self.__model_builder.get_trusted_final_leaf_inventory(file.file_id) \
+                    if transport.folder_resume_progress is not None else None
                 exclude_patterns = self.__transfer_exclude_patterns(
                     file.file_id,
                     file.is_dir,
                     queue_trace_flow_id,
                     path_pair_id=file.path_pair_id,
                     local_root_proof=local_root_proof,
+                    startup_final=startup_final,
                 )
                 is_new_transfer_lifecycle = transport.folder_resume_progress is None and (
                     transport.pending_completion or transport.stop_boundary or file.state not in (
@@ -14929,7 +15007,7 @@ class Controller:
                 ) if asynchronous else None
                 invoke = queue_lftp if submit is None else submit
                 launch = _QueueLaunch(command, file, dispatch, invoke, asynchronous, stopped_marked,
-                                      is_new_transfer_lifecycle, transport, exclude_patterns)
+                                      is_new_transfer_lifecycle, transport, exclude_patterns, startup_final)
                 if self.__prepare_folder_queue_launch(launch):
                     continue
                 self.__finish_queue_launch(launch, stopped_queue_lifecycle_ids, _notify_failure)

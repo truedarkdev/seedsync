@@ -66,6 +66,7 @@ class _ProgressiveScanAccumulator:
         self.__completed_pairs: set[Optional[str]] = set()
         self.__session_has_progressive_evidence = False
         self.__last_touched_keys: set[tuple[Optional[str], str]] = set()
+        self.__last_committed_changed_keys: set[tuple[Optional[str], str]] = set()
         self.__last_final_comparison_proven_pairs: set[Optional[str]] = set()
         self.__last_scan_marker_trace: tuple[dict[str, object], ...] = ()
         self.__last_root_shape_trace: Optional[dict[str, int]] = None
@@ -239,6 +240,7 @@ class _ProgressiveScanAccumulator:
         self.__committed_root_fingerprints.clear()
         self.__session_has_progressive_evidence = False
         self.__last_touched_keys.clear()
+        self.__last_committed_changed_keys.clear()
         self.__last_final_comparison_proven_pairs.clear()
         self.__last_root_shape_trace = None
         self.__move_invalidations_by_root.clear()
@@ -662,6 +664,7 @@ class _ProgressiveScanAccumulator:
             publication_observer: Optional[Callable] = None,
     ) -> Optional[ScannerResult]:
         self.__last_touched_keys = set()
+        self.__last_committed_changed_keys.clear()
         self.__last_final_comparison_proven_pairs = set()
         self.__last_scan_marker_trace = ()
         root_shape_trace: Optional[dict[str, int]] = None
@@ -1168,11 +1171,13 @@ class _ProgressiveScanAccumulator:
                                 working.pop(name, None)
                         for name in manifest_names:
                             self.__authoritative_by_pair.setdefault(pair_id, {}).setdefault(name, None)
-                    self.__last_touched_keys.update(
+                    committed_changes = {
                         (pair_id, name)
                         for name in set(previous_committed).union(working)
                         if previous_committed.get(name) != working.get(name)
-                    )
+                    }
+                    self.__last_touched_keys.update(committed_changes)
+                    self.__last_committed_changed_keys.update(committed_changes)
                     for name, file in working.items():
                         self.__committed_by_pair.setdefault(pair_id, {})[name] = file
                     for name in [name for name in self.__committed_by_pair.get(pair_id, {}) if name not in working]:
@@ -1590,6 +1595,10 @@ class _ProgressiveScanAccumulator:
     def touched_keys(self) -> set[tuple[Optional[str], str]]:
         """Return only root identities changed by the most recent drain."""
         return set(self.__last_touched_keys)
+
+    def committed_changed_keys(self) -> set[tuple[Optional[str], str]]:
+        """Return changes between complete accepted snapshots in the latest drain."""
+        return set(self.__last_committed_changed_keys)
 
     def accepted_root_source(self, pair_id: Optional[str], name: str) -> Optional[tuple[SystemFile, str]]:
         """Return the admitted full-snapshot object and its existing fingerprint."""

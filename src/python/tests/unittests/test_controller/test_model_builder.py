@@ -29,6 +29,9 @@ from controller.model_builder import (
 )
 from controller.retained_transfer_progress import RetainedProgressEviction, coalesce_resumed_progress
 from controller.model_updater import ModelUpdater
+from controller.startup_resume import (
+    SavedFolderQueueStatus, SavedFolderRequest, SavedFolderSource, VerifiedSavedFolderProgress,
+)
 from controller.extract import ExtractStatus
 from controller.validate import ValidateStatus
 from web.serialize.serialize_model import SerializeModel
@@ -4832,6 +4835,43 @@ class TestModelBuilder(unittest.TestCase):
         replacement = render(10, 900, job_id=12)
         self.assertEqual(210, replacement.transferred_size)
 
+    def test_verified_startup_queue_progress_requires_the_rendered_remote_and_local_sources(self):
+        pair_id, name = "pair-a", "release"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        stamp = 1_700_000_000_000_000_000
+
+        def source(size, *, mtime_ns=stamp, collision=False):
+            root = SystemFile(name, size, True, mtime_ns=mtime_ns)
+            root.path_pair_id = pair_id
+            child = SystemFile("content.bin", size, False, mtime_ns=mtime_ns)
+            child.has_staging_collision = collision
+            root.add_child(child)
+            return root
+
+        remote, local = source(100), source(11)
+        request = SavedFolderRequest(
+            SavedFolderSource(file_id, name, remote, "/remote", "/stage", "/final", (), "", False),
+            pair_id, ("source", "roots"), (), 0, 0,
+        )
+        pending = SavedFolderQueueStatus(7, name, VerifiedSavedFolderProgress(request, local, 31))
+        pending.path_pair_id = pair_id
+        for boundary, current_remote, current_local in (
+                ("matched", remote, local), ("changed_remote", source(100, mtime_ns=stamp + 1), local),
+                ("collision", remote, source(11, collision=True)),
+        ):
+            with self.subTest(boundary=boundary):
+                builder = ModelBuilder()
+                builder.set_remote_files([current_remote])
+                builder.set_local_files([current_local])
+                builder.set_lftp_statuses([pending])
+                root = builder.build_model().get_file(file_id)
+                self.assertIs(root.state, ModelFile.State.QUEUED)
+                self.assertEqual(root.remote_size, 100)
+                if boundary == "matched":
+                    self.assertEqual((root.transferred_size, root.download_progress), (31, 31))
+                else:
+                    self.assertNotEqual(root.transferred_size, 31)
+
     def test_startup_mirror_progress_adds_only_verified_stage_and_current_session_bytes(self):
         stamp = 1_700_000_000_000_000_000
         file_id = ModelFile.build_file_id("release", "pair-a")
@@ -4848,7 +4888,7 @@ class TestModelBuilder(unittest.TestCase):
                 builder.set_remote_files([remote])
                 builder.set_local_files([final])
                 builder.build_model()
-                builder.set_startup_folder_progress(file_id, remote, "source-digest", 31)
+                builder.set_startup_folder_progress(file_id, remote, "source-digest", 31, queued_final_bytes=20)
 
                 def status(job, raw):
                     row, = LftpJobStatusParser().parse(
@@ -4860,9 +4900,19 @@ class TestModelBuilder(unittest.TestCase):
                     row.path_pair_id = "pair-a"
                     return row
 
+                first = status(7, 10)
+                first.total_transfer_state = LftpJobStatus.TransferState(None, None, None, None, None)
+                builder.confirm_startup_folder_progress(file_id, first)
+                builder.set_lftp_statuses([first])
+                first_overlay = builder.build_read_only_lftp_root_counter_overlays({file_id})
+                self.assertEqual(51, first_overlay[file_id].transferred_size)
+                builder.revoke_changed_startup_folder_final_progress({("other-pair", "release")})
+                self.assertTrue(builder.has_startup_folder_final_progress())
+
                 native = status(7, 10)
                 builder.confirm_startup_folder_progress(file_id, native)
                 builder.set_lftp_statuses([native])
+                self.assertFalse(builder.has_startup_folder_final_progress())
                 overlay = builder.build_read_only_lftp_root_counter_overlays({file_id})
                 self.assertEqual(61, overlay[file_id].transferred_size)
                 row = builder.build_model().published_file(file_id)

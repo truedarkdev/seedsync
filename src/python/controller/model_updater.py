@@ -4521,9 +4521,7 @@ class ModelUpdater(_ControllerCoreAccess):
         controller = self._controller
         if not controller.is_path_pair_reconciled(pair_id):
             return None
-        local = controller._Controller__local_scan_process
-        remote = controller._Controller__remote_scan_process
-        local_session, remote_session = scan_session_token(local), scan_session_token(remote)
+        local, local_session, remote, remote_session = self.saved_folder_scan_sessions()
         if pair_id is not None:
             for process, session, state in (
                     (local, local_session, controller._Controller__progressive_local_scan_state),
@@ -4535,6 +4533,11 @@ class ModelUpdater(_ControllerCoreAccess):
         # A newer scan in flight does not invalidate the admitted pair or its
         # exact retained Remote root. Queue checks both again at native handoff.
         return (local, local_session, remote, remote_session)
+
+    def saved_folder_scan_sessions(self) -> tuple[object, ...]:
+        local = self._controller._Controller__local_scan_process
+        remote = self._controller._Controller__remote_scan_process
+        return local, scan_session_token(local), remote, scan_session_token(remote)
 
     def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[StartupStageBinding]:
         controller = self._controller
@@ -7281,6 +7284,15 @@ class ModelUpdater(_ControllerCoreAccess):
             return {
                 (file.path_pair_id, file.name) for file in result.files
             }
+
+        if progressive_mode and progressive_scan_event_arrived:
+            revoke_saved_progress = getattr(controller, "_revoke_changed_saved_folder_queue_progress", None)
+            if callable(revoke_saved_progress) and (_pending_queue_attempts(controller) or (
+                    isinstance(model_builder, ModelBuilder) and model_builder.has_startup_folder_final_progress())):
+                for side, result in (("local", latest_local_scan), ("remote", latest_remote_scan)):
+                    accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
+                    if result is not None and isinstance(accumulator, _ProgressiveScanAccumulator):
+                        revoke_saved_progress(accumulator.committed_changed_keys())
 
         local_scan_root_targets_cache: Optional[tuple[tuple[str, Optional[str]], ...]] = None
 

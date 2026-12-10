@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Map
 
 from common import Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
-from lftp import Lftp
+from lftp import Lftp, LftpJobStatus
 from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
@@ -249,6 +249,8 @@ class FolderResumeProgress:
     source: SystemFile
     fingerprint: str
     stage_bytes: int
+    local: SystemFile | None = field(repr=False)
+    final_bytes: int
 
 
 @dataclass(frozen=True)
@@ -329,6 +331,24 @@ class SavedFolderProof:
 class SavedFolderReadResult:
     request: SavedFolderRequest
     proof: SavedFolderProof | OSError | None
+
+
+@dataclass(frozen=True, eq=False)
+class VerifiedSavedFolderProgress:
+    """Display credit from the native Stage check, before transport acknowledgment."""
+
+    request: SavedFolderRequest = field(repr=False)
+    local: SystemFile | None = field(repr=False)
+    stage_bytes: int
+    final_bytes: int = 0
+
+
+class SavedFolderQueueStatus(LftpJobStatus):
+    """A display-only pending Queue row carrying the exact source proof."""
+
+    def __init__(self, sequence: int, name: str, progress: VerifiedSavedFolderProgress | None):
+        super().__init__(-sequence, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.QUEUED, name, "")
+        self.progress = progress
 
 
 def startup_recovery_paths(file_ids: Iterable[str], pair_id: PairId) -> set[str]:

@@ -67,7 +67,7 @@ from .effective_local_source import (
 )
 from .extract import ExtractStatus, Extract
 from .final_leaf_inventory import (
-    QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
+    FinalLeafInventory, QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
 )
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .pending_completion_floor import completion_job_identity
@@ -83,6 +83,7 @@ from .split_root_progress import (
     project_split_root_counters, retain_split_root_live_floor, split_root_stage_checkpoint_limit,
     transfer_with_root_bytes,
 )
+from .startup_resume import SavedFolderQueueStatus
 from .validate import ValidateStatus
 
 
@@ -182,6 +183,7 @@ class _StartupFolderProgress:
     source: SystemFile
     fingerprint: str
     stage_bytes: int
+    queued_final_bytes: int = 0
     job_id: Optional[int] = None
     positive_counter_seen: bool = False
     accepted_successor: Optional[SystemFile] = None
@@ -2956,6 +2958,15 @@ class ModelBuilder:
             local_scan_generation: object = None, remote_path_pair_ready: bool = False,
     ) -> tuple[str, ...]:
         """Return portable Final paths from the admitted pair or exact target scan."""
+        return self.get_trusted_final_leaf_inventory(
+            file_id, local_scan_session=local_scan_session, local_scan_generation=local_scan_generation,
+            remote_path_pair_ready=remote_path_pair_ready,
+        ).paths
+
+    def get_trusted_final_leaf_inventory(
+            self, file_id: str, *, local_scan_session: object = None,
+            local_scan_generation: object = None, remote_path_pair_ready: bool = False,
+    ) -> FinalLeafInventory:
         trace_enabled = self.__is_stop_resume_trace_enabled("queue.exclusion", "info")
         remote_root = self.__remote_file(file_id)
         local_root = self.__local_file(file_id)
@@ -2967,13 +2978,13 @@ class ModelBuilder:
         )
         unknown_local = pair_local_unknown and not root_proof_current
         observations = QueueExclusionObservations() if trace_enabled else None
-        paths: tuple[str, ...] = ()
+        inventory = FinalLeafInventory((), 0)
         if remote_root is not None and local_root is not None and remote_root.is_dir and local_root.is_dir:
             if not unknown_local:
-                paths = portable_final_inventory(
+                inventory = portable_final_inventory(
                     remote_root, local_root, include_paths=True, observations=observations,
-                ).paths
-                if paths:
+                )
+                if inventory.paths:
                     self.__remember_verified_mirror_final_view(file_id, local_root)
             elif observations is not None:
                 observations.remote_subtree(remote_root, "not_ready")
@@ -2994,9 +3005,9 @@ class ModelBuilder:
                     "pair_local_readiness_unknown": pair_local_unknown,
                     "target_root_proof_current": root_proof_current,
                 },
-                **observations.details(has_paths=bool(paths)),
+                **observations.details(has_paths=bool(inventory.paths)),
             })
-        return paths
+        return inventory
 
     def has_complete_local_coverage(
             self, file_id: str, *, local_scan_session: object = None,
@@ -5627,12 +5638,18 @@ class ModelBuilder:
         resumed = self.__startup_folder_progress.get(file_id)
         resumed_bytes = resumed.stage_bytes if resumed is not None and resumed.matches_source(remote) and \
             status.file_id == file_id and status.type == LftpJobStatus.Type.MIRROR and resumed.job_id == status.id else 0
-        return self.__combine_split_root_transfer_state(
+        transfer = self.__combine_split_root_transfer_state(
             source, remote, local, previous, status.id, status.type,
             self.__fresh_checkpoint_bytes(file_id, remote, local) if source.size_local == 0 else 0,
             self.__running_mirror_final_bytes(file_id, remote, status),
             resumed_mirror_stage_bytes=resumed_bytes,
         )
+        if (resumed_bytes and resumed is not None and resumed.queued_final_bytes and not resumed.positive_counter_seen
+                and source.size_local in (None, 0) and file_id not in self.__cached_staging_collision_coverage):
+            return transfer_with_root_bytes(
+                transfer, remote.size, max(transfer.size_local or 0, resumed_bytes + resumed.queued_final_bytes),
+            )
+        return transfer
 
     def __project_running_overlay_transfer(
             self, file_id: str, status: LftpJobStatus, remote: Optional[SystemFile],
@@ -6228,11 +6245,25 @@ class ModelBuilder:
             retained_stopped_transfer_snapshots=dict(partial.__retained_stopped_transfer_snapshots),
         )
 
-    def set_startup_folder_progress(self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int) -> None:
+    def set_startup_folder_progress(
+            self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int, *, queued_final_bytes: int = 0,
+    ) -> None:
         """Retain display-only bytes from the verified saved-folder dispatch."""
-        if stage_bytes > 0 and self.__remote_file(file_id) is source and file_id not in self.__stopped_files:
-            self.__startup_folder_progress[file_id] = _StartupFolderProgress(source, fingerprint, stage_bytes)
+        if stage_bytes + queued_final_bytes > 0 and self.__remote_file(file_id) is source and file_id not in self.__stopped_files:
+            self.__startup_folder_progress[file_id] = _StartupFolderProgress(source, fingerprint, stage_bytes, queued_final_bytes)
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
+
+    def has_startup_folder_final_progress(self) -> bool:
+        return any(progress.queued_final_bytes for progress in self.__startup_folder_progress.values())
+
+    def revoke_changed_startup_folder_final_progress(self, changed_roots: set[tuple[Optional[str], str]]) -> None:
+        revoked = set()
+        for file_id, progress in self.__startup_folder_progress.items():
+            if progress.queued_final_bytes and (progress.source.path_pair_id, progress.source.name) in changed_roots:
+                self.__startup_folder_progress[file_id] = replace(progress, queued_final_bytes=0)
+                revoked.add(file_id)
+        if revoked:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, revoked)
 
     def rebind_startup_folder_progress_sources(
             self, accepted_root: Callable[[Optional[str], str], Optional[tuple[SystemFile, str]]],
@@ -6276,7 +6307,9 @@ class ModelBuilder:
                 self.clear_startup_folder_progress(file_id)
                 self.__evict_recent_live_transfer_snapshots(file_id)
             elif not progress.positive_counter_seen and raw is not None and raw > 0:
-                self.__startup_folder_progress[file_id] = replace(progress, positive_counter_seen=True)
+                self.__startup_folder_progress[file_id] = replace(
+                    progress, positive_counter_seen=True, queued_final_bytes=0,
+                )
 
     def set_lftp_statuses(self, lftp_statuses: List[LftpJobStatus], *,
                           retired_final_folder_file_ids: Iterable[str] = ()) -> None:
@@ -7606,9 +7639,12 @@ class ModelBuilder:
                 # All remote bytes are present; staged leaves still await placement.
                 model_file.transferred_size = remote.size
                 model_file.download_progress = 100
-            apply_local_only_union_progress(
-                model_file, remote, self.__local_file(file_id),
-            )
+            if isinstance(status, SavedFolderQueueStatus) and not is_stopped:
+                if retained_transfer_state is None:
+                    model_file.transferred_size = None
+                    model_file.download_progress = None
+            else:
+                apply_local_only_union_progress(model_file, remote, self.__local_file(file_id))
             self.__determine_state(model_file, local, incomplete_children)
             if (
                 model_file.state == ModelFile.State.DOWNLOADED
@@ -7935,11 +7971,20 @@ class ModelBuilder:
             if status.state == LftpJobStatus.State.QUEUED:
                 self.__evict_recent_live_transfer_snapshots(status.file_id)
                 resumed = self.__startup_folder_progress.get(file_id)
-                if resumed is not None and resumed.matches_source(remote) and status.type == LftpJobStatus.Type.MIRROR:
-                    stage_bytes = resumed.stage_bytes
-                    final_bytes = self.__running_mirror_final_bytes(file_id, remote, status) or 0
+                if isinstance(status, SavedFolderQueueStatus):
+                    progress = status.progress
+                    retained_transfer_state = None
+                    if (progress is not None and remote is progress.request.source.source
+                            and file_id not in self.__cached_staging_collision_coverage
+                            and (status.path_pair_id is not None or self.__local_file(file_id) is progress.local)):
+                        retained_transfer_state = transfer_with_root_bytes(
+                            _TransferState(None, None, None, None, None), remote.size,
+                            progress.stage_bytes + progress.final_bytes,
+                        )
+                elif resumed is not None and resumed.matches_source(remote) and status.type == LftpJobStatus.Type.MIRROR:
+                    final_bytes = resumed.queued_final_bytes if file_id not in self.__cached_staging_collision_coverage else 0
                     retained_transfer_state = transfer_with_root_bytes(
-                        _TransferState(None, None, None, None, None), remote.size, stage_bytes + final_bytes,
+                        _TransferState(None, None, None, None, None), remote.size, resumed.stage_bytes + final_bytes,
                     )
                 if arbitration_source == "scan_only":
                     arbitration_source = "live_status_queued"
