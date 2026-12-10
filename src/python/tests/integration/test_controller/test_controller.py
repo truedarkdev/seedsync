@@ -2449,11 +2449,13 @@ class TestController(unittest.TestCase):
         # wait for initial scan
         self.__wait_for_initial_model()
 
-        # Verify that ra is marked as Deleted
-        self.controller.process()
-        files = self.controller.get_model_files()
-        files_dict = {f.name: f for f in files}
-        self.assertEqual(ModelFile.State.DELETED, files_dict["ra"].state)
+        # Source reconciliation precedes publication of the Deleted state.
+        self.__process_until(
+            lambda: self.__find_model_file("ra").state is ModelFile.State.DELETED,
+            "Previously downloaded folder did not publish Deleted",
+            timeout_seconds=5,
+            sleep_seconds=0.025,
+        )
 
         # Ignore the initial state
         listener = DummyListener()
@@ -2479,10 +2481,12 @@ class TestController(unittest.TestCase):
                     ra_downloading = True
             return
         listener.file_updated.side_effect = updated_side_effect
-        while True:
-            self.controller.process()
-            if ra_downloading:
-                break
+        self.__process_until(
+            lambda: ra_downloading,
+            "Requeued folder did not report positive download progress",
+            timeout_seconds=10,
+            sleep_seconds=0.025,
+        )
 
         # Verify that ra is Downloading
         files = self.controller.get_model_files()
