@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import os
-from typing import TYPE_CHECKING, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Mapping, Optional, Protocol, Sequence
 
 from lftp import LftpJobStatus
 from model import ModelFile
@@ -29,6 +29,19 @@ class StopAdmission:
     folder_resume: Optional[tuple[str, tuple[str, str]]] = None
     dispatch: Optional[PendingQueueDispatch] = None
     download_start: Optional[DownloadStartLifecycleEntry] = None
+    predecessor_sequence: int | None = None
+    durable_folder_stop: bool = False
+
+    def folder_to_restore(
+            self, intents: Mapping[str, tuple[str, str]], *, backend_outcome: str,
+            completed: bool, predecessor_failed: bool,
+    ) -> tuple[str, tuple[str, str]] | None:
+        folder = self.folder_resume
+        if folder is None or predecessor_failed:
+            return None
+        if completed and (backend_outcome != "rejected" or folder[0] in intents):
+            return None
+        return folder
 
 
 @dataclass

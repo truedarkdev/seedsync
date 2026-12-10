@@ -20,16 +20,17 @@ from .persist_keys import KEY_SEP
 
 
 @dataclass(eq=False, frozen=True)
-class FolderQueueWrite:
+class FolderIntentWrite:
     file_id: str
-    identity: tuple[str, str]
+    identity: tuple[str, str] | None
+    stop: tuple[str, bool] | None = None
     settled: Event = field(default_factory=Event)
 
 
 @dataclass(frozen=True)
 class _PersistReplacement:
     order: int = 0
-    unjoined_folders: tuple[FolderQueueWrite, ...] = ()
+    unjoined_folders: tuple[FolderIntentWrite, ...] = ()
 
 
 _NO_REPLACEMENT = _PersistReplacement()
@@ -107,26 +108,38 @@ class ControllerPersist(Persist):
     def to_file(self, file_path: str) -> None:
         self.__write_file(file_path)
 
-    def write_folder_queue_intent(
-            self, file_path: str, file_id: str, identity: tuple[str, str],
-    ) -> FolderQueueWrite:
-        """Return only after the selected intent has reached the state file."""
-        folder = FolderQueueWrite(file_id, identity)
+    def write_folder_intent(self, file_path: str, folder: FolderIntentWrite) -> FolderIntentWrite:
+        """Return the exact edit only after its ordered state-file replacement."""
         self.__write_file(file_path, folder)
         return folder
 
-    def join_folder_queue_intent(self, folder: FolderQueueWrite) -> None:
+    def join_folder_intent(self, folder: FolderIntentWrite) -> None:
         with self.state_transaction():
-            self.folder_resume_intents[folder.file_id] = folder.identity
+            self.__apply_folder_write(folder, self.folder_resume_intents, self.stopped_file_names)
             folder.settled.set()
 
-    def discard_folder_queue_write(self, folder: FolderQueueWrite) -> None:
+    @staticmethod
+    def __apply_folder_write(
+            folder: FolderIntentWrite, intents: dict[str, tuple[str, str]], stopped: set[str],
+    ) -> None:
+        if folder.identity is None:
+            intents.pop(folder.file_id, None)
+        else:
+            intents[folder.file_id] = folder.identity
+        if folder.stop is not None:
+            stopped_id, marked = folder.stop
+            if marked:
+                stopped.add(stopped_id)
+            else:
+                stopped.discard(stopped_id)
+
+    def discard_folder_intent(self, folder: FolderIntentWrite) -> None:
         # A later ordered replacement excludes this unjoined receipt. The
         # caller owns the scoped reservation until that replacement settles.
         with self.state_transaction():
             folder.settled.set()
 
-    def __write_file(self, file_path: str, folder: FolderQueueWrite | None = None) -> None:
+    def __write_file(self, file_path: str, folder: FolderIntentWrite | None = None) -> None:
         file_path = os.path.abspath(file_path)
         destination = os.path.normcase(file_path)
         while True:
@@ -390,11 +403,16 @@ class ControllerPersist(Persist):
     def __encode(snapshot: dict[str, object]) -> str:
         return json.dumps(snapshot, indent=Constants.JSON_PRETTY_PRINT_INDENT)
 
-    def __snapshot(self, unjoined_folders: tuple[FolderQueueWrite, ...] = ()) -> dict[str, object]:
+    def __snapshot(self, unjoined_folders: tuple[FolderIntentWrite, ...] = ()) -> dict[str, object]:
+        intents, stopped = self.folder_resume_intents, self.stopped_file_names
+        if unjoined_folders:
+            intents, stopped = dict(intents), set(stopped)
+            for folder in unjoined_folders:
+                self.__apply_folder_write(folder, intents, stopped)
         snapshot: dict[str, object] = {
             self.__KEY_DOWNLOADED_FILE_NAMES: list(self.downloaded_file_names),
             self.__KEY_EXTRACTED_FILE_NAMES: list(self.extracted_file_names),
-            self.__KEY_STOPPED_FILE_NAMES: list(self.stopped_file_names),
+            self.__KEY_STOPPED_FILE_NAMES: list(stopped),
             self.__KEY_MOVE_FAILURE_COUNTS: dict(self.move_failure_counts),
             self.__KEY_FINAL_MOVE_SUCCEEDED: list(self.final_move_succeeded_file_names),
             self.__KEY_MARKER_IDENTITY_MIGRATION: self.__marker_identity_migration,
@@ -404,14 +422,11 @@ class ControllerPersist(Persist):
                 key: {"size": identity[0], "mtime": identity[1]}
                 for key, identity in self.resume_source_identities.items()
             }
-        if self.folder_resume_intents or unjoined_folders:
-            folder_intents = {
+        if intents:
+            snapshot[self.__KEY_FOLDER_RESUME_INTENTS] = {
                 key: {"source": identity[0], "scope": identity[1]}
-                for key, identity in self.folder_resume_intents.items()
+                for key, identity in intents.items()
             }
-            for folder in unjoined_folders:
-                folder_intents[folder.file_id] = {"source": folder.identity[0], "scope": folder.identity[1]}
-            snapshot[self.__KEY_FOLDER_RESUME_INTENTS] = folder_intents
         if self.display_progress_floors:
             snapshot[self.__KEY_DISPLAY_PROGRESS_FLOORS] = {
                 key: {"bytes": value[0], "percent": value[1], "size": value[2],

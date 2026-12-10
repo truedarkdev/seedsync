@@ -54,12 +54,14 @@ from controller.scan import (
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
-    _CollisionSettlement, _LftpOperation, _LftpQueueResult,
+    _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _PendingFolderIntentWrite,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
 )
+from controller.controller_persist import FolderIntentWrite
 from controller.persist_keys import KEY_SEP, persist_key
+from controller.stop_command import StopRoute
 from common import AppError, Config, Constants, MultiprocessingLogger, PathPairError, PathPairManager
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_AUXILIARY_REAP,
@@ -6249,6 +6251,91 @@ class TestController(unittest.TestCase):
         self.assertEqual({peer_id: identity}, persist.folder_resume_intents)
         self.assertEqual({file.file_id}, persist.stopped_file_names)
         self.assertEqual(set(), self.controller._Controller__pending_command_dispatch_file_ids)
+
+    def test_stop_checks_transfer_path_before_admitting_folder_write(self):
+        file = ModelFile(r"bad\..\leaf", True)
+        file.path_pair_id = "pair-a"
+        file.state = ModelFile.State.DOWNLOADING
+        file.is_stoppable = True
+        persist = self.controller._Controller__persist = ControllerPersist()
+        intent = ("a" * 64, "b" * 64)
+        persist.folder_resume_intents[file.file_id] = intent
+        self.controller._Controller__model.get_file.return_value = file
+        self.controller._Controller__persist_controller_path = "unused-state.json"
+        pair = MagicMock(remote_path="/remote", local_path="/local")
+        command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+
+        with patch.object(self.controller, "_Controller__get_path_pair", return_value=pair), \
+                patch.object(self.controller, "_Controller__schedule_folder_write", return_value=True) as schedule:
+            self.controller.queue_command(command)
+            self.controller._Controller__process_commands()
+
+        schedule.assert_not_called()
+        callback.on_failure.assert_called_once_with("Transfer backend error: Model file path must be a safe relative path", 500)
+        self.controller._Controller__lftp.kill.assert_not_called()
+        self.assertEqual({file.file_id: intent}, persist.folder_resume_intents)
+        self.assertFalse(persist.stopped_file_names)
+
+    def test_shutdown_cancels_unstarted_folder_write_but_finishes_durable_correction(self):
+        controller = self.controller
+        persist = controller._Controller__persist = ControllerPersist()
+        selected, peer = ModelFile("same-name", True), ModelFile("same-name", True)
+        selected.path_pair_id, peer.path_pair_id = "pair-a", "pair-b"
+        original, newer, other = ((letter * 64, "f" * 64) for letter in "abc")
+        persist.folder_resume_intents.update({selected.file_id: original, peer.file_id: other})
+
+        def stop(file, identity):
+            command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+            command.add_callback(MagicMock())
+            return _FolderStop(command, file, StopRoute.TRANSFER, None, False, (file.file_id, identity), False, None)
+
+        stale, queued = stop(selected, original), stop(peer, other)
+        release, cancelled = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as writer, \
+                ThreadPoolExecutor(max_workers=1) as closing:
+            path = str(Path(directory, "controller.json"))
+            controller._Controller__persist_controller_path = path
+            controller._Controller__folder_queue_writer = writer
+            selected_receipt = FolderIntentWrite(selected.file_id, None, (selected.file_id, True))
+            write = Future()
+            write.set_result((persist.write_folder_intent(path, selected_receipt), True))
+            persist.folder_resume_intents[selected.file_id] = newer
+            owner = _PendingFolderIntentWrite(stale, write)
+            pending = controller._Controller__pending_folder_queue_writes = {selected.file_id: owner}
+            held = writer.submit(release.wait, 5)
+            fail = MagicMock()
+            try:
+                controller._Controller__resume_folder_queue_launches(set(), set(), fail)
+                self.assertIsNotNone(owner.cleanup)
+                self.assertFalse(owner.cleanup.done())
+                disk = ControllerPersist.from_file(path)
+                self.assertEqual({selected.file_id}, disk.stopped_file_names)
+                self.assertNotIn(selected.file_id, disk.folder_resume_intents)
+
+                peer_edit = FolderIntentWrite(peer.file_id, None, (peer.file_id, True))
+                self.assertTrue(controller._Controller__schedule_folder_write(queued, path, peer_edit))
+                queued_write = pending[peer.file_id].future
+                queued_write.add_done_callback(lambda _: cancelled.set())
+                shutdown = closing.submit(controller._Controller__close_folder_queue_writes)
+                self.assertTrue(cancelled.wait(3))
+                self.assertTrue(queued_write.cancelled())
+                self.assertFalse(shutdown.done())
+            finally:
+                release.set()
+            self.assertTrue(held.result(timeout=3))
+            shutdown.result(timeout=3)
+            self.assertFalse(pending)
+            disk = ControllerPersist.from_file(path)
+            self.assertEqual({selected.file_id: newer, peer.file_id: other}, disk.folder_resume_intents)
+            self.assertFalse(disk.stopped_file_names)
+            self.assertIsNone(owner.cleanup.result(timeout=3))
+        fail.assert_not_called()
+        for launch in (stale, queued):
+            callback, = launch.command.callbacks
+            callback.on_failure.assert_called_once_with("Command outcome unavailable during shutdown", 503)
+            callback.on_success.assert_not_called()
 
     def test_process_commands_stop_rejects_downloads_without_status_sidecar(self):
         model_builder = ModelBuilder()

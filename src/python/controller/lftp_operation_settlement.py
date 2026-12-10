@@ -197,8 +197,11 @@ def drain_lftp_operations(
                 continue
 
         interrupted_queue = stop.admission.dispatch if stop is not None else None
-        predecessor_failed = file_id is not None and interrupted_queue is not None and \
-            registry.take_failure(file_id, interrupted_queue.operation_sequence)
+        predecessor_sequence = stop.admission.predecessor_sequence if stop is not None else None
+        if predecessor_sequence is None and interrupted_queue is not None:
+            predecessor_sequence = interrupted_queue.operation_sequence
+        predecessor_failed = file_id is not None and predecessor_sequence is not None and \
+            registry.take_failure(file_id, predecessor_sequence)
         if stop is not None and stop.callbacks is not None:
             if not actions.is_current(operation):
                 actions.settle_stop(operation, False, "Stop was superseded", 409)

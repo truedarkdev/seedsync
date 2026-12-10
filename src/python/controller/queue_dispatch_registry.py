@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from system import SystemFile
 
     from .controller import DownloadStartLifecycleEntry, _FolderQueueAuthority, _GuardedChildQueue, _GuardedStagingQueue
-    from .controller_persist import FolderQueueWrite
+    from .controller_persist import FolderIntentWrite
     from .lftp_operation_settlement import LftpOperation
 
 
@@ -53,7 +53,7 @@ class PendingQueueDispatch:
     status_lifecycle_recorded: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None
     folder_queue_authority: _FolderQueueAuthority | None = None
-    folder_queue_receipt: FolderQueueWrite | None = None
+    folder_queue_receipt: FolderIntentWrite | None = None
     folder_resume_before_write: tuple[str, str] | None = None
     final_folder: PendingFinalFolderQueue | None = None
     download_start_before: DownloadStartLifecycleEntry | None = None

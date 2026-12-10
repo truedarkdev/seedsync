@@ -205,6 +205,156 @@ class TestControllerMultiPath(unittest.TestCase):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
 
+    def test_admitted_stop_commits_restart_revocation_before_native_kill_without_holding_peer(self):
+        self._exercise_ordered_folder_stop("accepted")
+
+    def test_rejected_stop_restores_exact_restart_intent_without_holding_peer(self):
+        self._exercise_ordered_folder_stop("rejected")
+
+    def test_failed_folder_stop_save_does_not_dispatch_native_kill(self):
+        self._exercise_ordered_folder_stop("write_error")
+
+    def _exercise_ordered_folder_stop(self, outcome):
+        name, leaf, peer_size = "stop-folder", "transfer.bin", 3 * 1024 * 1024
+        pair, peer = self.movies_pair_id, self.tv_pair_id
+        selected_id, peer_id = (ModelFile.build_file_id(name, scope) for scope in (pair, peer))
+        for remote, size in ((self.remote_movies, 6 * 1024 * 1024), (self.remote_tv, peer_size)):
+            root = Path(remote, name)
+            root.mkdir()
+            self._write_file(root, leaf, size)
+            self._allow_group_access(remote)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        path = Path(self.work_dir, "controller-state.json")
+        persist = self.controller_persist
+        self.controller = Controller(self.context, persist, controller_persist_path=str(path))
+        controller = self.controller
+        controller.start()
+        selected_stage = Path(controller._Controller__get_staging_path(pair), name, leaf)
+        peer_stage = Path(controller._Controller__get_staging_path(peer), name, leaf)
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)),
+                            "Both native source pairs must reconcile")
+        app = self._authenticated_delete_app()
+
+        def action(verb, scope):
+            query = urlencode({"file_id": ModelFile.build_file_id(name, scope), "path_pair_id": scope})
+            return app.post(f"/server/command/{verb}/{name}?{query}", expect_errors=True)
+
+        prepared, release, inverse, release_inverse, shutdown = (Event() for _ in range(5))
+        prepare = persist._prepare_file
+        backend_stop = controller._Controller__lftp.kill
+        kills = []
+        identity = None
+
+        @contextmanager
+        def hold(pathname, serialize):
+            with prepare(pathname, serialize) as tmp:
+                saved = ControllerPersist.from_file(tmp)
+                marker = selected_id in saved.stopped_file_names
+                intent = saved.folder_resume_intents.get(selected_id)
+                if Path(pathname) == path:
+                    if marker and intent is None and not prepared.is_set():
+                        prepared.set()
+                        self.assertTrue(release.wait(10))
+                        if outcome == "write_error":
+                            raise OSError("injected folder Stop preparation failure")
+                    elif outcome == "rejected" and kills and intent == identity and not marker and not inverse.is_set():
+                        inverse.set()
+                        self.assertTrue(release_inverse.wait(10))
+                yield tmp
+
+        def stop_backend(target, **kwargs):
+            if target == name and kwargs.get("path_pair_id") == pair:
+                saved = ControllerPersist.from_file(path)
+                kills.append((selected_id in saved.stopped_file_names, selected_id in saved.folder_resume_intents))
+                if outcome == "rejected":
+                    return False
+            return backend_stop(target, **kwargs)
+
+        def run():
+            while not shutdown.is_set():
+                controller.process()
+                shutdown.wait(0.01)
+
+        def progress(scope, file_id, stage, *, after=0):
+            limit = time.monotonic() + 4
+            while time.monotonic() < limit:
+                records = controller.get_model_root_updates(scope, [file_id])["records"]
+                if records and records[0]["state"] == "downloading" and \
+                        (records[0]["transferred_size"] or 0) > after and stage.is_file() and stage.stat().st_size > after:
+                    return records[0]["transferred_size"]
+                shutdown.wait(0.02)
+            self.fail("Scoped progress and Stage bytes must grow before the selected write is released")
+
+        with patch.object(persist, "_prepare_file", hold), patch.object(controller._Controller__lftp, "kill", stop_backend), \
+                ThreadPoolExecutor(max_workers=3) as pool:
+            driver = pool.submit(run)
+            try:
+                self.assertEqual(200, pool.submit(action, "queue", pair).result(timeout=5).status_int)
+                progress(pair, selected_id, selected_stage)
+                original = ControllerPersist.from_file(path)
+                identity = original.folder_resume_intents[selected_id]
+                self.assertNotIn(selected_id, original.stopped_file_names)
+                stopped = pool.submit(action, "stop", pair)
+                self.assertTrue(prepared.wait(4))
+                self.assertFalse(stopped.done())
+                self.assertFalse(kills)
+                self.assertEqual(200, pool.submit(action, "queue", peer).result(timeout=3).status_int)
+                peer_progress = progress(peer, peer_id, peer_stage)
+                during = ControllerPersist.from_file(path)
+                self.assertEqual(identity, during.folder_resume_intents[selected_id])
+                self.assertIn(peer_id, during.folder_resume_intents)
+                self.assertNotIn(selected_id, during.stopped_file_names)
+                self.assertFalse(stopped.done())
+                self.assertFalse(kills)
+                release.set()
+                if outcome == "rejected":
+                    self.assertTrue(inverse.wait(4))
+                    self.assertEqual([(True, False)], kills)
+                    self.assertFalse(stopped.done())
+                    progress(peer, peer_id, peer_stage, after=peer_progress)
+                    release_inverse.set()
+                response = stopped.result(timeout=5)
+            finally:
+                release.set()
+                release_inverse.set()
+                shutdown.set()
+                driver.result(timeout=5)
+
+        saved = ControllerPersist.from_file(path)
+        self.assertNotIn(peer_id, saved.stopped_file_names)
+        if outcome == "accepted":
+            self.assertEqual(200, response.status_int)
+            self.assertEqual([(True, False)], kills)
+            self.assertIn(selected_id, saved.stopped_file_names)
+            self.assertNotIn(selected_id, saved.folder_resume_intents)
+        else:
+            status, error = (409, "File could not be stopped") if outcome == "rejected" else (
+                503, "Folder restart intent could not be revoked",
+            )
+            self.assertEqual(status, response.status_int)
+            self.assertIn(error, response.text)
+            self.assertEqual([(True, False)] if outcome == "rejected" else [], kills)
+            self.assertEqual(identity, saved.folder_resume_intents[selected_id])
+            self.assertNotIn(selected_id, saved.stopped_file_names)
+
+        peer_final = Path(self.local_tv, name, leaf)
+        self._process_until(peer_final.is_file, "The unrelated folder never reached Final")
+        self.assertEqual(bytes([255]) * peer_size, peer_final.read_bytes())
+        if outcome == "accepted":
+            controller.exit()
+            before = selected_stage.stat()
+            self.controller = Controller(self.context, ControllerPersist.from_file(path), controller_persist_path=str(path))
+            self.controller.start()
+            selected_backend = self.controller._Controller__lftp
+            with patch.object(selected_backend, "queue", wraps=selected_backend.queue) as native_queue:
+                self._process_until(lambda: self.controller._Controller__startup_recovery_done,
+                                    "Cold startup did not settle current scans")
+                native_queue.assert_not_called()
+            self.assertTrue(os.path.samestat(before, selected_stage.stat()))
+            self.assertEqual(before.st_size, selected_stage.stat().st_size)
+
     def test_guarded_folder_restart_write_preserves_native_custody_and_peer_progress(self):
         name, complete, leaf, size = "guarded-folder", "complete.bin", "transfer.bin", 2 * 1024 * 1024
         pair, peer = self.movies_pair_id, self.tv_pair_id
