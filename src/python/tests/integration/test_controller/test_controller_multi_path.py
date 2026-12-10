@@ -1060,6 +1060,80 @@ class TestControllerMultiPath(unittest.TestCase):
         finally:
             body.close()
 
+    def test_authenticated_stop_supersedes_held_extract_start(self):
+        self._assert_authenticated_stop_supersedes_held_auxiliary_start("extract")
+
+    def test_authenticated_stop_supersedes_held_validate_start(self):
+        self._assert_authenticated_stop_supersedes_held_auxiliary_start("validate")
+
+    def _assert_authenticated_stop_supersedes_held_auxiliary_start(self, action):
+        name, leaf, peer_size = "selected.zip", "part.bin", 1024 * 1024
+        with ZipFile(os.path.join(self.remote_movies, name), "w") as archive:
+            archive.writestr(leaf, b"native archive payload")
+        remote_peer = os.path.join(self.remote_tv, name)
+        os.mkdir(remote_peer)
+        self._write_file(remote_peer, leaf, peer_size)
+        self._allow_group_access(self.remote_movies)
+        self._allow_group_access(self.remote_tv)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self._start_controller()
+        controller = self.controller
+        app = self._authenticated_delete_app()
+        selected, peer = self.movies_pair_id, self.tv_pair_id
+        selected_id = ModelFile.build_file_id(name, selected)
+        process = controller.extract_process if action == "extract" else controller.validate_process
+        start, release = Event(), Event()
+        native_start = type(process).start
+
+        def held_start(worker):
+            if worker is process:
+                start.set()
+                assert release.wait(10)
+            native_start(worker)
+
+        def downloaded(pair):
+            file_id = ModelFile.build_file_id(name, pair)
+            return any(file.file_id == file_id and file.state == ModelFile.State.DOWNLOADED
+                       for file in controller.get_model_files())
+
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (selected, peer)),
+                            "Both path pairs must reconcile before Queue")
+        with ThreadPoolExecutor(max_workers=2) as http:
+            def post(command, pair):
+                query = urlencode({"file_id": ModelFile.build_file_id(name, pair), "path_pair_id": pair})
+                return http.submit(app.post, f"/server/command/{command}/{name}?{query}", expect_errors=True)
+
+            def response(request):
+                self._process_until(request.done, "Authenticated command did not return")
+                return request.result()
+
+            self.assertEqual(200, response(post("queue", selected)).status_int)
+            self._process_until(lambda: downloaded(selected), "The selected archive did not reach Final")
+            with patch.object(type(process), "start", held_start), patch.object(type(process), action) as send:
+                waiting = post(action, selected)
+                try:
+                    self._process_until(start.is_set, "The selected auxiliary start did not enter the native hold")
+                    peer_queue = response(post("queue", peer))
+                    self.assertEqual(200, peer_queue.status_int)
+                    self.assertFalse(waiting.done())
+                    self.assertIn(selected_id, controller._Controller__pending_command_dispatch_file_ids)
+                    stopped = response(post("stop", selected))
+                    self.assertEqual(409, stopped.status_int)
+                    self.assertIn("not Queued or Downloading", stopped.text)
+                    rejected = response(waiting)
+                    self.assertEqual(503, rejected.status_int)
+                    self.assertEqual(f"{action.capitalize()} worker unavailable", rejected.text)
+                    self.assertNotIn(selected_id, controller._Controller__pending_command_dispatch_file_ids)
+                    self._process_until(lambda: downloaded(peer), "Disjoint peer did not reach Final during held start")
+                    self.assertIsNone(process.pid)
+                finally:
+                    release.set()
+                self._process_until(lambda: process.pid is not None, "The released native worker did not start")
+                send.assert_not_called()
+        with open(os.path.join(self.local_tv, name, leaf), "rb") as payload:
+            self.assertEqual(bytes([255]) * peer_size, payload.read())
+
     def test_authenticated_extract_and_held_validate_allow_peer_folder_queue(self):
         archive_name, leaf_name, peer_name = "bundle.zip", "contents.txt", "peer-folder"
         payload = b"native archive payload"

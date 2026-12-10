@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta
-from dataclasses import replace
 import copy
 import errno
 import os
@@ -26,7 +25,7 @@ from controller import collision_claim, placement_publication
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
-from controller.auxiliary_process import AuxiliaryProcess
+from controller.auxiliary_process import AuxiliaryProcess, PendingAuxiliaryStarts
 from controller import retirement_journal
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -150,7 +149,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_extract_file_ids = set()
         self.controller._Controller__pending_validation_file_ids = set()
         self.controller._Controller__pending_command_dispatch_file_ids = set()
-        self.controller._Controller__auxiliary_start_dispatches = {}
+        self.controller._Controller__auxiliary_starts = PendingAuxiliaryStarts()
         self.controller._Controller__work_state_lock = threading.RLock()
         self.controller._Controller__path_pair_relocation_reservations = set()
         self.controller._Controller__path_pair_relocation_identities = {}
@@ -14025,8 +14024,8 @@ class TestController(unittest.TestCase):
         self.assertIn(selected.file_id, controller._Controller__pending_validation_file_ids)
         self.assertNotIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
 
-    def test_stop_and_deadline_retire_waiting_commands_before_a_late_start_receipt(self):
-        for cancel in ("stop", "stop-with-ready-receipt", "deadline"):
+    def test_stop_deadline_and_failure_retire_waiting_commands(self):
+        for cancel in ("stop", "stop-with-ready-receipt", "deadline", "start-error"):
             with self.subTest(cancel=cancel):
                 controller = self.controller
                 worker = self._make_auxiliary_worker("validate")
@@ -14041,6 +14040,8 @@ class TestController(unittest.TestCase):
                 def held_start():
                     entered.set()
                     assert release.wait(2)
+                    if cancel == "start-error":
+                        raise OSError("native start failed")
                     process.pid = 123
 
                 process.start.side_effect = held_start
@@ -14049,25 +14050,25 @@ class TestController(unittest.TestCase):
                 command.add_callback(callback)
                 controller.queue_command(command)
                 try:
-                    controller._Controller__process_commands()
+                    timeout = 0 if cancel == "deadline" else Controller._Controller__AUXILIARY_START_TIMEOUT_IN_SECS
+                    with patch.object(Controller, "_Controller__AUXILIARY_START_TIMEOUT_IN_SECS", timeout):
+                        controller._Controller__process_commands()
                     self.assertTrue(entered.wait(1))
-                    self.assertIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
                     receipt = worker._start
-                    if cancel == "deadline":
-                        dispatches = controller._Controller__auxiliary_start_dispatches
-                        dispatches[command] = replace(dispatches[command], deadline=0)
+                    if cancel != "deadline":
+                        self.assertIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
                     if cancel.startswith("stop"):
                         controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
-                    if cancel == "stop-with-ready-receipt":
+                    if cancel in ("stop-with-ready-receipt", "start-error"):
                         release.set()
-                        self.assertTrue(receipt.finished.result(timeout=2))
+                        self.assertEqual(cancel != "start-error", receipt.finished.result(timeout=2))
                         worker.observe()
                     controller._Controller__process_commands()
                     callback.on_failure.assert_called_once_with("Validate worker unavailable", 503)
                     self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
                 finally:
                     release.set()
-                self.assertTrue(receipt.finished.result(timeout=2))
+                self.assertEqual(cancel != "start-error", receipt.finished.result(timeout=2))
                 worker.observe()
                 controller._Controller__process_commands()
                 process.validate.assert_not_called()

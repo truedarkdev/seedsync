@@ -46,7 +46,7 @@ from .scan import (
     MultiPathLocalScanner,
     MultiPathRemoteScanner,
 )
-from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt
+from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, PendingAuxiliaryStarts
 from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
@@ -696,15 +696,6 @@ class _GuardedStagingQueue:
     file: ModelFile
     stopped_marked: bool
     new_lifecycle: bool
-
-
-@dataclass(frozen=True)
-class _AuxiliaryStartDispatch:
-    receipt: AuxiliaryStartReceipt
-    file_id: str
-    full_path: str
-    path_pair_id: str | None
-    deadline: float
 
 
 @dataclass
@@ -1634,7 +1625,7 @@ class Controller:
         # handoff is being decided.  This closes the gap between checking a
         # relocation reservation and registering the durable queue dispatch.
         self.__pending_command_dispatch_file_ids: set[str] = set()
-        self.__auxiliary_start_dispatches: dict[Controller.Command, _AuxiliaryStartDispatch] = {}
+        self.__auxiliary_starts = PendingAuxiliaryStarts()
         self.__pending_extract_file_ids: set[str] = set()
         self.__pending_validation_file_ids: set[str] = set()
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
@@ -5303,9 +5294,7 @@ class Controller:
                         retry_commands.append(command)
                         if isinstance(receipt, RetiredRetryCollision):
                             self._release_move_attempt(receipt.authority.target.file_id, receipt.authority)
-            starting = self.__auxiliary_start_dispatches
-            self.__auxiliary_start_dispatches = {}
-            self.__pending_command_dispatch_file_ids.difference_update(entry.file_id for entry in starting.values())
+            starting = self.__auxiliary_starts.take_all(self.__pending_command_dispatch_file_ids)
         for command in retry_commands:
             for callback in command.callbacks:
                 self.__best_effort_teardown(
@@ -13290,7 +13279,7 @@ class Controller:
                 self.__process_commands_impl(drain_file_ids, work_lock_attempt_ns, work_lock_acquired_ns)
         finally:
             with self.__work_state_lock:
-                parked = {entry.file_id for entry in self.__auxiliary_start_dispatches.values()}
+                parked = self.__auxiliary_starts.file_ids()
                 with self.__command_state_lock():
                     admissions = self.__command_processes.admissions
                     parked.update(proof.file_id for command, proof in admissions.parked_proofs()
@@ -13351,18 +13340,19 @@ class Controller:
             if request is None:
                 fail(command, f"Path pair '{file.path_pair_id}' is unavailable for extraction", 404, file)
                 return False
-            outcome = self.__extract_worker.dispatch(
+            worker = self.__extract_worker
+            outcome = worker.dispatch(
                 file.file_id, self.__pending_extract_file_ids, lambda process: process.extract(request, flow_id=command.flow_id),
             )
         else:
-            outcome = self.__validate_worker.dispatch(
+            worker = self.__validate_worker
+            outcome = worker.dispatch(
                 file.file_id, self.__pending_validation_file_ids, lambda process: process.validate(file),
             )
 
         if isinstance(outcome, AuxiliaryStartReceipt):
-            self.__auxiliary_start_dispatches[command] = _AuxiliaryStartDispatch(
-                outcome, file.file_id, file.full_path, file.path_pair_id,
-                time.monotonic() + self.__AUXILIARY_START_TIMEOUT_IN_SECS,
+            self.__auxiliary_starts.park(
+                command, file, time.monotonic() + self.__AUXILIARY_START_TIMEOUT_IN_SECS, outcome, worker.started,
             )
             return False
         if outcome is not AuxiliaryDispatchStatus.DISPATCHED:
@@ -13378,20 +13368,13 @@ class Controller:
 
     def __take_auxiliary_starts(
             self, drain_file_ids: set[str], fail: Callable[[Command, str, int, ModelFile | None], None],
-    ) -> dict[Command, _AuxiliaryStartDispatch]:
-        resumed: dict[Controller.Command, _AuxiliaryStartDispatch] = {}
-        now = time.monotonic()
-        for command, entry in tuple(self.__auxiliary_start_dispatches.items()):
-            worker = self.__extract_worker if command.action == Controller.Command.Action.EXTRACT else self.__validate_worker
-            started = False if now >= entry.deadline else worker.started(entry.receipt)
-            if started is None:
-                continue
-            del self.__auxiliary_start_dispatches[command]
-            drain_file_ids.add(entry.file_id)
-            if started:
-                resumed[command] = entry
-            else:
+    ) -> dict[Command, str]:
+        resumed: dict[Controller.Command, str] = {}
+        for command, file_id in self.__auxiliary_starts.take_ready(time.monotonic(), drain_file_ids):
+            if file_id is None:
                 fail(command, self.__auxiliary_unavailable(command), 503, None)
+            else:
+                resumed[command] = file_id
         return resumed
 
     def __auxiliary_start_conflicts(
@@ -13400,16 +13383,9 @@ class Controller:
     ) -> bool:
         if command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE):
             return False
-        matching = [
-            (pending, entry) for pending, entry in self.__auxiliary_start_dispatches.items()
-            if entry.path_pair_id == file.path_pair_id
-            and self.__pending_completion_overlaps_scope(entry.full_path, file.full_path)
-        ]
         if command.action != Controller.Command.Action.STOP:
-            return bool(matching)
-        for pending, entry in matching:
-            del self.__auxiliary_start_dispatches[pending]
-            drain_file_ids.add(entry.file_id)
+            return self.__auxiliary_starts.blocks(file)
+        for pending in self.__auxiliary_starts.cancel_scope(file, drain_file_ids):
             fail(pending, self.__auxiliary_unavailable(pending), 503, None)
         return False
 
@@ -13938,7 +13914,7 @@ class Controller:
                 self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
         ):
             self.__command_queue.put(continuation)
-        resumed_starts: dict[Controller.Command, _AuxiliaryStartDispatch] = {}
+        resumed_starts: dict[Controller.Command, str] = {}
         resumed_commands = None
         while True:
             if resumed_commands is None and not self.__command_queue.empty():
@@ -14045,7 +14021,7 @@ class Controller:
                 _notify_failure(command, "Collision custody is still pending", 409, file)
                 continue
             resumed = resumed_starts.get(command)
-            if resumed is not None and file.file_id != resumed.file_id:
+            if resumed is not None and file.file_id != resumed:
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
             if self.__auxiliary_start_conflicts(command, file, drain_file_ids, _notify_failure):

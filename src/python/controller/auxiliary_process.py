@@ -1,12 +1,22 @@
-"""Own one replaceable Extract or Validate process generation."""
+"""Own auxiliary process generations and the commands waiting for startup."""
 
+from __future__ import annotations
+
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import partial
 from logging import Logger
-from typing import Callable, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Protocol, TypeVar
 
 from common import AppProcess, MultiprocessingLogger
+
+from .placement_commands import retry_paths_overlap
+
+if TYPE_CHECKING:
+    from model import ModelFile
+    from .controller import Controller
 
 _Process = TypeVar("_Process", bound=AppProcess)
 
@@ -25,6 +35,59 @@ class AuxiliaryDispatchStatus(IntEnum):
 class AuxiliaryStartReceipt:
     process: AppProcess
     finished: Future[bool]
+
+
+@dataclass(frozen=True)
+class _PendingAuxiliaryStart:
+    file_id: str
+    full_path: str
+    path_pair_id: str | None
+    deadline: float
+    ready: Callable[[], bool | None]
+
+
+class PendingAuxiliaryStarts:
+    """Own parked commands under the controller work lock until their start settles."""
+
+    def __init__(self) -> None:
+        self._pending: dict[Controller.Command, _PendingAuxiliaryStart] = {}
+
+    def park(self, command: Controller.Command, file: ModelFile, deadline: float, receipt: AuxiliaryStartReceipt,
+             started: Callable[[AuxiliaryStartReceipt], bool | None]) -> None:
+        self._pending[command] = _PendingAuxiliaryStart(
+            file.file_id, file.full_path, file.path_pair_id, deadline, partial(started, receipt),
+        )
+
+    def file_ids(self) -> set[str]:
+        return {start.file_id for start in self._pending.values()}
+
+    def take_ready(self, now: float, drain_ids: set[str]) -> Iterator[tuple[Controller.Command, str | None]]:
+        """Return the expected canonical ID on success and None on retirement."""
+        for command, start in tuple(self._pending.items()):
+            ready = False if now >= start.deadline else start.ready()
+            if ready is not None:
+                del self._pending[command]
+                drain_ids.add(start.file_id)
+                yield command, start.file_id if ready else None
+
+    def _overlapping(self, file: ModelFile) -> Iterator[tuple[Controller.Command, _PendingAuxiliaryStart]]:
+        return ((command, start) for command, start in self._pending.items()
+                if start.path_pair_id == file.path_pair_id and retry_paths_overlap(start.full_path, file.full_path))
+
+    def blocks(self, file: ModelFile) -> bool:
+        return next(self._overlapping(file), None) is not None
+
+    def cancel_scope(self, file: ModelFile, drain_ids: set[str]) -> Iterator[Controller.Command]:
+        for command, start in tuple(self._overlapping(file)):
+            del self._pending[command]
+            drain_ids.add(start.file_id)
+            yield command
+
+    def take_all(self, dispatch_ids: set[str]) -> tuple[Controller.Command, ...]:
+        dispatch_ids.difference_update(self.file_ids())
+        commands = tuple(self._pending)
+        self._pending.clear()
+        return commands
 
 
 class _Teardown(Protocol):

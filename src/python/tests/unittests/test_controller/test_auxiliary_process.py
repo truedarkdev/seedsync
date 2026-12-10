@@ -1,11 +1,14 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
-from controller.auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress
+from controller.auxiliary_process import (
+    AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress, PendingAuxiliaryStarts,
+)
 from controller.auxiliary_command_queue import AuxiliaryCommandQueue
 
 
@@ -31,6 +34,53 @@ def _start(owner):
     owner.observe()
     assert owner.started(receipt)
     return receipt.process
+
+
+def test_parked_starts_keep_distinct_scope_receipts_and_release_exact_fences():
+    starts = PendingAuxiliaryStarts()
+    selected = SimpleNamespace(file_id="selected", path_pair_id="pair-a", full_path="Archive/part.zip")
+    peer = SimpleNamespace(file_id="peer", path_pair_id="pair-b", full_path=selected.full_path)
+    sibling = SimpleNamespace(file_id="other", path_pair_id="pair-a", full_path="Archive2/part.zip")
+    first, duplicate, other = (object() for _ in range(3))
+    started = Mock(return_value=None)
+    receipt = AuxiliaryStartReceipt(_process(), Future())
+    for command, file in ((first, selected), (duplicate, selected), (other, peer)):
+        starts.park(command, file, 5, receipt, started)
+    in_drain = {"unrelated"}
+    assert starts.file_ids() == {selected.file_id, peer.file_id}
+    assert list(starts.take_ready(3, in_drain)) == []
+    assert in_drain == {"unrelated"}
+    ancestor = SimpleNamespace(path_pair_id="pair-a", full_path="archive")
+    assert starts.blocks(ancestor) and not starts.blocks(sibling)
+    assert list(starts.cancel_scope(ancestor, in_drain)) == [first, duplicate]
+    assert in_drain == {"unrelated", selected.file_id}
+    assert not starts.blocks(ancestor) and starts.blocks(peer)
+    started.return_value = True
+    assert list(starts.take_ready(4, in_drain)) == [(other, peer.file_id)]
+    assert in_drain == {"unrelated", selected.file_id, peer.file_id}
+    assert list(starts.take_ready(4, in_drain)) == []
+
+
+def test_parked_starts_expire_or_refuse_a_receipt_and_shutdown_clears_remaining_fences():
+    starts = PendingAuxiliaryStarts()
+    failed, expired, pending = (object() for _ in range(3))
+    file = SimpleNamespace(file_id="one", path_pair_id="a", full_path="file")
+    next_file = SimpleNamespace(file_id="two", path_pair_id="b", full_path="file")
+    receipt = AuxiliaryStartReceipt(_process(), Future())
+    refused, late, waiting = Mock(return_value=False), Mock(return_value=True), Mock(return_value=None)
+    starts.park(failed, file, 8, receipt, refused)
+    starts.park(expired, file, 5, receipt, late)
+    starts.park(pending, next_file, 8, receipt, waiting)
+    in_drain = set()
+    assert list(starts.take_ready(5, in_drain)) == [(failed, None), (expired, None)]
+    assert in_drain == {file.file_id}
+    refused.assert_called_once_with(receipt)
+    late.assert_not_called()
+    waiting.assert_called_once_with(receipt)
+    dispatch_ids = {file.file_id, next_file.file_id}
+    assert starts.take_all(dispatch_ids) == (pending,)
+    assert dispatch_ids == {file.file_id}
+    assert not starts.file_ids()
 
 
 def test_dispatch_reserves_an_id_only_when_sent_and_preserves_a_failed_duplicate():
