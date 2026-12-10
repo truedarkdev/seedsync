@@ -1,5 +1,6 @@
 """Exercise the child recovery registry without controller or scanner fixtures."""
 
+import errno
 import json
 import stat
 import sys
@@ -20,10 +21,11 @@ def _record(scope, directory):
     # Inventory tests parse an association without inspecting either payload.
     source, destination = str(directory / "stage" / scope.child), str(directory / "final" / scope.child)
     return {
-        "version": 4, "phase": "intent",
+        "version": 5 if scope.directory else 4, "phase": "intent",
         "context": [scope.file_id, "/remote", source, destination, [stage, final]],
         "source": source, "destination": destination,
-        "claim": None, "source_identity": [1, 2, stat.S_IFREG], "source_snapshot": "123", "final_snapshot": "123",
+        "claim": None, "source_identity": [1, 2, stat.S_IFDIR if scope.directory else stat.S_IFREG],
+        "source_snapshot": "123", "final_snapshot": "123",
         "root_authority": {
             "staging": {"canonical_path": stage, "configured_path": stage, "parents": {}},
             "final": {"canonical_path": final, "configured_path": final, "parents": {}},
@@ -32,11 +34,11 @@ def _record(scope, directory):
     }
 
 
-def _harvest(recovery, config, now):
+def _harvest(recovery, config, now, roots=()):
     pending = recovery._inventory
     assert pending is not None
     pending.result.result(timeout=2)
-    return recovery.refresh_inventory(config, now)
+    return recovery.refresh_inventory(config, now, roots)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native directory sync")
@@ -136,6 +138,127 @@ def test_native_inventory_does_not_adopt_inconsistent_paths(tmp_path):
     assert _harvest(recovery, config, 0) is NativeChildInventoryChange.DAMAGED
     assert recovery.find(scope.file_id) is None
     assert recovery.unresolved_root(scope.pair_id, scope.child)
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_bound_native_inventory_reread_keeps_only_its_active_fence(tmp_path, directory):
+    scope = NativeChildScope("pair-a", "root" if directory else "root/leaf.bin")
+    record = _record(scope, tmp_path)
+    marker = tmp_path / scope.marker_name
+    marker.write_text(json.dumps(record), encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    roots = ((scope.pair_id, *record["context"][4]),)
+    changed_roots = ((scope.pair_id, str(tmp_path / "changed-stage"), str(tmp_path / "changed-final")),)
+    recovery = NativeChildRecovery[object]()
+    recovery.refresh_inventory(config, 0, roots)
+    assert _harvest(recovery, config, 0, roots) is NativeChildInventoryChange.NONE
+    owner = recovery.find(scope.file_id)
+
+    entered, release = Event(), Event()
+    read = retirement_journal.read
+
+    def held_read(path):
+        entered.set()
+        assert release.wait(2)
+        return read(path)
+
+    with patch.object(native_child_placement, "_inventory_backing_roots", return_value=None), \
+            patch.object(retirement_journal, "read", side_effect=held_read):
+        recovery.refresh_inventory(config, 1, changed_roots)
+        try:
+            assert entered.wait(1)
+            assert recovery.overlaps(record["source"], record["destination"])
+            assert recovery.unresolved_root(scope.pair_id, scope.child)
+            assert recovery.unresolved_root(scope.pair_id, "root/sibling.bin") is directory
+            assert not recovery.unresolved_root("pair-b", "independent.bin")
+            assert not recovery.withhold_local_scan()
+        finally:
+            release.set()
+        assert _harvest(recovery, config, 1, changed_roots) is NativeChildInventoryChange.NONE
+    assert recovery.find(scope.file_id) is owner
+
+
+@pytest.mark.parametrize(("read_failed", "damaged_sibling"), [(False, False), (True, False), (True, True)])
+def test_native_inventory_read_does_not_restore_retired_owner(tmp_path, read_failed, damaged_sibling):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    record = _record(scope, tmp_path)
+    marker = tmp_path / scope.marker_name
+    marker.write_text(json.dumps(record), encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    recovery = NativeChildRecovery[object]()
+    recovery.refresh_inventory(config, 0)
+    assert _harvest(recovery, config, 0) is NativeChildInventoryChange.NONE
+    assert recovery.find(scope.file_id) is not None
+
+    if damaged_sibling:
+        sibling = NativeChildScope(scope.pair_id, "root/sibling.bin")
+        (tmp_path / sibling.marker_name).write_text("unreadable sibling receipt", encoding="utf-8")
+
+    entered, release = Event(), Event()
+    read = retirement_journal.read
+
+    def hold_completed_read(path):
+        if path != str(marker):
+            return read(path)
+        result = read(path)
+        entered.set()
+        assert release.wait(2)
+        if read_failed:
+            raise OSError(errno.EAGAIN, "receipt changed during read", path)
+        return result
+
+    changed = ((scope.pair_id, str(tmp_path / "other-stage"), str(tmp_path / "other-final")),)
+    with patch.object(retirement_journal, "read", side_effect=hold_completed_read):
+        recovery.refresh_inventory(config, 1, changed)
+        try:
+            assert entered.wait(1)
+            marker.unlink()
+            recovery.release(scope.file_id)
+        finally:
+            release.set()
+        expected = NativeChildInventoryChange.DAMAGED if damaged_sibling else NativeChildInventoryChange.NONE
+        assert _harvest(recovery, config, 1, changed) is expected
+    assert recovery.find(scope.file_id) is None
+    assert not recovery.overlaps(record["source"], record["destination"])
+    assert recovery.unresolved_root(scope.pair_id, "root/sibling.bin") is damaged_sibling
+
+
+def test_native_inventory_keeps_unbound_paths_fenced_after_launch_failure(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    (tmp_path / scope.marker_name).write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    recovery = NativeChildRecovery[object]()
+    with patch.object(native_child_placement.Thread, "start", side_effect=RuntimeError("busy fixture")):
+        assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.UNAVAILABLE
+    assert recovery.unresolved_root(scope.pair_id, scope.child)
+    assert recovery.withhold_local_scan()
+
+    recovery.refresh_inventory(config, 1)
+    assert _harvest(recovery, config, 1) is NativeChildInventoryChange.NONE
+    assert recovery.find(scope.file_id) is not None
+    assert not recovery.withhold_local_scan()
+
+
+def test_native_inventory_fences_a_record_that_disagrees_with_its_bound_owner(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    marker = tmp_path / scope.marker_name
+    config = str(tmp_path / "settings.cfg")
+    original = _record(scope, tmp_path)
+    marker.write_text(json.dumps(original), encoding="utf-8")
+    recovery = NativeChildRecovery[object]()
+    recovery.refresh_inventory(config, 0)
+    assert _harvest(recovery, config, 0) is NativeChildInventoryChange.NONE
+    owner = recovery.find(scope.file_id)
+
+    other = _record(scope, tmp_path / "other")
+    marker.write_text(json.dumps(other), encoding="utf-8")
+    changed = ((scope.pair_id, *other["context"][4]),)
+    with patch.object(native_child_placement, "_inventory_backing_roots", return_value=None):
+        recovery.refresh_inventory(config, 1, changed)
+        assert _harvest(recovery, config, 1, changed) is NativeChildInventoryChange.DAMAGED
+    assert recovery.find(scope.file_id) is owner
+    assert recovery.overlaps(original["source"], original["destination"])
+    assert recovery.withhold_local_scan()
 
 
 def test_native_inventory_recovers_from_an_unavailable_directory(tmp_path):
@@ -245,6 +368,9 @@ def test_native_inventory_fences_named_roots_before_read_and_ignores_stale_gener
             assert not recovery.has_attempts()
             recovery.refresh_inventory(next_config, 1)
             assert recovery.inventory_unavailable and recovery._inventory is old
+            recovery.refresh_inventory(config, 1)
+            assert old.cancelled.is_set() and recovery._inventory is old
+            recovery.refresh_inventory(next_config, 1)
         finally:
             release.set()
         old.result.result(timeout=2)

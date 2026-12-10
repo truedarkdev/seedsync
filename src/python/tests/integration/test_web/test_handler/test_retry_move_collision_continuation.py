@@ -207,7 +207,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             'collision_paths': sorted(collision_paths),
             'unresolved': builder.has_unresolved_staging_collision(file_id),
             'terminalizable': file_id in builder.get_terminalizable_staging_collision_file_ids(),
-            'raw_terminalizable': file_id in builder._ModelBuilder__cached_terminalizable_staging_collision_file_ids,
+            'raw_terminalizable': builder._ModelBuilder__cached_staging_collision_coverage.get(file_id, False),
             'model_cached': builder._ModelBuilder__cached_model is not None,
             'pending_invalidations': builder._ModelBuilder__pending_invalidation_tokens,
             'verified': builder.has_verified_staging_collision_remote_identity(file_id),

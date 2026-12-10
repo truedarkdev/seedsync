@@ -8163,7 +8163,7 @@ class Controller:
         if change is NativeChildInventoryChange.UNAVAILABLE:
             self.logger.warning("Native child journal inventory is unavailable; local scans will wait")
         if change is NativeChildInventoryChange.DAMAGED:
-            self.logger.warning("A native child receipt is unreadable; its root scan is withheld")
+            self.logger.warning("A native child receipt is unreadable or conflicts with its owner; its root scan is withheld")
         scanner = self.__local_scan_process
         if not isinstance(scanner, ScannerProcess):
             return

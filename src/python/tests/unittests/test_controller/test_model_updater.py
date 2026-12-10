@@ -61,7 +61,6 @@ from controller.model_updater import (
     _merge_targeted_legacy_scan_files,
     _remote_reconciliation_established,
     _pop_scan_updates,
-    _sync_remote_scan_root_fingerprint_hints,
     _ModelFinalizationBreadcrumbSpan,
     _ModelUpdateDurationSpan,
     _ModelUpdateStageTimer,
@@ -5949,47 +5948,60 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIs(root, accumulator.snapshot()[("pair", "root")])
 
     def test_remote_hint_sync_uses_authority_drained_from_the_queued_snapshot(self):
-        accumulator = _ProgressiveScanAccumulator()
-        accumulator.apply([
+        process = MagicMock(spec=ScannerProcess, session_token="stream")
+        controller = SimpleNamespace(_Controller__remote_scan_process=process)
+        process.pop_results.return_value = [
             ScannerResult(
                 datetime.now(), [SystemFile("root", 3)], scanned_path_pair_ids={"pair"}, generation=1,
                 is_progress=True, completed_path_pair_ids={"pair"}, session_token="stream",
                 is_full_snapshot=True, full_snapshot_path_pair_ids={"pair"},
             ),
-        ])
+        ]
+        self.assertFalse(_pop_scan_updates(controller, "remote", process).failed)
+        accumulator = controller._Controller__progressive_remote_scan_state
         older_fingerprint = accumulator.accepted_root_fingerprints()["pair"]["root"]
+        process.set_accepted_root_fingerprints.assert_called_once_with({"pair": {"root": older_fingerprint}})
+        process.set_accepted_root_fingerprints.reset_mock()
 
-        # This is the queued full snapshot that must be drained before the
-        # next remote scan receives any hint.
-        accumulator.apply([
+        process.pop_results.return_value = [
             ScannerResult(
                 datetime.now(), [SystemFile("root", 4)], scanned_path_pair_ids={"pair"}, generation=2,
                 is_progress=True, completed_path_pair_ids={"pair"}, session_token="stream",
                 is_full_snapshot=True, full_snapshot_path_pair_ids={"pair"},
             ),
-        ])
+        ]
+        self.assertFalse(_pop_scan_updates(controller, "remote", process).failed)
         current_fingerprint = accumulator.accepted_root_fingerprints()["pair"]["root"]
         self.assertNotEqual(older_fingerprint, current_fingerprint)
-        process = SimpleNamespace(session_token="stream", set_accepted_root_fingerprints=MagicMock())
-        controller = SimpleNamespace(
-            _Controller__progressive_remote_scan_state=accumulator,
-            _Controller__remote_scan_process=process,
-        )
-
-        _sync_remote_scan_root_fingerprint_hints(controller)
-
         process.set_accepted_root_fingerprints.assert_called_once_with({
             "pair": {"root": current_fingerprint},
         })
-        retained = accumulator.apply([
+
+        process.pop_results.return_value = []
+        process.set_accepted_root_fingerprints.reset_mock()
+        with patch.object(
+            accumulator, "accepted_root_fingerprints", wraps=accumulator.accepted_root_fingerprints,
+        ) as snapshot_hints:
+            self.assertIsNone(_pop_scan_updates(controller, "remote", process))
+            self.assertIsNone(_pop_scan_updates(controller, "remote", process))
+            snapshot_hints.assert_not_called()
+        process.set_accepted_root_fingerprints.assert_not_called()
+
+        process.pop_results.return_value = [
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={"pair"}, generation=3,
                 is_progress=True, completed_path_pair_ids={"pair"}, session_token="stream",
                 is_full_snapshot=True, full_snapshot_path_pair_ids={"pair"},
                 unchanged_root_fingerprints_by_pair={"pair": {"root": current_fingerprint}},
             ),
-        ])
-        self.assertFalse(retained.failed)
+        ]
+        self.assertFalse(_pop_scan_updates(controller, "remote", process).failed)
+
+        replacement = MagicMock(spec=ScannerProcess, session_token="replacement")
+        replacement.pop_results.return_value = []
+        controller._Controller__remote_scan_process = replacement
+        self.assertIsNone(_pop_scan_updates(controller, "remote", replacement))
+        replacement.set_accepted_root_fingerprints.assert_called_once_with({})
 
     def test_progressive_accumulator_marker_trace_uses_public_safe_stream_fields(self):
         accumulator = _ProgressiveScanAccumulator()
@@ -11812,14 +11824,14 @@ class TestModelUpdater(unittest.TestCase):
         )
 
     def test_progressive_scanner_session_change_reopens_initial_publication_window(self):
-        process = object.__new__(ScannerProcess)
-        process._ScannerProcess__session_token = "session-a"
+        process = ScannerProcess(SimpleNamespace(), interval_in_ms=0, verbose=False)
+        replacement = ScannerProcess(SimpleNamespace(), interval_in_ms=0, verbose=False)
+        self.addCleanup(process.close_queues)
+        self.addCleanup(replacement.close_queues)
         controller = SimpleNamespace()
 
-        with patch.object(ScannerProcess, "pop_results", return_value=[]):
-            _pop_scan_updates(controller, "remote", process)
-            process._ScannerProcess__session_token = "session-b"
-            _pop_scan_updates(controller, "remote", process)
+        _pop_scan_updates(controller, "remote", process)
+        _pop_scan_updates(controller, "remote", replacement)
 
         self.assertTrue(controller._Controller__progressive_scan_session_changed)
 

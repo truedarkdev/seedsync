@@ -11399,8 +11399,8 @@ class TestController(unittest.TestCase):
                 root.file_id: root, child.file_id: child,
             }.__getitem__
             self.controller._Controller__path_pairs_by_id = {
-                "pair-a": SimpleNamespace(local_path=str(final), remote_path="/remote/a"),
-                "pair-b": SimpleNamespace(local_path=str(other_final), remote_path="/remote/b"),
+                "pair-a": SimpleNamespace(local_path=str(final), remote_path="/remote/a", enabled=True),
+                "pair-b": SimpleNamespace(local_path=str(other_final), remote_path="/remote/b", enabled=True),
             }
             self.controller._Controller__path_pair_staging_paths = {
                 "pair-a": str(staging), "pair-b": str(other_staging),
@@ -11455,9 +11455,38 @@ class TestController(unittest.TestCase):
             staged = staging / "root" / "child.bin"
             staged.parent.mkdir(parents=True)
             staged.write_bytes(b"staged")
-            result = self.controller._finalize_staging_child("root", "child.bin", "pair-a")
-            self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
-            self.assertTrue((final / "root" / "child.bin").exists())
+            source_stat = staged.stat()
+            controller = self.controller
+            local = ScannerProcess(
+                LocalScanner(str(final), use_temp_file=False, staging_path=str(staging), path_pair_id="pair-a"),
+                interval_in_ms=0, verbose=False,
+            )
+            with ExitStack() as cleanup:
+                cleanup.callback(local.close_queues)
+                cleanup.enter_context(patch.object(controller, "_Controller__local_scan_process", local))
+                cleanup.enter_context(patch.object(
+                    controller._Controller__context.config, "file_path", str(Path(temp_dir, "settings.cfg")),
+                ))
+                cleanup.enter_context(patch.object(controller, "_Controller__copy_ownership", None))
+                controller._Controller__sync_private_move_copies()
+                cleanup.callback(controller._Controller__copy_ownership.close)
+                local.run_init()
+                local.run_loop()
+
+                result = controller._finalize_staging_child("root", "child.bin", "pair-a")
+                self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
+                recovery = controller._Controller__native_children
+                self.assertIsNotNone(recovery.find(child.file_id))
+                deadline = time.monotonic() + 3
+                while recovery.find(child.file_id) is not None and time.monotonic() < deadline:
+                    controller._Controller__recover_native_child_renames()
+                    time.sleep(0.005)
+
+                self.assertIsNone(recovery.find(child.file_id))
+                self.assertFalse(staged.exists())
+                self.assertTrue(os.path.samestat(target.stat(), source_stat))
+                self.assertEqual(b"staged", target.read_bytes())
+                self.assertIn(child.file_id, controller._Controller__persist.final_move_succeeded_file_names)
 
     def test_persist_key_helpers_require_canonical_keys(self):
         pair_id = "12345678-1234-1234-1234-123456789abc"

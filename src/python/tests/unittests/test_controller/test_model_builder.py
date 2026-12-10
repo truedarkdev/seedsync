@@ -1425,7 +1425,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertIsNotNone(pair_build)
         assert pair_build is not None
         release_id = ModelFile.build_file_id("release", "pair-a")
-        self.assertEqual({release_id}, pair_build.unresolved_staging_collision_file_ids)
+        self.assertEqual({release_id: True}, pair_build.staging_collision_coverage)
         self.assertEqual({release_id}, pair_build.terminalizable_staging_collision_file_ids)
 
     def test_authoritative_pair_auth_rejection_commits_sources_and_requires_full_rebuild(self):

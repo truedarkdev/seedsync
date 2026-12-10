@@ -188,6 +188,10 @@ class _ActiveTransferRootBuild:
 
 
 
+def _terminalizable_collision_ids(coverage: dict[str, bool]) -> set[str]:
+    return {file_id for file_id, complete in coverage.items() if complete}
+
+
 @dataclass
 class _AuthoritativePairBuild:
     """Staged replacement for one fully-covered scan pair."""
@@ -200,12 +204,15 @@ class _AuthoritativePairBuild:
     downloaded_timestamp_overlay_generation: int
     invalidation_tokens: frozenset[int] = frozenset()
     model: Optional[Model] = None
-    unresolved_staging_collision_file_ids: set[str] = field(default_factory=set)
-    terminalizable_staging_collision_file_ids: set[str] = field(default_factory=set)
+    staging_collision_coverage: dict[str, bool] = field(default_factory=dict)
     recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
     retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
     complete_local_coverage_file_ids: set[str] = field(default_factory=set)
     render: Optional[Callable[["_AuthoritativePairBuild"], None]] = None
+
+    @property
+    def terminalizable_staging_collision_file_ids(self) -> set[str]:
+        return _terminalizable_collision_ids(self.staging_collision_coverage)
 
 
 class ModelBuilder:
@@ -332,8 +339,7 @@ class ModelBuilder:
         self.__status_only_name_counts: dict[str, int] = {}
         self.__active_only_file_names: dict[str, str] = {}
         self.__active_only_name_counts: dict[str, int] = {}
-        self.__cached_unresolved_staging_collision_file_ids: set[str] = set()
-        self.__cached_terminalizable_staging_collision_file_ids: set[str] = set()
+        self.__cached_staging_collision_coverage: dict[str, bool] = {}
         self.__stop_resume_trace_cycle_id: Optional[int] = None
         self.__stop_resume_trace_cycle_context: dict[str, object] = {}
         self.__stop_resume_trace_breadcrumb: Optional[BreadcrumbTraceEmitter] = None
@@ -3277,15 +3283,12 @@ class ModelBuilder:
 
     def get_unresolved_staging_collision_file_ids(self) -> set[str]:
         """Return a copy of collision roots computed for the cached model."""
-        if self.__cached_model is None:
-            return set()
-        return set(self.__cached_unresolved_staging_collision_file_ids)
+        return set(self.__cached_staging_collision_coverage) if self.__cached_model is not None else set()
 
     def get_terminalizable_staging_collision_file_ids(self) -> set[str]:
         """Return cached collision roots with complete remote leaf coverage."""
-        if self.__cached_model is None:
-            return set()
-        return set(self.__cached_terminalizable_staging_collision_file_ids)
+        return _terminalizable_collision_ids(self.__cached_staging_collision_coverage) \
+            if self.__cached_model is not None else set()
 
     def has_verified_staging_collision_remote_identity(
             self, file_id: str, *, claimed_paths: Optional[tuple[str, ...]] = None,
@@ -3310,7 +3313,7 @@ class ModelBuilder:
             if not claimed_paths:
                 return False
         elif self.__cached_model is None or (
-                claimed_paths is None and file_id not in self.__cached_terminalizable_staging_collision_file_ids
+                claimed_paths is None and not self.__cached_staging_collision_coverage.get(file_id)
         ):
             return False
         remote_root = self.__remote_file(file_id)
@@ -5554,8 +5557,8 @@ class ModelBuilder:
                 diagnostic_target_root_ids=diagnostic_target_root_ids,
                 private_completion_coverage=staged.complete_local_coverage_file_ids,
             )
-            staged.unresolved_staging_collision_file_ids = partial.get_unresolved_staging_collision_file_ids()
-            staged.terminalizable_staging_collision_file_ids = partial.get_terminalizable_staging_collision_file_ids()
+            staged.staging_collision_coverage = partial.__cached_staging_collision_coverage.copy() \
+                if partial.__cached_model is not None else {}
             staged.recent_live_transfer_snapshots = dict(partial.__recent_live_transfer_snapshots)
             staged.retained_stopped_transfer_snapshots = dict(partial.__retained_stopped_transfer_snapshots)
 
@@ -5617,7 +5620,6 @@ class ModelBuilder:
         self.__record_local_inventory_after_pair_source_commit(
             pair_build.path_pair_id, local_sources_changed,
         )
-        selected_pair_ids = {pair_build.path_pair_id}
         selected_root_ids = set(pair_build.previous_local_files).union(pair_build.previous_remote_files)
         selected_root_ids.update(pair_build.local_files)
         selected_root_ids.update(pair_build.remote_files)
@@ -5632,14 +5634,10 @@ class ModelBuilder:
             target.update({key: snapshot for key, snapshot in staged.items() if relevant(key, snapshot)})
         replace_snapshots(self.__recent_live_transfer_snapshots, pair_build.recent_live_transfer_snapshots)
         replace_snapshots(self.__retained_stopped_transfer_snapshots, pair_build.retained_stopped_transfer_snapshots)
-        self.__cached_unresolved_staging_collision_file_ids = {
-            file_id for file_id in self.__cached_unresolved_staging_collision_file_ids
-            if self.__file_id_path_pair_id(file_id) not in selected_pair_ids
-        }.union(pair_build.unresolved_staging_collision_file_ids)
-        self.__cached_terminalizable_staging_collision_file_ids = {
-            file_id for file_id in self.__cached_terminalizable_staging_collision_file_ids
-            if self.__file_id_path_pair_id(file_id) not in selected_pair_ids
-        }.union(pair_build.terminalizable_staging_collision_file_ids)
+        self.__cached_staging_collision_coverage = {
+            file_id: complete for file_id, complete in self.__cached_staging_collision_coverage.items()
+            if self.__file_id_path_pair_id(file_id) != pair_build.path_pair_id
+        } | pair_build.staging_collision_coverage
         self.__unknown_local_path_pair_ids = set(pair_build.unknown_local_path_pair_ids)
         consumed_tokens = set(pair_build.invalidation_tokens)
         consumed_tokens.update(applied_invalidation_tokens or set())
@@ -7069,8 +7067,7 @@ class ModelBuilder:
         self.__direct_progress_active_scan_blocked_root_file_ids.clear()
         self.__direct_progress_structural_blocked_root_file_ids.clear()
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_CLEAR)
-        self.__cached_unresolved_staging_collision_file_ids.clear()
-        self.__cached_terminalizable_staging_collision_file_ids.clear()
+        self.__cached_staging_collision_coverage.clear()
 
     def has_changes(self) -> bool:
         """
@@ -7577,14 +7574,14 @@ class ModelBuilder:
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
         candidate_local_source_origins: dict[str, str] = {}
-        self.__cached_unresolved_staging_collision_file_ids = set()
+        unresolved_collisions = set()
         for file_id, local_file in effective_local_files.items():
             origin, has_collision = self.__classify_rendered_local_origin(local_file)
             candidate_local_source_origins[file_id] = origin
             if has_collision:
-                self.__cached_unresolved_staging_collision_file_ids.add(file_id)
-        self.__cached_terminalizable_staging_collision_file_ids = set()
-        for file_id in self.__cached_unresolved_staging_collision_file_ids:
+                unresolved_collisions.add(file_id)
+        self.__cached_staging_collision_coverage = {}
+        for file_id in unresolved_collisions:
             leaf_observer = None
             if input_witness is not None and file_id in input_witness.get("priority_roots", ()):
                 def capture_cached_collision_leaf(
@@ -7630,10 +7627,10 @@ class ModelBuilder:
                     except Exception:
                         pass
                 leaf_observer = capture_cached_collision_leaf
-            if effective_local_covers_completion(
-                    self.__remote_file(file_id), effective_local_files.get(file_id),
-                    terminal_collision=True, collision_leaf_observer=leaf_observer):
-                self.__cached_terminalizable_staging_collision_file_ids.add(file_id)
+            self.__cached_staging_collision_coverage[file_id] = effective_local_covers_completion(
+                self.__remote_file(file_id), effective_local_files.get(file_id),
+                terminal_collision=True, collision_leaf_observer=leaf_observer,
+            )
         all_file_ids: set[str] = set(effective_local_files).union(remote_files)
         for status_file_id, status in self.__lftp_statuses.items():
             if status_file_id not in all_file_ids and \
@@ -7700,7 +7697,7 @@ class ModelBuilder:
                 remote, local, build_local_predicate_cache
             )
             if (local is not None and local.is_dir and local.has_staging_origin is True and
-                    file_id not in self.__cached_unresolved_staging_collision_file_ids and
+                    file_id not in self.__cached_staging_collision_coverage and
                     model_file.complete_local_coverage is True and
                     not self.__has_staging_ambiguity_descendant(
                         local, candidate_final_provenance=True)):
