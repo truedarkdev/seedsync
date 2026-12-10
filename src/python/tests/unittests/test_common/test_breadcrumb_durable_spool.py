@@ -2761,32 +2761,34 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
     def test_mark_incomplete_returns_inmemory_unavailable_when_persistence_fails(self):
         if os.name == "nt":
             self.skipTest("POSIX unavailable offline-retrieval contract")
-        with tempfile.TemporaryDirectory() as path:
+
+        writer_waiting = threading.Event()
+        release_writer = threading.Event()
+        publish_periodically = "_BreadcrumbDurableSpool__publish_health_if_due"
+        publish_health = getattr(BreadcrumbDurableSpool, publish_periodically)
+
+        def wait_before_publish(spool):
+            writer_waiting.set()
+            if not release_writer.wait(5.0):
+                raise TimeoutError("test did not release the health writer")
+            return publish_health(spool)
+
+        # Marking the spool wakes the writer. Hold periodic publication so
+        # the test observes only the timeout caller's in-memory transition.
+        with tempfile.TemporaryDirectory() as path, patch.object(
+                BreadcrumbDurableSpool, publish_periodically, wait_before_publish):
             spool = BreadcrumbDurableSpool(
                 path, batch_size=1, flush_interval_seconds=0.01,
             )
             try:
-                deadline = time.monotonic() + 2.0
-                health = spool.snapshot()
-                sidecar = None
+                self.assertTrue(writer_waiting.wait(2.0))
+                self.assertTrue(spool.snapshot()["session_boundary_written"])
                 health_path = os.path.join(path, "breadcrumbs.health.json")
-                while (
-                    not health.get("session_boundary_written")
-                    or sidecar is None
-                    or not sidecar.get("session_boundary_written")
-                    or sidecar.get("offline_retrieval") != "valid"
-                ) and time.monotonic() < deadline:
-                    time.sleep(0.005)
-                    health = spool.snapshot()
-                    try:
-                        with open(health_path, encoding="utf-8") as handle:
-                            sidecar = json.load(handle)
-                    except (FileNotFoundError, OSError, ValueError):
-                        sidecar = None
-                self.assertTrue(health["session_boundary_written"])
-                self.assertIsNotNone(sidecar)
                 with open(health_path, "rb") as handle:
                     before_sidecar = handle.read()
+                sidecar = json.loads(before_sidecar)
+                self.assertTrue(sidecar["session_boundary_written"])
+                self.assertEqual("valid", sidecar["offline_retrieval"])
 
                 calls = {}
 
@@ -2835,6 +2837,7 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 ):
                     self.assertEqual(0, calls.get(name, 0), name)
             finally:
+                release_writer.set()
                 spool.close(timeout=2.0)
 
     def test_direct_details_bound_mapping_iteration_without_full_copy(self):
