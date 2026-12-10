@@ -3,7 +3,7 @@
 import os
 import logging
 from datetime import datetime
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -5682,17 +5682,16 @@ class ModelBuilder:
         # reject whenever either the old or staged selected local bucket shares
         # an arbitration key with another pair.  The maintained count keeps
         # this proof bounded even with a large unrelated source set.
-        selected_local_keys = {
-            key for local_file in list(current_local.values()) + list(local_files.values())
+        selected_old_counts = Counter(
+            key for local_file in current_local.values()
+            if (key := self.__local_root_name_key(local_file, path_pair_id)) is not None
+        )
+        selected_local_keys = selected_old_counts.keys() | {
+            key for local_file in local_files.values()
             if (key := self.__local_root_name_key(local_file, path_pair_id)) is not None
         }
-        for key in selected_local_keys:
-            selected_old_count = sum(
-                1 for local_file in current_local.values()
-                if self.__local_root_name_key(local_file, path_pair_id) == key
-            )
-            if self.__local_root_name_counts.get(key, 0) > selected_old_count:
-                return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_LOCAL_ROOT_ARBITRATION)
+        if any(self.__local_root_name_counts.get(key, 0) > selected_old_counts[key] for key in selected_local_keys):
+            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_LOCAL_ROOT_ARBITRATION)
         source_ids = set(next_sources)
         if any(
                 status.path_pair_id == path_pair_id and status.file_id not in source_ids

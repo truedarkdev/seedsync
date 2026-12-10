@@ -1288,6 +1288,44 @@ class TestModelBuilder(unittest.TestCase):
         self.assertIs(untouched_before, live_model.get_file(second_id))
         self.assertFalse(self.model_builder.has_changes())
 
+    def test_authoritative_pair_proof_visits_each_selected_local_root_once(self):
+        builder = ModelBuilder()
+        builder.set_local_root_paths({"pair-a": "/local-a", "pair-b": "/local-b"})
+
+        def local_root(name, scope, size):
+            root = SystemFile(name, size, False)
+            root.path_pair_id = scope
+            return root
+
+        selected = [local_root(f"root-{index}", "pair-a", 10) for index in range(8)]
+        peer = local_root("root-0", "pair-b", 20)
+        incoming = [local_root(root.name, "pair-a", 11) for root in selected]
+        builder.set_local_files([*selected, peer])
+        live_model = builder.build_model()
+        peer_id = ModelFile.build_file_id(peer.name, "pair-b")
+        peer_before = live_model.get_file(peer_id)
+        local_root_key = builder._ModelBuilder__local_root_name_key
+
+        with patch.object(builder, "_ModelBuilder__local_root_name_key", wraps=local_root_key) as visits:
+            pair_build = builder.build_authoritative_pair_roots(
+                "pair-a", incoming, [], set(), defer_render=True,
+            )
+            prepare_visits = visits.call_count
+        self.assertIsNotNone(pair_build)
+        assert pair_build is not None
+        builder.render_authoritative_pair_if_current(pair_build)
+        with patch.object(builder, "_ModelBuilder__local_root_name_key", wraps=local_root_key) as visits:
+            self.assertTrue(builder.authorize_authoritative_pair_delta(live_model.has_root_file, pair_build))
+            authorize_visits = visits.call_count
+
+        for candidate in incoming:
+            file_id = ModelFile.build_file_id(candidate.name, "pair-a")
+            live_model.update_file(pair_build.model.get_file(file_id))
+        builder.adopt_authoritative_pair_delta(live_model, pair_build)
+        self.assertIs(peer_before, live_model.get_file(peer_id))
+        self.assertLessEqual(prepare_visits, len(selected) + len(incoming))
+        self.assertLessEqual(authorize_visits, len(selected) + len(incoming))
+
     def test_authoritative_pair_build_falls_back_for_cross_pair_local_root_arbitration(self):
         for other_is_managed in (True, False):
             with self.subTest(other_is_managed=other_is_managed):
