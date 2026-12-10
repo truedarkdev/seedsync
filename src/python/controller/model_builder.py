@@ -9345,8 +9345,12 @@ class ModelBuilder:
                     trusted_split_completion = self.__trees_have_verified_complete_remote_identity(
                         remote, local
                     )
-                    if has_downloadable_children and (all_downloaded or trusted_split_completion) and \
-                            effective_local_covers_completion(remote, local):
+                    # The verified tree already covers every remote leaf and
+                    # permits only extras without staging or collision evidence.
+                    if has_downloadable_children and (
+                            trusted_split_completion or
+                            (all_downloaded and effective_local_covers_completion(remote, local))
+                    ):
                         model_file.state = ModelFile.State.DOWNLOADED
                         if trusted_split_completion and status is None and not is_stopped:
                             arbitration_source = "staging_completion_without_live_status"

@@ -7673,7 +7673,9 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local_root])
 
         self.assertTrue(self.model_builder.has_verified_complete_staging_remote_identity("release"))
-        split = self.model_builder.build_model().get_file("release")
+        with patch("controller.model_builder.effective_local_covers_completion") as compatibility_coverage:
+            split = self.model_builder.build_model().get_file("release")
+        compatibility_coverage.assert_not_called()
         self.assertEqual(ModelFile.State.DOWNLOADED, split.state)
         self.assertTrue(split.complete_local_coverage)
         self.assertTrue(split.final_move_pending)
