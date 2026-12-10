@@ -2726,18 +2726,34 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 collector.close(timeout=2.0)
 
     def test_permission_enforcement_failure_writes_no_durable_files(self):
+        release = threading.Event()
+        boundary_name = "_BreadcrumbDurableSpool__publish_session_boundary"
+        publish_boundary = getattr(BreadcrumbDurableSpool, boundary_name)
+
+        def publish_after_enqueue(spool):
+            if not release.wait(2.0):
+                raise TimeoutError("test did not release the session boundary")
+            return publish_boundary(spool)
+
         with tempfile.TemporaryDirectory() as path:
             with patch(
                 "common.breadcrumb_trace.os.chmod",
                 side_effect=PermissionError("permission enforcement denied"),
-            ):
+            ), patch.object(BreadcrumbDurableSpool, boundary_name, publish_after_enqueue):
                 spool = BreadcrumbDurableSpool(
                     path,
                     batch_size=1,
                     flush_interval_seconds=0.01,
                 )
-                self.assertTrue(spool.enqueue({"source": "worker", "message": "blocked"}, False))
-                health = spool.close(timeout=2.0)
+                try:
+                    self.assertTrue(spool.enqueue({"source": "worker", "message": "blocked"}, False))
+                finally:
+                    release.set()
+                    health = spool.close(timeout=2.0)
+            self.assertEqual(1, health["accepted"])
+            self.assertEqual(1, health["normal_lost"])
+            self.assertEqual(0, health["written"])
+            self.assertFalse(health["session_boundary_written"])
             self.assertIn(health["last_error_class"], {"health_publish_failure", "permission_denied"})
             self.assertFalse(os.path.exists(os.path.join(path, "breadcrumbs.jsonl")))
             self.assertFalse(os.path.exists(os.path.join(path, "breadcrumbs.health.json")))
