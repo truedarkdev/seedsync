@@ -17883,7 +17883,7 @@ class TestController(unittest.TestCase):
             command, root.file_id, "fixture-pair", phase="rescan", scoped_rescan_attempts=1,
         )
         self.controller._Controller__deferred_queue_intents[root.file_id] = intent
-        self.controller._Controller__queue_collision_preflight = lambda _file, _command, current: (
+        self.controller._Controller__queue_collision_preflight = lambda _file, _command, current, **_: (
             "reject", "collision_not_terminalizable", current,
         )
 
@@ -17973,7 +17973,7 @@ class TestController(unittest.TestCase):
                     command, root.file_id, "fixture-pair", phase="rescan", scoped_rescan_attempts=1,
                 )
                 self.controller._Controller__deferred_queue_intents[root.file_id] = intent
-                self.controller._Controller__queue_collision_preflight = lambda _file, _command, current: (
+                self.controller._Controller__queue_collision_preflight = lambda _file, _command, current, **_: (
                     "reject", "collision_not_terminalizable", current,
                 )
 
@@ -21517,6 +21517,30 @@ class TestController(unittest.TestCase):
             self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             queue_callback.on_failure.assert_called_once()
             self.controller._Controller__shutdown_collision_compare_worker()
+
+    def test_queue_preflight_only_reuses_same_scope_clear_model_before_new_claim(self):
+        root = ModelFile("sample-directory", True)
+        root.path_pair_id = "selected"
+        command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id)
+        builder = self.controller._Controller__model_builder
+        read_collision = builder.has_unresolved_staging_collision
+        read_collision.side_effect = RuntimeError("authority unavailable")
+        preflight = self.controller._Controller__queue_collision_preflight
+
+        self.assertEqual(("clear", "no_unresolved_collision", None),
+                         preflight(root, command, None, known_clear_file_id=root.file_id))
+        read_collision.assert_not_called()
+        peer = ModelFile.build_file_id(root.name, "peer")
+        self.assertEqual(("reject", "collision_authority_unknown", None),
+                         preflight(root, command, None, known_clear_file_id=peer))
+        read_collision.assert_called_once_with(root.file_id)
+
+        # A newly pending private comparison can invalidate clear model
+        # evidence even though it has yet to produce a scan-visible collision.
+        self.controller._Controller__collision_compare_future = Future()
+        self.assertEqual(("reject", "collision_claim_identity_unknown", None),
+                         preflight(root, command, None, known_clear_file_id=root.file_id))
+        read_collision.assert_called_once_with(root.file_id)
 
     def test_queue_stop_failed_restore_stays_terminal_when_already_stopped(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from lftp import LftpError
 from model import ModelFile
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from system import SystemFile
 
     from .controller import Controller, _FolderQueueAuthority
-    from .model_builder import QueueStagingLeaf
+    from .model_builder import ModelBuilder, QueueStagingLeaf
     from .placement_boundary import ChildPublicationBoundary
 
 
@@ -86,6 +86,29 @@ class QueueRoute(Enum):
     NEEDS_SCAN = auto()
     NESTED_DIRECTORY = auto()
     COLLISION_PREFLIGHT = auto()
+
+
+class QueueCollisionObservation(NamedTuple):
+    state: Literal["unknown", "present", "absent"] = "unknown"
+    unresolved: bool = False
+    terminalizable: bool = False
+    authoritative_clear: bool = False
+
+
+def observe_queue_collision(file_id: str, builder: ModelBuilder) -> QueueCollisionObservation:
+    """Keep useful diagnostics while distinguishing an exact cleared model root."""
+    unresolved = False
+    try:
+        raw_unresolved = builder.has_unresolved_staging_collision(file_id)
+        unresolved = bool(raw_unresolved)
+        terminalizable_ids = builder.get_terminalizable_staging_collision_file_ids()
+        terminalizable = file_id in terminalizable_ids
+    except Exception:
+        return QueueCollisionObservation(unresolved=unresolved)
+    return QueueCollisionObservation(
+        "present" if unresolved else "absent", unresolved, terminalizable,
+        raw_unresolved is False and isinstance(terminalizable_ids, (set, frozenset)),
+    )
 
 
 class QueueSubmission(Enum):

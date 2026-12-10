@@ -2,9 +2,35 @@ from unittest.mock import Mock
 
 import pytest
 
-from controller.queue_admission import QueueStagingAuthority, QueueSubmission, invoke_queue, queue_transport_refusal
+from controller.queue_admission import (
+    QueueCollisionObservation, QueueStagingAuthority, QueueSubmission, invoke_queue, observe_queue_collision,
+    queue_transport_refusal,
+)
 from lftp import LftpError
 from transfer import RcloneTransferError
+
+
+@pytest.mark.parametrize(("unresolved", "terminalizable_ids", "expected"), [
+    (False, set(), QueueCollisionObservation("absent", False, False, True)),
+    (True, {"owned"}, QueueCollisionObservation("present", True, True)),
+    (0, set(), QueueCollisionObservation("absent")),
+    (False, [], QueueCollisionObservation("absent")),
+    (False, RuntimeError("unavailable"), QueueCollisionObservation()),
+    (True, RuntimeError("unavailable"), QueueCollisionObservation(unresolved=True)),
+])
+def test_queue_collision_observation_distinguishes_authority_from_diagnostics(
+        unresolved, terminalizable_ids, expected,
+):
+    builder = Mock()
+    builder.has_unresolved_staging_collision.return_value = unresolved
+    if isinstance(terminalizable_ids, Exception):
+        builder.get_terminalizable_staging_collision_file_ids.side_effect = terminalizable_ids
+    else:
+        builder.get_terminalizable_staging_collision_file_ids.return_value = terminalizable_ids
+
+    assert observe_queue_collision("owned", builder) == expected
+    builder.has_unresolved_staging_collision.assert_called_once_with("owned")
+    builder.get_terminalizable_staging_collision_file_ids.assert_called_once_with()
 
 
 @pytest.mark.parametrize(("asynchronous", "returned", "expected"), [

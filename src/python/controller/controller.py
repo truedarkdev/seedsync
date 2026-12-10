@@ -68,9 +68,9 @@ from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
 )
 from .queue_admission import (
-    ChildQueueGuard, LftpQueueResult as _LftpQueueResult, QueueGuard, QueueRoute,
-    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue, plan_queue,
-    queue_transport_refusal, submit_queue,
+    ChildQueueGuard, LftpQueueResult as _LftpQueueResult, QueueCollisionObservation, QueueGuard, QueueRoute,
+    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue,
+    observe_queue_collision, plan_queue, queue_transport_refusal, submit_queue,
 )
 from .queue_retry import (
     DeferredQueueRetirement, DeferredQueueState, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait, RescanRefusal,
@@ -749,9 +749,7 @@ class _QueueTransportAdmission:
     pending_completion: bool
     stop_boundary: bool
     local_root_proven: bool
-    collision_observation: str
-    collision_observed: bool
-    collision_terminalizable: bool
+    collision: QueueCollisionObservation
     deferred_intent: DeferredQueueIntent | None
 
 
@@ -12737,6 +12735,7 @@ class Controller:
     def __queue_collision_preflight(
             self, file: ModelFile, command: "Controller.Command",
             intent: Optional[DeferredQueueIntent],
+            *, known_clear_file_id: str | None = None,
     ) -> tuple[str, str, Optional[DeferredQueueIntent]]:
         """Settle a stopped-root collision before exclusions or LFTP."""
         preparation = getattr(self, "_Controller__collision_preparation", None)
@@ -12799,13 +12798,18 @@ class Controller:
                 if future is not None and not future.done():
                     return self.__queue_collision_wait(intent, command)
                 return self.__queue_collision_move(file, command, intent)
-        try:
-            unresolved = self.__model_builder.has_unresolved_staging_collision(file.file_id)
-            terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-            if type(unresolved) is not bool or not isinstance(terminalizable_ids, (set, frozenset)):
-                raise TypeError("collision authority unavailable")
-        except Exception:
-            return "reject", "collision_authority_unknown", intent
+        if intent is None and known_clear_file_id == file.file_id:
+            # A resumed Stage wait already checked this exact model root in
+            # the same work turn. The claim and rescan fences above still run.
+            unresolved, terminalizable_ids = False, frozenset()
+        else:
+            try:
+                unresolved = self.__model_builder.has_unresolved_staging_collision(file.file_id)
+                terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
+                if type(unresolved) is not bool or not isinstance(terminalizable_ids, (set, frozenset)):
+                    raise TypeError("collision authority unavailable")
+            except Exception:
+                return "reject", "collision_authority_unknown", intent
         if not unresolved:
             batch = intent.collision_leaf_batch if intent is not None else None
             if batch is not None:
@@ -13987,9 +13991,9 @@ class Controller:
             "dispatch_mode": "async" if launch.asynchronous else "sync",
             "operation_sequence_present": type(sequence) is int,
             "explicit_stop": launch.stopped_marked,
-            "collision_observation": transport.collision_observation,
-            "collision_unresolved": transport.collision_observed,
-            "collision_terminalizable": transport.collision_terminalizable,
+            "collision_observation": transport.collision.state,
+            "collision_unresolved": transport.collision.unresolved,
+            "collision_terminalizable": transport.collision.terminalizable,
             "exclusions_present": exclusions,
         })
         submission, error_text = invoke_queue(launch.invoke, asynchronous=launch.asynchronous)
@@ -14282,17 +14286,8 @@ class Controller:
             deferred_queue_intent.staging_scan_wait is not None else None
         # A waiting staging Queue uses this early authority check. Ordinary
         # Queue reads collision authority later, in preflight.
-        collision_observation = "unknown"
-        collision_observed = False
-        collision_terminalizable = False
-        if staging_owner is not None or self.queue_http_wait_trace_enabled():
-            try:
-                collision_observed = bool(self.__model_builder.has_unresolved_staging_collision(file.file_id))
-                terminalizable_ids = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-                collision_terminalizable = file.file_id in terminalizable_ids
-                collision_observation = "present" if collision_observed else "absent"
-            except Exception:
-                collision_observation = "unknown"
+        collision = observe_queue_collision(file.file_id, self.__model_builder) \
+            if staging_owner is not None or self.queue_http_wait_trace_enabled() else QueueCollisionObservation()
         local_root_scan_proof_current = self.__has_current_local_root_scan_proof(file)
         if command.origin == "manual" and not local_root_scan_proof_current and file.is_dir and \
                 not self.is_path_pair_reconciled(file.path_pair_id):
@@ -14307,9 +14302,9 @@ class Controller:
             "already_active": already_active,
             "already_dispatched": already_dispatched,
             "retry_after_ambiguity": retry_after_ambiguity,
-            "collision_observation": collision_observation,
-            "collision_unresolved": collision_observed,
-            "collision_terminalizable": collision_terminalizable,
+            "collision_observation": collision.state,
+            "collision_unresolved": collision.unresolved,
+            "collision_terminalizable": collision.terminalizable,
             "local_root_scan_proof_current": local_root_scan_proof_current,
             "remote_available": file.remote_size is not None,
             "transferable_remote_content": file.remote_has_transferable_content,
@@ -14325,7 +14320,7 @@ class Controller:
             path_pair_reconciled=self.is_path_pair_reconciled,
         )
         if staging_owner is not None and (route is not QueueRoute.COLLISION_PREFLIGHT or stop_boundary or
-                                          collision_observation != "absent" or
+                                          collision.state != "absent" or
                                           self._has_active_collision_comparison(file.full_path, file.path_pair_id)):
             self.__fail_deferred_queue_intent(staging_owner, "staging_ownership_changed")
             return None
@@ -14364,6 +14359,7 @@ class Controller:
             return None
         preflight_outcome, preflight_reason, deferred_queue_intent = self.__queue_collision_preflight(
             file, command, None if staging_owner is not None else deferred_queue_intent,
+            known_clear_file_id=file.file_id if staging_owner is not None and collision.authoritative_clear else None,
         )
         if preflight_outcome == "deferred":
             assert deferred_queue_intent is not None
@@ -14397,9 +14393,9 @@ class Controller:
                 intent_settlement_succeeded=intent_settlement_succeeded,
                 intent_phase=intent_phase, intent_scoped_rescan_attempts=intent_attempts,
                 collision_claim_present=collision_claim_present, collision_future_present=collision_future_present,
-                collision_observation=collision_observation,
-                collision_unresolved=collision_observed if collision_observation != "unknown" else None,
-                collision_terminalizable=collision_terminalizable if collision_observation != "unknown" else None,
+                collision_observation=collision.state,
+                collision_unresolved=collision.unresolved if collision.state != "unknown" else None,
+                collision_terminalizable=collision.terminalizable if collision.state != "unknown" else None,
             )
             fail(command, "Queue preflight is not safe", 409, file)
             return None
@@ -14408,9 +14404,7 @@ class Controller:
             pending_completion=pending_completion_recovery,
             stop_boundary=stop_boundary,
             local_root_proven=local_root_scan_proof_current,
-            collision_observation=collision_observation,
-            collision_observed=collision_observed,
-            collision_terminalizable=collision_terminalizable,
+            collision=collision,
             deferred_intent=staging_owner or deferred_queue_intent,
         )
 
