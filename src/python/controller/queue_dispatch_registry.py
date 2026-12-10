@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from lftp import LftpJobStatus
 
+from .queue_admission import QueueGuard, StagingQueueGuard
 from .queue_status_reconciliation import (
     QueueAcknowledgement, QueueDisposition, acknowledge_queue_status, latest_queue_operations,
 )
@@ -16,7 +17,7 @@ from .queue_status_reconciliation import (
 if TYPE_CHECKING:
     from system import SystemFile
 
-    from .controller import DownloadStartLifecycleEntry, _FolderQueueAuthority, _GuardedChildQueue, _GuardedStagingQueue
+    from .controller import DownloadStartLifecycleEntry, _FolderQueueAuthority
     from .controller_persist import FolderIntentWrite
     from .lftp_operation_settlement import LftpOperation
 
@@ -48,8 +49,7 @@ class PendingQueueDispatch:
     child_resume_phase: str = "admitted"
     child_resume_job: tuple[int, str] | None = None
     child_resume_retired_at: datetime | None = None
-    guarded_child: _GuardedChildQueue | None = None
-    guarded_staging: _GuardedStagingQueue | None = None
+    queue_guard: QueueGuard | None = None
     status_lifecycle_recorded: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None
     folder_queue_authority: _FolderQueueAuthority | None = None
@@ -57,6 +57,10 @@ class PendingQueueDispatch:
     folder_resume_before_write: tuple[str, str] | None = None
     final_folder: PendingFinalFolderQueue | None = None
     download_start_before: DownloadStartLifecycleEntry | None = None
+
+    def take_guard(self) -> QueueGuard | None:
+        guard, self.queue_guard = self.queue_guard, None
+        return guard
 
 
 @dataclass(frozen=True)
@@ -170,7 +174,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
     ) -> Iterator[QueueStatusObservation]:
         idle_operations = None
         for file_id, dispatch in tuple(self._pending.items()):
-            if dispatch.guarded_staging is not None:
+            if isinstance(dispatch.queue_guard, StagingQueueGuard):
                 continue
             if idle_operations is None:
                 idle_operations = latest_queue_operations(operations) if not statuses.active_ids else {}

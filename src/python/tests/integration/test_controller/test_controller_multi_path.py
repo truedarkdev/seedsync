@@ -30,6 +30,7 @@ from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
+from controller.queue_admission import StagingQueueGuard
 from controller.scan import ScannerProcess
 from lftp import Lftp, LftpJobStatus
 from model import ModelError, ModelFile
@@ -423,7 +424,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
         def observe_submit(verb, run, file_id=None, *args, **kwargs):
             if verb == "queue" and file_id == selected_id:
-                self.assertIsNotNone(kwargs["pending_dispatch"].guarded_staging)
+                self.assertIsInstance(kwargs["pending_dispatch"].queue_guard, StagingQueueGuard)
                 controller._release_move_attempt(child_id, reservation)
                 if destination.exists():
                     self.assertNotIn(selected_id, ControllerPersist.from_file(destination).folder_resume_intents)

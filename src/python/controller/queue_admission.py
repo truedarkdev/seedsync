@@ -2,10 +2,46 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from model import ModelFile
+
+if TYPE_CHECKING:
+    from system import SystemFile
+
+    from .controller import Controller, _FolderQueueSource
+    from .model_builder import QueueStagingLeaf
+    from .placement_boundary import ChildPublicationBoundary
+
+
+@dataclass(frozen=True)
+class _QueueGuard:
+    command: Controller.Command
+    file: ModelFile
+    stopped_marked: bool
+    new_lifecycle: bool
+
+
+@dataclass(frozen=True)
+class ChildQueueGuard(_QueueGuard):
+    boundary: ChildPublicationBoundary
+    target = "child"
+
+
+@dataclass(frozen=True)
+class StagingQueueGuard(_QueueGuard):
+    leaves: tuple[QueueStagingLeaf, ...]
+    remote_root: SystemFile | None
+    refresh_generation: int
+    deadline: float | None
+    final_path: str | None
+    restart_source: _FolderQueueSource | None = None
+    target = "folder"
+
+
+QueueGuard = ChildQueueGuard | StagingQueueGuard
 
 
 class QueueRoute(Enum):

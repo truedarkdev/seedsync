@@ -70,6 +70,12 @@ class NativeChildPlacement:
         self._receipt: NativeRenameReceipt | None = None
         self._handoff: Future[None] | None = None
 
+    @property
+    def custody_paths(self) -> tuple[str, str]:
+        # Retain the canonical paths at admission, even if a configured root
+        # is later redirected. The current binding is checked before work.
+        return self.binding.context[2], self.binding.context[3]
+
     def poll(self) -> NativeChildStep:
         if self._rename is not None:
             return NativeChildStep.RENAME_READY if self._rename.done() else NativeChildStep.WAITING
@@ -283,21 +289,41 @@ class NativeChildScope:
         return retirement_journal.native_marker_name(ModelFile.build_file_id(self.root, self.pair_id), self.file_id)
 
     @classmethod
-    def from_record(cls, name: str, record: retirement_journal.RetirementRecord) -> NativeChildScope:
+    def from_record(
+            cls, path: str, record: retirement_journal.RetirementRecord,
+    ) -> tuple[NativeChildScope, NativeRenameBinding]:
         if record["version"] not in (4, 5):
             raise ValueError("unexpected pending native record version")
-        file_id = record["context"][0]
+        context = record["context"]
+        if not isinstance(context, list) or len(context) != 5:
+            raise ValueError("missing native placement context")
+        file_id, remote, canonical_source, canonical_final, roots = context
+        if not isinstance(roots, list) or len(roots) != 2:
+            raise ValueError("invalid native placement roots")
         pair_id, child = json.loads(file_id)
-        if not isinstance(pair_id, str) or not isinstance(child, str):
-            raise ValueError("invalid child identity")
+        if (not isinstance(pair_id, str) or not isinstance(child, str)
+                or not (remote is None or isinstance(remote, str))):
+            raise ValueError("invalid native placement identity")
         scope = cls(pair_id, child)
         parts = move_path_parts(child)
         directory = record["version"] == 5
+        source_kind = stat.S_IFDIR if directory else stat.S_IFREG
         if (parts is None or directory != scope.directory or child != "/".join(parts)
-                or (directory and not stat.S_ISDIR(record["source_identity"][2]))
-                or scope.file_id != file_id or scope.marker_name != name):
+                or stat.S_IFMT(record["source_identity"][2]) != source_kind
+                or scope.file_id != file_id or scope.marker_name != os.path.basename(path)):
             raise ValueError("pending native name does not match its scope")
-        return scope
+        stage, final = roots
+        source, destination = record["source"], record["destination"]
+        for side, root, leaf, canonical in (
+                ("staging", stage, source, canonical_source), ("final", final, destination, canonical_final),
+        ):
+            authority = record["root_authority"][side]
+            canonical_root = authority["canonical_path"]
+            if (not os.path.isabs(root) or not os.path.isabs(canonical_root)
+                    or root != authority["configured_path"] or leaf != os.path.join(root, *parts)
+                    or canonical != os.path.join(canonical_root, *parts)):
+                raise ValueError("pending native paths do not match their scope")
+        return scope, NativeRenameBinding(path, context, source, destination, (stage, final), directory)
 
 
 @dataclass(frozen=True)
@@ -316,7 +342,7 @@ _Authority = TypeVar("_Authority")
 @dataclass
 class NativeChildAttempt(Generic[_Authority]):
     scope: NativeChildScope
-    placement: NativeChildPlacement | None = None
+    placement: NativeChildPlacement
     authority: _Authority | None = None
     reservation: object | None = None
     fence: NativeChildScanFence | None = None
@@ -328,7 +354,7 @@ class NativeChildAttempt(Generic[_Authority]):
         return command
 
     def preparing(self) -> bool:
-        return self.placement is not None and self.placement.owns_preparation()
+        return self.placement.owns_preparation()
 
     def needs_fence(self, scanner: object, session: str) -> bool:
         return not self.preparing() and (self.fence is None or not self.fence.matches(scanner, session))
@@ -339,13 +365,10 @@ class NativeChildAttempt(Generic[_Authority]):
         return first_failure
 
     def bind_current(self, binding: NativeRenameBinding | None) -> NativeChildStep | None:
-        move = self.placement
-        if binding is not None and (move is None or move.binding == binding):
-            if move is None:
-                self.placement = NativeChildPlacement(binding)
+        if self.placement.binding == binding:
             return None
-        if move is not None and move.has_rename_to_commit():
-            return move.discard_uncommitted()
+        if self.placement.has_rename_to_commit():
+            return self.placement.discard_uncommitted()
         return NativeChildStep.RETRY
 
 
@@ -357,7 +380,7 @@ class NativeChildInventoryChange(Enum):
 
 @dataclass(frozen=True)
 class _InventoryResult:
-    scopes: tuple[NativeChildScope, ...]
+    owners: tuple[tuple[NativeChildScope, NativeRenameBinding], ...]
     damaged: frozenset[str]
 
 
@@ -399,18 +422,19 @@ class _InventoryRead:
             if not self.cancelled.is_set():
                 wake()
             directory = os.path.dirname(self.config_path)
-            scopes, damaged = [], set()
+            owners, damaged = [], set()
             for name, root_key in self.names.items():
                 if self.cancelled.is_set():
                     self.result.set_result(None)
                     return
                 try:
-                    record = retirement_journal.read(os.path.join(directory, name))
+                    path = os.path.join(directory, name)
+                    record = retirement_journal.read(path)
                     if record is not None:
-                        scopes.append(NativeChildScope.from_record(name, record))
+                        owners.append(NativeChildScope.from_record(path, record))
                 except (OSError, ValueError, TypeError, KeyError, IndexError):
                     damaged.add(root_key)
-            self.result.set_result(_InventoryResult(tuple(scopes), frozenset(damaged)))
+            self.result.set_result(_InventoryResult(tuple(owners), frozenset(damaged)))
         except BaseException:
             self.result.set_result(None)
         finally:
@@ -458,8 +482,8 @@ class NativeChildRecovery(Generic[_Authority]):
     def find(self, file_id: str) -> NativeChildAttempt[_Authority] | None:
         return self._attempts.get(file_id)
 
-    def remember(self, scope: NativeChildScope) -> None:
-        self._attempts.setdefault(scope.file_id, NativeChildAttempt(scope))
+    def remember(self, scope: NativeChildScope, binding: NativeRenameBinding) -> None:
+        self._attempts.setdefault(scope.file_id, NativeChildAttempt(scope, NativeChildPlacement(binding)))
 
     def register(self, attempt: NativeChildAttempt[_Authority]) -> None:
         self._attempts[attempt.scope.file_id] = attempt
@@ -474,16 +498,14 @@ class NativeChildRecovery(Generic[_Authority]):
         if self._inventory is not None:
             self._inventory.cancelled.set()
         for attempt in self._attempts.values():
-            if attempt.placement is not None:
-                attempt.placement.close()
+            attempt.placement.close()
 
     def has_rename_permits(self) -> bool:
-        return any(attempt.placement is not None and attempt.placement.has_rename_permit()
-                   for _, attempt in self.snapshot())
+        return any(attempt.placement.has_rename_permit() for attempt in self._attempts.values())
 
     def retained_preparations(self, pair_id: str) -> int:
-        return sum(attempt.scope.pair_id == pair_id and attempt.placement is not None
-                   and attempt.placement.has_rename_to_commit() for attempt in self._attempts.values())
+        return sum(attempt.scope.pair_id == pair_id and attempt.placement.has_rename_to_commit()
+                   for attempt in self._attempts.values())
 
     def has_attempts(self) -> bool:
         return bool(self._attempts)
@@ -492,8 +514,7 @@ class NativeChildRecovery(Generic[_Authority]):
         if not self._attempts:
             return False
         paths = os.path.realpath(source), os.path.realpath(final)
-        return any(move is not None and move is not ignore
-                   and local_path_pairs_overlap((move.binding.source, move.binding.final), paths)
+        return any(move is not ignore and local_path_pairs_overlap(move.custody_paths, paths)
                    for move in (attempt.placement for attempt in self._attempts.values()))
 
     def refresh_inventory(
@@ -549,9 +570,9 @@ class NativeChildRecovery(Generic[_Authority]):
         result = pending.result.result()
         if result is None:
             return self._inventory_failed(now)
-        for scope in result.scopes:
+        for scope, binding in result.owners:
             if scope.file_id not in pending.retired:
-                self.remember(scope)
+                self.remember(scope, binding)
         return self._accept_inventory(result, now, pending.backing_roots.result())
 
     def _accept_inventory(
@@ -581,8 +602,10 @@ class NativeChildRecovery(Generic[_Authority]):
         parts = move_path_parts(path)
         if parts is None:
             return bool(self._damaged or self._unparsed)
-        if any(attempt.scope.directory and attempt.scope.pair_id == pair_id and attempt.scope.root == parts[0]
-               and (ignore is None or attempt.placement is not ignore) for attempt in self._attempts.values()):
+        child = "/".join(parts)
+        if any(attempt.scope.pair_id == pair_id and attempt.placement is not ignore
+               and (attempt.scope.child == child or (attempt.scope.directory and attempt.scope.root == parts[0]))
+               for attempt in self._attempts.values()):
             return True
         return self._needs_inventory(DamagedNativeRoot(pair_id, parts[0]), parts)
 

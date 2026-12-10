@@ -15,6 +15,7 @@ import pytest
 from controller import Controller
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
 from controller.placement_commands import PlacementCommandScope
+from controller.queue_admission import StagingQueueGuard
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp
 from model import Model, ModelFile
@@ -156,7 +157,8 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             enqueue(command)
             controller._Controller__process_commands()
             operation, = (op for op in controller._Controller__lftp_owner._operations if op.action == "queue")
-            assert operation.pending_dispatch.guarded_staging is not None
+            guard = operation.pending_dispatch.queue_guard
+            assert isinstance(guard, StagingQueueGuard)
             assert file_id not in controller._Controller__persist.folder_resume_intents
             if retry:
                 with controller._Controller__work_state_lock:
@@ -174,10 +176,11 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     controller._Controller__drain_lftp_operations()
                     if case == "retry-expired":
                         controller._Controller__drain_lftp_operations()
+                        assert operation.pending_dispatch.queue_guard is None
                         return
                     assert operation.future is not future
                     assert controller._Controller__pending_queues._pending[file_id] is operation.pending_dispatch
-                    assert operation.pending_dispatch.guarded_staging is not None
+                    assert operation.pending_dispatch.queue_guard is guard
                     assert controller._Controller__lftp_owner.status_future is None
                 results.append(operation.future.result(timeout=15))
                 assert status_future.result(timeout=1) == "peer work completed"
@@ -188,6 +191,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             with controller._Controller__work_state_lock:
                 controller._Controller__drain_lftp_operations()
                 controller._Controller__drain_lftp_operations()
+                assert operation.pending_dispatch.queue_guard is None
 
         controller.queue_command = drain
         verify = controller._Controller__queue_staging_plan_has_custody

@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
 import math
@@ -196,15 +196,15 @@ class _AuthoritativePairBuild:
     previous_remote_files: dict[str, SystemFile]
     local_files: dict[str, SystemFile]
     remote_files: dict[str, SystemFile]
-    model: Optional[Model]
     unknown_local_path_pair_ids: set[Optional[str]]
-    unresolved_staging_collision_file_ids: set[str]
-    terminalizable_staging_collision_file_ids: set[str]
-    recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
-    retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
-    complete_local_coverage_file_ids: set[str]
-    invalidation_tokens: frozenset[int]
     downloaded_timestamp_overlay_generation: int
+    invalidation_tokens: frozenset[int] = frozenset()
+    model: Optional[Model] = None
+    unresolved_staging_collision_file_ids: set[str] = field(default_factory=set)
+    terminalizable_staging_collision_file_ids: set[str] = field(default_factory=set)
+    recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
+    retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
+    complete_local_coverage_file_ids: set[str] = field(default_factory=set)
     render: Optional[Callable[["_AuthoritativePairBuild"], None]] = None
 
 
@@ -5485,41 +5485,53 @@ class ModelBuilder:
             return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_CROSS_PAIR_TOUCH)
         return True
 
+    @staticmethod
+    def __completed_pair_bucket(
+            pair_id: Optional[str], files: Optional[list[SystemFile]],
+            standing: dict[Optional[str], dict[str, SystemFile]],
+    ) -> dict[str, SystemFile]:
+        if files is None:
+            return dict(standing.get(pair_id, {}))
+        return {ModelBuilder.__root_file_id(file.name, pair_id): file for file in files if file.path_pair_id == pair_id}
+
+    def __capture_pair_replacement(
+            self, pair_id: Optional[str], local_files: dict[str, SystemFile], remote_files: dict[str, SystemFile],
+            unknown_local_ids: set[Optional[str]], *, invalidation_tokens: frozenset[int] = frozenset(),
+    ) -> _AuthoritativePairBuild:
+        return _AuthoritativePairBuild(
+            pair_id, dict(self.__local_files_by_pair.get(pair_id, {})),
+            dict(self.__remote_files_by_pair.get(pair_id, {})), local_files, remote_files,
+            unknown_local_ids, self.__downloaded_timestamp_overlay_generation, invalidation_tokens,
+        )
+
     def build_authoritative_pair_roots(
             self, path_pair_id: Optional[str], local_files: List[SystemFile],
             remote_files: List[SystemFile], unknown_local_path_pair_ids: Set[Optional[str]],
             diagnostic_target_root_ids: object = None, *, defer_render: bool = False,
     ) -> Optional[_AuthoritativePairBuild]:
         """Stage a complete pair replacement without mutating authoritative maps."""
-        next_local = {
-            self.__root_file_id(file.name, path_pair_id): file
-            for file in local_files if file.path_pair_id == path_pair_id
-        }
-        next_remote = {
-            self.__root_file_id(file.name, path_pair_id): file
-            for file in remote_files if file.path_pair_id == path_pair_id
-        }
+        next_local = self.__completed_pair_bucket(path_pair_id, local_files, self.__local_files_by_pair)
+        next_remote = self.__completed_pair_bucket(path_pair_id, remote_files, self.__remote_files_by_pair)
         current_unknown_ids = set(unknown_local_path_pair_ids)
         if not self.__pair_delta_is_globally_safe(
                 path_pair_id, next_local, next_remote, current_unknown_ids,
         ):
             return None
+        selected_root_ids = next_local.keys() | next_remote.keys()
         partial = self.__new_partial_builder()
         partial.__target_archive_trace_last_signature = self.__target_archive_trace_last_signature
         partial.__performance_diagnostics = self.__performance_diagnostics
         partial.__local_files_by_pair = {path_pair_id: dict(next_local)}
         partial.__transient_final_sources = {
             key: source for key, source in self.__transient_final_sources.items()
-            if source.path_pair_id == path_pair_id and key in set(next_local).union(next_remote)
+            if source.path_pair_id == path_pair_id and key in selected_root_ids
         }
         partial.__remote_files_by_pair = {path_pair_id: dict(next_remote)}
         partial.__active_files = {
             file_id: file for file_id, file in self.__active_files.items()
             if file.path_pair_id == path_pair_id
         }
-        partial.__active_file_ids = set(self.__active_file_ids).intersection(
-            set(next_local).union(next_remote)
-        )
+        partial.__active_file_ids = self.__active_file_ids.intersection(selected_root_ids)
         partial.__lftp_statuses = {
             file_id: status for file_id, status in self.__lftp_statuses.items()
             if status.path_pair_id == path_pair_id
@@ -5528,26 +5540,13 @@ class ModelBuilder:
             file_id for file_id in self.__ambiguous_lftp_status_file_ids
             if self.__file_id_path_pair_id(file_id) == path_pair_id
         }
-        selected_root_ids = set(next_local).union(next_remote)
         self.__copy_partial_projection_inputs(
             partial, selected_root_ids, current_unknown_ids, detach_snapshots=defer_render,
         )
         self.__stage_checkpoint_invalidations(partial)
-        pair_build = _AuthoritativePairBuild(
-            path_pair_id,
-            dict(self.__local_files_by_pair.get(path_pair_id, {})),
-            dict(self.__remote_files_by_pair.get(path_pair_id, {})),
-            next_local,
-            next_remote,
-            None,
-            current_unknown_ids,
-            set(),
-            set(),
-            {},
-            {},
-            set(),
-            frozenset(self.__pending_invalidation_tokens),
-            self.__downloaded_timestamp_overlay_generation,
+        pair_build = self.__capture_pair_replacement(
+            path_pair_id, next_local, next_remote, current_unknown_ids,
+            invalidation_tokens=frozenset(self.__pending_invalidation_tokens),
         )
 
         def render(staged: _AuthoritativePairBuild) -> None:
@@ -5707,33 +5706,12 @@ class ModelBuilder:
         local sources were supplied; a remote-only completion does not certify
         the local inventory. ``None`` unknown scope preserves the current overlay.
         """
-        next_local = dict(self.__local_files_by_pair.get(path_pair_id, {})) \
-            if local_files is None else {
-                self.__root_file_id(file.name, path_pair_id): file
-                for file in local_files if file.path_pair_id == path_pair_id
-            }
-        next_remote = dict(self.__remote_files_by_pair.get(path_pair_id, {})) \
-            if remote_files is None else {
-                self.__root_file_id(file.name, path_pair_id): file
-                for file in remote_files if file.path_pair_id == path_pair_id
-            }
+        next_local = self.__completed_pair_bucket(path_pair_id, local_files, self.__local_files_by_pair)
+        next_remote = self.__completed_pair_bucket(path_pair_id, remote_files, self.__remote_files_by_pair)
         next_unknown_local_path_pair_ids = set(self.__unknown_local_path_pair_ids) \
             if unknown_local_path_pair_ids is None else set(unknown_local_path_pair_ids)
-        replacement = _AuthoritativePairBuild(
-            path_pair_id,
-            dict(self.__local_files_by_pair.get(path_pair_id, {})),
-            dict(self.__remote_files_by_pair.get(path_pair_id, {})),
-            next_local,
-            next_remote,
-            None,
-            next_unknown_local_path_pair_ids,
-            set(),
-            set(),
-            {},
-            {},
-            set(),
-            frozenset(),
-            self.__downloaded_timestamp_overlay_generation,
+        replacement = self.__capture_pair_replacement(
+            path_pair_id, next_local, next_remote, next_unknown_local_path_pair_ids,
         )
         local_sources_changed = self.__replace_authoritative_pair_sources(replacement)
         if local_files is not None:

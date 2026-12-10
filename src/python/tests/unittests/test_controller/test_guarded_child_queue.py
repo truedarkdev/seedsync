@@ -9,6 +9,7 @@ import pytest
 from webtest import TestApp as WebTestApp
 
 from controller import Controller
+from controller.queue_admission import ChildQueueGuard
 from lftp import Lftp, LftpJobStatus
 from model import Model, ModelFile
 from web import WebAppBuilder
@@ -92,6 +93,9 @@ def test_guarded_child_queue_requires_clear_current_census(case):
         assert entered.wait(1)
         assert not replies
         assert persist.move_failure_counts[child.file_id] == 1
+        dispatch = controller._Controller__pending_queues[child.file_id]
+        guard = dispatch.queue_guard
+        assert isinstance(guard, ChildQueueGuard)
         if case == "superseded":
             controller._Controller__path_pair_refresh_generation += 1
         if case == "source_changed":
@@ -99,8 +103,7 @@ def test_guarded_child_queue_requires_clear_current_census(case):
         if case == "queued_stop":
             controller.queue_command(Controller.Command(Controller.Command.Action.STOP, root.file_id))
         if case == "expired":
-            dispatch = controller._Controller__pending_queues._pending[child.file_id]
-            dispatch.guarded_child.command.queue_deadline_monotonic = time.monotonic() - 1
+            guard.command.queue_deadline_monotonic = time.monotonic() - 1
         if case == "duplicate_pending":
             duplicate = Controller.Command(Controller.Command.Action.QUEUE, child.file_id)
             waiter = MagicMock()
@@ -114,6 +117,8 @@ def test_guarded_child_queue_requires_clear_current_census(case):
         release.set()
         controller._Controller__lftp_owner._operations[0].future.result(timeout=2)
         controller._Controller__drain_lftp_operations()
+        controller._Controller__drain_lftp_operations()
+        assert dispatch.queue_guard is None
         caller.join(2)
         assert not caller.is_alive()
         assert len(replies) == 1

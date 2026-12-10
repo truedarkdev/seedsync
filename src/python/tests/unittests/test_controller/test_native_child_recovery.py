@@ -1,8 +1,12 @@
 """Exercise the child recovery registry without controller or scanner fixtures."""
 
 import json
+import stat
+import sys
 from threading import Event
 from unittest.mock import patch
+
+import pytest
 
 from controller import native_child_placement, retirement_journal
 from controller.native_child_placement import (
@@ -11,11 +15,20 @@ from controller.native_child_placement import (
 )
 
 
-def _record(scope):
+def _record(scope, directory):
+    stage, final = str(directory / "stage"), str(directory / "final")
+    # Inventory tests parse an association without inspecting either payload.
+    source, destination = str(directory / "stage" / scope.child), str(directory / "final" / scope.child)
     return {
-        "version": 4, "phase": "intent", "context": [scope.file_id], "source": "stage", "destination": "final",
-        "claim": None, "source_identity": [], "source_snapshot": None, "final_snapshot": "",
-        "root_authority": {}, "directories": {},
+        "version": 4, "phase": "intent",
+        "context": [scope.file_id, "/remote", source, destination, [stage, final]],
+        "source": source, "destination": destination,
+        "claim": None, "source_identity": [1, 2, stat.S_IFREG], "source_snapshot": "123", "final_snapshot": "123",
+        "root_authority": {
+            "staging": {"canonical_path": stage, "configured_path": stage, "parents": {}},
+            "final": {"canonical_path": final, "configured_path": final, "parents": {}},
+        },
+        "directories": {},
     }
 
 
@@ -26,14 +39,79 @@ def _harvest(recovery, config, now):
     return recovery.refresh_inventory(config, now)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native directory sync")
+@pytest.mark.parametrize(("directory", "aliased"), [(False, False), (True, False), (False, True)])
+def test_native_inventory_keeps_original_paths_after_pair_changes(tmp_path, directory, aliased):
+    scope = NativeChildScope("pair-a", "root" if directory else "root/leaf.bin")
+    stage, final = (tmp_path / name for name in ("old-stage", "old-final"))
+    old_stage = stage
+    if aliased:
+        old_stage.mkdir()
+        stage = tmp_path / "stage-alias"
+        stage.symlink_to(old_stage, target_is_directory=True)
+    source, destination = stage / scope.child, final / scope.child
+    original_source = old_stage / scope.child
+    source.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True)
+    if directory:
+        source.mkdir()
+        (source / "file.bin").write_bytes(b"fixture")
+        digest = retirement_journal.source_tree_snapshot(str(source), ignore_root_ctime=True).hex()
+    else:
+        source.write_bytes(b"fixture")
+        digest = None
+    roots = str(stage), str(final)
+    binding = retirement_journal.NativeRenameBinding(
+        str(tmp_path / scope.marker_name),
+        [scope.file_id, "/remote", str(original_source), str(destination), list(roots)],
+        str(source), str(destination), roots, directory,
+    )
+    prepared = binding.prepare(source.stat(), directory_digest=digest)
+    assert prepared.record["version"] == (5 if directory else 4)
+
+    new_stage, new_final = (tmp_path / name for name in ("new-stage", "new-final"))
+    new_stage.mkdir()
+    new_final.mkdir()
+    if aliased:
+        stage.unlink()
+        stage.symlink_to(new_stage, target_is_directory=True)
+    rebound_roots = str(new_stage), str(new_final)
+    rebound_paths = str(new_stage / scope.child), str(new_final / scope.child)
+    recovery = NativeChildRecovery[object]()
+    config = str(tmp_path / "settings.cfg")
+    configured = ((scope.pair_id, *rebound_roots), ("alias", str(old_stage), str(final)))
+    assert recovery.refresh_inventory(config, 0, configured) is NativeChildInventoryChange.NONE
+    recovery._inventory.result.result(timeout=2)
+    assert recovery.refresh_inventory(config, 0, configured) is NativeChildInventoryChange.NONE
+    assert recovery.overlaps(str(original_source), str(destination))
+    assert recovery.unresolved_root(scope.pair_id, scope.child)
+    assert not recovery.overlaps(*rebound_paths)
+    assert not recovery.unresolved_root(scope.pair_id, "disjoint/file.bin")
+
+    attempt = recovery.find(scope.file_id)
+    rebound = retirement_journal.NativeRenameBinding(
+        binding.path, [scope.file_id, "/remote", *rebound_paths, list(rebound_roots)],
+        *rebound_paths, rebound_roots, directory,
+    )
+    assert attempt.placement.binding == binding
+    assert attempt.bind_current(rebound) is NativeChildStep.RETRY
+    assert attempt.placement.binding == binding
+    assert original_source.exists() and not destination.exists()
+    assert retirement_journal.read(binding.path) == prepared.record
+
+
 def test_native_inventory_only_reads_pending_markers_and_keeps_live_ownership(tmp_path):
     scope = NativeChildScope("pair-a", "root/léaf.bin")
     marker = tmp_path / scope.marker_name
-    marker.write_text(json.dumps(_record(scope)), encoding="utf-8")
+    marker.write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
     (tmp_path / retirement_journal.marker_name(scope.file_id)).write_text("legacy history", encoding="utf-8")
     recovery = NativeChildRecovery[object]()
     permit = object()
-    live = NativeChildAttempt(scope, authority=permit)
+    record = _record(scope, tmp_path)
+    live_binding = retirement_journal.NativeRenameBinding(
+        str(marker), record["context"], record["source"], record["destination"], tuple(record["context"][4]),
+    )
+    live = NativeChildAttempt(scope, NativeChildPlacement(live_binding), authority=permit)
     recovery.register(live)
 
     with patch.object(retirement_journal, "read", wraps=retirement_journal.read) as read:
@@ -45,6 +123,19 @@ def test_native_inventory_only_reads_pending_markers_and_keeps_live_ownership(tm
         assert read.call_count == 1
     assert recovery.find(scope.file_id) is live
     assert recovery.find(scope.file_id).authority is permit
+
+
+def test_native_inventory_does_not_adopt_inconsistent_paths(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    record = _record(scope, tmp_path)
+    record["context"][2] = str(tmp_path / "disjoint" / scope.child)
+    (tmp_path / scope.marker_name).write_text(json.dumps(record), encoding="utf-8")
+    config = str(tmp_path / "settings.cfg")
+    recovery = NativeChildRecovery[object]()
+    assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.NONE
+    assert _harvest(recovery, config, 0) is NativeChildInventoryChange.DAMAGED
+    assert recovery.find(scope.file_id) is None
+    assert recovery.unresolved_root(scope.pair_id, scope.child)
 
 
 def test_native_inventory_recovers_from_an_unavailable_directory(tmp_path):
@@ -70,7 +161,7 @@ def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session
     layouts = (("pair-a", "/stage-a", "/final-a"), ("pair-b", "/stage-b", "/final-b"))
     monkeypatch.setattr(native_child_placement, "_inventory_backing_roots", lambda _: layouts)
     marker = tmp_path / scope.marker_name
-    marker.write_text(json.dumps(_record(wrong_scope)), encoding="utf-8")
+    marker.write_text(json.dumps(_record(wrong_scope, tmp_path)), encoding="utf-8")
     config = str(tmp_path / "settings.cfg")
     recovery = NativeChildRecovery[object]()
     assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.NONE
@@ -88,7 +179,7 @@ def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session
     assert list(recovery.expired_damage_fences(scanner, "next-session")) == []
     assert list(recovery.unfenced_damage((root,))) == [root]
     recovery.install_damage_fence(root, NativeChildScanFence(scanner, "next-session", 9))
-    marker.write_text(json.dumps(_record(scope)), encoding="utf-8")
+    marker.write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
     assert recovery.refresh_inventory(config, 0.9) is NativeChildInventoryChange.NONE
     assert recovery.find(scope.file_id) is None
     assert recovery.refresh_inventory(config, 1) is NativeChildInventoryChange.NONE
@@ -108,7 +199,7 @@ def test_damaged_native_inventory_withholds_local_scans_when_backing_scope_is_un
     assert _harvest(recovery, config, 0) is NativeChildInventoryChange.DAMAGED
     assert recovery.withhold_local_scan() and recovery.unresolved_root("pair-b", "other")
 
-    marker.write_text(json.dumps(_record(scope)), encoding="utf-8")
+    marker.write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
     recovery.refresh_inventory(config, 1)
     assert _harvest(recovery, config, 1) is NativeChildInventoryChange.NONE
     assert not recovery.withhold_local_scan() and recovery.rescan_due(1)
@@ -121,8 +212,8 @@ def test_native_inventory_fences_named_roots_before_read_and_ignores_stale_gener
     scope = NativeChildScope("pair-a", "root/leaf.bin")
     next_scope = NativeChildScope("pair-b", "root/leaf.bin")
     marker = tmp_path / scope.marker_name
-    marker.write_text(json.dumps(_record(scope)), encoding="utf-8")
-    (directory / next_scope.marker_name).write_text(json.dumps(_record(next_scope)), encoding="utf-8")
+    marker.write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
+    (directory / next_scope.marker_name).write_text(json.dumps(_record(next_scope, directory)), encoding="utf-8")
     config = str(tmp_path / "settings.cfg")
     next_config = str(directory / "settings.cfg")
     recovery = NativeChildRecovery[object]()
@@ -166,7 +257,7 @@ def test_native_inventory_fences_named_roots_before_read_and_ignores_stale_gener
 
 def test_native_inventory_close_does_not_wait_or_adopt_a_held_read(tmp_path):
     scope = NativeChildScope("pair-a", "root/leaf.bin")
-    (tmp_path / scope.marker_name).write_text(json.dumps(_record(scope)), encoding="utf-8")
+    (tmp_path / scope.marker_name).write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
     config = str(tmp_path / "settings.cfg")
     entered, release = Event(), Event()
     wakes = []
@@ -197,7 +288,9 @@ def test_native_attempt_retry_and_overlap_use_the_exact_live_owner(tmp_path):
     scope = NativeChildScope("pair-a", "root/leaf.bin")
     source, final = str(tmp_path / "stage" / scope.child), str(tmp_path / "final" / scope.child)
     roots = str(tmp_path / "stage"), str(tmp_path / "final")
-    binding = retirement_journal.NativeRenameBinding(str(tmp_path / scope.marker_name), [scope.file_id], source, final, roots)
+    binding = retirement_journal.NativeRenameBinding(
+        str(tmp_path / scope.marker_name), [scope.file_id, "/remote", source, final, list(roots)], source, final, roots,
+    )
     move = NativeChildPlacement(binding)
     attempt = NativeChildAttempt(scope, placement=move)
     recovery = NativeChildRecovery[object]()
