@@ -73,7 +73,7 @@ class NativeChildPlacement:
         self._preparation_lane: MoveCopyAttempt | None = None
         self._rename: Future[NativeChildRenameResult] | None = None
         self._inline_rename = False
-        self._rejected: PreparedNativeRename | None = None
+        self._clear_rejected: Callable[[], bool] | None = None
         self.prepared: PreparedNativeRename | None = None
         self.fallback: OSError | None = None
         self._anchors: ExitStack | None = None
@@ -125,13 +125,24 @@ class NativeChildPlacement:
             if outcome is None:
                 if self._directory_renamed:
                     return NativeChildStep.RETRY
-                self._rejected = None
-                return NativeChildStep.FALLBACK if self.fallback is not None else NativeChildStep.UNTOUCHED
-            if outcome is False:
+                self._clear_rejected = None
+                if self.fallback is None:
+                    return NativeChildStep.UNTOUCHED
+            elif outcome is False:
                 return NativeChildStep.RETRY
-            self.close_anchors()
-            self._receipt = outcome
-        return NativeChildStep.IDLE if self._receipt is None else NativeChildStep.VERIFIED
+            else:
+                self.close_anchors()
+                self._receipt = outcome
+        if self._receipt is not None:
+            return NativeChildStep.VERIFIED
+        if self.settled_fallback is not None:
+            return (NativeChildStep.UNTOUCHED if self.binding.directory and not self.directory_admitting
+                    else NativeChildStep.FALLBACK)
+        return NativeChildStep.IDLE
+
+    @property
+    def settled_fallback(self) -> OSError | None:
+        return self.fallback if self._clear_rejected is None else None
 
     def prepare(self, lane: MoveCopyAttempt, expected: os.stat_result,
                 paths: tuple[str, str, str, str], anchors: ExitStack) -> bool:
@@ -152,19 +163,16 @@ class NativeChildPlacement:
         return True
 
     def directory_preparation_ready(self) -> bool:
-        return self.directory_admitting and (self.prepared is not None or
-                                            self._preparation is not None and self._preparation.done())
-
-    def clear_prepared_directory_intent(self, *, confirmed_destination_conflict: bool = False) -> bool:
-        prepared = self.prepared
-        assert prepared is not None
-        if self._marker_sync is not None or not self._finish_marker_io(
-                lambda: self.binding.clear_rejected(
-                    prepared, confirmed_destination_conflict=confirmed_destination_conflict,
-                ), True):
+        if not self.directory_admitting:
             return False
-        self.prepared = PreparedNativeRename(None)
-        return True
+        if self._verification is not None:
+            return self._verification.done()
+        return (self._clear_rejected is not None or self.fallback is not None or self.prepared is not None or
+                self._preparation is not None and self._preparation.done())
+
+    def poll_directory_admission(self) -> NativeChildStep:
+        step = self.poll()
+        return NativeChildStep.WAITING if step is NativeChildStep.IDLE and self.clear_rejection() else step
 
     def mark_directory_renamed(self) -> None:
         self._directory_renamed = True
@@ -219,9 +227,12 @@ class NativeChildPlacement:
         self.fallback = None
         self.close_anchors()
 
-    def reject_rename(self, fallback: OSError | None = None) -> None:
-        if self.prepared is not None and self.prepared.record is not None:
-            self._rejected = self.prepared
+    def reject_rename(self, fallback: OSError | None = None, *, confirmed_destination_conflict: bool = False) -> None:
+        prepared = self.prepared
+        if prepared is not None and prepared.record is not None:
+            self._clear_rejected = lambda: self.binding.clear_rejected(
+                prepared, confirmed_destination_conflict=confirmed_destination_conflict,
+            )
         self.prepared = None
         self.fallback = fallback
         if fallback is None:
@@ -232,17 +243,19 @@ class NativeChildPlacement:
         return NativeChildStep.WAITING if self.clear_rejection() else NativeChildStep.UNTOUCHED
 
     def owns_preparation(self) -> bool:
-        return (self.has_rename_to_commit() or self._rejected is not None or
+        return (self.has_rename_to_commit() or self._clear_rejected is not None or
                 self._preparation is not None or self.prepared is not None)
 
     def clear_rejection(self) -> bool:
-        rejected, lane = self._rejected, self._preparation_lane
-        if rejected is None or lane is None:
+        retire, lane = self._clear_rejected, self._preparation_lane
+        if retire is None or lane is None:
             return False
-        def clear() -> Literal[False] | None:
-            return None if self._finish_marker_io(lambda: self.binding.clear_rejected(rejected), True) else False
 
-        self._verification = lane.clear_native_child_intent(clear)
+        def clear() -> Literal[False] | None:
+            return None if self._finish_marker_io(retire, True) else False
+
+        if self._verification is None:
+            self._verification = lane.clear_native_child_intent(clear)
         return True
 
     def close_anchors(self) -> None:

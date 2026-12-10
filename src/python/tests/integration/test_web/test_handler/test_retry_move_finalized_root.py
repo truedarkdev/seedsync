@@ -58,6 +58,15 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-late-leaf", "held-native-payload-same-mount-manifest-limit",
     "held-native-payload-same-mount-fallback-unresolved",
     "held-native-payload-same-mount-fallback-sync-retry",
+    "held-native-payload-same-mount-fallback-sync-same-pair",
+    "held-native-payload-same-mount-fallback-sync-cross-pair",
+    "held-native-payload-same-mount-fallback-sync-stop",
+    "held-native-payload-same-mount-fallback-stage-proof-same-pair",
+    "held-native-payload-same-mount-fallback-stage-proof-cross-pair",
+    "held-native-payload-same-mount-fallback-worker-proof-same-pair",
+    "held-native-payload-same-mount-fallback-worker-proof-cross-pair",
+    "held-native-payload-same-mount-fallback-submount",
+    "held-native-payload-same-mount-fallback-manifest-limit",
     "held-native-payload-same-mount-refresh",
     "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
     "held-native-payload-same-mount-final-proof-binding", "held-native-payload-same-mount-final-proof-binding-cross-pair",
@@ -135,7 +144,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         stage_root = final_root / "incomplete" if case == "held-native-proof" else Path(fixture.temp_dir) / "stage-root"
         held_payload = case.startswith("held-native-payload")
         same_mount = case.startswith("held-native-payload-same-mount-")
-        same_mount_stop = case == "held-native-payload-same-mount-stop"
+        same_mount_stop = case in ("held-native-payload-same-mount-stop",
+                                   "held-native-payload-same-mount-fallback-sync-stop")
         same_mount_refresh = case == "held-native-payload-same-mount-refresh"
         directory_final_proof = case.startswith("held-native-payload-same-mount-final-proof")
         directory_recovery_binding = case.startswith("held-native-payload-same-mount-final-proof-binding")
@@ -174,10 +184,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         intent_refresh = directory_intent_sync and case.endswith("-refresh")
         same_mount_status = case == "held-native-payload-same-mount-status-sidecar"
         same_mount_late_leaf = case == "held-native-payload-same-mount-late-leaf"
-        same_mount_limit = case == "held-native-payload-same-mount-manifest-limit"
+        same_mount_limit = same_mount and case.endswith("-manifest-limit")
         same_mount_fallback = same_mount and "-fallback" in case
         unresolved_fallback = case == "held-native-payload-same-mount-fallback-unresolved"
         fallback_sync_retry = case == "held-native-payload-same-mount-fallback-sync-retry"
+        held_fallback_sync = case.startswith("held-native-payload-same-mount-fallback-sync-") and not fallback_sync_retry
+        fallback_stage_proof = case.startswith("held-native-payload-same-mount-fallback-stage-proof-")
+        fallback_worker_proof = case.startswith("held-native-payload-same-mount-fallback-worker-proof-")
+        fallback_submount = case.endswith("-fallback-submount")
         fallback_temp = same_mount_fallback and case.endswith("-temp")
         cross_peer = same_mount and case.endswith("-cross-pair")
         progress_pair = "pair-b" if cross_peer else pair
@@ -405,7 +419,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     command.retry_move_census_deadline = time.monotonic() - 0.1
                 elif case == "deadline-while-held":
                     command.retry_move_census_deadline = time.monotonic() + 0.25
-                if renewing_remote or reject_effects or retry_handoff_sync:
+                if renewing_remote or reject_effects or retry_handoff_sync or held_fallback_sync:
                     payload_commands.append(command)
                     command.add_callback(SimpleNamespace(
                         on_success=lambda: payload_outcomes.append(200),
@@ -523,8 +537,17 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     placement_publication, "rename_owned_directory",
                     side_effect=AssertionError("directory publish repeated with unresolved intent"),
                 )
+            if fallback_submount:
+                ismount = os.path.ismount
 
-        if fallback_sync_retry:
+                def nested_stage_mount(path):
+                    return (bool(fallback_attempts) and Path(path) == stage / "volume") or ismount(path)
+
+                owned_fallback_hook = patch.object(os.path, "ismount", nested_stage_mount)
+
+        fallback_entered, fallback_release = Event(), Event()
+        fallback_locks = []
+        if fallback_sync_retry or held_fallback_sync:
             rejected_fallback_sync = Event()
             native_config_sync = retirement_journal.sync_directory
 
@@ -533,7 +556,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         and retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}):
                     assert stage.is_dir() and not final.exists()
                     rejected_fallback_sync.set()
-                    raise OSError(errno.EIO, "native fallback cleanup sync failure")
+                    if fallback_sync_retry:
+                        raise OSError(errno.EIO, "native fallback cleanup sync failure")
+                    locks = (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
+                             persist._ControllerPersist__lock)
+                    held = tuple(hold is not None and hold.thread_id == get_ident()
+                                 for hold in (lock._hold for lock in locks))
+                    fallback_locks.append(held)
+                    print(f"{case}: rejected_intent_work_flow_persist={held}", flush=True)
+                    fallback_entered.set()
+                    assert fallback_release.wait(5), "native rejected-intent config sync barrier expired"
                 return native_config_sync(path, **kwargs)
 
             clear_native_hook = patch.object(retirement_journal, "sync_directory", reject_one_fallback_sync)
@@ -638,6 +670,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 controller._Controller__started = True
                 controller._Controller__mp_logger = Mock()
                 entered, release = ((handoff_entered, handoff_release) if hold_before_handoff else (Event(), Event()))
+                if held_fallback_sync or fallback_stage_proof or fallback_worker_proof:
+                    entered, release = fallback_entered, fallback_release
+                fallback_tree_reads = []
                 cleanup_entered = Event()
                 nested_stage = (stage / "volume").stat()
                 scandir = os.scandir
@@ -772,7 +807,30 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         yield prepared
 
                 def held_scandir(path):
-                    if directory_final_proof:
+                    if held_fallback_sync:
+                        return scandir(path)
+                    if fallback_stage_proof or fallback_worker_proof:
+                        resolved = Path(os.path.realpath(f"/proc/self/fd/{path}" if isinstance(path, int) else path))
+                        caller = sys._getframe(1)
+                        if resolved == stage / "volume" and fallback_attempts:
+                            while caller is not None:
+                                inline = caller.f_code is placement_publication.rename_owned_directory.__code__
+                                worker = caller.f_code is retirement_journal._native_directory_matches.__code__
+                                if inline:
+                                    fallback_tree_reads.append("inline")
+                                if not entered.is_set() and (inline and fallback_stage_proof or worker and fallback_worker_proof):
+                                    locks = (controller._Controller__work_state_lock,
+                                             controller._Controller__command_flow_lock, persist._ControllerPersist__lock)
+                                    held = tuple(hold is not None and hold.thread_id == get_ident()
+                                                 for hold in (lock._hold for lock in locks))
+                                    print(f"{case}: fallback_stage_work_flow_persist={held}", flush=True)
+                                    if fallback_worker_proof:
+                                        assert held == (False, False, False)
+                                    entered.set()
+                                    assert release.wait(5), "owned fallback Stage proof barrier expired"
+                                    break
+                                caller = caller.f_back
+                    elif directory_final_proof:
                         if (isinstance(path, int) and not entered.is_set() and
                                 Path(os.path.realpath(f"/proc/self/fd/{path}")) == final / "volume"):
                             frame = sys._getframe(1)
@@ -857,22 +915,18 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 journal_patch = patch.object(retirement_journal, "plan_copy_claim", change_before_journal) \
                     if case == "held-native-payload-final-tree-after-proof" else nullcontext()
                 if fallback_temp:
-                    source_snapshot = retirement_journal.source_tree_snapshot
-                    snapshots = []
+                    require_exact_stage = placement_publication._require_retry_stage_rename
 
-                    def arrive_before_owned_rename(path, *args, **kwargs):
+                    def arrive_before_owned_rename(path, dst, proof):
                         nonlocal before
-                        digest = source_snapshot(path, *args, **kwargs)
-                        if Path(path) == stage:
-                            snapshots.append(digest)
-                            if len(snapshots) == 2:
-                                assert final.is_dir() and not list(final.iterdir())
-                                (stage / "volume/two.bin.lftp").write_bytes(b"late temporary payload")
-                                late_arrived.set()
-                                before = (topology(stage), {})
-                        return digest
+                        if Path(path) == stage and sys._getframe(1).f_code is placement_publication.rename_owned_directory.__code__:
+                            assert final.is_dir() and not list(final.iterdir())
+                            (stage / "volume/two.bin.lftp").write_bytes(b"late temporary payload")
+                            late_arrived.set()
+                            before = (topology(stage), {})
+                        return require_exact_stage(path, dst, proof)
 
-                    journal_patch = patch.object(retirement_journal, "source_tree_snapshot", arrive_before_owned_rename)
+                    journal_patch = patch.object(placement_publication, "_require_retry_stage_rename", arrive_before_owned_rename)
                 effects_rejected = Event()
                 native_start = Thread.start
 
@@ -948,13 +1002,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     try:
                         assert dequeued.wait(1), "Retry Move did not reach command admission"
                         admission_deadline = time.monotonic() + 2.0
-                        while not entered.is_set():
+                        while not entered.is_set() and not (fallback_stage_proof and retry.done()):
                             work = processing.submit(controller.process)
                             while not work.done() and not entered.wait(0.005):
                                 assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
                             if work.done():
                                 work.result()
                             assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
+                        if fallback_stage_proof and not entered.is_set():
+                            assert retry.result(timeout=1).status_code == 200 and not fallback_tree_reads
                         if (held_artifact or held_manifest or final_published) and peer_progress:
                             peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({
                                 "file_id": ModelFile.build_file_id(peer.name, progress_pair),
@@ -969,7 +1025,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                                  persist._ControllerPersist__lock):
                                         assert not lock.acquire(blocking=False), "legacy intent write released a shared lock"
                                     print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
-                                pytest.fail("peer Queue did not reach command admission during the manifest")
+                                pytest.fail("peer Queue did not reach command admission during the held native operation")
                         if directory_intent_sync:
                             assert stage.stat().st_ino == original_inode and not final.exists()
                             assert file_id not in persist.final_move_succeeded_file_names
@@ -1004,6 +1060,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                          "post-retirement Local scan request" if final_local else
                                          "prepublication Final stat" if resume_native_commit else
                                          "folder resume retirement" if resume_retirement else
+                                         "rejected-intent config sync" if held_fallback_sync else
                                          "directory Final proof" if directory_final_proof else
                                          "metadata manifest" if same_mount else "artifact proof")
                                 pytest.fail(f"native Stage {phase} still owns the controller turn with peer Queue pending")
@@ -1040,6 +1097,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 before_commit = ControllerPersist.from_file(persist_path).folder_resume_intents
                                 already_retired = resume_native_commit and not native_commit_admission
                                 assert before_commit.get(file_id) == (None if already_retired else identity)
+                        elif fallback_stage_proof:
+                            assert not entered.is_set() and not stage.exists()
+                            assert final.stat().st_ino == original_inode
                         elif held_payload:
                             assert not retry.done(), "Retry Move replied before its physical proof"
                             assert final.exists() is final_published
@@ -1177,10 +1237,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                                 f"{scoped['records'][0]}, status polls "
                                                 f"{backend._status_with_private_census.call_count}, "
                                                 f"accepted {controller._Controller__last_lftp_statuses}")
-                                assert (terminal_scan or not retry.done()) and not release.is_set()
+                                assert (terminal_scan or fallback_stage_proof or not retry.done()) and not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
-                        if (directory_final_proof or directory_intent_sync) and not final_local:
+                        if (directory_final_proof or directory_intent_sync or held_fallback_sync or fallback_worker_proof) and not final_local:
                             dequeued.clear()
                             overlapping = requests.submit(
                                 app.post, url.replace("/retry_move/", "/queue/"), expect_errors=True,
@@ -1190,7 +1250,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert overlap_response.status_code == 409
                             assert overlap_response.text == "A child move is awaiting durable settlement"
                             assert (terminal_scan or not retry.done()) and not release.is_set()
+                        if held_fallback_sync:
+                            assert fallback_locks == [(False, False, False)]
+                            assert stage.stat().st_ino == original_inode and not final.exists()
+                            assert file_id not in persist.final_move_succeeded_file_names
                         if same_mount_stop or intent_stop:
+                            pre_stop_move_calls = move.call_count
                             dequeued.clear()
                             stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
                             assert dequeued.wait(1)
@@ -1299,6 +1364,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             response = _settle_request(retry, controller.process)
                     else:
                         response = _settle_request(retry, turn)
+                    if fallback_stage_proof or fallback_worker_proof:
+                        assert not fallback_tree_reads
                     if fallback_sync_retry:
                         recovery = controller._Controller__native_children
                         deadline = time.monotonic() + 2
@@ -1308,6 +1375,17 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         assert rejected_fallback_sync.is_set() and recovery.find(file_id) is None
                         assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
                         assert not final.exists() and stage.stat().st_ino == original_inode
+                    if held_fallback_sync:
+                        recovery = controller._Controller__native_children
+                        deadline = time.monotonic() + 2
+                        while recovery.find(file_id) is not None and time.monotonic() < deadline:
+                            controller.process()
+                            time.sleep(0.005)
+                        assert recovery.find(file_id) is None
+                        assert payload_outcomes == [409 if same_mount_stop else 200]
+                        assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+                        if same_mount_stop:
+                            assert move.call_count == pre_stop_move_calls
                     if reject_effects:
                         assert effects_rejected.is_set()
                         assert (response.status_code, payload_outcomes) == (200, [200])
@@ -1445,7 +1523,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 response = _settle_request(retry, controller._Controller__process_commands)
             if aliased_payload:
                 move.assert_called_once_with(name, pair)
-            elif same_mount_stop or same_mount_refresh:
+            elif (same_mount_stop and not held_fallback_sync) or same_mount_refresh:
                 move.assert_not_called()
             elif held_payload:
                 assert move.called
@@ -1454,12 +1532,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             else:
                 move.assert_not_called()
         success = (peer_alias or long_payload or (post_handoff and not changed_post_handoff) or final_local
-                   or reject_effects or retry_handoff_sync or case in (
+                   or reject_effects or retry_handoff_sync or fallback_stage_proof or fallback_worker_proof or same_mount_limit
+                   or (held_fallback_sync and not same_mount_stop) or case in (
             "empty-scaffold", "absent-scaffold", "expired-idle", "unrelated-owner", "verified-staged",
             "held-native-proof", "held-native-payload", "held-native-payload-manifest",
             "held-native-payload-artifact-proof",
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
-            "held-native-payload-same-mount-fallback", "held-native-payload-same-mount-manifest-limit",
+            "held-native-payload-same-mount-fallback",
             "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
             "held-native-payload-same-mount-final-proof-binding", "held-native-payload-same-mount-final-proof-binding-cross-pair",
             "held-native-payload-same-mount-final-proof-retirement",
@@ -1495,7 +1574,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert (response.status_code, response.text) == (504, "Operation timed out")
         elif resume_native_commit and not native_commit_admission and (resume_changed or native_commit_busy_stale):
             assert (response.status_code, response.text) == (500, "Final move failed")
-        elif (aliased_payload or mismatch_receipt or case in (
+        elif (aliased_payload or mismatch_receipt or fallback_submount or case in (
                 "held-native-payload-copy-failure", "held-native-payload-manifest-fallback-foreign-final",
                 "held-native-payload-final-sync-error", "held-native-payload-final-sync-rewritten",
                 "held-native-payload-final-sync-stage-artifact", "held-native-payload-final-tree-error",

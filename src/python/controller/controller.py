@@ -7887,7 +7887,13 @@ class Controller:
                     if manual_move.native_placement is move:
                         native_children.register(NativeChildAttempt(native_scope, move))
                     return Controller.MoveFromStagingResult.DEFERRED
-                if native_owner.binding != native_directory or native_owner.poll() is not NativeChildStep.PREPARED:
+                if native_owner.binding != native_directory:
+                    return Controller.MoveFromStagingResult.DEFERRED
+                native_step = native_owner.poll_directory_admission()
+                if native_step is NativeChildStep.WAITING:
+                    manual_move.waiting_for_copy = True
+                    return Controller.MoveFromStagingResult.DEFERRED
+                if native_step not in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
                     return Controller.MoveFromStagingResult.DEFERRED
             local_generation = getattr(self.__local_scan_process, "generation", None)
             updater = getattr(self, "_Controller__updater", None)
@@ -8019,6 +8025,10 @@ class Controller:
         except placement_publication.NativeDirectorySettlementDeferred:
             assert manual_move is not None
             manual_move.directory_settlement_pending = True
+            return Controller.MoveFromStagingResult.DEFERRED
+        except placement_publication.NativeDirectoryFallbackDeferred:
+            assert manual_move is not None
+            manual_move.waiting_for_copy = True
             return Controller.MoveFromStagingResult.DEFERRED
         except placement_publication.NativeChildMoveDeferred as continuation:
             assert isinstance(automatic_move_boundary, _ChildPublicationBoundary)
@@ -9606,7 +9616,8 @@ class Controller:
             prepared_native=automatic_move_boundary.native_placement.prepared
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
             rejected_native=automatic_move_boundary.native_placement.fallback
-            if isinstance(automatic_move_boundary, _ChildPublicationBoundary) and automatic_move_boundary.native_placement is not None else None,
+            if native_directory is None and isinstance(automatic_move_boundary, _ChildPublicationBoundary)
+            and automatic_move_boundary.native_placement is not None else None,
             submit_native_rename=automatic_move_boundary.submit_native_rename
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
             captured_stage=automatic_move_boundary.captured_stage_placement(src, dst)

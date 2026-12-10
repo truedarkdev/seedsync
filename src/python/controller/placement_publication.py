@@ -40,6 +40,10 @@ class NativeDirectorySettlementDeferred(MovePublicationDeferred):
     """The directory has been renamed; the durable intent owns settlement."""
 
 
+class NativeDirectoryFallbackDeferred(MovePublicationDeferred):
+    """The exact rejected intent must settle before the existing fallback."""
+
+
 class NativeChildPublishStep(Enum):
     PREPARE = auto()
     RENAME = auto()
@@ -1013,8 +1017,11 @@ class _DirectoryNativePublication:
 
     def attempt(self, src: str, dst: str) -> tuple[bool, OSError | None]:
         """Return a capability rejection only after proving the intent untouched."""
+        if (fallback := self.placement.settled_fallback) is not None:
+            return True, fallback
         binding, prepared = self.placement.binding, self.placement.prepared
-        assert prepared is not None
+        if prepared is None:
+            raise MovePublicationDeferred()
         record = prepared.record
         if record is None:
             return False, None
@@ -1041,12 +1048,15 @@ class _DirectoryNativePublication:
             try:
                 unavailable = strict_placement_rename(anchored_source, anchored_final)
             except FileExistsError:
-                self.placement.clear_prepared_directory_intent(confirmed_destination_conflict=True)
+                self.placement.reject_rename(confirmed_destination_conflict=True)
+                self.placement.clear_rejection()
                 raise
-            if unavailable is not None and not self.placement.clear_prepared_directory_intent():
-                raise MovePublicationDeferred() from unavailable
-            self.published = unavailable is None
-            return True, unavailable
+            if unavailable is not None:
+                self.placement.reject_rename(unavailable)
+                self.placement.clear_rejection()
+                raise NativeDirectoryFallbackDeferred() from unavailable
+            self.published = True
+            return True, None
 
 
 def rename_owned_directory(
@@ -1072,8 +1082,12 @@ def rename_owned_directory(
     source_stat = os.lstat(source)
     if not stat.S_ISDIR(source_stat.st_mode) or stat.S_ISLNK(source_stat.st_mode):
         raise OSError(errno.EAGAIN, "directory move source changed")
-    reject_nested_mounts_or_reparse_points(source)
-    source_snapshot = retirement_journal.source_tree_snapshot(source)
+    bounded_stage = (retry_stage is not None and retry_stage.directory_digest is not None
+                     and sys.platform.startswith("linux"))
+    source_snapshot = None
+    if not bounded_stage:
+        reject_nested_mounts_or_reparse_points(source)
+        source_snapshot = retirement_journal.source_tree_snapshot(source)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     source_parent = os.path.dirname(source)
     destination_parent = os.path.dirname(destination)
@@ -1113,16 +1127,22 @@ def rename_owned_directory(
         if not same_path_identity(source_parent, os.fstat(source_parent_fd)) or \
                 not same_path_identity(destination_parent, os.fstat(destination_parent_fd)) or \
                 not same_path_identity(source, source_stat) or \
-                retirement_journal.source_tree_snapshot(source) != source_snapshot:
+                (source_snapshot is not None and retirement_journal.source_tree_snapshot(source) != source_snapshot):
             raise OSError(errno.EAGAIN, "directory move source or confinement changed")
         check_reservation()
         current_source = os.stat(source_name, dir_fd=source_parent_fd, follow_symlinks=False)
         if not stat.S_ISDIR(current_source.st_mode) or not os.path.samestat(current_source, source_stat) or \
                 not same_path_identity(source_parent, os.fstat(source_parent_fd)):
             raise OSError(errno.EAGAIN, "directory move source or confinement changed")
+        if retry_stage is not None:
+            if bounded_stage:
+                # The complete receipt names every directory. Keep the
+                # legacy device and mount checks without walking names again.
+                for directory, stamp in retry_stage.source.directories[1:]:
+                    if stamp[0] != source_stat.st_dev or os.path.ismount(directory):
+                        raise OSError(errno.EXDEV, "nested mount in staging tree", directory)
+            _require_retry_stage_rename(src, dst, retry_stage)
         try:
-            if retry_stage is not None:
-                _require_retry_stage_rename(src, dst, retry_stage)
             os.rename(source_name, destination_name,
                       src_dir_fd=source_parent_fd, dst_dir_fd=destination_parent_fd)
         except OSError as error:
