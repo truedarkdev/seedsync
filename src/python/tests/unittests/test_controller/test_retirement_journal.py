@@ -27,8 +27,42 @@ def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):
 
 
 @pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux retirement")
+@pytest.mark.parametrize("directory", [False, True])
+def test_native_noop_recovery_checks_the_unchanged_source_roots_once(tmp_path, monkeypatch, directory):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    source, destination = stage / "fixture", final / "fixture"
+    if directory:
+        source.mkdir()
+        (source / "file.bin").write_bytes(b"fixture data")
+    else:
+        source.write_bytes(b"fixture data")
+    original = source.stat()
+    marker = tmp_path / journal.native_marker_name('["pair","root"]', '["pair","fixture"]')
+    roots = str(stage), str(final)
+    binding = journal.NativeRenameBinding(str(marker), ["fixture"], str(source), str(destination), roots,
+                                          directory=directory)
+    digest = journal.source_tree_snapshot(str(source), ignore_root_ctime=True).hex() if directory else None
+    prepared = binding.prepare(original, directory_digest=digest)
+    assert prepared.record is not None and marker.exists()
+    calls = []
+    roots_proof = journal.roots_proof
+
+    def observe(*args):
+        calls.append(args)
+        return roots_proof(*args)
+
+    monkeypatch.setattr(journal, "roots_proof", observe)
+    assert binding.settle_pending() is None
+    assert calls == [(str(source), str(destination), roots)]
+    assert not marker.exists() and not destination.exists()
+    assert os.path.samestat(original, source.stat())
+
+
+@pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux retirement")
 @pytest.mark.parametrize("change", [None, "successor", "parent"])
-def test_native_handoff_sync_resumes_only_in_the_proved_directory(tmp_path, monkeypatch, change):
+def test_native_marker_sync_resumes_only_in_the_proved_directory(tmp_path, monkeypatch, change):
     config, stage, final = (tmp_path / name for name in ("config", "stage", "final"))
     for directory in (config, stage, final):
         directory.mkdir()
@@ -48,7 +82,7 @@ def test_native_handoff_sync_resumes_only_in_the_proved_directory(tmp_path, monk
 
     with monkeypatch.context() as failed:
         failed.setattr(journal, "sync_directory", rejected_sync)
-        with pytest.raises(journal.NativeHandoffSyncError) as captured:
+        with pytest.raises(journal.NativeMarkerSyncError) as captured:
             binding.handoff(receipt)
     assert captured.value.errno == errno.EIO
     assert not marker.exists()

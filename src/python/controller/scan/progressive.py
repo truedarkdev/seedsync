@@ -302,6 +302,12 @@ class _ProgressiveScanAccumulator:
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool:
         return bool(self.__move_invalidations_by_root.get((path_pair_id, root_name)))
 
+    def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool:
+        entries = self.__move_invalidations_by_root.get((pair_id, root_name), {})
+        entry = entries.get(token)
+        return len(entries) == 1 and entry is not None and entry[:2] == (generation, "committed") and \
+            entry[2] is not None
+
     def __confirmed_delete_generation(self, pair_id: Optional[str], root_name: str) -> Optional[int]:
         invalidations = self.__move_invalidations_by_root.get((pair_id, root_name))
         if invalidations:

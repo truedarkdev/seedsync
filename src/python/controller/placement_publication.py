@@ -1041,13 +1041,10 @@ class _DirectoryNativePublication:
             try:
                 unavailable = strict_placement_rename(anchored_source, anchored_final)
             except FileExistsError:
-                if binding.clear_rejected(record, confirmed_destination_conflict=True):
-                    self.placement.clear_prepared_directory_intent()
+                self.placement.clear_prepared_directory_intent(confirmed_destination_conflict=True)
                 raise
-            if unavailable is not None:
-                if not binding.clear_rejected(record):
-                    raise MovePublicationDeferred() from unavailable
-                self.placement.clear_prepared_directory_intent()
+            if unavailable is not None and not self.placement.clear_prepared_directory_intent():
+                raise MovePublicationDeferred() from unavailable
             self.published = unavailable is None
             return True, unavailable
 

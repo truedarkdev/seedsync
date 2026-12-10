@@ -159,6 +159,100 @@ class _SynchronousStatusController(SimpleNamespace):
 
 
 class TestModelUpdater(unittest.TestCase):
+    def test_completed_folder_presentation_requires_exact_terminal_owner_and_releases_on_fresh_scan(self):
+        pair_id, name = "selected", "same-folder"
+        model, builder = Model(), ModelBuilder()
+        controller, _ = self._make_progressive_update_controller(None, model_builder=builder, model=model)
+        updater = ModelUpdater(controller)
+        accumulator = controller._Controller__progressive_local_scan_state
+        accumulator.set_session_token("local-session")
+        controller._Controller__path_pair_refresh_requested = False
+        controller._Controller__transfer_lifecycle_epochs = {}
+        controller._Controller__is_explicitly_stopped = lambda *_: False
+
+        candidate = ModelFile(name, True)
+        candidate.path_pair_id = pair_id
+        candidate.remote_size = 100
+        candidate.remote_present = True
+        remote = SystemFile(name, 100, True)
+        remote.path_pair_id = pair_id
+        remote.add_child(SystemFile("payload.bin", 100))
+        file_id = candidate.file_id
+        controller._Controller__current_process_final_publication_file_ids = {file_id}
+        controller._Controller__persist.final_move_succeeded_file_names = {file_id}
+        lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
+        boundary = _AutomaticMoveBoundary(updater, controller, lock, candidate, None)
+        fence = accumulator.begin_root_invalidation(pair_id, name, 1)
+        boundary.bind_move_invalidation(pair_id, name, 1, fence)
+        completed_at = datetime.now()
+        accumulator.finish_root_invalidation(pair_id, name, fence, True, completed_at)
+        self.assertIsNone(boundary.completed_folder_presentation(remote, None))
+
+        terminal = copy(candidate)
+        terminal.state = ModelFile.State.DOWNLOADED
+        terminal.complete_local_coverage = True
+        model.add_file(terminal)
+        retained = boundary.completed_folder_presentation(remote, None)
+        self.assertIsNotNone(retained)
+        updater._ModelUpdater__final_folder_presentations[file_id] = retained
+        def preserve(row=candidate, source=remote, local=None):
+            return updater._keep_final_folder_presentation(model, terminal, row, source, local, retained)
+        self.assertTrue(preserve())
+        self.assertFalse(preserve(source=copy(remote)))
+        replaced_remote = SystemFile(name, 100, True)
+        replaced_remote.path_pair_id = pair_id
+        replaced_remote.add_child(SystemFile("replacement.bin", 100))
+        self.assertFalse(preserve(source=replaced_remote))
+        peer = copy(candidate)
+        peer.path_pair_id = "other"
+        self.assertFalse(preserve(peer))
+        stopped = copy(candidate)
+        stopped.explicitly_stopped = True
+        self.assertFalse(preserve(stopped))
+        controller._Controller__persist.final_move_succeeded_file_names.clear()
+        self.assertFalse(preserve())
+        controller._Controller__persist.final_move_succeeded_file_names.add(file_id)
+        controller._Controller__transfer_lifecycle_epochs[file_id] = 1
+        self.assertFalse(preserve())
+        controller._Controller__transfer_lifecycle_epochs.clear()
+        controller._Controller__path_pair_refresh_requested = True
+        self.assertFalse(preserve())
+        controller._Controller__path_pair_refresh_requested = False
+        competing = accumulator.begin_root_invalidation(pair_id, name, 1)
+        self.assertFalse(preserve())
+        accumulator.finish_root_invalidation(pair_id, name, competing, False)
+
+        fresh_local = SystemFile(name, 100, True)
+        fresh_local.path_pair_id = pair_id
+        started = completed_at + timedelta(seconds=1)
+        accumulator.apply([ScannerResult(
+            started, [fresh_local], scanned_path_pair_ids={pair_id}, is_progress=True,
+            generation=2, scan_started_at=started, session_token="local-session",
+            root_scan_outcomes_by_pair={pair_id: {name: (True, True)}},
+        )], {pair_id})
+        self.assertFalse(accumulator.awaits_post_move_scan(pair_id, name, 1, fence))
+        self.assertTrue(preserve())
+        self.assertFalse(preserve(local=fresh_local))
+        updater._retire_final_folder_presentations(builder)
+        self.assertIn(file_id, updater._ModelUpdater__final_folder_presentations)
+
+        # A fresh complete result can confirm absence without changing the
+        # old raw source bucket. A previously held row still needs a rebuild.
+        builder.build_model()
+        accumulator.apply([ScannerResult(
+            started, [], scanned_path_pair_ids={pair_id}, completed_path_pair_ids={pair_id},
+            is_progress=True, is_scan_final=True, is_full_snapshot=True, generation=2,
+            full_snapshot_path_pair_ids={pair_id},
+            scan_started_at=started, session_token="local-session",
+        )], {pair_id})
+        self.assertFalse(preserve())
+        self.assertFalse(builder.has_changes())
+        with patch.object(builder, "request_rebuild", wraps=builder.request_rebuild) as rebuild:
+            updater._retire_final_folder_presentations(builder)
+            updater._retire_final_folder_presentations(builder)
+        rebuild.assert_called_once_with()
+        self.assertTrue(builder.has_changes())
+
     def test_malformed_first_marker_during_inflight_uses_prior_fresh_witness(self):
         from controller.scan import ActiveScanner
 

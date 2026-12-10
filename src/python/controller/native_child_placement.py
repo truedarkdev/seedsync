@@ -18,7 +18,7 @@ from model import ModelFile
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
 from .retirement_journal import (
-    NativeHandoffSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeHandoffSync, PreparedNativeRename,
+    NativeMarkerSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeMarkerSync, PreparedNativeRename,
 )
 from .scan.scanner_process import ScannerProcess, force_scan_with_caller
 from .storage_geometry import (
@@ -55,6 +55,9 @@ class NativeChildRenameResult:
     error: Exception | None = None
 
 
+_MarkerResult = TypeVar("_MarkerResult")
+
+
 class NativeChildPlacement:
     """Keep one bound filesystem receipt through verification and durable handoff.
 
@@ -79,7 +82,7 @@ class NativeChildPlacement:
         self._receipt: NativeRenameReceipt | None = None
         self._publication: Future[NativeChildStep] | None = None
         self._published_step: NativeChildStep | None = None
-        self._handoff_sync: PendingNativeHandoffSync | None = None
+        self._marker_sync: PendingNativeMarkerSync | None = None
 
     @property
     def custody_paths(self) -> tuple[str, str]:
@@ -152,10 +155,16 @@ class NativeChildPlacement:
         return self.directory_admitting and (self.prepared is not None or
                                             self._preparation is not None and self._preparation.done())
 
-    def clear_prepared_directory_intent(self) -> None:
-        # The exact rejection has already durably retired the intent.
-        # Preserve the admitted legacy fallback without starting another write.
+    def clear_prepared_directory_intent(self, *, confirmed_destination_conflict: bool = False) -> bool:
+        prepared = self.prepared
+        assert prepared is not None
+        if self._marker_sync is not None or not self._finish_marker_io(
+                lambda: self.binding.clear_rejected(
+                    prepared, confirmed_destination_conflict=confirmed_destination_conflict,
+                ), True):
+            return False
         self.prepared = PreparedNativeRename(None)
+        return True
 
     def mark_directory_renamed(self) -> None:
         self._directory_renamed = True
@@ -230,19 +239,8 @@ class NativeChildPlacement:
         rejected, lane = self._rejected, self._preparation_lane
         if rejected is None or lane is None:
             return False
-        record = rejected.record
-        assert record is not None
-
         def clear() -> Literal[False] | None:
-            try:
-                current = rejected.marker_is_current(self.binding.path)
-            except FileNotFoundError:
-                # Retry the directory sync if the first cleanup unlinked its
-                # own marker before receiving the durability error.
-                cleared = self.binding.clear_rejected(record, already_missing=True)
-            else:
-                cleared = current and self.binding.clear_rejected(record)
-            return None if cleared else False
+            return None if self._finish_marker_io(lambda: self.binding.clear_rejected(rejected), True) else False
 
         self._verification = lane.clear_native_child_intent(clear)
         return True
@@ -266,9 +264,20 @@ class NativeChildPlacement:
         def verify_bound_receipt() -> NativeRenameReceipt | Literal[False] | None:
             if runtime.binding(scope) != self.binding:
                 return False
-            return self.binding.settle_pending()
+            return self._finish_marker_io(self.binding.settle_pending, None)
 
         self._verification = lane.run_native_child(verify_bound_receipt)
+
+    def _finish_marker_io(self, operation: Callable[[], _MarkerResult], after_sync: _MarkerResult) -> _MarkerResult:
+        if self._marker_sync is not None:
+            self._marker_sync.sync()
+            self._marker_sync = None
+            return after_sync
+        try:
+            return operation()
+        except NativeMarkerSyncError as error:
+            self._marker_sync = error.pending
+            raise
 
     @property
     def verified_receipt(self) -> NativeRenameReceipt:
@@ -297,15 +306,9 @@ class NativeChildPlacement:
         assert receipt is not None
 
         def finish_handoff() -> NativeChildStep:
-            if self._handoff_sync is None:
-                try:
-                    self.binding.handoff(receipt, directory_publication_accepted=self.binding.directory)
-                except NativeHandoffSyncError as error:
-                    self._handoff_sync = error.pending
-                    raise
-            else:
-                self._handoff_sync.sync()
-                self._handoff_sync = None
+            self._finish_marker_io(
+                lambda: self.binding.handoff(receipt, directory_publication_accepted=self.binding.directory), None,
+            )
             try:
                 if not receipt.final_is_current():
                     return NativeChildStep.HANDOFF_UNCONFIRMED

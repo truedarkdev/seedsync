@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from controller import Controller
-from model import Model, ModelError, ModelFile
+from model import Model, ModelFile
 
 
 class TestControllerCommandIdentities(unittest.TestCase):
@@ -157,11 +157,10 @@ class TestControllerCommandIdentities(unittest.TestCase):
         controller._refresh_model_file_command_identities_locked()
         target = selected.file_id
         with patch.object(model, "iter_files_by_id", side_effect=AssertionError("unrelated trees were scanned")):
-            self.assertIs(selected, controller._Controller__get_command_model_file(target))
+            self.assertIs(selected, controller._Controller__find_command_model_file(target))
 
         model.remove_file(selected.parent.file_id)
-        with self.assertRaises(ModelError):
-            controller._Controller__get_command_model_file(target)
+        self.assertIsNone(controller._Controller__find_command_model_file(target))
 
     def test_duplicate_rendered_identity_uses_established_lookup_order(self):
         model = Model()
@@ -178,7 +177,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
         controller = self._controller_for_model(model)
         controller._refresh_model_file_command_identities_locked()
         self.assertEqual(leaf.file_id, alias.file_id)
-        self.assertIs(alias, controller._Controller__get_command_model_file(leaf.file_id))
+        self.assertIs(alias, controller._Controller__find_command_model_file(leaf.file_id))
 
     def test_named_file_identity_keeps_the_exact_json_encoding(self):
         for path, pair in (("film/日本語😀.mkv", "Ä"), ('folder/"quote".bin', 'one\\two'), ("\n\t", "")):

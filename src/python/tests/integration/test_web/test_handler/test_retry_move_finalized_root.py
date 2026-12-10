@@ -57,6 +57,7 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-fallback-temp", "held-native-payload-same-mount-status-sidecar",
     "held-native-payload-same-mount-late-leaf", "held-native-payload-same-mount-manifest-limit",
     "held-native-payload-same-mount-fallback-unresolved",
+    "held-native-payload-same-mount-fallback-sync-retry",
     "held-native-payload-same-mount-refresh",
     "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
     "held-native-payload-same-mount-final-proof-binding", "held-native-payload-same-mount-final-proof-binding-cross-pair",
@@ -176,6 +177,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         same_mount_limit = case == "held-native-payload-same-mount-manifest-limit"
         same_mount_fallback = same_mount and "-fallback" in case
         unresolved_fallback = case == "held-native-payload-same-mount-fallback-unresolved"
+        fallback_sync_retry = case == "held-native-payload-same-mount-fallback-sync-retry"
         fallback_temp = same_mount_fallback and case.endswith("-temp")
         cross_peer = same_mount and case.endswith("-cross-pair")
         progress_pair = "pair-b" if cross_peer else pair
@@ -521,6 +523,20 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     placement_publication, "rename_owned_directory",
                     side_effect=AssertionError("directory publish repeated with unresolved intent"),
                 )
+
+        if fallback_sync_retry:
+            rejected_fallback_sync = Event()
+            native_config_sync = retirement_journal.sync_directory
+
+            def reject_one_fallback_sync(path, **kwargs):
+                if (path == str(config) and fallback_attempts and not rejected_fallback_sync.is_set()
+                        and retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}):
+                    assert stage.is_dir() and not final.exists()
+                    rejected_fallback_sync.set()
+                    raise OSError(errno.EIO, "native fallback cleanup sync failure")
+                return native_config_sync(path, **kwargs)
+
+            clear_native_hook = patch.object(retirement_journal, "sync_directory", reject_one_fallback_sync)
 
         stage_manifest_hook = nullcontext()
         native_admission_hook = nullcontext()
@@ -1283,6 +1299,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             response = _settle_request(retry, controller.process)
                     else:
                         response = _settle_request(retry, turn)
+                    if fallback_sync_retry:
+                        recovery = controller._Controller__native_children
+                        deadline = time.monotonic() + 2
+                        while recovery.find(file_id) is not None and time.monotonic() < deadline:
+                            controller.process()
+                            time.sleep(0.005)
+                        assert rejected_fallback_sync.is_set() and recovery.find(file_id) is None
+                        assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+                        assert not final.exists() and stage.stat().st_ino == original_inode
                     if reject_effects:
                         assert effects_rejected.is_set()
                         assert (response.status_code, payload_outcomes) == (200, [200])
@@ -1464,7 +1489,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert fallback_observations == [True]
         if case in ("shutdown-while-held", "held-native-payload-shutdown", "held-native-payload-final-sync-shutdown", "held-native-payload-final-tree-shutdown"):
             assert (response.status_code, response.text) == (503, "Move retry outcome unavailable during shutdown")
-        elif changed_handoff or changed_post_handoff or retry_handoff_sync:
+        elif changed_handoff or changed_post_handoff or retry_handoff_sync or fallback_sync_retry:
             assert (response.status_code, response.text) == (500, "Final move failed")
         elif long_payload:
             assert (response.status_code, response.text) == (504, "Operation timed out")

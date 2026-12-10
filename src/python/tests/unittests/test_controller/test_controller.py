@@ -103,6 +103,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = {}
+        self.controller._Controller__pending_folder_queue_writes = {}
         self.controller._Controller__command_flow_lock = Lock()
         self.controller._Controller__process_wake_condition = threading.Condition()
         self.controller._Controller__process_wake_generation = 0
@@ -8686,17 +8687,51 @@ class TestController(unittest.TestCase):
             temp_dir.cleanup()
 
     def test_process_commands_queue_rechecks_authoritative_state_before_transport(self):
+        model = self.controller._Controller__model = Model()
         stale_file = ModelFile("stale", False)
         stale_file.remote_size = 10
+        model.add_file(stale_file)
         current_file = ModelFile("stale", False)
         current_file.remote_size = 10
         current_file.state = ModelFile.State.QUEUED
-        self.controller._Controller__model.get_file.side_effect = [stale_file, current_file]
+
+        def publish_current(stage, **_):
+            if stage == "command_received":
+                model.update_file(current_file)
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, stale_file.file_id))
-        self.controller._Controller__process_commands()
+        with patch.object(self.controller, "_Controller__temp_diag", side_effect=publish_current):
+            self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_not_called()
+
+    def test_queue_recheck_cannot_dispatch_a_rebound_legacy_name(self):
+        controller = self.controller
+        model = controller._Controller__model = Model()
+        selected = ModelFile("same-name", False)
+        selected.path_pair_id = "selected"
+        selected.remote_size = 10
+        peer = ModelFile(selected.name, False)
+        peer.path_pair_id = "peer"
+        peer.remote_size = 10
+        model.add_file(selected)
+
+        def rebind(stage, **_):
+            if stage == "command_received":
+                model.remove_file(selected.file_id)
+                model.add_file(peer)
+
+        command = Controller.Command(Controller.Command.Action.QUEUE, selected.name)
+        callback = MagicMock()
+        command.add_callback(callback)
+        controller.queue_command(command)
+        with patch.object(controller, "_Controller__temp_diag", side_effect=rebind):
+            controller._Controller__process_commands()
+
+        callback.on_failure.assert_called_once_with("File 'same-name' not found", 404)
+        callback.on_success.assert_not_called()
+        controller._Controller__lftp.queue.assert_not_called()
+        self.assertEqual(set(), controller._Controller__pending_command_dispatch_file_ids)
 
     def test_process_commands_queue_deduplicates_pending_commands_by_file_id(self):
         file = ModelFile("duplicate", False)
@@ -27355,14 +27390,20 @@ class TestController(unittest.TestCase):
             file_id = ModelFile.build_file_id("Release", "movies")
             self.controller._Controller__path_pairs_by_id = {existing.id: existing}
 
-            self.assertTrue(self.controller._Controller__begin_command_dispatch(file_id, "movies"))
+            controller = self.controller
+            drain_ids = set()
+            with controller._Controller__work_state_lock:
+                self.assertTrue(controller._Controller__begin_command_dispatch(file_id, "movies", drain_ids))
+            self.assertEqual({file_id}, drain_ids)
             with self.assertRaises(PathPairError):
-                self.controller.reserve_path_pair_relocation(existing, updated)
-            self.controller._Controller__end_command_dispatch(file_id)
+                controller.reserve_path_pair_relocation(existing, updated)
+            with controller._Controller__work_state_lock:
+                controller._Controller__pending_command_dispatch_file_ids.difference_update(drain_ids)
 
-            self.controller.reserve_path_pair_relocation(existing, updated)
-            self.assertFalse(self.controller._Controller__begin_command_dispatch(file_id, "movies"))
-            self.controller.release_path_pair_relocation("movies")
+            controller.reserve_path_pair_relocation(existing, updated)
+            with controller._Controller__work_state_lock:
+                self.assertFalse(controller._Controller__begin_command_dispatch(file_id, "movies", set()))
+            controller.release_path_pair_relocation("movies")
 
     def test_relocation_admission_rechecks_selected_runtime_and_busy_state_after_held_stat(self):
         for changed in ("new_work", "new_runtime"):
@@ -27388,7 +27429,8 @@ class TestController(unittest.TestCase):
                     try:
                         self.assertTrue(sampled.wait(2))
                         if changed == "new_work":
-                            self.assertTrue(controller._Controller__begin_command_dispatch(file_id, existing.id))
+                            with controller._Controller__work_state_lock:
+                                self.assertTrue(controller._Controller__begin_command_dispatch(file_id, existing.id, set()))
                         else:
                             controller._Controller__path_pairs_by_id = {existing.id: updated}
                     finally:
@@ -27397,7 +27439,8 @@ class TestController(unittest.TestCase):
                         with self.assertRaises(PathPairError):
                             reservation.result(timeout=2)
                     finally:
-                        controller._Controller__end_command_dispatch(file_id)
+                        with controller._Controller__work_state_lock:
+                            controller._Controller__pending_command_dispatch_file_ids.discard(file_id)
                 self.assertFalse(controller._Controller__path_pair_relocation_reserved(existing.id))
 
     def test_dequeued_delete_local_and_queue_are_fenced_against_relocation_in_both_orders(self):

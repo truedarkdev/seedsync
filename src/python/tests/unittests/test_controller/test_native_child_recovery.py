@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import sys
+from contextlib import ExitStack
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -56,6 +57,60 @@ def test_retirement_scan_coalesces_new_requests_onto_the_replacement_scanner():
     finally:
         release.set()
         recovery.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native journal sync")
+@pytest.mark.parametrize("case", ["ordinary", "missing", "sync-error", "successor"])
+def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    source, destination = stage / scope.child, final / scope.child
+    source.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True)
+    source.write_bytes(b"fixture data")
+    original = source.stat()
+    paths = tuple(map(str, (stage, final, source, destination)))
+    binding = scope.bind(str(tmp_path / "settings.cfg"), "/remote", paths)
+    move = NativeChildPlacement(binding)
+    ready = Event()
+    owner = PrivateMoveCopy(str(tmp_path), ready.set, lambda _: False)
+    lane = MoveCopyAttempt(owner, scope.file_id, lambda: True)
+    try:
+        with ExitStack() as anchors:
+            assert move.prepare(lane, original, paths, anchors)
+        assert ready.wait(2)
+        assert move.poll() is NativeChildStep.PREPARED
+        record = retirement_journal.read(binding.path)
+        assert record is not None
+        move.reject_rename(OSError(errno.ENOTSUP, "native rename unavailable"))
+        if case == "missing":
+            os.unlink(binding.path)
+        ready.clear()
+        if case in ("sync-error", "successor"):
+            with patch.object(retirement_journal, "sync_directory", side_effect=OSError(errno.EIO, "sync failed")):
+                assert move.clear_rejection() and ready.wait(2)
+                with pytest.raises(OSError) as interrupted:
+                    move.poll()
+                assert interrupted.value.errno == errno.EIO
+            assert not os.path.exists(binding.path)
+            if case == "successor":
+                retirement_journal.write(binding.path, record)
+                successor = os.lstat(binding.path)
+            ready.clear()
+        assert move.clear_rejection() and ready.wait(2)
+        if case == "successor":
+            with pytest.raises(OSError) as refused:
+                move.poll()
+            assert refused.value.errno == errno.EAGAIN
+            assert retirement_journal.read(binding.path) == record
+            assert os.path.samestat(successor, os.lstat(binding.path))
+        else:
+            assert move.poll() is (NativeChildStep.RETRY if case == "missing" else NativeChildStep.FALLBACK)
+            assert not os.path.exists(binding.path)
+        assert not destination.exists() and os.path.samestat(original, source.stat())
+        assert source.read_bytes() == b"fixture data"
+    finally:
+        owner.close()
 
 
 def _record(scope, directory):

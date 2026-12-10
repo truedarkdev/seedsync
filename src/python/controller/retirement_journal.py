@@ -604,7 +604,7 @@ class PreparedNativeRename:
 
 
 @dataclass(frozen=True)
-class PendingNativeHandoffSync:
+class PendingNativeMarkerSync:
     marker: str
     directory: str
     identity: tuple[int, ...]
@@ -615,8 +615,8 @@ class PendingNativeHandoffSync:
         sync_directory(self.directory, identity=list(self.identity))
 
 
-class NativeHandoffSyncError(OSError):
-    def __init__(self, pending: PendingNativeHandoffSync, error: OSError) -> None:
+class NativeMarkerSyncError(OSError):
+    def __init__(self, pending: PendingNativeMarkerSync, error: OSError) -> None:
         super().__init__(error.errno, error.strerror, pending.directory)
         self.pending = pending
 
@@ -699,21 +699,12 @@ class NativeRenameBinding:
                                              and not path_exists(final)))
                 and (not require_single_link or leaf_current(os.lstat(source))))
 
-    def clear_rejected(self, record: RetirementRecord, *, already_missing: bool = False,
-                       confirmed_destination_conflict: bool = False) -> bool:
-        """Clear only the untouched source after an authoritative syscall rejection."""
-        if (not self._binding_current(record) or not self._matches(self.source, record)
-                or (not confirmed_destination_conflict and path_exists(self.final))):
+    def clear_rejected(self, prepared: PreparedNativeRename, *, confirmed_destination_conflict: bool = False) -> bool:
+        record, marker = prepared.record, prepared.marker
+        if (record is None or marker is None or not self._binding_current(record) or not self._matches(self.source, record)
+                or (not confirmed_destination_conflict and path_exists(self.final)) or read(self.path) != record):
             return False
-        current = read(self.path)
-        if already_missing:
-            if current is not None:
-                return False
-        elif current != record:
-            return False
-        else:
-            os.unlink(self.path)
-        sync_directory(os.path.dirname(self.path))
+        self._retire_marker(marker)
         return True
 
     def _binding_current(self, record: RetirementRecord) -> bool:
@@ -743,10 +734,13 @@ class NativeRenameBinding:
     def recover(self, record: RetirementRecord,
                 observed: list[tuple[str, os.stat_result]] | None = None) -> bool | None:
         """Clear a proved no-op, confirm exact durable Final, or retain ambiguity."""
+        if path_exists(self.source):
+            if record["phase"] != "intent":
+                return False
+            prepared = PreparedNativeRename(record, os.lstat(self.path))
+            return None if self.clear_rejected(prepared) else False
         if not self._binding_current(record) or read(self.path) != record:
             return False
-        if path_exists(self.source):
-            return None if record["phase"] == "intent" and self.clear_rejected(record) else False
         if (self.directory and path_identity(self.final) != record["source_identity"]) or (
                 not self.directory and not self._matches(self.final, record)):
             return False
@@ -797,14 +791,17 @@ class NativeRenameBinding:
                 or (self.directory and not directory_publication_accepted)
                 or receipt.binding != self or receipt.record != record or not receipt.is_current()):
             raise OSError(errno.EAGAIN, "native retirement handoff is not proved", self.path)
+        self._retire_marker(receipt.marker)
+
+    def _retire_marker(self, expected: os.stat_result) -> None:
         directory = os.path.realpath(os.path.dirname(self.path))
         name = os.path.basename(self.path)
         descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             marker = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            if file_stamp(marker) != file_stamp(receipt.marker):
+            if file_stamp(marker) != file_stamp(expected):
                 raise OSError(errno.EAGAIN, "native retirement receipt changed before unlink", self.path)
-            pending = PendingNativeHandoffSync(self.path, directory, tuple(_journal_identity(os.fstat(descriptor))))
+            pending = PendingNativeMarkerSync(self.path, directory, tuple(_journal_identity(os.fstat(descriptor))))
             os.unlink(name, dir_fd=descriptor)
         finally:
             os.close(descriptor)
@@ -812,7 +809,7 @@ class NativeRenameBinding:
             pending.sync()
         except OSError as error:
             # Only the worker that removed this exact receipt may retry its sync.
-            raise NativeHandoffSyncError(pending, error) from error
+            raise NativeMarkerSyncError(pending, error) from error
 
 
 @dataclass(frozen=True)

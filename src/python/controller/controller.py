@@ -1575,9 +1575,8 @@ class Controller:
         # generation-fenced scoped rescan.  The map is bounded by file id and
         # is never persisted as transfer intent.
         self.__deferred_queue_intents: dict[str, DeferredQueueIntent] = {}
-        # A dequeued QUEUE command is briefly tracked here while its transport
-        # handoff is being decided.  This closes the gap between checking a
-        # relocation reservation and registering the durable queue dispatch.
+        # A dequeued command remains reserved until its drain finishes or
+        # releases its parked proof, start, or folder write.
         self.__pending_command_dispatch_file_ids: set[str] = set()
         self.__auxiliary_starts = PendingAuxiliaryStarts()
         self.__pending_extract_file_ids: set[str] = set()
@@ -4398,22 +4397,13 @@ class Controller:
             self.__pending_extract_file_ids.difference_update(extract_ids)
             self.__pending_validation_file_ids.difference_update(validation_ids)
 
-    def __begin_command_dispatch(self, file_id: str, path_pair_id: Optional[str]) -> bool:
-        """Atomically admit a dequeued command against a relocation barrier."""
-        with self.__work_state_lock:
-            if path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations:
-                return False
-            if not hasattr(self, "_Controller__pending_command_dispatch_file_ids"):
-                self.__pending_command_dispatch_file_ids = set()
-            self.__pending_command_dispatch_file_ids.add(file_id)
-            drain_ids = getattr(self, "_Controller__command_dispatch_drain_file_ids", None)
-            if isinstance(drain_ids, set):
-                drain_ids.add(file_id)
-            return True
-
-    def __end_command_dispatch(self, file_id: str) -> None:
-        with self.__work_state_lock:
-            getattr(self, "_Controller__pending_command_dispatch_file_ids", set()).discard(file_id)
+    def __begin_command_dispatch(self, file_id: str, path_pair_id: Optional[str], drain_ids: set[str]) -> bool:
+        """Admit a dequeued command while the drain holds the work lock."""
+        if path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations:
+            return False
+        self.__pending_command_dispatch_file_ids.add(file_id)
+        drain_ids.add(file_id)
+        return True
 
     def __command_targets_path_pair(self, command: "Controller.Command", pair_id: Optional[str]) -> bool:
         if self.__file_id_targets_path_pair(command.filename, pair_id):
@@ -5252,7 +5242,7 @@ class Controller:
         assert identities is not None
         Controller._install_owner_model_file_command_identities_locked(self, identities)
 
-    def __get_command_model_file(self, file_id: str) -> ModelFile:
+    def __find_command_model_file(self, file_id: str) -> ModelFile | None:
         """Resolve a root directly, or an exact rendered descendant for commands."""
         try:
             return self.__model.get_file(file_id)
@@ -5275,7 +5265,7 @@ class Controller:
             if file.file_id == file_id:
                 return file
             frontier.extend(file.get_children())
-        raise ModelError("File does not exist in the model")
+        return None
 
     def _get_model_root_references(self) -> List[ModelFile]:
         """Shallow, controller-internal root snapshot for same-process consumers.
@@ -13261,18 +13251,16 @@ class Controller:
     def __process_commands(self):
         """Fence every dequeued command until this drain has finished."""
         drain_file_ids: set[str] = set()
-        self.__command_dispatch_drain_file_ids = drain_file_ids
-        try:
-            # The same outer lock protects the relocation busy snapshot and
-            # all command-side lifecycle mutations in this drain.
-            work_lock_attempt_ns = self.__command_monotonic_ns()
-            with self.__work_state_lock:
-                work_lock_acquired_ns = self.__command_monotonic_ns()
+        work_lock_attempt_ns = self.__command_monotonic_ns()
+        # The relocation barrier sees either a parked owner or the completed
+        # drain, including its reservation cleanup.
+        with self.__work_state_lock:
+            work_lock_acquired_ns = self.__command_monotonic_ns()
+            try:
                 self.__settle_collision_preparation()
                 self.__harvest_collision_settlement()
                 self.__process_commands_impl(drain_file_ids, work_lock_attempt_ns, work_lock_acquired_ns)
-        finally:
-            with self.__work_state_lock:
+            finally:
                 parked = self.__auxiliary_starts.file_ids()
                 parked.update(getattr(self, "_Controller__pending_folder_queue_writes", ()))
                 with self.__command_state_lock():
@@ -13281,7 +13269,6 @@ class Controller:
                                   if command.auto_purge is None)
                     admissions.release_dispatches()
                 self.__pending_command_dispatch_file_ids.difference_update(drain_file_ids - parked)
-            self.__command_dispatch_drain_file_ids = None
 
     @staticmethod
     def __auxiliary_unavailable(command: Command) -> str:
@@ -13524,16 +13511,9 @@ class Controller:
             staging, final, launch.file.name, launch.leaves,
         )
 
-    def __wait_for_overlapping_folder_queue(self, command: Command) -> bool:
-        pending = getattr(self, "_Controller__pending_folder_queue_writes", None)
-        if not pending:
-            return False
-        try:
-            file = self.__get_command_model_file(command.filename)
-        except ModelError:
-            return False
+    def __wait_for_overlapping_folder_queue(self, command: Command, file: ModelFile) -> bool:
         folder_id = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
-        owner = pending.get(folder_id)
+        owner = self.__pending_folder_queue_writes.get(folder_id)
         if owner is None:
             return False
         if isinstance(owner.launch, _NativeFolderRetirement) and command.action is not Controller.Command.Action.STOP:
@@ -14000,21 +13980,11 @@ class Controller:
         self.__trace_queue_without_transport(file, "deferred", "pending", reason="staging_local_scan_pending")
 
     def __admit_queue_command(
-            self, command: Command, joined_handoff: tuple[DeferredQueueIntent, bool] | None,
+            self, command: Command, file: ModelFile, joined_handoff: tuple[DeferredQueueIntent, bool] | None,
             pending_queue_dispatches: QueueDispatchRegistry, stopped_queue_lifecycle_ids: set[str],
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> _QueueTransportAdmission | None:
         """Resolve pre-transport Queue ownership or consume the command in this turn."""
-        # Re-resolve immediately before any transport side effect. A
-        # model refresh may have advanced this exact file since the
-        # command was dequeued (for example, to QUEUED or
-        # DOWNLOADING), and identity must remain file-id/path-pair
-        # aware rather than falling back to a name match.
-        try:
-            file = self.__get_command_model_file(command.filename)
-        except ModelError:
-            fail(command, "File '{}' not found".format(command.filename), 404, None)
-            return None
         if joined_handoff is not None:
             joined_intent, allow_local_root_proof = joined_handoff
             # A scanner can admit newer scoped work while this
@@ -14335,7 +14305,10 @@ class Controller:
                 command = next(resumed_commands, None)
                 if command is None:
                     break
-            if self.__wait_for_overlapping_folder_queue(command):
+            checked_overlap = bool(self.__pending_folder_queue_writes)
+            target_generation = self.__model.structure_generation
+            file = self.__find_command_model_file(command.filename) if checked_overlap else None
+            if file is not None and self.__wait_for_overlapping_folder_queue(command, file):
                 continue
             if self.__is_delete_command_action(command.action):
                 with self.__command_state_lock():
@@ -14370,25 +14343,18 @@ class Controller:
                 except Exception:
                     pass
             self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
-            try:
-                file = self.__get_command_model_file(command.filename)
-            except ModelError:
-                self.__command_timing_stamp(timing, "model_resolved_ns")
-                self.__record_command_breadcrumb(
-                    command=command,
-                    message="command_dequeued",
-                    details=command_dequeued_details(command, None, self.__safe_command_queue_size()),
-                )
-                _notify_failure(command, "File '{}' not found".format(command.filename), 404)
-                continue
-            if self.__is_delete_command_action(command.action) and command.delete_identity != file.file_id:
+            if not checked_overlap or target_generation != self.__model.structure_generation:
+                target_generation = self.__model.structure_generation
+                file = self.__find_command_model_file(command.filename)
+            if (file is not None and self.__is_delete_command_action(command.action)
+                    and command.delete_identity != file.file_id):
                 with self.__command_state_lock():
                     bound = self.__command_processes.admissions.bind_file(command, file.file_id)
                 if not bound:
                     _notify_failure(command, "Controller is busy", 503, file)
                     continue
             self.__command_timing_stamp(timing, "model_resolved_ns")
-            if command.origin != "startup_recovery" and command.action in (
+            if file is not None and command.origin != "startup_recovery" and command.action in (
                     Controller.Command.Action.QUEUE, Controller.Command.Action.STOP,
                     Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE,
             ):
@@ -14399,6 +14365,9 @@ class Controller:
                 details=command_dequeued_details(command, file, self.__safe_command_queue_size()),
                 file=file,
             )
+            if file is None:
+                _notify_failure(command, "File '{}' not found".format(command.filename), 404)
+                continue
             if self.__path_pair_runtime_error is not None:
                 _notify_failure(command, self.__path_pair_runtime_error, 503, file)
                 continue
@@ -14417,7 +14386,7 @@ class Controller:
                     self.__native_child_io_blocks_file(file, own_native):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)
                 continue
-            if not self.__begin_command_dispatch(file.file_id, file.path_pair_id):
+            if not self.__begin_command_dispatch(file.file_id, file.path_pair_id, drain_file_ids):
                 _notify_failure(command, "Path pair relocation is in progress", 409, file)
                 continue
             preparation = getattr(self, "_Controller__collision_preparation", None)
@@ -14461,8 +14430,16 @@ class Controller:
             )
 
             if command.action == Controller.Command.Action.QUEUE:
+                # The current row can change while this command is evaluated.
+                # Keep the canonical dispatch reservation bound to that row.
+                if target_generation != self.__model.structure_generation:
+                    current = self.__find_command_model_file(command.filename)
+                    if current is None or current.file_id != file.file_id:
+                        _notify_failure(command, "File '{}' not found".format(command.filename), 404)
+                        continue
+                    file = current
                 transport = self.__admit_queue_command(
-                    command, joined_handoff, pending_queue_dispatches, stopped_queue_lifecycle_ids,
+                    command, file, joined_handoff, pending_queue_dispatches, stopped_queue_lifecycle_ids,
                     _notify_failure,
                 )
                 if transport is None:

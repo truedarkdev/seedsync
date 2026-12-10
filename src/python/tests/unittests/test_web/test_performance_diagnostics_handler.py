@@ -90,12 +90,15 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
         dequeued = controller._Controller__command_queue.get_nowait()
         self.assertIs(command, dequeued)
-        self.assertTrue(controller._Controller__begin_command_dispatch(command.filename, None))
+        drain_ids = set()
+        with controller._Controller__work_state_lock:
+            self.assertTrue(controller._Controller__begin_command_dispatch(command.filename, None, drain_ids))
         drained = controller.get_performance_diagnostic_runtime_counts()
         self.assertEqual(0, drained["command_queue"]["queued"])
         self.assertEqual(1, drained["dispatch"]["pending_queue_dispatches"])
         self.assertEqual(1, drained["dispatch"]["pending_command_dispatches"])
-        controller._Controller__end_command_dispatch(command.filename)
+        with controller._Controller__work_state_lock:
+            controller._Controller__pending_command_dispatch_file_ids.difference_update(drain_ids)
         self.assertEqual(0, controller.get_performance_diagnostic_runtime_counts()["dispatch"]["pending_command_dispatches"])
 
     def test_busy_component_locks_return_unknown_without_waiting(self):

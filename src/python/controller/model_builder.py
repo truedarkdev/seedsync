@@ -423,6 +423,10 @@ class ModelBuilder:
         """Return the scanner's exact root, without a model or progress overlay."""
         return self.__remote_file(file_id)
 
+    def get_local_source_root(self, file_id: str) -> Optional[SystemFile]:
+        """Return the admitted Local root without substituting Active or Final presentation."""
+        return self.__local_file(file_id)
+
     def has_verified_final_folder_identity(self, file_id: str) -> bool:
         """Prove all remote leaves are in Final using the authoritative local scan."""
         remote, local = self.__remote_file(file_id), self.__local_file(file_id)
