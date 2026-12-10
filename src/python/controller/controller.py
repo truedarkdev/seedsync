@@ -763,6 +763,8 @@ class _CollisionPreparation:
     stop_settled: Future[None] = field(default_factory=Future)
     retry_restore_at: float = 0.0
     merge_roots: tuple[str, str] | None = None
+    prefix_tracker: _MoveMutationTracker | None = None
+    rename_admitted: bool = False
 
 
 @dataclass(slots=True, kw_only=True)
@@ -8711,6 +8713,8 @@ class Controller:
                 )
                 if merge_tree is None:
                     return None
+                if merge_tree.preceding is not None:
+                    self.__remove_first_collision_prefix(owner, merge_tree)
                 merge_tree.verify()
             sidecar = collision_claim.prepare_sidecar(
                 owner.source, pair_id, owner.tracker, owner.trace.record_claim, owner.cancelled,
@@ -8744,6 +8748,41 @@ class Controller:
         return selected is not None and snapshot is not None and snapshot[0] == selected[0] and \
             (not before_rename or snapshot[2] <= selected[1]) and \
             self.__retry_collision_target_is_current(file, intent.target)
+
+    def __remove_first_collision_prefix(
+            self, owner: _CollisionPreparation, tree: placement_publication.FirstCollisionTree,
+    ) -> None:
+        intent, preceding = owner.intent, tree.preceding
+        assert isinstance(intent, _RetryFirstClaim) and preceding is not None
+        target = intent.target
+        scope = PlacementCommandScope.retry(target.name, target.pair_id, target.logical_scopes)
+        owner.prefix_tracker = tracker = _MoveMutationTracker(intent.file_id)
+
+        def permit() -> bool:
+            if owner.cancelled.is_set() or not tree.preceding_is_current() or \
+                    collision_claim.path_signature(owner.source) != owner.source_signature or \
+                    collision_claim.path_signature(owner.destination) != owner.destination_signature or \
+                    not retry_root_layout_is_disjoint(
+                        target.name, target.staging_root, target.final_root, target.peer_roots, linux_mountinfo_roots(),
+                    ):
+                return False
+            with self.__persist.state_transaction(), self.__work_state_lock:
+                if self.__collision_preparation is not owner or owner.cancelled.is_set() or \
+                        owner.epoch != getattr(self, "_Controller__collision_compare_epoch", 0) or \
+                        self.__retry_first_claim_membership(intent) is not True:
+                    return False
+                with intent.scanner.root_scan_admission_lock, self.__placement_controls() as controls:
+                    if controls.overlaps(scope):
+                        owner.cancelled.set()
+                    return (not owner.cancelled.is_set() and
+                            self.__retry_first_claim_current(intent, before_rename=True) and
+                            self.__begin_prepared_collision_invalidation(owner))
+
+        # Only the permit holds Controller state. The descriptor operation and
+        # its durability sync remain on the existing collision worker.
+        result = preceding.remove_and_sync(tracker, lambda remove: remove(permit), descend=False)
+        if not isinstance(result, placement_publication.MergedDirectorySync):
+            raise OSError(errno.EAGAIN, "earlier collision merge directory changed or lost authority", preceding.receipt.source)
 
     def __retry_first_claim_membership(self, intent: _RetryFirstClaim) -> bool | None:
         """Renew a stale view without dropping the owned private sidecar."""
@@ -8792,7 +8831,7 @@ class Controller:
         stale = (owner.cancelled.is_set() or stop_queued or getattr(self, "_Controller__path_pair_refresh_requested", False) or
                  owner.epoch != getattr(self, "_Controller__collision_compare_epoch", 0))
         if retry:
-            stale = stale or not self.__retry_first_claim_current(intent, before_rename=owner.invalidation is None)
+            stale = stale or not self.__retry_first_claim_current(intent, before_rename=not owner.rename_admitted)
         else:
             token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
             lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
@@ -8856,7 +8895,9 @@ class Controller:
             if owner.invalidation is not None:
                 self.__updater.finish_final_move_local_root_invalidation(
                     owner.root, intent.path_pair_id, owner.invalidation,
-                    owner.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
+                    owner.tracker.outcome != _MoveMutationOutcome.NO_MUTATION or (
+                        owner.prefix_tracker is not None and owner.prefix_tracker.outcome != _MoveMutationOutcome.NO_MUTATION
+                    ), datetime.now(),
                 )
             self.__collision_preparation = None
             if claim is not None:
@@ -8888,23 +8929,30 @@ class Controller:
         command.retry_collision_result = outcome
         self.__command_queue.put(command)
 
+    def __begin_prepared_collision_invalidation(self, owner: _CollisionPreparation) -> bool:
+        if owner.invalidation is None:
+            generation = getattr(self.__local_scan_process, "generation", None)
+            if type(generation) is not int:
+                return False
+            owner.invalidation = self.__updater.begin_final_move_local_root_invalidation(
+                owner.root, owner.intent.path_pair_id, generation,
+            )
+        return owner.invalidation is not None
+
     def __start_prepared_collision_rename(self, owner: _CollisionPreparation,
                                    receipt: collision_claim.PreparedCollisionSidecar) -> bool:
         pair_id, file_id = owner.intent.path_pair_id, owner.intent.file_id
-        generation = getattr(self.__local_scan_process, "generation", None)
-        if type(generation) is not int:
-            return False
         with self.__collision_compare_lock:
             if self.__collision_preparation is not owner or owner.cancelled.is_set():
                 return False
-            owner.invalidation = self.__updater.begin_final_move_local_root_invalidation(owner.root, pair_id, generation)
-            if owner.invalidation is None:
+            if not self.__begin_prepared_collision_invalidation(owner):
                 return False
             owner.future = self.__collision_executor().submit(
                 collision_claim.begin_comparison, owner.source, owner.destination, pair_id, file_id, owner.tracker,
                 owner.source_signature, owner.destination_signature, self.logger, owner.trace.record_claim,
                 cancelled=owner.cancelled, prepared=receipt,
             )
+            owner.rename_admitted = True
         owner.future.add_done_callback(lambda _: self.wake_process())
         return True
 

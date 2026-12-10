@@ -388,8 +388,15 @@ class _MergeDirectory:
     source: str
     final: str
     source_stamp: tuple[int, int, int, int, int, int]
-    final_identity: tuple[int, int]
+    final_stamp: tuple[int, int, int, int, int, int]
     child: str | None
+
+    @classmethod
+    def bind(cls, source: str, final: str, child: str | None) -> _MergeDirectory | None:
+        source_info, final_info = os.lstat(source), os.lstat(final)
+        if not stat.S_ISDIR(source_info.st_mode) or not stat.S_ISDIR(final_info.st_mode):
+            return None
+        return cls(source, final, file_stamp(source_info), file_stamp(final_info), child)
 
     @property
     def source_identity(self) -> tuple[int, int]:
@@ -397,7 +404,7 @@ class _MergeDirectory:
 
     def is_current(self) -> bool:
         return (_directory_identity(self.source) == self.source_identity and
-                _directory_identity(self.final) == self.final_identity)
+                _directory_identity(self.final) == self.final_stamp[:2])
 
     def has_only_expected_stage_child(self, sidecar: str | None = None) -> bool:
         with os.scandir(self.source) as entries:
@@ -431,11 +438,11 @@ def _bind_merge_directories(
     directories = []
     for depth in range(len(parts) + 1):
         stage_dir, final_dir = os.path.join(source, *parts[:depth]), os.path.join(final, *parts[:depth])
-        stage_info, final_id = os.lstat(stage_dir), _directory_identity(final_dir)
-        if not stat.S_ISDIR(stage_info.st_mode) or final_id is None:
-            return None
         child = parts[depth] if depth < len(parts) else leaf
-        directories.append(_MergeDirectory(stage_dir, final_dir, file_stamp(stage_info), final_id, child))
+        directory = _MergeDirectory.bind(stage_dir, final_dir, child)
+        if directory is None:
+            return None
+        directories.append(directory)
     return tuple(directories)
 
 
@@ -457,6 +464,7 @@ class FirstCollisionTree:
 
     directories: tuple[_MergeDirectory, ...]
     later_siblings: tuple[tuple[str, ...], ...]
+    preceding: EmptyDirectoryMerge | None = None
 
     @classmethod
     def bind(
@@ -469,7 +477,33 @@ class FirstCollisionTree:
         if directories is None:
             return None
         later_siblings = _stage_merge_order(directories)
-        return cls(directories, later_siblings) if later_siblings is not None else None
+        if later_siblings is not None:
+            return cls(directories, later_siblings)
+        for directory in directories:
+            with os.scandir(directory.source) as entries:
+                first = min((entry.name for entry in entries), default=None)
+            if first is None or directory.child is None:
+                return None
+            if first == directory.child:
+                continue
+            if first > directory.child or PRIVATE_COLLISION_ARTIFACT.fullmatch(first) is not None:
+                return None
+            earlier_stage, earlier_final = os.path.join(directory.source, first), os.path.join(directory.final, first)
+            preceding = EmptyDirectoryMerge.bind(stage, final, earlier_stage, earlier_final, max_depth)
+            if preceding is None or not preceding.directories[-1].has_only_expected_stage_child():
+                return None
+            later_siblings = _stage_merge_order(directories, earlier_stage)
+            if later_siblings is None:
+                return None
+            return cls(directories, later_siblings, preceding)
+        return None
+
+    def preceding_is_current(self) -> bool:
+        if self.preceding is None:
+            return False
+        leaf = self.preceding.directories[-1]
+        return (file_stamp(os.lstat(leaf.final)) == leaf.final_stamp and
+                _stage_merge_order(self.directories, leaf.source) == self.later_siblings)
 
     def verify(self, sidecar: str | None = None) -> None:
         def exact_stage_chain() -> None:
@@ -539,21 +573,22 @@ class EmptyDirectoryMerge:
             child = children[0]
             stage, final = os.path.join(current.source, child), os.path.join(current.final, child)
             try:
-                stage_info, final_id = os.lstat(stage), _directory_identity(final)
+                following = _MergeDirectory.bind(stage, final, None)
             except FileNotFoundError:
                 return None
-            if not stat.S_ISDIR(stage_info.st_mode) or final_id is None:
+            if following is None:
                 return None
             directories[-1] = replace(current, child=child)
-            directories.append(_MergeDirectory(stage, final, file_stamp(stage_info), final_id, None))
+            directories.append(following)
         return None
 
     def remove_and_sync(
             self, tracker: _MoveMutationTracker, commit: Callable[[DirectoryRemoval], bool],
+            *, descend: bool = True,
     ) -> bool | EmptyMergeDisposition | MergedDirectorySync:
         if not all(file_stamp(os.lstat(directory.source)) == directory.source_stamp for directory in self.directories):
             return False
-        directories = self._leading_empty_directory()
+        directories = self._leading_empty_directory() if descend else self.directories
         if directories is None:
             return EmptyMergeDisposition.FALLBACK
         order = _stage_merge_order(directories)

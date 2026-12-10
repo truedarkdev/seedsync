@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 import errno
 import hashlib
 import inspect
+import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -16,14 +18,81 @@ from unittest.mock import Mock, patch
 import pytest
 from webtest import TestApp as WebTestApp
 
-from controller import Controller, collision_claim
+from controller import Controller, ControllerPersist, collision_claim
 from lftp import Lftp
 from model import ModelFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
+from tests.integration.test_web.test_handler.test_native_child_retirement import _fresh_controller, _inode_hash
 from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller, _status
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
+
+
+def _crash_at_earlier_rmdir(sandbox, removed):
+    native_rmdir = os.rmdir
+    stage = sandbox / "stage" / "collision"
+    final = sandbox / "final" / "collision"
+    relative = Path("season/episodes/completed.bin")
+    persist = ControllerPersist()
+    persist.move_failure_counts[ModelFile.build_file_id("collision", "pair-a")] = Controller._Controller__MAX_MOVE_FAILURES
+    persist.to_file(str(sandbox / "controller.persist"))
+
+    def exit_at_rmdir(path, *, dir_fd=None):
+        if path != "a-earlier" or dir_fd is None or os.readlink(f"/proc/self/fd/{dir_fd}") != str(stage):
+            return native_rmdir(path, dir_fd=dir_fd)
+        assert not list(stage.rglob(".seedsync-retire-*"))
+        assert (stage / relative).read_bytes() == (final / relative).read_bytes()
+        if removed:
+            native_rmdir(path, dir_fd=dir_fd)
+        assert (stage / path).exists() is not removed and (final / path).is_dir()
+        (sandbox / "prefix-identities").write_text(
+            json.dumps([_inode_hash(stage / relative), _inode_hash(final / relative)]), encoding="utf-8",
+        )
+        os._exit(79)
+
+    with patch.object(os, "rmdir", side_effect=exit_at_rmdir) as wrapped, \
+            patch.object(os, "supports_dir_fd", os.supports_dir_fd | {wrapped}):
+        test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(
+            sandbox, "pair-a", "first-merge-walk-sibling-earlier",
+        )
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires descriptor-relative Stage removal")
+@pytest.mark.parametrize("removed", (False, True))
+def test_restart_on_either_side_of_earlier_empty_removal(tmp_path, removed):
+    child = multiprocessing.get_context("spawn").Process(target=_crash_at_earlier_rmdir, args=(tmp_path, removed))
+    child.start()
+    try:
+        child.join(10)
+        assert child.exitcode == 79
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(3)
+
+    stage = tmp_path / "stage" / "collision"
+    final = tmp_path / "final" / "collision"
+    relative = Path("season/episodes/completed.bin")
+    assert (stage / "a-earlier").exists() is not removed and (final / "a-earlier").is_dir()
+    identities = json.loads((tmp_path / "prefix-identities").read_text(encoding="utf-8"))
+    assert [list(_inode_hash(stage / relative)), list(_inode_hash(final / relative))] == identities
+    controller, scans = _fresh_controller(tmp_path)
+    persist = controller._Controller__persist
+    target = ModelFile.build_file_id("collision", "pair-a")
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.process()
+        assert controller.is_path_pair_reconciled("pair-a")
+        assert controller._Controller__model.get_file(target).state is not ModelFile.State.DOWNLOADED
+        assert target not in persist.downloaded_file_names and not list(stage.rglob(".seedsync-retire-*"))
+        assert [list(_inode_hash(stage / relative)), list(_inode_hash(final / relative))] == identities
+    finally:
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
@@ -36,6 +105,13 @@ from web.handler.controller import ControllerHandler
     ("pair-a", "first-merge-walk-sibling"), ("pair-b", "first-merge-walk-sibling"),
     ("pair-a", "first-merge-walk-sibling-stop"),
     ("pair-a", "first-merge-walk-sibling-multiple"),
+    ("pair-a", "first-merge-walk-sibling-earlier"), ("pair-b", "first-merge-walk-sibling-earlier"),
+    ("pair-a", "first-merge-walk-sibling-earlier-stop"),
+    ("pair-a", "first-merge-walk-sibling-earlier-payload"),
+    ("pair-a", "first-merge-walk-sibling-earlier-final-replaced"),
+    ("pair-a", "first-merge-walk-sibling-earlier-native-rmdir"), ("pair-b", "first-merge-walk-sibling-earlier-native-rmdir"),
+    ("pair-a", "first-merge-walk-sibling-earlier-native-rmdir-stop"),
+    ("pair-a", "first-merge-walk-sibling-earlier-native-rmdir-payload"),
     ("pair-a", "refresh"), ("pair-a", "shutdown"), ("pair-a", "rename-stop"),
     ("pair-a", "renew-census"), ("pair-a", "final-replaced"), ("pair-a", "unscoped-owner"),
     ("pair-a", "final-merge"), ("pair-b", "final-merge"),
@@ -75,6 +151,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
     controller, scans, roots, source, destination, contents, target, peer = _collision_controller(tmp_path, peer_pair)
     stage, remote, final = roots["pair-a"]
     first_walk_sibling = case.startswith("first-merge-walk-sibling")
+    earlier_sibling = case.startswith("first-merge-walk-sibling-earlier")
     multiple_collisions = case.endswith("-sibling-multiple")
     first_walk_rename = case == "first-merge-walk-rename-stop"
     nested = first_walk or case.startswith("final-merge-nested")
@@ -105,7 +182,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
             (destination.parent / f"wide-{index:03d}").mkdir()
     if nested_error or empty_sibling or first_walk_sibling or case in (
             "final-merge-nested-executor-rejected", "final-merge-nested-rejected-shutdown"):
-        later_stage = stage / "collision" / "z-later"
+        later_stage = stage / "collision" / ("a-earlier" if earlier_sibling else "z-later")
         later_remote = remote / "collision" / later_stage.name
         later_final = final_tree / later_stage.name
         for later in (later_stage, later_remote, later_final):
@@ -290,6 +367,13 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         hold()
                 return native_scandir(path)
 
+            native_rmdir = os.rmdir
+
+            def held_earlier_rmdir(path, *, dir_fd=None):
+                if dir_fd is not None and path == later_stage.name and not held.is_set():
+                    hold()
+                return native_rmdir(path, dir_fd=dir_fd)
+
             def queue_peer():
                 response = post("queue", "peer", peer)
                 queue_responses.append(time.monotonic())
@@ -313,6 +397,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 if case == "rename-stop":
                     barriers.enter_context(patch.object(collision_claim.placement_publication, "rename_no_replace",
                                                         side_effect=held_rename))
+                elif "-earlier-native-rmdir" in case:
+                    replacement = barriers.enter_context(patch.object(os, "rmdir", side_effect=held_earlier_rmdir))
+                    barriers.enter_context(patch.object(os, "supports_dir_fd", os.supports_dir_fd | {replacement}))
                 elif mount_scan:
                     barriers.enter_context(patch.object(os, "scandir", side_effect=held_final_mount_scan))
                 else:
@@ -470,6 +557,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         _settle_request(stop_request, controller_turn)
                     if case in ("stop", "rename-stop", "first-merge-walk-stop", "first-merge-walk-rename-stop",
                                 "first-merge-walk-sibling-stop",
+                                "first-merge-walk-sibling-earlier-stop",
+                                "first-merge-walk-sibling-earlier-native-rmdir-stop",
                                 "final-merge-nested-mount-scan-sibling-stop",
                                 "final-merge-stop", "final-merge-nested-stop",
                                 "final-merge-nested-mount-scan-stop", "final-merge-nested-mount-scan-ancestor-stop"):
@@ -542,6 +631,15 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         destination.parent.mkdir()
                         destination.write_bytes(contents)
                         final_ino = destination.stat().st_ino
+                    elif case.endswith("-earlier-final-replaced"):
+                        replacement = destination.with_suffix(".replacement")
+                        replacement.write_bytes(contents)
+                        os.utime(replacement, ns=(destination.stat().st_atime_ns, destination.stat().st_mtime_ns))
+                        replacement.replace(destination)
+                        final_ino = destination.stat().st_ino
+                    elif earlier_sibling and case.endswith("-payload"):
+                        late_stage = later_stage / "new.bin"
+                        late_stage.write_bytes(b"synthetic new earlier Stage payload")
                     elif case == "first-merge-walk-late-stage":
                         late_stage = source.parent / "new.bin"
                         late_stage.write_bytes(b"synthetic Stage sibling during first collision verification")
@@ -680,10 +778,14 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     return
                 if not multiple_collisions and case not in (
                         "complete", "renew-census", "first-merge-walk", "first-merge-walk-sibling",
+                        "first-merge-walk-sibling-earlier", "first-merge-walk-sibling-earlier-native-rmdir",
                 ):
                     response = retry.result(timeout=2) if case == "shutdown" else _settle_request(retry, controller_turn)
                     expected = {"shutdown": 503, "first-merge-walk-final-replaced": 500,
-                                "first-merge-walk-late-mount": 500, "first-merge-walk-late-stage": 500}.get(case, 409)
+                                "first-merge-walk-late-mount": 500, "first-merge-walk-late-stage": 500,
+                                "first-merge-walk-sibling-earlier-payload": 500,
+                                "first-merge-walk-sibling-earlier-native-rmdir-payload": 500,
+                                "first-merge-walk-sibling-earlier-final-replaced": 500}.get(case, 409)
                     assert response.status_code == expected
                     assert source.stat().st_ino == original_ino and source.read_bytes() == contents
                     assert not list(source.parent.glob(".seedsync-retire-*"))
@@ -696,7 +798,14 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert late_stage.read_bytes() == b"synthetic Stage sibling during first collision verification"
                         assert not (destination.parent / late_stage.name).exists()
                     if first_walk_sibling:
-                        assert (later_stage.stat().st_ino, later_final.stat().st_ino) == later_identity
+                        assert later_final.stat().st_ino == later_identity[1]
+                        if case.endswith("-earlier-native-rmdir-stop"):
+                            assert not later_stage.exists()
+                        else:
+                            assert later_stage.stat().st_ino == later_identity[0]
+                    if earlier_sibling and case.endswith("-payload"):
+                        assert late_stage.read_bytes() == b"synthetic new earlier Stage payload"
+                        assert not (later_final / late_stage.name).exists()
                     return
 
                 retry_response = _settle_request(retry, controller_turn)
