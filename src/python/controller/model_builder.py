@@ -6803,29 +6803,32 @@ class ModelBuilder:
         selected_pair_ids = {
             self.__file_id_path_pair_id(file_id) for file_id in root_file_ids
         }
+        distinct_pairs = len(selected_pair_ids) == len(root_file_ids)
         timed("selected_pair", started_ns)
         started_ns = time.monotonic_ns() if timing is not None else 0
-        partial.__local_files_by_pair = {
-            pair_id: {
-                file_id: file for file_id, file in files.items()
-                if file_id in root_file_ids
-            }
-            for pair_id in selected_pair_ids
-            for files in (self.__local_files_by_pair.get(pair_id, {}),)
-            if files
-        }
+
+        def selected_sources(
+                buckets: Mapping[Optional[str], dict[str, SystemFile]],
+        ) -> dict[Optional[str], dict[str, SystemFile]]:
+            selected = {}
+            for pair_id in selected_pair_ids:
+                files = buckets.get(pair_id)
+                if not files:
+                    continue
+                if distinct_pairs and len(root_file_ids) < len(files):
+                    matches = [file_id for file_id in root_file_ids if file_id in files]
+                    if len(matches) <= 1:
+                        selected[pair_id] = {file_id: files[file_id] for file_id in matches}
+                        continue
+                # Preserve scanner order where more than one source can match.
+                selected[pair_id] = {file_id: file for file_id, file in files.items() if file_id in root_file_ids}
+            return selected
+
+        partial.__local_files_by_pair = selected_sources(self.__local_files_by_pair)
         partial.__transient_final_sources = {
             key: source for key, source in self.__transient_final_sources.items() if key in root_file_ids
         }
-        partial.__remote_files_by_pair = {
-            pair_id: {
-                file_id: file for file_id, file in files.items()
-                if file_id in root_file_ids
-            }
-            for pair_id in selected_pair_ids
-            for files in (self.__remote_files_by_pair.get(pair_id, {}),)
-            if files
-        }
+        partial.__remote_files_by_pair = selected_sources(self.__remote_files_by_pair)
         partial.__active_files = {
             file_id: file for file_id, file in self.__active_files.items()
             if file_id in root_file_ids

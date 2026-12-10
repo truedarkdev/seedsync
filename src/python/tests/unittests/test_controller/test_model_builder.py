@@ -2740,6 +2740,39 @@ class TestModelBuilder(unittest.TestCase):
             for descendant in child.iter_children():
                 self.assertIs(child, descendant.parent)
 
+    def test_active_transfer_delta_reads_only_requested_sources_in_each_wide_pair(self):
+        class IndexedSources(dict):
+            def items(self):
+                raise AssertionError("A single matching root does not need a source-bucket scan")
+
+        roots, local_roots = [], []
+        statuses = []
+        for index, pair in enumerate(("pair-a", "pair-b")):
+            for name in ("transfer.bin", "idle-1.bin", "idle-2.bin"):
+                source = SystemFile(name, 100)
+                source.path_pair_id = pair
+                roots.append(source)
+                local = SystemFile(name, 5, is_staging=True) if name == "transfer.bin" else source
+                local.path_pair_id = pair
+                local_roots.append(local)
+            status = LftpJobStatus(index, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "transfer.bin", "")
+            status.path_pair_id = pair
+            status.total_transfer_state = LftpJobStatus.TransferState(20 + index, 100, 20 + index, 10, 4)
+            statuses.append(status)
+
+        self.model_builder.set_remote_files(roots)
+        self.model_builder.set_local_files(local_roots)
+        self.model_builder.set_lftp_statuses(statuses)
+        for name in ("_ModelBuilder__local_files_by_pair", "_ModelBuilder__remote_files_by_pair"):
+            buckets = getattr(self.model_builder, name)
+            setattr(self.model_builder, name, {pair: IndexedSources(sources) for pair, sources in buckets.items()})
+
+        selected = {status.file_id for status in statuses}
+        partial = self.model_builder.build_active_transfer_roots(selected).model
+        self.assertEqual(selected, partial.get_file_ids())
+        for status in statuses:
+            self.assertEqual(status.total_transfer_state.size_local, partial.get_file(status.file_id).transferred_size)
+
     def test_active_transfer_delta_builds_each_selected_child_identity_once(self):
         remote_root = SystemFile("selected", 120, True)
         remote_root.path_pair_id = "pair-a"
