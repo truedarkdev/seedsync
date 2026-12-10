@@ -2791,19 +2791,24 @@ class ModelBuilder:
                     continue
                 accepted[file_id] = (root, session_token, generation)
 
-        roots_by_id = {
-            ModelFile.build_file_id(root.name, root.path_pair_id): root
-            for root in self.local_source_roots_snapshot()
-        }
-        roots_by_id.update({file_id: source[0] for file_id, source in accepted.items()})
         previous_local = self.__local_files_by_pair
-        self.set_local_files(list(roots_by_id.values()))
+        # A published pair can already own all these roots. Rebind the proofs
+        # directly and keep the global merge for new sources and legacy aliases.
+        if not accepted or None in previous_local or any(
+                previous_local.get(root.path_pair_id, {}).get(file_id) is not root
+                for file_id, (root, _, _) in accepted.items()):
+            roots_by_id = {
+                ModelFile.build_file_id(root.name, root.path_pair_id): root
+                for root in self.local_source_roots_snapshot()
+            }
+            roots_by_id.update({file_id: source[0] for file_id, source in accepted.items()})
+            self.set_local_files(list(roots_by_id.values()))
         committed_local = self.__local_files_by_pair
 
         bound_proofs: dict[str, tuple[str, int, SystemFile]] = {}
         for file_id, (scanned_root, session_token, generation) in accepted.items():
             adopted_root = self.__local_file(file_id)
-            if isinstance(adopted_root, SystemFile) and adopted_root == scanned_root and adopted_root is not scanned_root:
+            if adopted_root is not scanned_root and isinstance(adopted_root, SystemFile) and adopted_root == scanned_root:
                 # Equal scan contents preserve semantic caches, but the proof
                 # must own this generation's actual accepted source object.
                 self.__local_files_by_pair[scanned_root.path_pair_id][file_id] = scanned_root

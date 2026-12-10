@@ -1,6 +1,6 @@
 from controller import queue_retry
 from controller.queue_retry import (
-    DeferredQueueState, InitialScanDeadline, InitialScanHandoff, InitialScanWait, RescanRefusal,
+    DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait, RescanRefusal,
     classify_rescan_ack, fresh_rescan_acknowledgements, read_rescan_baselines,
 )
 
@@ -119,6 +119,8 @@ def test_current_scan_proof_wins_over_soft_deadline_but_cannot_extend_http_cutof
 def test_deferred_terminal_state_keeps_first_failure_and_reserves_one_delivery():
     original, replacement = DeferredQueueState(), DeferredQueueState()
     assert original.can_settle_initial_deadline(original)
+    assert original.waiter_decision(owns_intent=False) is DeferredQueueWaiter.ATTACH
+    assert original.waiter_decision(owns_intent=True) is DeferredQueueWaiter.OWNER
     assert not original.can_settle_initial_deadline(replacement)
     assert original.queue_failure == ("stopped", 409)
 
@@ -130,6 +132,7 @@ def test_deferred_terminal_state_keeps_first_failure_and_reserves_one_delivery()
     assert original.queue_failure == ("file_missing", 404)
     assert not original.can_settle_initial_deadline(original)
     assert original.reserve_failure_delivery()
+    assert original.waiter_decision(owns_intent=False) is DeferredQueueWaiter.ALREADY_REJECTED
     assert not original.reserve_failure_delivery()
     assert replacement.can_settle_initial_deadline(replacement)
 

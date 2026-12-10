@@ -13217,11 +13217,13 @@ class TestModelBuilder(unittest.TestCase):
             self.assertLess(len(json.dumps(entry)), 4096)
 
         # Re-adopting the exact already-bound object leaves proof and cache
-        # state alone and must not emit another adoption transition.
+        # state alone without rebucketing any unrelated Local roots.
         with patch.object(
                 builder,
                 "_ModelBuilder__record_local_source_adoption",
                 side_effect=AssertionError("same source re-emitted its adoption diagnostic"),
+        ), patch.object(
+                builder, "set_local_files", side_effect=AssertionError("already-bound sources were rebuilt"),
         ):
             builder.adopt_local_root_scan_sources({
                 file_id: (equal_replacement, session_token, generation),
@@ -13231,6 +13233,23 @@ class TestModelBuilder(unittest.TestCase):
         ))
         self.assertIs(builder.build_model(), cached_model)
         self.assertFalse(builder.has_changes())
+
+    def test_root_scan_proof_binding_keeps_pairless_source_rebucket(self):
+        builder = self.model_builder
+        scoped = SystemFile("release", 4, True)
+        scoped.path_pair_id = "selected"
+        file_id = ModelFile.build_file_id(scoped.name, scoped.path_pair_id)
+        legacy = SystemFile(file_id, 8, True)
+        builder.set_local_files([legacy, scoped])
+
+        builder.adopt_local_root_scan_sources({file_id: (scoped, "local-session", 1)})
+
+        # A legacy bare name can equal a scoped file ID. Preserve the existing
+        # collision resolution when the root proof is checked.
+        self.assertEqual((scoped,), builder.local_source_roots_snapshot())
+        self.assertTrue(builder.has_current_local_root_scan_proof(
+            file_id, "local-session", 1, expected_source=scoped,
+        ))
 
     def test_local_source_adoption_trace_disabled_gate_skips_count_work(self):
         class DisabledEmitter:

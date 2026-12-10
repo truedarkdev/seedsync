@@ -144,6 +144,12 @@ class InitialScanHandoff:
     pair_fallback: bool = False
 
 
+class DeferredQueueWaiter(Enum):
+    OWNER = auto()
+    ATTACH = auto()
+    ALREADY_REJECTED = auto()
+
+
 @dataclass(kw_only=True)
 class DeferredQueueState:
     """One attempt's transitions without scanners, callbacks or physical claims."""
@@ -178,6 +184,11 @@ class DeferredQueueState:
             return False
         self.failure_notified = True
         return True
+
+    def waiter_decision(self, *, owns_intent: bool) -> DeferredQueueWaiter:
+        if owns_intent:
+            return DeferredQueueWaiter.OWNER
+        return DeferredQueueWaiter.ALREADY_REJECTED if self.failure_notified else DeferredQueueWaiter.ATTACH
 
     def can_settle_initial_deadline(self, current: DeferredQueueState | None) -> bool:
         return current is self and not self.stop_requested and not self.failure_notified

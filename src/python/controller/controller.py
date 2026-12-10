@@ -71,7 +71,8 @@ from .queue_admission import (
     ChildQueueGuard, QueueGuard, QueueRoute, QueueSubmission, StagingQueueGuard, plan_queue, submit_queue,
 )
 from .queue_retry import (
-    DeferredQueueState, InitialScanHandoff, InitialScanWait, RescanRefusal, fresh_rescan_acknowledgements,
+    DeferredQueueState, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait, RescanRefusal,
+    fresh_rescan_acknowledgements,
     is_recoverable_initial_local_failure, read_rescan_baselines, scoped_rescan_ack,
 )
 from .queue_dispatch_registry import PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
@@ -13209,6 +13210,14 @@ class Controller:
             fail(pending, self.__auxiliary_unavailable(pending), 503, None)
         return False
 
+    def __join_deferred_queue_waiter(self, intent: DeferredQueueIntent, command: Command) -> DeferredQueueWaiter:
+        decision = intent.waiter_decision(owns_intent=command is intent.command)
+        if decision is DeferredQueueWaiter.ATTACH:
+            intent.command.callbacks.extend(command.callbacks)
+        elif decision is DeferredQueueWaiter.ALREADY_REJECTED:
+            self.__notify_queue_failure_callbacks(command, "preflight was already rejected")
+        return decision
+
     def __queue_stop_state(
             self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
             fail: Callable[[Command, str, int, ModelFile | None], None], *, final: bool = False,
@@ -13225,11 +13234,10 @@ class Controller:
         if deferred_queue_intent is None:
             deferred_queue_intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
             self.__deferred_queue_intents_map()[file.file_id] = deferred_queue_intent
-        elif command is not deferred_queue_intent.command:
-            deferred_queue_intent.command.callbacks.extend(command.callbacks)
-            command = deferred_queue_intent.command
+        elif self.__join_deferred_queue_waiter(deferred_queue_intent, command) is DeferredQueueWaiter.ALREADY_REJECTED:
+            return None
         if not self.__fail_deferred_queue_intent(deferred_queue_intent, "stop_state_unknown"):
-            fail(command, "Queue stop state is unavailable; Queue was rejected", 409, file)
+            fail(deferred_queue_intent.command, "Queue stop state is unavailable; Queue was rejected", 409, file)
         return None
 
     def __trace_queue_admission(
@@ -13906,17 +13914,12 @@ class Controller:
         if stop_boundary:
             pending_queue_dispatches.detach(file.file_id)
         trace_origin = "auto_queue" if command.origin == "auto_queue" else "manual"
-        if deferred_queue_intent is not None and command is not deferred_queue_intent.command:
+        if deferred_queue_intent is not None and self.__join_deferred_queue_waiter(
+                deferred_queue_intent, command,
+        ) is not DeferredQueueWaiter.OWNER:
             # A duplicate Queue waiter inherits the one bounded
             # preflight intent; it must never start a second compare,
             # rescan, or LFTP admission.
-            if deferred_queue_intent.failure_notified:
-                self.__notify_queue_failure_callbacks(
-                    command,
-                    "preflight was already rejected",
-                )
-            else:
-                deferred_queue_intent.command.callbacks.extend(command.callbacks)
             if trace_origin != "auto_queue" and deferred_queue_intent.staging_scan_wait is None:
                 deferred_queue_intent.command.origin = command.origin
             self.__trace_queue_admission(file, trace_origin, "deferred", "duplicate_waiter_coalesced")

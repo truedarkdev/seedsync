@@ -18599,6 +18599,39 @@ class TestController(unittest.TestCase):
         first_callback.on_failure.assert_not_called()
         duplicate_callback.on_failure.assert_not_called()
 
+    def test_manual_deferred_waiters_promote_only_the_unfrozen_same_pair_owner(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        first = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        controller.queue_command(first)
+        controller._Controller__process_commands()
+        intents = controller._Controller__deferred_queue_intents_map()
+        self.assertIs(first, intents[file.file_id].command)
+        first.origin = "auto_queue"
+
+        peer = ModelFile(file.name, True)
+        peer.path_pair_id = "pair-b"
+        frozen = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id, origin="auto_queue")
+        wait = _StagingQueueScanWait(SystemFile(file.name, 0, True), ("/other", "/final", "/stage"), (), (), ("scan", 1))
+        controller._Controller__defer_staging_queue_scan(frozen, peer, wait)
+        controller._Controller__model.get_file.side_effect = {file.file_id: file, peer.file_id: peer}.__getitem__
+
+        ordinary_callback = MagicMock()
+        frozen_callback = MagicMock()
+        for owner, callback in ((first, ordinary_callback), (frozen, frozen_callback)):
+            duplicate = Controller.Command(Controller.Command.Action.QUEUE, owner.filename)
+            duplicate.add_callback(callback)
+            controller.queue_command(duplicate)
+        with patch.object(controller, "_Controller__staging_queue_scan_ready", return_value=False):
+            controller._Controller__process_commands()
+
+        self.assertEqual("manual", first.origin)
+        self.assertEqual("auto_queue", frozen.origin)
+        self.assertEqual([ordinary_callback], first.callbacks)
+        self.assertEqual([frozen_callback], frozen.callbacks)
+        self.assertIs(wait, intents[peer.file_id].staging_scan_wait)
+        controller._Controller__lftp.queue.assert_not_called()
+
     def test_manual_directory_queue_stop_before_initial_scan_ready_cancels_intent(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         queue_callback = MagicMock()
@@ -21212,7 +21245,8 @@ class TestController(unittest.TestCase):
     def test_queue_delayed_claim_settlement_notifies_failure_once(self):
         temp_dir, file, _, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         callback = MagicMock()
-        self.controller._Controller__deferred_queue_intents[file.file_id].command.add_callback(callback)
+        intent = self.controller._Controller__deferred_queue_intents[file.file_id]
+        intent.command.add_callback(callback)
         self.controller._Controller__move_from_staging = MagicMock(
             side_effect=RuntimeError("preflight failure"),
         )
@@ -21229,14 +21263,28 @@ class TestController(unittest.TestCase):
                     self.controller._Controller__process_commands()
                     callback.on_failure.assert_called_once()
                     callback.on_success.assert_not_called()
-                    self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
+                    self.assertIs(intent, self.controller._Controller__deferred_queue_intents[file.file_id])
+                    self.assertTrue(intent.failure_notified)
+                    self.assertEqual(("collision_preflight_error", 409), intent.queue_failure)
+                    first_reply = callback.on_failure.call_args
+
+                    duplicate = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+                    duplicate_callback = MagicMock()
+                    duplicate.add_callback(duplicate_callback)
+                    self.controller._Controller__is_explicitly_stopped.side_effect = RuntimeError("stop state unavailable")
+                    self.controller.queue_command(duplicate)
                     self.controller._Controller__process_commands()
-                    callback.on_failure.assert_called_once()
-                    self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
+                    self.assertEqual([first_reply], callback.on_failure.call_args_list)
+                    duplicate_callback.on_failure.assert_called_once_with(
+                        "Queue preflight cancelled: preflight was already rejected", 409,
+                    )
+                    self.assertEqual(("collision_preflight_error", 409), intent.queue_failure)
+                    self.assertIs(intent, self.controller._Controller__deferred_queue_intents[file.file_id])
                 finally:
                     release.set()
                 self._drain_restored_collision()
             callback.on_failure.assert_called_once()
+            duplicate_callback.on_failure.assert_called_once()
             callback.on_success.assert_not_called()
             self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             self.assertTrue(
