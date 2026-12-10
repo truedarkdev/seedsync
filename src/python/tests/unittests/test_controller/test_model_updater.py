@@ -6413,7 +6413,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         builder.observe_local_scan_result.assert_called_once_with(
-            {None}, set(), set(), True, {"pair-a", "pair-b"}, {None}, None,
+            {None}, set(), set(), True, {"pair-a", "pair-b"}, {None}, None, set(),
         )
 
     def _make_controller(self, downloaded_file_names, extracted_file_names, stopped_file_names, path_pairs_by_id=None):
@@ -9072,6 +9072,12 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_progressive_recoverable_local_failure_keeps_mixed_pair_inventory_retrying(self):
         """A healthy pair in the same drain must not erase another pair's retry truth."""
+        self._assert_mixed_pair_local_scan_failure(access_denied=False)
+
+    def test_progressive_local_permission_failure_remains_stale_until_recovery(self):
+        self._assert_mixed_pair_local_scan_failure(access_denied=True)
+
+    def _assert_mixed_pair_local_scan_failure(self, *, access_denied: bool):
         def final_result(files, generation, session_token):
             path_pair_ids = {file.path_pair_id for file in files}
             return ScannerResult(
@@ -9095,6 +9101,7 @@ class TestModelUpdater(unittest.TestCase):
             # healthy pair; normalization must retain its pair-scoped retry.
             failed=True, recoverable_failure_path_pair_ids={"pair-b"},
             unknown_path_pair_ids={"pair-b"}, session_token="local-retry",
+            local_access_denied_pairs={"pair-b"} if access_denied else set(),
         )
         recovery_progress_b = ScannerResult(
             datetime.now(), [file_for("pair-b", 12)], scanned_path_pair_ids={"pair-b"}, generation=3,
@@ -9133,13 +9140,16 @@ class TestModelUpdater(unittest.TestCase):
 
         updater.update()
         _, inventory = builder.local_library_inventory_snapshot()
-        self.assertEqual((1, 11, "scanning"), (
+        expected_failure_state = "stale" if access_denied else "scanning"
+        self.assertEqual((1, 11, expected_failure_state), (
             inventory["pair-b"].file_count, inventory["pair-b"].size, inventory["pair-b"].state,
         ))
 
+        self.assertEqual("up_to_date", inventory["pair-a"].state)
+
         updater.update()
         _, inventory = builder.local_library_inventory_snapshot()
-        self.assertEqual((1, 11, "scanning"), (
+        self.assertEqual((1, 11, expected_failure_state), (
             inventory["pair-b"].file_count, inventory["pair-b"].size, inventory["pair-b"].state,
         ))
 

@@ -637,6 +637,7 @@ class ModelBuilder:
             enabled_path_pair_ids: Optional[Set[Optional[str]]] = None,
             recoverable_failure_path_pair_ids: Optional[Set[Optional[str]]] = None,
             terminal_failure_path_pair_ids: Optional[Set[Optional[str]]] = None,
+            local_access_denied_pairs: Optional[Set[Optional[str]]] = None,
     ) -> None:
         """Publish scan freshness without treating partial trees as inventory."""
         affected = set(scanned_path_pair_ids).union(completed_path_pair_ids, unknown_path_pair_ids)
@@ -646,6 +647,7 @@ class ModelBuilder:
             else set(terminal_failure_path_pair_ids)
         )
         normalized_unknown_path_pair_ids = set(unknown_path_pair_ids)
+        access_denied_pairs = set(local_access_denied_pairs or ())
         # Normal progressive intake resolves anonymous failures to concrete
         # scopes before publishing.  Keep this only as a legacy direct-call
         # fallback; ModelBuilder must not independently attribute config.
@@ -659,24 +661,19 @@ class ModelBuilder:
             terminal_failure = path_pair_id in terminal_failure_ids if terminal_failure_ids is not None else (
                 failed and path_pair_id not in recoverable_failure_ids
             )
-            if terminal_failure:
-                updated[path_pair_id] = _LocalLibraryInventory(
-                    existing.file_count if existing is not None else None,
-                    existing.size if existing is not None else None,
-                    "stale" if existing is not None else "waiting_for_scan",
-                )
+            if path_pair_id in access_denied_pairs:
+                state = "stale"
+            elif terminal_failure:
+                state = "stale" if existing is not None else "waiting_for_scan"
             elif failed or path_pair_id in normalized_unknown_path_pair_ids:
-                updated[path_pair_id] = _LocalLibraryInventory(
-                    existing.file_count if existing is not None else None,
-                    existing.size if existing is not None else None,
-                    "scanning",
-                )
+                state = "scanning"
             else:
-                updated[path_pair_id] = _LocalLibraryInventory(
-                    existing.file_count if existing is not None else None,
-                    existing.size if existing is not None else None,
-                    "stale" if existing is not None and existing.state == "stale" else "scanning",
-                )
+                state = "stale" if existing is not None and existing.state == "stale" else "scanning"
+            updated[path_pair_id] = _LocalLibraryInventory(
+                existing.file_count if existing is not None else None,
+                existing.size if existing is not None else None,
+                state,
+            )
         self.__replace_local_library_inventory(updated)
 
     def record_local_inventory_completion(self, path_pair_ids: Set[Optional[str]]) -> None:

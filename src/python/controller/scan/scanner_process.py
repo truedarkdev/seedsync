@@ -68,7 +68,8 @@ class ScannerError(AppError):
                  recoverable: bool = False,
                  files: Optional[List[SystemFile]] = None,
                  failure_origin: Optional[dict[str, object]] = None,
-                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None):
+                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
+                 local_access_denied_pairs: Optional[set[str | None]] = None):
         super().__init__(message)
         self.recoverable = recoverable
         self.files = files
@@ -76,6 +77,7 @@ class ScannerError(AppError):
         # Keep it transient on the failure object; it is never scan authority.
         self.failure_origin = failure_origin
         self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
+        self.local_access_denied_pairs = set(local_access_denied_pairs or ())
 
 
 _SCAN_FAILURE_SITES = frozenset({
@@ -315,7 +317,8 @@ class ScannerResult:
                  regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None,
                  pending_regular_proofs: Optional[dict[str, dict[str, object]]] = None,
                  diagnostic_sidecar: Optional[dict[str, object]] = None,
-                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None):
+                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
+                 local_access_denied_pairs: Optional[set[str | None]] = None):
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
@@ -344,6 +347,7 @@ class ScannerResult:
         # ``None`` preserves legacy direct-result terminal fallback. The
         # progressive accumulator supplies concrete transient evidence.
         self.terminal_failure_path_pair_ids = terminal_failure_path_pair_ids
+        self.local_access_denied_pairs = set(local_access_denied_pairs or ())
         self.root_scan_outcomes_by_pair = {} if root_scan_outcomes_by_pair is None \
             else root_scan_outcomes_by_pair
         self.scan_started_at = scan_started_at
@@ -867,6 +871,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                 scan_started_at=scan_started_at,
                 failure_origin=_scan_failure_origin_fields(error) or None,
                 failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
+                local_access_denied_pairs=error.local_access_denied_pairs,
                 diagnostic_terminal_source=_terminal_failure_lineage(
                     scanner, session_token, generation, scan_target_path_pair_ids, scan_started_monotonic_ns),
             )
@@ -1407,6 +1412,7 @@ class ScannerProcess:
                                    scan_started_at=scan_started_at,
                                    failure_origin=_scan_failure_origin_fields(error) or None,
                                    failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
+                                   local_access_denied_pairs=error.local_access_denied_pairs,
                                    diagnostic_terminal_source=_terminal_failure_lineage(
                                        self.__scanner, self.__session_token, generation, scan_target_path_pair_ids,
                                        scan_started_monotonic_ns))

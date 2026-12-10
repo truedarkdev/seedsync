@@ -170,6 +170,13 @@ class TestLocalScanner(unittest.TestCase):
         )
         self.assertEqual(opaque_trace_correlation("scan-pair|pair"), origin["failure_pair_ref"])
         self.assertNotIn("blocked", repr(origin))
+        self.assertEqual({"pair"}, error.exception.local_access_denied_pairs)
+
+        trace.is_effectively_enabled.return_value = False
+        with patch("system.scanner.os.scandir", side_effect=scandir), self.assertRaises(ScannerError) as error:
+            scanner.scan()
+        self.assertIsNone(error.exception.failure_origin)
+        self.assertEqual({"pair"}, error.exception.local_access_denied_pairs)
 
     def test_progressive_scan_fails_when_manifest_staging_root_disappears_before_scan(self):
         staging_dir = os.path.join(self.temp_dir, "staging")
