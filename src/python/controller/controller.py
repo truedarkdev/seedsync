@@ -10067,6 +10067,14 @@ class Controller:
         if callable(reset):
             reset(file_id)
 
+    def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
+        """Retire the retry state for one completed canonical file."""
+        if clear_failure_marker:
+            self.__persist.move_failure_counts.pop(file_id, None)
+        self._reset_move_retry_rebuild_gate(file_id)
+        self.__deferred_move_file_ids.discard(file_id)
+        self.__move_retry_due.pop(file_id, None)
+
     def __source_has_lftp_temp_artifact(self, staging_path: str, src: str, file_id: str) -> bool:
         suffix = Constants.LFTP_TEMP_FILE_SUFFIX
         try:
@@ -10784,11 +10792,7 @@ class Controller:
             *, resume_retirement_handled: bool = False, request_scans: bool = True,
             markers_committed: bool = False,
     ) -> None:
-        if not markers_committed:
-            self.__persist.move_failure_counts.pop(file.file_id, None)
-        self._reset_move_retry_rebuild_gate(file.file_id)
-        self.__deferred_move_file_ids.discard(file.file_id)
-        self.__move_retry_due.pop(file.file_id, None)
+        self._clear_move_retry_state(file.file_id, clear_failure_marker=not markers_committed)
         if not already_proved_final:
             if markers_committed:
                 self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
@@ -10819,11 +10823,7 @@ class Controller:
                 self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
             else:
                 self.clear_extracted_marker(file)
-        self.__pending_completion_file_names = {
-            entry for entry in self.__pending_completion_file_names
-            if ModelFile.build_file_id(entry[0], entry[1]) != file.file_id
-        }
-        getattr(self, "_Controller__pending_completion_authority_rebuild_ids", set()).discard(file.file_id)
+        self._discard_pending_completion_admission(file.file_id)
         self.__pending_completion_progress.clear_completed_presentation(file.file_id)
         self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
         self._sync_final_move_succeeded_files_to_model()
@@ -10907,26 +10907,25 @@ class Controller:
         return isinstance(pending, set) and self.__pending_completion_progress.record(file_id).publication is not None and \
             any(ModelFile.build_file_id(entry[0], entry[1]) == file_id for entry in pending)
 
-    def __consume_pending_completion_transaction(self, file_id: str) -> bool:
-        """Clear exact retired-job lifecycle state at an explicit reset boundary."""
-        if not isinstance(file_id, str):
-            return False
+    def _discard_pending_completion_admission(self, file_id: str) -> None:
+        """Forget this exact pending file and its authority-rebuild request."""
         pending = getattr(self, "_Controller__pending_completion_file_names", set())
-        had_pending_name = isinstance(pending, set) and any(
-            ModelFile.build_file_id(entry[0], entry[1]) == file_id
-            for entry in pending
-        )
         if isinstance(pending, set):
             self.__pending_completion_file_names = {
                 entry for entry in pending
                 if ModelFile.build_file_id(entry[0], entry[1]) != file_id
             }
         getattr(self, "_Controller__pending_completion_authority_rebuild_ids", set()).discard(file_id)
+
+    def __consume_pending_completion_transaction(self, file_id: str) -> None:
+        """Clear exact retired-job lifecycle state at an explicit reset boundary."""
+        if not isinstance(file_id, str):
+            return
+        self._discard_pending_completion_admission(file_id)
         # Floors are generic retired-job lifecycle state.  The updater reads
         # any paired publication identity before clearing Model provenance, so
         # a later job's Model-owned overlay cannot be removed by this reset.
         ModelUpdater._clear_pending_completion_progress_floor(self, file_id)
-        return had_pending_name
 
     def __clear_resume_source_if_staging_absent(
             self, file_id: str, file_name: str, path_pair_id: Optional[str],

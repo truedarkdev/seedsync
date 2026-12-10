@@ -150,6 +150,10 @@ def _load_breadcrumb_spool_capture_modules():
 
 
 class _SynchronousStatusController(SimpleNamespace):
+    _clear_move_retry_state = Controller._clear_move_retry_state
+    _reset_move_retry_rebuild_gate = Controller._reset_move_retry_rebuild_gate
+    _discard_pending_completion_admission = Controller._discard_pending_completion_admission
+
     def _get_lftp_status_snapshot(self):
         backend = self._Controller__lftp
         return list(backend.status() or []), bool(getattr(backend, "last_status_poll_healthy", True))

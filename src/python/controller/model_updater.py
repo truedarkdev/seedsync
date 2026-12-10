@@ -4361,6 +4361,8 @@ class _ControllerCoreAccess:
     def _confirm_fresh_healthy_download_starts(self, statuses: list[LftpJobStatus]) -> None: ...
     def _complete_download_start_lifecycle(self, file_id: str) -> None: ...
     def _record_download_completion(self, file: ModelFile) -> None: ...
+    def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None: ...
+    def _discard_pending_completion_admission(self, file_id: str) -> None: ...
     def _mark_successful_final_move_handoff(self, file_id: str) -> None: ...
     def _mark_current_process_final_publication(self, file_id: str) -> None: ...
     def _final_move_succeeded_files_for_model(self) -> set[str]: ...
@@ -11161,14 +11163,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         controller._release_move_attempt(file_id, token)
 
                 def discard_pending_completion_file(file_id: str) -> None:
-                    controller._Controller__pending_completion_file_names = {
-                        file_name
-                        for file_name in controller._Controller__pending_completion_file_names
-                        if ModelFile.build_file_id(file_name[0], file_name[1]) != file_id
-                    }
-                    getattr(
-                        controller, "_Controller__pending_completion_authority_rebuild_ids", set(),
-                    ).discard(file_id)
+                    controller._discard_pending_completion_admission(file_id)
                     self._clear_pending_completion_progress_floor(controller, file_id)
 
                 def pending_folder_path_evidence(file: ModelFile) -> tuple[bool, bool]:
@@ -11308,10 +11303,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         file: ModelFile, final_move_succeeded: bool,
                         current_process_publication: bool = False):
                     controller._record_download_completion(file)
-                    persist.move_failure_counts.pop(file.file_id, None)
-                    controller._Controller__move_retry_rebuild_gate.reset(file.file_id)
-                    controller._Controller__deferred_move_file_ids.discard(file.file_id)
-                    controller._Controller__move_retry_due.pop(file.file_id, None)
+                    controller._clear_move_retry_state(file.file_id)
                     model_builder.set_move_failed_files({
                         file_id for file_id, failures in persist.move_failure_counts.items()
                         if failures >= controller._Controller__MAX_MOVE_FAILURES
@@ -11319,7 +11311,6 @@ class ModelUpdater(_ControllerCoreAccess):
                     if final_move_succeeded:
                         persist.final_move_succeeded_file_names.add(file.file_id)
                         persist.resume_source_identities.pop(file.file_id, None)
-                        getattr(persist, "display_progress_floors", {}).pop(file.file_id, None)
                     else:
                         persist.final_move_succeeded_file_names.discard(file.file_id)
                     controller._sync_final_move_succeeded_files_to_model()
@@ -11328,10 +11319,6 @@ class ModelUpdater(_ControllerCoreAccess):
                     if current_process_publication:
                         controller._mark_current_process_final_publication(file.file_id)
                     if file.file_id not in persist.downloaded_file_names:
-                        # Authoritative terminal publication is the durable
-                        # clear boundary; do not wait for a later snapshot
-                        # harvest to retire a presentation-only floor.
-                        getattr(persist, "display_progress_floors", {}).pop(file.file_id, None)
                         persist.downloaded_file_names.add(file.file_id)
                         if file.parent is None:
                             controller._record_completion_scan_join_breadcrumb(
@@ -11353,15 +11340,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         controller._Controller__trace_target_archive_event("downloaded_marker_added", {
                             "file": controller._Controller__summarize_target_archive_file(file),
                         })
-                    controller._Controller__pending_completion_file_names = {
-                        file_name
-                        for file_name in controller._Controller__pending_completion_file_names
-                        if ModelFile.build_file_id(file_name[0], file_name[1]) != file.file_id
-                    }
-                    getattr(
-                        controller, "_Controller__pending_completion_authority_rebuild_ids", set(),
-                    ).discard(file.file_id)
-                    self._clear_pending_completion_progress_floor(controller, file.file_id)
+                    discard_pending_completion_file(file.file_id)
 
                 pre_reserved_move_file_ids: set[str] = set()
                 pre_admitted_completion_file_ids: set[str] = set()

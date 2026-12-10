@@ -7722,6 +7722,11 @@ class TestController(unittest.TestCase):
     def test_update_model_applies_pending_completion_side_effects_once_for_terminal_update(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
+        peer_id = ModelFile.build_file_id("movie.mkv", "tv")
+        progress_floor = (900, 90, 1000, 100, 1000)
+        self.controller._Controller__persist.display_progress_floors = {
+            completion_file_id: progress_floor, peer_id: progress_floor,
+        }
 
         current_model = Model()
         current_model.set_base_logger(self.controller.logger)
@@ -7777,6 +7782,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual([("movie.mkv", "movies", set(), 0)], move_snapshots)
         self.assertEqual({completion_file_id}, self.controller._Controller__persist.downloaded_file_names)
+        self.assertEqual({peer_id: progress_floor}, self.controller._Controller__persist.display_progress_floors)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.controller.clear_extracted_marker.assert_called_once_with(terminal_file)
         self.controller._Controller__move_from_staging.assert_called_once_with("movie.mkv", "movies")
@@ -24632,6 +24638,32 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__model_builder.evict_active_file_ids.assert_called_once_with({file.file_id})
         self.controller._Controller__active_scan_process.force_scan.assert_called_once_with()
+
+    def test_completion_cleanup_preserves_precommitted_marker_and_same_name_peer(self):
+        target = ModelFile.build_file_id("movie.mkv", "movies")
+        peer = ModelFile.build_file_id("movie.mkv", "tv")
+        peer_entry = ("movie.mkv", "tv", "TV")
+        controller = self.controller
+        persist = controller._Controller__persist
+        persist.move_failure_counts = {target: 3, peer: 4}
+        controller._Controller__move_retry_rebuild_gate = MagicMock()
+        controller._Controller__deferred_move_file_ids = {target, peer}
+        when = datetime.now()
+        controller._Controller__move_retry_due = {target: when, peer: when}
+        controller._Controller__pending_completion_file_names = {
+            ("movie.mkv", "movies", "Movies"), ("movie.mkv", "movies", "Old name"), peer_entry,
+        }
+        controller._Controller__pending_completion_authority_rebuild_ids = {target, peer}
+
+        controller._clear_move_retry_state(target, clear_failure_marker=False)
+        controller._discard_pending_completion_admission(target)
+
+        self.assertEqual({target: 3, peer: 4}, persist.move_failure_counts)
+        controller._Controller__move_retry_rebuild_gate.reset.assert_called_once_with(target)
+        self.assertEqual({peer}, controller._Controller__deferred_move_file_ids)
+        self.assertEqual({peer: when}, controller._Controller__move_retry_due)
+        self.assertEqual({peer_entry}, controller._Controller__pending_completion_file_names)
+        self.assertEqual({peer}, controller._Controller__pending_completion_authority_rebuild_ids)
 
     def test_implicit_staging_hides_successful_move_from_model(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
