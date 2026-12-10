@@ -1,13 +1,79 @@
 from dataclasses import replace
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
 
 from controller.scan.authority_trace import record_settled_scan_authority
+from controller.scan.progressive import _ProgressiveScanAccumulator
 from controller.scan.publication import (
-    ScanSidePublication, SettledScanFacts, SettledScanPublication, settled_scan_outcome,
+    ScanPublicationInput, ScanSidePublication, SettledScanFacts, SettledScanPublication,
+    plan_joint_scan_publication, settled_scan_outcome,
     stamp_scan_authority_snapshot,
 )
+from controller.scan.scanner_process import ScannerResult
+
+
+def test_fresh_final_proves_only_completing_pairs_and_can_reopen_targeted_publication():
+    accumulator = Mock(spec=_ProgressiveScanAccumulator)
+    accumulator.incomplete_pairs.return_value = set()
+    accumulator.completed_pairs.return_value = {"a", "b"}
+    accumulator.final_comparison_proven_pairs.return_value = {"a", "b"}
+    local_result = ScannerResult(
+        datetime.now(), [], scanned_path_pair_ids={"a"}, completed_path_pair_ids={"a"},
+        is_targeted_scan=True, generation=19, session_token="local",
+    )
+    remote = ScanPublicationInput.observe(None, accumulator, progressive=True)
+    local = ScanPublicationInput.observe(local_result, accumulator, progressive=True)
+    assert local.final_event_pairs == {"a"}
+    assert remote.final and not remote.final_event_pairs
+
+    def plan(local_side, *, unknown=frozenset(), changed=False):
+        return plan_joint_scan_publication(
+            local_side, remote, progressive=True, authoritative=True, first_published=True,
+            unknown_pairs=set(unknown), selected_final_pairs={"a"}, changed_roots=changed, has_roots=True,
+        )
+
+    targeted = plan(local, unknown={"b"})
+    assert targeted.final and targeted.comparison_proven and targeted.required and targeted.allowed
+    assert not targeted.local_noop_completion_pairs
+    assert not plan(local, unknown={"a"}).final
+    accumulator.final_comparison_proven_pairs.assert_called_once_with()
+
+    local_result.is_targeted_scan = False
+    unchanged = plan(local)
+    assert unchanged.final and unchanged.comparison_proven and not unchanged.allowed
+    assert unchanged.local_noop_completion_pairs == {"a"}
+    changed = plan(local, changed=True)
+    assert changed.final and changed.allowed and not changed.local_noop_completion_pairs
+    resting = plan(remote)
+    assert not resting.final and not resting.allowed and not resting.local_noop_completion_pairs
+
+
+def test_first_partial_and_changed_root_routes_share_session_evidence_once():
+    partial = ScannerResult(datetime.now(), [], is_scan_final=False, unknown_path_pair_ids={"a"})
+    local = Mock(spec=_ProgressiveScanAccumulator)
+    remote = Mock(spec=_ProgressiveScanAccumulator)
+
+    def plan(changed):
+        return plan_joint_scan_publication(
+            ScanPublicationInput.observe(partial, local, progressive=True),
+            ScanPublicationInput.observe(partial, remote, progressive=True),
+            progressive=True, authoritative=False, first_published=False,
+            unknown_pairs={"a"}, selected_final_pairs=None, changed_roots=changed, has_roots=True,
+        )
+
+    local.has_session_progressive_evidence.return_value = True
+    remote.has_session_progressive_evidence.return_value = True
+    first = plan(changed=True)
+    assert not first.final and first.first_partial and first.partial and first.allowed
+    local.has_session_progressive_evidence.assert_called_once_with()
+    remote.has_session_progressive_evidence.assert_called_once_with()
+    unchanged = plan(changed=False)
+    assert unchanged.first_partial and not unchanged.partial and not unchanged.allowed
+    remote.has_session_progressive_evidence.return_value = False
+    missing = plan(changed=True)
+    assert not missing.first_partial and not missing.partial and not missing.allowed
 
 
 @pytest.fixture

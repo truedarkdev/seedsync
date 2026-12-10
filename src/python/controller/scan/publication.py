@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from .authority import PairId
 from .progressive import _ProgressiveScanAccumulator
 from .scanner_process import ScannerResult
 
@@ -65,6 +66,71 @@ def retained_scan_complete(evidence: object) -> bool:
     """Standing completion belongs to this side and its bound session."""
     return isinstance(evidence, _ProgressiveScanAccumulator) and not evidence.incomplete_pairs() \
         and bool(evidence.completed_pairs())
+
+
+@dataclass(frozen=True)
+class ScanPublicationInput:
+    result: ScannerResult | None
+    accumulator: _ProgressiveScanAccumulator | None
+    final: bool
+    final_event_pairs: frozenset[PairId] = frozenset()
+    comparison_proven: bool = True
+
+    @classmethod
+    def observe(cls, result: ScannerResult | None, evidence: object, *, progressive: bool) -> ScanPublicationInput:
+        accumulator = evidence if isinstance(evidence, _ProgressiveScanAccumulator) else None
+        if result is None:
+            return cls(None, accumulator, progressive and retained_scan_complete(accumulator))
+        if not scan_result_final(result):
+            return cls(result, accumulator, False)
+        pairs = frozenset(getattr(result, "completed_path_pair_ids", ()))
+        compared = bool(pairs and accumulator is not None and pairs <= accumulator.final_comparison_proven_pairs())
+        return cls(result, accumulator, True, pairs, compared)
+
+    def has_progressive_evidence(self) -> bool:
+        if self.accumulator is not None:
+            return self.accumulator.has_session_progressive_evidence()
+        return not bool(getattr(self.result, "failed", False)) and bool(getattr(self.result, "files", ()))
+
+
+@dataclass(frozen=True)
+class JointScanPublication:
+    final: bool
+    comparison_proven: bool
+    required: bool
+    first_partial: bool
+    partial: bool
+    allowed: bool
+    local_noop_completion_pairs: frozenset[PairId]
+
+
+def plan_joint_scan_publication(
+        local: ScanPublicationInput, remote: ScanPublicationInput, *,
+        progressive: bool, authoritative: bool, first_published: bool,
+        unknown_pairs: set[PairId], selected_final_pairs: set[PairId] | None,
+        changed_roots: bool, has_roots: bool,
+) -> JointScanPublication:
+    # Standing authority is independent per side. In progressive mode only
+    # a fresh event can reopen the joint publication boundary.
+    event_arrived = local.result is not None or remote.result is not None
+    final = local.final and remote.final and (not progressive or event_arrived) and (
+        not unknown_pairs or selected_final_pairs is not None and unknown_pairs.isdisjoint(selected_final_pairs)
+    )
+    compared = local.comparison_proven and remote.comparison_proven
+    # An identical selected refresh still advances the pair's authority.
+    required = (not progressive or not final or not authoritative or changed_roots
+                or bool(selected_final_pairs) and any(
+                    bool(getattr(side.result, "is_targeted_scan", False)) for side in (local, remote)
+                ) or not compared)
+    first = not authoritative and not first_published
+    partial_eligible = (progressive and not final and has_roots and (first or changed_roots)
+                        and local.has_progressive_evidence() and remote.has_progressive_evidence())
+    partial = partial_eligible and changed_roots
+    return JointScanPublication(
+        final, compared, required, partial_eligible and first, partial,
+        not progressive or event_arrived and (final and required or partial),
+        local.final_event_pairs if not required else frozenset(),
+    )
 
 
 @dataclass(frozen=True)
