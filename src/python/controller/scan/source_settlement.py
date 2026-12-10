@@ -196,14 +196,14 @@ class LocalRootSources(NamedTuple):
 
 def collect_local_root_sources(
     progressive: bool, accumulator: _ProgressiveScanAccumulator | None,
-    prepared: dict[str, tuple[SystemFile, str, int]] | None, excluded_file_id: str | None,
+    excluded_file_id: str | None,
 ) -> LocalRootSources:
     if not progressive:
         return LocalRootSources({}, "nonprogressive_empty")
     if not isinstance(accumulator, _ProgressiveScanAccumulator):
         return LocalRootSources({}, "accumulator_missing")
     try:
-        sources = prepared if prepared is not None else accumulator.current_root_scan_sources()
+        sources = accumulator.current_root_scan_sources()
         if excluded_file_id in sources:
             sources = sources.copy()
             del sources[excluded_file_id]

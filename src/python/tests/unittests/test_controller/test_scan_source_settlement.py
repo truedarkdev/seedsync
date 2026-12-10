@@ -113,11 +113,12 @@ def test_completed_empty_bucket_is_distinct_from_unadopted_peer():
     assert completed_pair_sources(result, evidence, "old-session") == {}
 
 
-def test_root_source_plan_keeps_detached_input_while_excluding_its_reservation():
+def test_root_source_plan_keeps_peer_proof_while_excluding_reserved_root():
     evidence = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
     root = SystemFile("folder", 0, True)
     prepared = {"reserved": (root, "local", 1), "peer": (root, "local", 1)}
-    plan = collect_local_root_sources(True, evidence, prepared, "reserved")
+    with patch.object(evidence, "current_root_scan_sources", return_value=prepared):
+        plan = collect_local_root_sources(True, evidence, "reserved")
     assert plan.input_known
     assert plan.sources == {"peer": prepared["peer"]}
     assert "reserved" in prepared

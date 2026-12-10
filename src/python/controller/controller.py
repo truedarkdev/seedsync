@@ -115,7 +115,7 @@ from .lftp_operation_settlement import (
     LftpSettlementActions, QueueStagingAuthority as _QueueStagingAuthority,
 )
 from .validate import ValidateProcess
-from .bounded_render import DetachedRender, OrdinaryStopPeerProgress, _PositiveStatusRows
+from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import (
     ModelUpdater, _ChildPlacementSource, _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete,
 )
@@ -1777,7 +1777,6 @@ class Controller:
         self.__startup_recovered_path_pair_ids = set()
         self.__startup_recovery_owners = {}
         self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
-        self.__detached_render = None
         self.__updater = ModelUpdater(self)
         self.__updater.sync_persist_to_all_builders()
 
@@ -4054,8 +4053,7 @@ class Controller:
 
     def _accept_ordinary_stop_display_status(self, statuses: Optional[list[LftpJobStatus]]) -> None:
         """Bind peer display evidence at the existing async status intake."""
-        if not isinstance(self.__lftp, Lftp) or isinstance(
-                getattr(self, "_Controller__detached_render", None), DetachedRender):
+        if not isinstance(self.__lftp, Lftp):
             return
         witness = getattr(self, "_Controller__ordinary_stop_peer_progress", None)
         evidence = getattr(self, "_Controller__positive_status_rows", None)
@@ -4150,12 +4148,9 @@ class Controller:
         if callable(evict_transfer_progress):
             evict_transfer_progress({file_id})
         with self.__model_lock:
-            lane = getattr(self, "_Controller__detached_render", None)
             peers = set()
             ordinary = getattr(self, "_Controller__ordinary_stop_peer_progress", None)
-            if explicit_stop and isinstance(lane, DetachedRender):
-                peers = lane.prepare_stop_peer(self.__model, self.__model_builder, file_id)
-            elif ordinary is not None:
+            if ordinary is not None:
                 try:
                     if explicit_stop:
                         peers = ordinary.prepare(self.__model, self.__model_builder, file_id)
@@ -4888,8 +4883,6 @@ class Controller:
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
         if lock_monitor is not None:
             lock_monitor.start()
-        if os.environ.get("SEEDSYNC_EXPERIMENTAL_DETACHED_RENDER") == "1" and self.__uses_async_lftp_owner():
-            self.__detached_render = DetachedRender(self)
         # Startup configuration is intentionally synchronous. From here on,
         # every LFTP PTY interaction is serialized by this sole owner.
         if self.__uses_async_lftp_owner():
@@ -5078,10 +5071,6 @@ class Controller:
             self.__copy_ownership.close()
         self.__native_children.close()
         retry_commands = self.__retry_moves.close(self.__manual_retry_moves())
-        detached_render = getattr(self, "_Controller__detached_render", None)
-        if isinstance(detached_render, DetachedRender):
-            detached_render.close()
-            self.__detached_render = None
         with self.__model_lock:
             # The web job can still serve the last published progress while Controller exits.
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
@@ -8422,17 +8411,6 @@ class Controller:
         if (result is MoveFromStagingResult.COMPLETED and child_resume is not None
                 and self.__accepted_child_resumes.get(file_id) is child_resume):
             self.__accepted_child_resumes.pop(file_id)
-
-    def _empty_retirement_journal_witness(self):
-        """Supply bounded absence evidence only from a completed current scan."""
-        before = retirement_journal.directory_stamp(self.__retirement_config_path())
-        if before is None:
-            return None
-        names = self._retirement_journal_names(max_entries=128)
-        return before if names == set() and before == retirement_journal.directory_stamp(self.__retirement_config_path()) else None
-
-    def _retirement_journal_witness_current(self, witness):
-        return witness is not None and witness == retirement_journal.directory_stamp(self.__retirement_config_path())
 
     def __reset_settled_retirement(self, name: str, path_pair_id: Optional[str]) -> None:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)

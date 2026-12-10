@@ -106,7 +106,7 @@ from .root_publication import (
 )
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
-from .bounded_render import DetachedRender, OrdinaryLocalAdditionRender, PreparedRenderReturn
+from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
     ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
     child_finalization_authority, normalize_child_candidates,
@@ -117,7 +117,7 @@ from .lftp_status_intake import (
 from .completion_retirement import (
     CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
 )
-from .model_builder import FallbackScanAuthority, FallbackSourceAuthority, ModelBuilder
+from .model_builder import ModelBuilder
 from .pending_completion_floor import (
     PendingCompletionProgress,
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -131,7 +131,7 @@ from .pending_completion_proof import (
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
 from .scan.intake import (
-    current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
+    current_pair_scan_cohort, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.reconciliation import JointScanReconciler, ScanSideState, filter_remote_roots
@@ -4408,62 +4408,6 @@ class _ControllerCoreAccess:
     def notify_model_summary_changed(self) -> None: ...
 
 
-def _plan_candidate_auto_purge(controller, model_diff, remote_authoritative_pairs):
-    """Owner-read-only classification. The caller retains action authority."""
-    ready, pending = set(), set()
-    for diff in model_diff:
-        new_file = getattr(diff, "new_file", None)
-        if (diff.change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and new_file is not None
-                and controller._Controller__should_auto_purge_local_file(new_file)):
-            target = ready if new_file.path_pair_id in remote_authoritative_pairs else pending
-            target.add(new_file.file_id)
-    return ready, pending
-
-
-def _detached_owner_effects_clear(controller, builder, persist):
-    """Bound the private structure-addition envelope and retain owner effects."""
-    owner_sets = (
-        "pending_completion_file_names",
-        "pending_regular_retirements", "pending_regular_proofs", "move_attempt_reservations",
-        "deferred_move_file_ids", "pending_auto_purge_file_ids", "pending_queue_dispatches",
-        "pending_command_dispatch_file_ids", "deferred_queue_intents", "move_retry_due",
-    )
-    marker_sets = ("move_failure_counts", "stopped_file_names")
-    return (
-        getattr(getattr(controller, "_retirement_recovery_file_ids", None), "__func__", None) is
-            type(controller)._retirement_recovery_file_ids
-        and not getattr(controller, "_Controller__collision_compare_claim", None)
-        and not getattr(controller, "_Controller__path_pair_refresh_requested", False)
-        and not any(getattr(controller, "_Controller__" + name, None) for name in owner_sets)
-        and not controller._Controller__pending_completion_progress.has_detached_effects()
-        and not any(getattr(persist, name) for name in marker_sets)
-        and not builder.get_terminalizable_staging_collision_file_ids()
-        and not builder.unknown_local_path_pair_ids_snapshot()
-        and controller._Controller__startup_recovery_done
-    )
-
-
-def _unaffected_local_proofs_match(builder, selected_pair, retained, candidate):
-    old_directories = {
-        key: (value[0], value[1], id(value[2])) for key, value in retained.items()
-        if value[2].path_pair_id != selected_pair
-    }
-    new_directories, regular_roots = {}, {}
-    for key, (root, session, generation) in candidate.items():
-        if root.path_pair_id == selected_pair:
-            continue
-        if root.is_dir:
-            new_directories[key] = (session, generation, id(root))
-        else:
-            regular_roots[key] = root
-    # Regular sources are adopted, but stock stores scan proofs only for
-    # directories. A regular source can therefore be effect-free only if
-    # Builder already owns this exact object; equal bytes are insufficient.
-    regular_current = all(builder.has_current_regular_local_root_source(key, root)
-                          for key, root in regular_roots.items())
-    return old_directories == new_directories and regular_current
-
-
 class ModelUpdater(_ControllerCoreAccess):
     """Runs the per-tick model update loop for a controller instance."""
 
@@ -7947,12 +7891,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     controller._Controller__active_scan_lftp_roots_seen.clear()
             controller._Controller__next_lftp_status_poll_at = cache_update.next_poll_at
 
-        render_lane = getattr(controller, "_Controller__detached_render", None)
-        if not isinstance(render_lane, DetachedRender):
-            render_lane = None
-        if render_lane is not None and fresh_healthy_status:
-            render_lane.accept_status_snapshot(lftp_statuses)
-        elif render_lane is None and (lftp_status_snapshot_completed or lftp_status_poll_error is not None):
+        if lftp_status_snapshot_completed or lftp_status_poll_error is not None:
             accept_display_status = getattr(controller, "_accept_ordinary_stop_display_status", None)
             if callable(accept_display_status):
                 accept_display_status(lftp_statuses if lftp_status_source == "fresh_healthy" else None)
@@ -8680,41 +8619,8 @@ class ModelUpdater(_ControllerCoreAccess):
             "remote_scan_arrived": latest_remote_scan is not None,
             "local_scan_tick": current_local_scan_tick,
         })
-        if render_lane is not None:
-            render_status = render_lane.current_status_snapshot()
-            model_builder.set_active_scan_status_epoch(
-                render_status.publication_epoch if render_status is not None else None,
-            )
         # Update model builder state.
         pair_source_adoptions: dict[Optional[str], PairSourceAdoption] = {}
-
-        def fallback_source_kwargs(
-                pair_id: Optional[str], *, local_supplied: bool, remote_supplied: bool,
-        ) -> dict[str, FallbackSourceAuthority]:
-            if render_lane is None or type(model_builder) is not ModelBuilder or not isinstance(pair_id, str):
-                return {}
-            tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
-            proofs = []
-            for side, supplied, result in (
-                    ("local", local_supplied, latest_local_scan),
-                    ("remote", remote_supplied, latest_remote_scan),
-            ):
-                accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
-                scanner = getattr(controller, f"_Controller__{side}_scan_process", None)
-                if not isinstance(accumulator, _ProgressiveScanAccumulator) or not isinstance(scanner, ScannerProcess):
-                    return {}
-                proof = fallback_side_scan_token(
-                    scanner, accumulator, pair_id, side=side, supplied=supplied,
-                    result=result, recorded_tokens=tokens,
-                )
-                if proof is None:
-                    return {}
-                token, admission_floor = proof
-                proofs.append(FallbackScanAuthority(token[0], token[1], admission_floor))
-            return {"source_authority": FallbackSourceAuthority(
-                pair_id, proofs[0], proofs[1], controller._Controller__path_pair_refresh_generation,
-                id(model), model.structure_generation,
-            )}
 
         authoritative_pair_delta_builds: list[object] = []
         defer_pair_render = False
@@ -8732,7 +8638,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 added_local_source_pair = local_source_render.settle(controller, model, model_builder)
                 if local_source_render.pending is not None:
                     local_noop_inventory_completion_ids.discard(local_source_render.pending.file.path_pair_id)
-        elif (render_lane is None and type(model_builder) is ModelBuilder and progressive_mode
+        elif (type(model_builder) is ModelBuilder and progressive_mode
                 and joint_authoritative_before_event and joint_reconciliation_final
                 and progressive_joint_publication_allowed and progressive_final_noop_proven
                 and latest_local_scan is not None and latest_remote_scan is None
@@ -8954,9 +8860,6 @@ class ModelUpdater(_ControllerCoreAccess):
                             pair_id, local_source.roots if local_source is not None else None,
                             remote_source.roots if remote_source is not None else None,
                             unknown_after_local if local_source is not None else None,
-                            **fallback_source_kwargs(
-                                pair_id, local_supplied=local_source is not None, remote_supplied=remote_source is not None,
-                            ),
                         )
                         pair_source_adoptions[pair_id] = PairSourceAdoption(
                             local_source.token if local_source is not None else None,
@@ -9028,7 +8931,6 @@ class ModelUpdater(_ControllerCoreAccess):
                                     [file for file in joint_local_files if file.path_pair_id == pair_id],
                                     [file for file in joint_remote_files if file.path_pair_id == pair_id],
                                     joint_unknown_local_ids,
-                                    **fallback_source_kwargs(pair_id, local_supplied=True, remote_supplied=True),
                                 )
                             progressive_source_buckets_adopted = True
                         else:
@@ -9207,10 +9109,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     record_active_scan_setter_outcome(True)
             else:
                 model_builder.set_active_files(active_scan_files)
-            if render_lane is None:
-                accept_display_scan = getattr(controller, "_accept_ordinary_stop_display_scan", None)
-                if callable(accept_display_scan):
-                    accept_display_scan(latest_active_scan)
+            accept_display_scan = getattr(controller, "_accept_ordinary_stop_display_scan", None)
+            if callable(accept_display_scan):
+                accept_display_scan(latest_active_scan)
             if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
                 controller._Controller__record_breadcrumb(
                     stage="scan",
@@ -9976,9 +9877,7 @@ class ModelUpdater(_ControllerCoreAccess):
             if pair_source_lock is not None:
                 def pair_fallback_committer(pair_build: object) -> object:
                     with pair_source_lock:
-                        return raw_pair_fallback_committer(pair_build, **fallback_source_kwargs(
-                            pair_build.path_pair_id, local_supplied=True, remote_supplied=True,
-                        ))
+                        return raw_pair_fallback_committer(pair_build)
         pair_authorizer = getattr(model_builder, "authorize_authoritative_pair_delta", None)
         pair_adopter = getattr(model_builder, "adopt_authoritative_pair_delta", None)
 
@@ -10169,77 +10068,6 @@ class ModelUpdater(_ControllerCoreAccess):
                 active_scan_progress_safe = active_scan_progress_inputs() is True
             except Exception:
                 active_scan_progress_safe = False
-        projection_token = None
-        projection_successor = None
-        lane = render_lane
-        render_state = "ordinary"
-        source_phase_due = progressive_scan_event_arrived
-        if lane is not None and source_phase_due and not lane.in_use:
-            committed_pairs = set(pair_source_adoptions)
-            for result in (latest_local_scan, latest_remote_scan):
-                if result is not None and not result.failed and result.is_scan_final:
-                    committed_pairs.update(result.completed_path_pair_ids)
-            lane.select_source_pair(next(iter(committed_pairs)) if len(committed_pairs) == 1 else None)
-        detached_source_obligations_known = False
-        detached_source_inputs = None
-        if (lane is not None and lane.source_pair is not None and source_phase_due
-                and progressive_mode and joint_reconciler is not None
-                and not (progressive_unknown_before_event or joint_unknown_local_ids)
-                and isinstance(local_accumulator, _ProgressiveScanAccumulator)):
-            selected_pair = lane.source_pair
-            def same_final_source(result):
-                return result is None or (
-                    not result.failed and result.is_scan_final and not result.unknown_path_pair_ids
-                    and result.completed_path_pair_ids == {selected_pair}
-                )
-            if (same_final_source(latest_local_scan) and same_final_source(latest_remote_scan)
-                    and pair_source_adoptions.keys() <= {selected_pair}):
-                # Compare existing proof identities on the accepted source
-                # event only. Ordinary progress polls do not enumerate them.
-                detached_source_inputs = local_accumulator.current_root_scan_sources()
-                retained = getattr(model_builder, "_ModelBuilder__local_root_scan_proofs", None)
-                if isinstance(detached_source_inputs, dict) and isinstance(retained, dict):
-                    detached_source_obligations_known = _unaffected_local_proofs_match(
-                        model_builder, selected_pair, retained, detached_source_inputs,
-                    )
-        render_source_current = not source_phase_due or detached_source_obligations_known
-        retained_history_current = False
-        if lane is not None:
-            with controller._Controller__model_lock:
-                retained_history_current = lane.refresh_retained_history(model, model_builder, persist, lftp_statuses)
-                if lane.in_use:
-                    scope_current = (render_source_current and retained_history_current
-                                     and _detached_owner_effects_clear(controller, model_builder, persist)
-                                     and controller._retirement_journal_witness_current(lane.journal_witness))
-                    render_state = lane.observe(model, model_builder, scope_current, lftp_statuses, lftp_status_source)
-                    if render_state in {"waiting", "ready"}:
-                        projection_token, projection_successor = lane.tokens
-                        if detached_source_obligations_known:
-                            lane.defer_source_phase = True
-        # Only after the disjoint structural commit, let the next normal
-        # fresh owner render publish retained active-scan metadata. A
-        # counter-only projection cannot discharge this separate obligation.
-        metadata_due = (lane.deferred_scan_metadata if lane is not None and
-                        lane.terminal == "committed" and fresh_healthy_status else None)
-        if metadata_due:
-            active_scan_progress_safe = False
-        disjoint_progress_projection = False
-        if projection_token is not None and not active_scan_progress_safe and fresh_healthy_status:
-            with controller._Controller__model_lock:
-                projection_ids = frozenset(status.file_id for status in lftp_statuses)
-                relatable = (len(projection_ids) == len(lftp_statuses) == len(raw_lftp_statuses)
-                             and all(status.state == LftpJobStatus.State.RUNNING for status in lftp_statuses)
-                             and set(model.active_progress_overlays_snapshot()).issubset(projection_ids)
-                             and pending_completion_file_ids().isdisjoint(projection_ids))
-                if relatable and all(
-                        model.published_file_job_identity(status.file_id) == (status.id, status.type.value)
-                        and not model.get_file(status.file_id).final_move_pending
-                        for status in lftp_statuses) and model_builder.can_project_during_source_render(
-                            projection_token, projection_ids, model, controller._Controller__path_pair_refresh_generation,
-                            **({"equivalent_successor": projection_successor} if projection_successor is not None else {}),
-                        ):
-                    disjoint_progress_projection = True
-                    active_scan_progress_safe = True
         def model_contains_root(file_id: str) -> bool:
             if isinstance(model, Model):
                 return model.has_root_file(file_id)
@@ -10402,13 +10230,10 @@ class ModelUpdater(_ControllerCoreAccess):
             protected = {}
             ordinary_peer_ids = frozenset()
             if lftp_status_source in {"cached_inflight", "inflight_empty", "cached_retry"}:
-                if lane is not None:
-                    protected.update(lane.stop_peer_overlays(model, model_builder))
-                else:
-                    ordinary_display = getattr(controller, "_ordinary_stop_display_overlays", None)
-                    if callable(ordinary_display):
-                        protected.update(ordinary_display())
-                        ordinary_peer_ids = frozenset(protected)
+                ordinary_display = getattr(controller, "_ordinary_stop_display_overlays", None)
+                if callable(ordinary_display):
+                    protected.update(ordinary_display())
+                    ordinary_peer_ids = frozenset(protected)
             for file_id in late_older_overlay_preserved_file_ids:
                 try:
                     file = model.get_file(file_id)
@@ -10658,23 +10483,6 @@ class ModelUpdater(_ControllerCoreAccess):
             not authoritative_pair_delta_applied and not defer_nonfresh_active_only_inputs and \
             not active_progress_overlay_applied
         )
-        if render_state in {"waiting", "ready"}:
-            if lftp_status_snapshot_fresh and not active_progress_overlay_applied:
-                lane.abandon("projection_refused")
-                render_state = "ordinary"
-            elif (retired_final_folder_file_ids or candidate_lifecycle_triggered
-                  or authoritative_pair_delta_applied or progressive_delta_applied):
-                lane.abandon("normal_lifecycle_selected")
-                render_state = "ordinary"
-            elif render_state == "ready" and active_progress_overlay_applied:
-                # The effect-free paired return requires today’s accepted
-                # counters, even when the ordinary numeric path would not
-                # otherwise select this global fallback in the same tick.
-                full_build_triggered = True
-            elif lftp_status_source in {"cached_inflight", "inflight_empty", "cached_retry", "cached_idle"}:
-                # Do not publish a cached projection while the genuine status
-                # owner is waiting. The covered structural work remains pending.
-                full_build_triggered = False
         selected_pending = _private_terminal_target()
         selected_pending_id = selected_pending[0] if selected_pending is not None else None
         selected_pending_join: Optional[dict[str, object]] = None
@@ -10844,30 +10652,6 @@ class ModelUpdater(_ControllerCoreAccess):
         lifecycle_publication_subject_ids: set[str] = set()
         lifecycle_publication_build_kind = "none"
         private_effective_join = None
-        if full_build_triggered and not retired_final_folder_file_ids and lane is not None and lane.can_start:
-            # Scheduling a disjoint render can use a current previously
-            # accepted owner census. Numeric projection below and the final
-            # paired return still require this tick's genuinely fresh poll.
-            retained_owner_census = (
-                lftp_status_source in {"cached_inflight", "cached_retry"}
-                and lane.current_status_snapshot() is not None
-            )
-            current_census = retained_owner_census or (
-                fresh_healthy_status
-            )
-            if (global_full_build_triggered and current_census and render_source_current
-                    and detached_source_obligations_known and retained_history_current
-                    and not deferred_rejected_overlay_clear and not late_older_overlay_preserved_file_ids):
-                with controller._Controller__model_lock:
-                    if _detached_owner_effects_clear(controller, model_builder, persist):
-                        journal = controller._empty_retirement_journal_witness()
-                        if journal is not None and lane.admit(model, model_builder, lftp_statuses, journal):
-                            lane.defer_source_phase = True
-                            full_build_triggered = False
-                            global_full_build_triggered = False
-
-        returned_plan = None
-        returned_committed = False
         if full_build_triggered:
             diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
             if candidate_lifecycle_triggered:
@@ -10919,36 +10703,10 @@ class ModelUpdater(_ControllerCoreAccess):
                                                                   private_selected_callback=record_effective)
                         except Exception:
                             private_effective_join = None
-                        # Prepare before owner effects. A declined result
-                        # uses the established full-render route.
-                        if (global_full_build_triggered and render_state == "ready"
-                                and private_effective_join is None and not full_diagnostic_kwargs
-                                and fresh_healthy_status
-                                and not deferred_rejected_overlay_clear and not late_older_overlay_preserved_file_ids
-                                and (not progressive_scan_event_arrived or
-                                     render_state == "ready" and detached_source_obligations_known)):
-                            with controller._Controller__model_lock:
-                                journal_current = controller._retirement_journal_witness_current(lane.journal_witness)
-                                if journal_current and _detached_owner_effects_clear(controller, model_builder, persist):
-                                    try:
-                                        candidate_plan = lane.prepare_return(model, model_builder, lftp_statuses)
-                                    except Exception:
-                                        candidate_plan = None
-                                    if isinstance(candidate_plan, PreparedRenderReturn):
-                                        returned_plan = candidate_plan
-                                    if returned_plan is not None:
-                                        ready, pending = _plan_candidate_auto_purge(
-                                            controller, returned_plan.additions, remote_auto_purge_path_pair_ids,
-                                        )
-                                        if ready or pending:
-                                            returned_plan = None
-                        if returned_plan is not None:
-                            new_model = returned_plan.model_state.shape
-                        else:
-                            new_model = model_builder.build_model(
-                                **current_local_render_authority_kwargs,
-                                **full_diagnostic_kwargs,
-                            )
+                        new_model = model_builder.build_model(
+                            **current_local_render_authority_kwargs,
+                            **full_diagnostic_kwargs,
+                        )
                         if private_effective_join is not None:
                             try:
                                 try:
@@ -11252,18 +11010,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     return
 
             retirement_reader = getattr(controller, "_retirement_recovery_file_ids", None)
-            return_journal_names = set()
-            if returned_plan is not None and render_state == "ready":
-                # Keep the whole name census until the Model is chosen. A
-                # rejected return must reconcile against the ordinary roots.
-                return_journal_names = controller._retirement_journal_names()
-                if (return_journal_names != set() or
-                        not controller._retirement_journal_witness_current(lane.journal_witness)):
-                    returned_plan = None
-                    new_model = model_builder.build_model(**current_local_render_authority_kwargs)
-                retirement_recovery_ids = controller._retirement_recovery_from_names(new_model, return_journal_names)
-            else:
-                retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
+            retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
             retirement_discovery_unknown = retirement_recovery_ids is None
             if retirement_discovery_unknown:
                 retirement_recovery_ids = set(new_model.get_file_ids())
@@ -11446,32 +11193,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     record_candidate_lifecycle_fallback,
             ), timed_model_lock, _ModelUpdateDurationSpan(
                     diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
-            ), ExitStack() as move_reservation_stack, ExitStack() as return_admission:
-                if returned_plan is not None:
-                    scanner_ready = True
-                    for side, expected_token in returned_plan.scanner_tokens:
-                        process = getattr(controller, "_Controller__" + side + "_scan_process")
-                        if not isinstance(process, ScannerProcess) or \
-                                not process.root_scan_admission_lock.acquire(blocking=False):
-                            scanner_ready = False
-                            break
-                        return_admission.callback(process.root_scan_admission_lock.release)
-                        if (controller._Controller__scan_authority_tokens[side].get(returned_plan.source_pair)
-                                != expected_token or not self._current_pair_scan_token(
-                                    process, returned_plan.source_pair, expected_token,
-                                )):
-                            scanner_ready = False
-                            break
-                    if (not scanner_ready or not _detached_owner_effects_clear(controller, model_builder, persist)
-                            or not lane.retained_history_current(model, model_builder, persist, lftp_statuses)
-                            or (render_state == "ready" and
-                                not controller._retirement_journal_witness_current(lane.journal_witness))
-                            or retirement_discovery_unknown or retirement_recovery_ids
-                            or not model_builder.global_source_subset_current(returned_plan.builder_state)
-                            or not model.owner_additions_current(returned_plan.model_state)):
-                        return_admission.close()
-                        returned_plan = None
-                        new_model = model_builder.build_model(**current_local_render_authority_kwargs)
+            ), ExitStack() as move_reservation_stack:
                 move_tokens: dict[str, object] = {}
 
                 def acquire_move(file_id: str) -> bool:
@@ -12110,33 +11832,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 ), _ModelUpdateDurationSpan(
                         diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_CONSTRUCTION,
                 ):
-                    model_diff = (returned_plan.additions if returned_plan is not None
-                                  else ModelDiffUtil.diff_models(model, new_model))
-                if returned_plan is not None:
-                    actual = frozenset(diff.new_file.file_id for diff in model_diff
-                                       if diff.change is ModelDiff.Change.ADDED and diff.new_file is not None)
-                    if (len(model_diff) == len(actual) and actual == returned_plan.selected
-                            and not terminal_collision_candidate_ids and not pending_completion_file_ids()
-                            and model_builder.global_source_subset_current(returned_plan.builder_state)
-                            and model.owner_additions_current(returned_plan.model_state)):
-                        model_builder.install_prevalidated_global_source_subset(returned_plan.builder_state)
-                        model.install_prevalidated_owner_additions(returned_plan.model_state)
-                        controller._install_owner_model_file_command_identities_locked(returned_plan.command_identities)
-                        synchronize_applied_model_overlay_generation()
-                        self.__complete_publication_retry()
-                        if render_state == "ready" and returned_plan.deferred_scan_metadata:
-                            lane.deferred_scan_metadata = returned_plan.deferred_scan_metadata
-                        returned_committed = True
-                        return_admission.close()
-                        model.dispatch_owner_additions(returned_plan.model_state)
-                        model_diff = ()
-                    else:
-                        # The pre-diff pass was a no-op inside the gated
-                        # envelope. Do not repeat it or its custody reads.
-                        return_admission.close()
-                        returned_plan = None
-                        new_model = model_builder.build_model(**current_local_render_authority_kwargs)
-                        model_diff = ModelDiffUtil.diff_models(model, new_model)
+                    model_diff = ModelDiffUtil.diff_models(model, new_model)
                 attempted_move_file_ids: set[str] = set()
                 pending_candidate_file_ids = pending_completion_file_ids()
                 diff_file_ids = {
@@ -13167,7 +12863,7 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__context.status.controller.latest_remote_scan_error = latest_remote_scan.error_message
         if latest_local_scan is not None:
             controller._Controller__context.status.controller.latest_local_scan_time = latest_local_scan.timestamp
-        if global_full_build_triggered and not returned_committed:
+        if global_full_build_triggered:
             try:
                 with _ModelUpdateTimedModelLock(
                         controller._Controller__model_lock, diagnostics,
@@ -13198,12 +12894,6 @@ class ModelUpdater(_ControllerCoreAccess):
             except Exception:
                 retire_deferred_rejected_overlay()
                 raise
-        if render_state == "ready" and global_full_build_triggered:
-            lane.finish(returned_committed)
-        if metadata_due:
-            remaining = model_builder.pending_invalidation_token_ids()
-            if remaining.isdisjoint(metadata_due):
-                lane.deferred_scan_metadata = ()
         # Capture direct-overlay lineage only after the authoritative model
         # adoption/replacement boundary above. A fresh scan may retire the
         # status row and replace the base after direct publication; recording
@@ -13454,11 +13144,8 @@ class ModelUpdater(_ControllerCoreAccess):
         # the builder will expose to Queue, or when an unchanged authoritative
         # local final explicitly revalidated that pair.
         setter_unknown_local = getattr(model_builder, "set_unknown_local_path_pair_ids", None)
-        source_settlement_waiting = (
-            lane is not None and lane.in_use and lane.defer_source_phase and not full_build_triggered
-        )
         remote_refresh = self.__remote_refresh_overlay
-        if (not source_settlement_waiting and progressive_mode and joint_reconciler is not None
+        if (progressive_mode and joint_reconciler is not None
                 and callable(setter_unknown_local) and (progressive_scan_event_arrived or remote_refresh.has_rechecks())):
             with controller._Controller__model_lock, ExitStack() as scan_admission:
                 wave = SourceSettlementWave(
@@ -13487,13 +13174,13 @@ class ModelUpdater(_ControllerCoreAccess):
         # unknown authority remains unchanged; healthy roots can advance while
         # an unreadable sibling keeps that pair overlaid as unknown.
         local_root_source_adopter = getattr(model_builder, "adopt_local_root_scan_sources", None)
-        if callable(local_root_source_adopter) and not source_settlement_waiting:
+        if callable(local_root_source_adopter):
             pending_local_addition = local_source_render.pending
             # The root proof writer may also adopt regular sources. Exclude
             # the exact source already reserved by detached Local addition.
             proof_inputs = collect_local_root_sources(
                 progressive_mode, getattr(controller, "_Controller__progressive_local_scan_state", None),
-                detached_source_inputs, pending_local_addition.file_id if pending_local_addition is not None else None,
+                pending_local_addition.file_id if pending_local_addition is not None else None,
             )
             local_root_sources = proof_inputs.sources
             try:
@@ -13551,8 +13238,6 @@ class ModelUpdater(_ControllerCoreAccess):
             is_path_pair_reconciled = getattr(controller, "is_path_pair_reconciled", None)
 
             def recovery_scope_gate(pair_id: Optional[str]) -> str:
-                if source_settlement_waiting:
-                    return "source_settlement"
                 if not callable(is_path_pair_reconciled) or not is_path_pair_reconciled(pair_id):
                     return "pair_reconciliation"
                 if pair_id is None:

@@ -137,11 +137,6 @@ class PendingCompletionProgress:
             elif record.publication is not None and not isinstance(record.publication, PendingCompletionPublication):
                 self._records[file_id] = replace(record, publication=None)
 
-    def has_detached_effects(self) -> bool:
-        return any(record.counters is not None or record.has_floor_identity or record.publication is not None
-                   for record in self._records.values())
-
-
 class PendingFloorEvidence(NamedTuple):
     counters: _Counters
     pending: bool

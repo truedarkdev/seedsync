@@ -35,7 +35,6 @@ class RetirementRoot(TypedDict):
 
 RootAuthority = dict[str, RetirementRoot]
 RetirementPhase = Literal["planned", "intent", "linked", "deleting", "settled"]
-DirectoryStamp = tuple[str, int, int, int, int]
 _MARKER_NAME = re.compile(r"\.seedsync-retirement-[0-9a-f]{64}\.json")
 _NATIVE_PENDING_NAME = re.compile(r"\.seedsync-retirement-native-([0-9a-f]{64})-[0-9a-f]{64}\.pending")
 _CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
@@ -124,19 +123,6 @@ def names(config_path: str | None, *, max_entries: int | None = None) -> set[str
         except OSError:
             return None
     return set() if max_entries is None else None
-
-
-def directory_stamp(config_path: str | None) -> DirectoryStamp | None:
-    directory = _config_directory(config_path)
-    if directory is None:
-        return None
-    try:
-        stamp = os.stat(directory, follow_symlinks=False)
-    except OSError:
-        return None
-    if not stat.S_ISDIR(stamp.st_mode):
-        return None
-    return config_path, stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_ctime_ns
 
 
 @dataclass(frozen=True)
