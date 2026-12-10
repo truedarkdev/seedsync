@@ -50,6 +50,9 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-stop", "held-native-payload-same-mount-fallback",
     "held-native-payload-same-mount-fallback-temp", "held-native-payload-same-mount-status-sidecar",
     "held-native-payload-same-mount-late-leaf", "held-native-payload-same-mount-manifest-limit",
+    "held-native-payload-same-mount-fallback-unresolved",
+    "held-native-payload-same-mount-refresh",
+    "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
     "held-native-payload-final-sync", "held-native-payload-final-sync-stop",
     "held-native-payload-final-sync-replaced", "held-native-payload-final-sync-rewritten",
@@ -69,7 +72,7 @@ def _settle_request(request, turn):
     "stop-after-proof", "refresh-after-proof", "stage-replaced-after-proof", "deadline-while-held", "shutdown-while-held",
     "peer-stage-alias-stage", "peer-stage-alias-final", "peer-final-alias-stage", "peer-final-alias-final",
 ])
-def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
+def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_persist_path=None):
     fixture = controller_tests.TestControllerHandler()
     fixture.setUp()
     try:
@@ -92,10 +95,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         held_payload = case.startswith("held-native-payload")
         same_mount = case.startswith("held-native-payload-same-mount-")
         same_mount_stop = case == "held-native-payload-same-mount-stop"
+        same_mount_refresh = case == "held-native-payload-same-mount-refresh"
+        directory_final_proof = case.startswith("held-native-payload-same-mount-final-proof")
         same_mount_status = case == "held-native-payload-same-mount-status-sidecar"
         same_mount_late_leaf = case == "held-native-payload-same-mount-late-leaf"
         same_mount_limit = case == "held-native-payload-same-mount-manifest-limit"
         same_mount_fallback = same_mount and "-fallback" in case
+        unresolved_fallback = case == "held-native-payload-same-mount-fallback-unresolved"
         fallback_temp = same_mount_fallback and case.endswith("-temp")
         cross_peer = same_mount and case.endswith("-cross-pair")
         progress_pair = "pair-b" if cross_peer else pair
@@ -227,6 +233,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
         builder.set_downloaded_files(persist.downloaded_file_names)
         builder.set_downloaded_timestamps(persist.downloaded_timestamps)
         builder.set_move_failed_files({file_id, sibling_id})
+        if crash_persist_path is not None:
+            persist.to_file(str(crash_persist_path))
 
         backend = Lftp.__new__(Lftp)
         backend._Lftp__last_status_poll_healthy = True
@@ -383,6 +391,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             inspect_hook = patch.object(MoveCopyAttempt, "prepare", return_incomplete_receipt)
 
         rename_hook = nullcontext()
+        clear_native_hook = nullcontext()
+        owned_fallback_hook = nullcontext()
         if force_fallback:
             rename = placement_publication.rename_no_replace
             fallback_attempts = []
@@ -405,15 +415,26 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             fallback_attempts = []
 
             def disable_native_stage_rename(src, dst):
-                if Path(src) == stage and Path(dst) == final:
-                    fallback_attempts.append(dst)
+                if Path(os.path.realpath(src)) == stage and Path(os.path.realpath(dst)) == final:
+                    fallback_attempts.append(str(final))
                     raise OSError(errno.ENOSYS, "native no-replace Stage rename unavailable in fixture", dst)
                 return rename(src, dst)
 
             rename_hook = patch.object(placement_publication, "rename_no_replace", disable_native_stage_rename)
+            if unresolved_fallback:
+                clear_native_hook = patch.object(retirement_journal.NativeRenameBinding, "clear_rejected",
+                                                 return_value=False)
+                owned_fallback_hook = patch.object(
+                    placement_publication, "rename_owned_directory",
+                    side_effect=AssertionError("directory publish repeated with unresolved intent"),
+                )
 
         stage_manifest_hook = nullcontext()
         native_admission_hook = nullcontext()
+        directory_handoff_hook = nullcontext()
+        check_directory_handoff = directory_final_proof or case in (
+            "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
+        )
         if check_stage_retry:
             stage_manifest = placement_publication.publication_tree_manifest
             scans = []
@@ -473,7 +494,23 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             stage_manifest_hook = patch.object(placement_publication, "publication_tree_manifest", observe_native_manifest)
             native_admission_hook = patch.object(placement_publication, "rename_staging_no_replace", observe_native_admission)
 
-        with inspect_hook, rename_hook, stage_manifest_hook, native_admission_hook, \
+        if check_directory_handoff:
+            handoff = retirement_journal.NativeRenameBinding.handoff
+            directory_cleanup = Event()
+
+            def observe_directory_handoff(binding, *args, **kwargs):
+                if binding.directory and binding.source == str(stage):
+                    assert file_id in persist.final_move_succeeded_file_names
+                    assert retirement_journal.read(binding.path)["phase"] == "settled"
+                    handoff(binding, *args, **kwargs)
+                    directory_cleanup.set()
+                else:
+                    handoff(binding, *args, **kwargs)
+
+            directory_handoff_hook = patch.object(retirement_journal.NativeRenameBinding, "handoff", observe_directory_handoff)
+
+        with inspect_hook, rename_hook, stage_manifest_hook, native_admission_hook, directory_handoff_hook, clear_native_hook, \
+                owned_fallback_hook, \
                 patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload else 5), \
                 patch.object(controller, "_Controller__move_from_staging",
                                        wraps=controller._Controller__move_from_staging) as move, \
@@ -515,7 +552,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                     return fsync(descriptor)
 
                 def held_scandir(path):
-                    if held_artifact and not entered.is_set():
+                    if directory_final_proof:
+                        if (isinstance(path, int) and not entered.is_set() and
+                                Path(os.path.realpath(f"/proc/self/fd/{path}")) == final / "volume"):
+                            frame = sys._getframe(1)
+                            assert frame.f_globals.get("__name__") == "controller.retirement_journal"
+                            entered.set()
+                            assert release.wait(5), "native directory Final proof barrier expired"
+                    elif held_artifact and not entered.is_set():
                         frame = sys._getframe(1)
                         legacy = frame.f_code.co_name == "visit" and frame.f_back.f_code.co_name in (
                             "__source_has_lftp_temp_artifact", "visit",
@@ -662,12 +706,19 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                                 for lock in (controller._Controller__work_state_lock, persist._ControllerPersist__lock):
                                     assert not lock.acquire(blocking=False), "legacy walk released a shared lock"
                                 print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
-                                phase = "metadata manifest" if same_mount else "artifact proof"
+                                phase = ("directory Final proof" if directory_final_proof else
+                                         "metadata manifest" if same_mount else "artifact proof")
                                 pytest.fail(f"native Stage {phase} still owns the controller turn with peer Queue pending")
                         else:
                             work.result(timeout=0.5)
                         assert not retry.done(), "Retry Move replied before its physical proof"
-                        if held_payload:
+                        if directory_final_proof:
+                            assert not stage.exists() and final.stat().st_ino == original_inode
+                            assert file_id not in persist.final_move_succeeded_file_names
+                            attempt = controller._Controller__native_children.find(file_id)
+                            assert attempt is not None and attempt.directory_command is not None
+                            assert retirement_journal.read(attempt.placement.binding.path)["phase"] == "intent"
+                        elif held_payload:
                             assert final.exists() is final_published
                             assert os.path.samestat(payload, (stage / "volume/one.bin").stat())
                         for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
@@ -804,6 +855,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                                 assert not retry.done() and not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
+                        if directory_final_proof:
+                            dequeued.clear()
+                            overlapping = requests.submit(
+                                app.post, url.replace("/retry_move/", "/queue/"), expect_errors=True,
+                            )
+                            assert dequeued.wait(1)
+                            overlap_response = _settle_request(overlapping, controller.process)
+                            assert overlap_response.status_code == 409
+                            assert overlap_response.text == "A child move is awaiting durable settlement"
+                            assert not retry.done() and not release.is_set()
                         if same_mount_stop:
                             dequeued.clear()
                             stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
@@ -811,9 +872,22 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                             assert _settle_request(stop, controller.process).status_code == 200
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert not release.is_set()
+                        if same_mount_refresh:
+                            generation = controller._Controller__path_pair_refresh_generation
+                            controller.refresh_path_pairs()
+                            assert controller._Controller__path_pair_refresh_generation == generation + 1
                     finally:
                         release.set()
-                    response = _settle_request(retry, controller.process)
+                    turn = controller._Controller__process_commands if same_mount_refresh else controller.process
+                    response = _settle_request(retry, turn)
+                    if check_directory_handoff:
+                        recovery = controller._Controller__native_children
+                        cleanup_deadline = time.monotonic() + 2
+                        while recovery.find(file_id) is not None and time.monotonic() < cleanup_deadline:
+                            controller.process()
+                            time.sleep(0.005)
+                        assert directory_cleanup.is_set() and recovery.find(file_id) is None
+                        assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
                     if check_stage_witnesses:
                         print(f"prepared Stage witness scandir observations: {witness_reads}")
                         assert not witness_reads, "prepared Stage admission rebuilt the already captured witness"
@@ -878,7 +952,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
                 response = _settle_request(retry, controller._Controller__process_commands)
             if aliased_payload:
                 move.assert_called_once_with(name, pair)
-            elif same_mount_stop:
+            elif same_mount_stop or same_mount_refresh:
                 move.assert_not_called()
             elif held_payload:
                 assert move.called
@@ -892,6 +966,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             "held-native-payload-artifact-proof",
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
             "held-native-payload-same-mount-fallback", "held-native-payload-same-mount-manifest-limit",
+            "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",
@@ -926,7 +1001,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             while list(final_root.glob(".seedsync-publish-*")) and time.monotonic() < cleanup_deadline:
                 time.sleep(0.005)
             assert not list(final_root.glob(".seedsync-publish-*"))
-            assert not controller._Controller__move_attempt_reservations
+            reservations = controller._Controller__move_attempt_reservations
+            assert set(reservations) <= ({file_id} if unresolved_fallback else set())
         if final_published and not success:
             assert (stage / "volume/one.bin").read_bytes() == b"one.bin"
             assert file_id not in persist.final_move_succeeded_file_names
@@ -968,9 +1044,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case):
             assert file_id not in persist.final_move_succeeded_file_names
             if case == "held-native-payload-late-artifact":
                 assert not final.exists() and (stage / "volume/one.bin.lftp").read_bytes() == b"new partial"
-            if same_mount and not same_mount_stop:
+            if same_mount_refresh:
+                assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
+            if same_mount and not (same_mount_stop or same_mount_refresh):
                 assert not native_reads
-                if same_mount_status:
+                if unresolved_fallback:
+                    assert not final.exists() and stage.is_dir()
+                    pending = controller._Controller__native_children.find(file_id)
+                    assert pending is not None and pending.placement is not None
+                    assert retirement_journal.read(pending.placement.binding.path)["phase"] == "intent"
+                elif same_mount_status:
                     assert not final.exists() and (stage / "volume/one.bin.lftp-pget-status").is_file()
                 elif same_mount_late_leaf:
                     assert not final.exists() and (stage / "volume/two.bin").read_bytes() == b"bad.bin"

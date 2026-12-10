@@ -19,7 +19,7 @@ from system import SystemFile
 from .placement_artifacts import StagingArtifactScope, StagingArtifactWitness, is_lftp_artifact
 from .placement_manifest import TreeManifest, manifest_entry
 from .placement_namespace import file_stamp
-from .retirement_journal import SourceTreeDigest, SourceTreeWitness
+from .retirement_journal import NATIVE_DIRECTORY_MANIFEST_LIMIT, SourceTreeDigest, SourceTreeWitness, native_directory_digest
 
 
 class RootProofKind(Enum):
@@ -30,7 +30,6 @@ class RootProofKind(Enum):
 
 # Limit the exact metadata checks in the native publication permit.
 _MAX_NATIVE_RENAME_DIRECTORIES = 64
-_MAX_NATIVE_RENAME_MANIFEST_ENTRIES = 128
 
 
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
@@ -60,6 +59,7 @@ class RetryStageRename:
     artifacts: StagingArtifactScope
     final_parent: os.stat_result
     manifest: TreeManifest | None = None
+    directory_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -167,7 +167,7 @@ def inspect_completed_root(
             stage_witness.record(relative, info)
         if stage_directories is None:
             return
-        if len(stage_entries) <= _MAX_NATIVE_RENAME_MANIFEST_ENTRIES:
+        if len(stage_entries) <= NATIVE_DIRECTORY_MANIFEST_LIMIT:
             stage_entries.append((relative, info))
         if stat.S_ISDIR(info.st_mode) and len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES:
             path = staging if relative == "." else os.path.join(staging, relative)
@@ -280,8 +280,10 @@ def inspect_completed_root(
             elif stage_directories is not None and len(stage_directories) <= _MAX_NATIVE_RENAME_DIRECTORIES:
                 manifest = None
                 file_stamps = ()
-                if len(stage_entries) <= _MAX_NATIVE_RENAME_MANIFEST_ENTRIES:
+                directory_digest = None
+                if len(stage_entries) <= NATIVE_DIRECTORY_MANIFEST_LIMIT:
                     manifest = tuple(manifest_entry(name, info, None) for name, info in stage_entries)
+                    directory_digest = native_directory_digest(iter(stage_entries))
                     file_stamps = tuple((os.path.join(staging, name), file_stamp(info))
                                         for name, info in stage_entries if not stat.S_ISDIR(info.st_mode))
                 stage_placement = RetryStageRename(
@@ -289,6 +291,7 @@ def inspect_completed_root(
                     StagingArtifactScope(target.staging_root, staging, target.remote),
                     placement_parent,
                     manifest,
+                    directory_digest,
                 )
         receipt = RootProof(
             RootProofKind.STAGED if staged_files else RootProofKind.FINAL_ONLY,

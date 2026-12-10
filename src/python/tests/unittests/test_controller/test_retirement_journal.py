@@ -25,6 +25,64 @@ def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):
     assert journal.names(str(settings), max_entries=1) is None
 
 
+@pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux directory retirement")
+@pytest.mark.parametrize("leaf_updated", [False, True])
+def test_native_directory_retires_only_after_publication_is_accepted(tmp_path, monkeypatch, leaf_updated):
+    settings, stage, final = (tmp_path / name for name in ("config", "stage", "final"))
+    for path in (settings, stage, final):
+        path.mkdir()
+    source, destination = stage / "folder", final / "folder"
+    source.mkdir()
+    leaf = source / "nested" / "file.bin"
+    leaf.parent.mkdir()
+    leaf.write_bytes(b"fixture data")
+    root_stat, leaf_stat = source.stat(), leaf.stat()
+    file_id = '["pair-a","folder"]'
+    marker = settings / journal.native_marker_name(file_id, file_id)
+    binding = journal.NativeRenameBinding(
+        str(marker), [file_id], str(source), str(destination), (str(stage), str(final)), directory=True,
+    )
+    digest = journal.source_tree_snapshot(str(source), ignore_root_ctime=True).hex()
+    prepared = binding.prepare(root_stat, directory_digest=digest)
+    assert prepared.record["version"] == 5 and prepared.record["phase"] == "intent"
+    assert journal.read(str(marker)) == prepared.record
+    source.rename(destination)
+
+    receipt = binding.settle_pending()
+    assert isinstance(receipt, journal.NativeRenameReceipt) and receipt.is_current()
+    assert journal.read(str(marker))["phase"] == "settled"
+    with pytest.raises(OSError, match="handoff is not proved"):
+        binding.handoff(receipt)
+    assert journal.read(str(marker)) == receipt.record
+
+    final_leaf = destination / leaf.relative_to(source)
+    if leaf_updated:
+        os.utime(final_leaf, ns=(leaf_stat.st_atime_ns, leaf_stat.st_mtime_ns + 2_000_000_000))
+        assert os.path.samestat(destination.stat(), root_stat)
+        assert not receipt.is_current()
+        with pytest.raises(OSError, match="handoff is not proved"):
+            binding.handoff(receipt, directory_publication_accepted=True)
+        assert journal.read(str(marker)) == receipt.record
+        assert not source.exists() and final_leaf.read_bytes() == b"fixture data"
+        return
+
+    sync_directory = journal.sync_directory
+    removal_syncs = []
+
+    def observe_cleanup(path, **kwargs):
+        if path == str(settings) and not marker.exists():
+            removal_syncs.append(path)
+        sync_directory(path, **kwargs)
+
+    monkeypatch.setattr(journal, "sync_directory", observe_cleanup)
+    binding.handoff(receipt, directory_publication_accepted=True)
+    assert removal_syncs == [str(settings)]
+    assert not marker.exists() and not source.exists()
+    assert os.path.samestat(destination.stat(), root_stat)
+    assert os.path.samestat(final_leaf.stat(), leaf_stat)
+    assert final_leaf.read_bytes() == b"fixture data"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires native rename and symlink metadata")
 @pytest.mark.parametrize("kind", ["directory", "regular", "symlink"])
 def test_source_witness_matches_exact_and_rename_safe_snapshots(tmp_path, kind):

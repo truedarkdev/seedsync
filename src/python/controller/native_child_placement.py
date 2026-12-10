@@ -9,8 +9,9 @@ from enum import Enum, auto
 import json
 import os
 import posixpath
+import stat
 from threading import Event, Thread
-from typing import Callable, Generic, Iterable, Literal, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Iterable, Literal, TypeVar
 
 from model import ModelFile
 
@@ -20,6 +21,10 @@ from .retirement_journal import NativeRenameBinding, NativeRenameReceipt, Prepar
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
 )
+
+
+if TYPE_CHECKING:
+    from .controller import Controller
 
 
 class NativeChildStep(Enum):
@@ -48,8 +53,9 @@ class NativeChildPlacement:
     never waits for filesystem I/O on the caller's thread.
     """
 
-    def __init__(self, binding: NativeRenameBinding) -> None:
+    def __init__(self, binding: NativeRenameBinding, *, directory_renamed: bool = False) -> None:
         self.binding = binding
+        self._directory_renamed = directory_renamed
         self._preparation: Future[PreparedNativeRename] | None = None
         self._preparation_lane: MoveCopyAttempt | None = None
         self._rename: Future[NativeChildRenameResult] | None = None
@@ -89,6 +95,8 @@ class NativeChildPlacement:
             finished, self._verification = self._verification, None
             outcome = finished.result()
             if outcome is None:
+                if self._directory_renamed:
+                    return NativeChildStep.RETRY
                 self._rejected = None
                 return NativeChildStep.FALLBACK if self.fallback is not None else NativeChildStep.UNTOUCHED
             if outcome is False:
@@ -215,10 +223,18 @@ class NativeChildPlacement:
         self._receipt = None
         return False
 
-    def handoff(self, lane: MoveCopyAttempt) -> None:
+    def directory_final_is_current(self) -> bool:
+        try:
+            return self._receipt is not None and self._receipt.final_is_current()
+        except OSError:
+            return False
+
+    def handoff(self, lane: MoveCopyAttempt, *, directory_publication_accepted: bool = False) -> None:
         receipt = self._receipt
         assert receipt is not None
-        self._handoff = lane.run_native_child(lambda: self.binding.handoff(receipt))
+        self._handoff = lane.run_native_child(
+            lambda: self.binding.handoff(receipt, directory_publication_accepted=directory_publication_accepted),
+        )
 
 
 @dataclass(frozen=True)
@@ -231,6 +247,10 @@ class NativeChildScope:
         return self.child.split("/", 1)[0]
 
     @property
+    def directory(self) -> bool:
+        return self.child == self.root
+
+    @property
     def file_id(self) -> str:
         return ModelFile.build_file_id(self.child, self.pair_id)
 
@@ -240,17 +260,19 @@ class NativeChildScope:
 
     @classmethod
     def from_record(cls, name: str, record: retirement_journal.RetirementRecord) -> NativeChildScope:
-        if record["version"] != 4:
-            raise ValueError("unexpected pending record version")
+        if record["version"] not in (4, 5):
+            raise ValueError("unexpected pending native record version")
         file_id = record["context"][0]
         pair_id, child = json.loads(file_id)
         if not isinstance(pair_id, str) or not isinstance(child, str):
             raise ValueError("invalid child identity")
         scope = cls(pair_id, child)
         parts = move_path_parts(child)
-        if (parts is None or len(parts) < 2 or child != "/".join(parts)
+        directory = record["version"] == 5
+        if (parts is None or directory != scope.directory or child != "/".join(parts)
+                or (directory and not stat.S_ISDIR(record["source_identity"][2]))
                 or scope.file_id != file_id or scope.marker_name != name):
-            raise ValueError("pending child name does not match its scope")
+            raise ValueError("pending native name does not match its scope")
         return scope
 
 
@@ -275,6 +297,11 @@ class NativeChildAttempt(Generic[_Authority]):
     reservation: object | None = None
     fence: NativeChildScanFence | None = None
     retry_at: float = 0.0
+    directory_command: Controller.Command | None = None
+
+    def take_directory_command(self) -> Controller.Command | None:
+        command, self.directory_command = self.directory_command, None
+        return command
 
     def preparing(self) -> bool:
         return self.placement is not None and self.placement.owns_preparation()
@@ -523,10 +550,13 @@ class NativeChildRecovery(Generic[_Authority]):
         return NativeChildInventoryChange.DAMAGED if newly_damaged else NativeChildInventoryChange.NONE
 
     def unresolved_root(self, pair_id: str | None, path: str) -> bool:
-        if not self._damaged and not self._unparsed:
+        if not self._damaged and not self._unparsed and not self._attempts:
             return False
         parts = move_path_parts(path)
         if parts is None:
+            return bool(self._damaged or self._unparsed)
+        if any(attempt.scope.directory and attempt.scope.pair_id == pair_id and attempt.scope.root == parts[0]
+               for attempt in self._attempts.values()):
             return True
         return self._needs_inventory(DamagedNativeRoot(pair_id, parts[0]), parts)
 

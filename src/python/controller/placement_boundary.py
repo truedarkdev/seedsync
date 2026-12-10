@@ -199,6 +199,7 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         self.copy_ready = False
         self.copy_started = False
         self.pending_final_verification: _PendingFinalVerification | None = None
+        self.directory_settlement_pending = False
         self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
         self._finish_invalidation = finish_invalidation
         super().__init__(

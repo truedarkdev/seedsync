@@ -15,8 +15,10 @@ from typing import Callable, Iterator, Literal, Optional, Protocol, TypedDict, c
 
 from common import Constants
 
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactWitness
 from .placement_manifest import retirement_entry
 from .placement_namespace import file_metadata, file_stamp, is_no_replace_capability_error
+from .storage_geometry import linux_mountinfo_roots, path_is_within
 
 
 class RegularRetirementTracker(Protocol):
@@ -37,10 +39,11 @@ DirectoryStamp = tuple[str, int, int, int, int]
 _MARKER_NAME = re.compile(r"\.seedsync-retirement-[0-9a-f]{64}\.json")
 _NATIVE_PENDING_NAME = re.compile(r"\.seedsync-retirement-native-([0-9a-f]{64})-[0-9a-f]{64}\.pending")
 _CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
+NATIVE_DIRECTORY_MANIFEST_LIMIT = 128
 
 
 class RetirementRecord(TypedDict):
-    version: Literal[2, 3, 4]
+    version: Literal[2, 3, 4, 5]
     source: str
     destination: str
     claim: str | None
@@ -391,7 +394,8 @@ def read(path: str) -> RetirementRecord | None:
     valid_v2 = record.get("version") == 2 and record.get("phase") in ("planned", "deleting", "settled")
     valid_v3 = record.get("version") == 3 and record.get("phase") in ("intent", "linked", "deleting", "settled")
     valid_v4 = record.get("version") == 4 and record.get("phase") in ("intent", "settled")
-    if record.keys() != RetirementRecord.__required_keys__ or not (valid_v2 or valid_v3 or valid_v4):
+    valid_v5 = record.get("version") == 5 and record.get("phase") in ("intent", "settled")
+    if record.keys() != RetirementRecord.__required_keys__ or not (valid_v2 or valid_v3 or valid_v4 or valid_v5):
         raise OSError(errno.EAGAIN, "invalid retirement record", path)
     return cast(RetirementRecord, record)
 
@@ -532,6 +536,66 @@ def _regular_matches(path: str, identity: list[int], snapshot: str) -> bool:
     return _journal_identity(info) == identity and _regular_snapshot(info) == snapshot
 
 
+def native_directory_digest(entries: Iterator[tuple[str, os.stat_result]]) -> str:
+    digest = hashlib.sha256()
+    for relative, info in entries:
+        digest.update(retirement_entry(relative, info, None, ignore_root_ctime=True))
+    return digest.hexdigest()
+
+
+def _native_directory_matches(path: str, identity: list[int], snapshot: str,
+                              observed: list[tuple[str, os.stat_result]] | None = None) -> bool:
+    """Reopen only real directories and bind every exact descendant."""
+    root = os.path.abspath(path)
+    if any(path_is_within(point, root) for _, _, point in linux_mountinfo_roots()):
+        return False
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    remaining = NATIVE_DIRECTORY_MANIFEST_LIMIT
+
+    def entries(descriptor: int, relative: str, info: os.stat_result) -> Iterator[tuple[str, os.stat_result]]:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            raise OSError(errno.EAGAIN, "native retirement inventory exceeded its bound", root)
+        if observed is not None:
+            observed.append((root if relative == "." else os.path.join(root, relative), info))
+        yield relative, info
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        with os.scandir(descriptor) as children:
+            names = []
+            for entry in children:
+                names.append(entry.name)
+                if len(names) > remaining:
+                    raise OSError(errno.EAGAIN, "native retirement inventory exceeded its bound", root)
+        for name in sorted(names):
+            child = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            rel = os.path.join(relative, name)
+            if child.st_dev != identity[0] or not (stat.S_ISDIR(child.st_mode) or stat.S_ISREG(child.st_mode)):
+                raise OSError(errno.EAGAIN, "native retirement entry is not contained", root)
+            if stat.S_ISDIR(child.st_mode):
+                child_fd = os.open(name, flags, dir_fd=descriptor)
+                try:
+                    if file_stamp(os.fstat(child_fd)) != file_stamp(child):
+                        raise OSError(errno.EAGAIN, "native retirement directory changed", root)
+                    yield from entries(child_fd, rel, child)
+                finally:
+                    os.close(child_fd)
+            else:
+                yield from entries(descriptor, rel, child)
+        if file_stamp(os.fstat(descriptor)) != file_stamp(info):
+            raise OSError(errno.EAGAIN, "native retirement directory changed", root)
+
+    descriptor = os.open(root, flags)
+    try:
+        info = os.fstat(descriptor)
+        return (_journal_identity(info) == identity
+                and native_directory_digest(entries(descriptor, ".", info)) == snapshot
+                and file_stamp(os.lstat(root)) == file_stamp(info))
+    finally:
+        os.close(descriptor)
+
+
 class NativeRenameHasMultipleLinks(Exception):
     """The staged inode is ineligible for a detached rename."""
 
@@ -555,8 +619,12 @@ class NativeRenameBinding:
     source: str
     final: str
     roots: tuple[str, str]
+    directory: bool = False
 
-    def prepare(self, expected_source: os.stat_result) -> PreparedNativeRename:
+    def prepare(self, expected_source: os.stat_result, *, directory_digest: str | None = None) -> PreparedNativeRename:
+        version: Literal[4, 5] = 5 if self.directory else 4
+        if self.directory != (directory_digest is not None):
+            raise OSError(errno.EINVAL, "native retirement source kind changed", self.source)
         # Refuse unsupported durability before an intent can survive a crash.
         for directory in dict.fromkeys(map(os.path.dirname, (self.path, self.source, self.final))):
             try:
@@ -565,20 +633,26 @@ class NativeRenameBinding:
                 if not is_no_replace_capability_error(error):
                     raise
                 existing = read(self.path)
-                if existing is not None and existing["version"] == 4 and existing["phase"] == "intent":
+                if existing is not None and existing["version"] == version and (
+                        self.directory or existing["phase"] == "intent"):
                     raise OSError(errno.EAGAIN, "native retirement is still pending", self.path) from error
                 return PreparedNativeRename(None)
         authority = roots_proof(self.source, self.final, self.roots)
         info = _no_link_stat(self.source)
-        identity, snapshot = _journal_identity(info), _regular_snapshot(info)
+        identity = _journal_identity(info)
+        snapshot = directory_digest if directory_digest is not None else _regular_snapshot(info)
         record: RetirementRecord = {
-            "version": 4, "source": self.source, "destination": self.final, "claim": None,
+            "version": version, "source": self.source, "destination": self.final, "claim": None,
             "source_identity": identity, "source_snapshot": snapshot, "final_snapshot": snapshot,
             "root_authority": authority, "directories": {}, "phase": "intent", "context": self.context,
         }
         if path_exists(self.final):
             raise FileExistsError(errno.EEXIST, "destination already exists", self.final)
-        if path_exists(self.path) or not self.source_current(record, self.source, self.final, expected_source):
+        source_current = (
+            self._binding_current(record) and file_stamp(info) == file_stamp(expected_source)
+            if self.directory else self.source_current(record, self.source, self.final, expected_source)
+        )
+        if path_exists(self.path) or not source_current:
             raise OSError(errno.EAGAIN, "native retirement source changed", self.source)
         write(self.path, record)
         return PreparedNativeRename(record, os.lstat(self.path))
@@ -587,6 +661,11 @@ class NativeRenameBinding:
         parents = record["root_authority"][side]["parents"]
         path = self.source if side == "staging" else self.final
         return parents[os.path.realpath(os.path.dirname(path))]
+
+    def parents_are_current(self, record: RetirementRecord, source: os.stat_result, final: os.stat_result) -> bool:
+        return (self._binding_current(record)
+                and _journal_identity(source) == self._parent_identity(record, "staging")
+                and _journal_identity(final) == self._parent_identity(record, "final"))
 
     def source_current(
             self, record: RetirementRecord, source: str, final: str, expected_source: os.stat_result,
@@ -609,10 +688,11 @@ class NativeRenameBinding:
                                              and not path_exists(final)))
                 and (not require_single_link or leaf_current(os.lstat(source))))
 
-    def clear_rejected(self, record: RetirementRecord, *, already_missing: bool = False) -> bool:
+    def clear_rejected(self, record: RetirementRecord, *, already_missing: bool = False,
+                       confirmed_destination_conflict: bool = False) -> bool:
         """Clear only the untouched source after an authoritative syscall rejection."""
         if (not self._binding_current(record) or not self._matches(self.source, record)
-                or path_exists(self.final)):
+                or (not confirmed_destination_conflict and path_exists(self.final))):
             return False
         current = read(self.path)
         if already_missing:
@@ -628,34 +708,40 @@ class NativeRenameBinding:
     def _binding_current(self, record: RetirementRecord) -> bool:
         identity = record["source_identity"]
         snapshot = record["source_snapshot"]
-        return (record["version"] == 4 and record["claim"] is None and not record["directories"]
+        return (record["version"] == (5 if self.directory else 4) and record["claim"] is None and not record["directories"]
                 and record["context"] == self.context and record["source"] == self.source and record["destination"] == self.final
                 and isinstance(identity, list) and len(identity) == 3 and all(type(value) is int for value in identity)
-                and stat.S_ISREG(identity[2]) and isinstance(snapshot, str) and record["final_snapshot"] == snapshot
+                and (stat.S_ISDIR(identity[2]) if self.directory else stat.S_ISREG(identity[2]))
+                and isinstance(snapshot, str) and record["final_snapshot"] == snapshot
                 and record["root_authority"] == roots_proof(self.source, self.final, self.roots))
 
-    @staticmethod
-    def _matches(path: str, record: RetirementRecord) -> bool:
+    def _matches(self, path: str, record: RetirementRecord,
+                 observed: list[tuple[str, os.stat_result]] | None = None) -> bool:
         snapshot = record["source_snapshot"]
         try:
-            return snapshot is not None and _regular_matches(path, record["source_identity"], snapshot)
+            if self.directory and snapshot is not None and observed is not None:
+                return _native_directory_matches(path, record["source_identity"], snapshot, observed)
+            verify = _native_directory_matches if self.directory else _regular_matches
+            return snapshot is not None and verify(path, record["source_identity"], snapshot)
         except FileNotFoundError:
             return False
 
     def _anchored_parent_current(self, record: RetirementRecord, path: str, side: str) -> bool:
         return _journal_identity(os.stat(os.path.dirname(path))) == self._parent_identity(record, side)
 
-    def recover(self, record: RetirementRecord) -> bool | None:
+    def recover(self, record: RetirementRecord,
+                observed: list[tuple[str, os.stat_result]] | None = None) -> bool | None:
         """Clear a proved no-op, confirm exact durable Final, or retain ambiguity."""
         if not self._binding_current(record) or read(self.path) != record:
             return False
         if path_exists(self.source):
             return None if record["phase"] == "intent" and self.clear_rejected(record) else False
-        if not self._matches(self.final, record):
+        if (self.directory and path_identity(self.final) != record["source_identity"]) or (
+                not self.directory and not self._matches(self.final, record)):
             return False
         sync_directory(os.path.dirname(self.final), identity=self._parent_identity(record, "final"))
         sync_directory(os.path.dirname(self.source), identity=self._parent_identity(record, "staging"))
-        if (not self._binding_current(record) or path_exists(self.source) or not self._matches(self.final, record)
+        if (not self._binding_current(record) or path_exists(self.source) or not self._matches(self.final, record, observed)
                 or read(self.path) != record):
             return False
         _confirm_settled(self.path, record)
@@ -666,20 +752,38 @@ class NativeRenameBinding:
         record = read(self.path)
         if record is None:
             return None
-        outcome = self.recover(record)
+        observed = [] if self.directory else None
+        outcome = self.recover(record, observed)
         if outcome is not True:
             return outcome
         settled: RetirementRecord = {**record, "phase": "settled"}
-        final = os.lstat(self.final)
+        witness = None
+        if observed is None:
+            final = os.lstat(self.final)
+        else:
+            final = observed[0][1]
+            directories, files = [], []
+            for path, info in observed:
+                entries = directories if stat.S_ISDIR(info.st_mode) else files
+                entries.append((path, file_stamp(info)))
+            witness = StagingArtifactWitness(tuple(directories), tuple(files))
         marker = os.lstat(self.path)
-        receipt = NativeRenameReceipt(self, settled, final, marker)
-        return receipt if read(self.path) == settled and receipt.is_current() else False
+        receipt = NativeRenameReceipt(self, settled, final, marker, witness)
+        if read(self.path) != settled or not receipt.is_current():
+            return False
+        # A directory must still prove its exact namespace before publication,
+        # with its marker present. Handoff only retires acknowledged custody.
+        if self.directory and (not self._matches(self.final, settled) or not receipt.is_current()):
+            return False
+        return receipt
 
-    def handoff(self, receipt: NativeRenameReceipt | None = None) -> None:
-        """Hand off a durable native result without retaining per-child history."""
+    def handoff(self, receipt: NativeRenameReceipt | None = None, *,
+                directory_publication_accepted: bool = False) -> None:
+        """Retire the exact receipt after the caller has accepted publication."""
         record = read(self.path)
         if (record is None or record["phase"] != "settled" or not self._binding_current(record)
-                or path_exists(self.source) or not self._matches(self.final, record)
+                or path_exists(self.source) or (not self.directory and not self._matches(self.final, record))
+                or (self.directory and (receipt is None or not directory_publication_accepted))
                 or (receipt is not None and (receipt.record != record or not receipt.is_current()))):
             raise OSError(errno.EAGAIN, "native retirement handoff is not proved", self.path)
         os.unlink(self.path)
@@ -692,15 +796,26 @@ class NativeRenameReceipt:
     record: RetirementRecord
     final: os.stat_result
     marker: os.stat_result
+    directory_witness: StagingArtifactWitness | None = None
+
+    def final_is_current(self) -> bool:
+        if self.binding.directory:
+            if self.directory_witness is None:
+                return False
+            try:
+                self.directory_witness.require_current()
+            except StagingArtifactBlocked:
+                return False
+        return (file_stamp(os.lstat(self.binding.final)) == file_stamp(self.final)
+                and self.binding._binding_current(self.record)
+                and not path_exists(self.binding.source))
 
     def is_current(self) -> bool:
         """Recheck bounded leaf and parent metadata without reopening the journal."""
         try:
             return (file_stamp(os.lstat(self.binding.path)) == file_stamp(self.marker)
-                    and file_stamp(os.lstat(self.binding.final)) == file_stamp(self.final)
-                    and self.binding._binding_current(self.record)
-                    and not path_exists(self.binding.source)
-                    and self.binding._matches(self.binding.final, self.record))
+                    and self.final_is_current()
+                    and (self.binding.directory or self.binding._matches(self.binding.final, self.record)))
         except OSError:
             return False
 

@@ -90,7 +90,7 @@ from .retry_move import (
     RetryMoveAdmissionSnapshot, RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
 )
 from .retry_root_proof import (
-    RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
+    RetryStageRename, RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
 )
 from .storage_geometry import (
     backing_directory, configured_transfer_paths, configured_transfers_overlap,
@@ -5300,6 +5300,9 @@ class Controller:
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
         with self.__work_state_lock:
+            for _, attempt in self.__native_children.snapshot():
+                if (command := attempt.take_directory_command()) is not None:
+                    retry_commands.append(command)
             preparation = getattr(self, "_Controller__collision_preparation", None)
             if preparation is not None and isinstance(preparation.intent, _RetryFirstClaim):
                 preparation.cancelled.set()
@@ -7933,6 +7936,14 @@ class Controller:
             })
         manual_move = automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None
         pending_final = manual_move.pending_final_verification if manual_move is not None else None
+        captured_stage = manual_move.captured_stage_placement(src, dst) if manual_move is not None else None
+        native_scope = None
+        native_directory = None
+        if (retirement_journal_enabled and pending_final is None and path_pair_id is not None
+                and isinstance(captured_stage, RetryStageRename) and captured_stage.directory_digest is not None
+                and self.__retirement_config_path()):
+            native_scope = NativeChildScope(path_pair_id, name)
+            native_directory = self.__native_child_binding(native_scope, (staging_path, final_path, src, dst))
         mutation_tracker = pending_final.tracker if pending_final is not None else _MoveMutationTracker(
             trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
         )
@@ -8053,7 +8064,7 @@ class Controller:
                 ):
                     return Controller.MoveFromStagingResult.DEFERRED
             # The publisher rechecks captured Stage evidence before mutation.
-            if (pending_final is None and (manual_move is None or manual_move.captured_stage_placement(src, dst) is None)
+            if (pending_final is None and captured_stage is None
                     and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id)):
                 self.logger.warning(
                     "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
@@ -8129,6 +8140,7 @@ class Controller:
                     src, dst, mutation_tracker, automatic_move_boundary,
                     retirement_journal_enabled=retirement_journal_enabled,
                     retirement_roots=(staging_path, final_path),
+                    **({"native_directory": native_directory} if native_directory is not None else {}),
                 )
                 # The production primitive marks at each physical mutation;
                 # retaining this successful-return mark keeps lightweight
@@ -8194,6 +8206,10 @@ class Controller:
                 else:
                     force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
             return Controller.MoveFromStagingResult.COMPLETED
+        except placement_publication.NativeDirectorySettlementDeferred:
+            assert manual_move is not None
+            manual_move.directory_settlement_pending = True
+            return Controller.MoveFromStagingResult.DEFERRED
         except placement_publication.NativeChildMoveDeferred as continuation:
             assert isinstance(automatic_move_boundary, _ChildPublicationBoundary)
             automatic_move_boundary.native_continuation = continuation.with_traceback(None)
@@ -8244,6 +8260,23 @@ class Controller:
                 })
             return Controller.MoveFromStagingResult.FAILED
         finally:
+            if native_scope is not None and native_directory is not None:
+                command = (manual_move.command if manual_move is not None and
+                           manual_move.directory_settlement_pending else None)
+                try:
+                    journal_pending = command is not None or retirement_journal.path_exists(native_directory.path)
+                except OSError:
+                    journal_pending = True
+                if journal_pending:
+                    attempt = NativeChildAttempt(
+                        native_scope, NativeChildPlacement(native_directory, directory_renamed=command is not None),
+                        directory_command=command,
+                    )
+                    scanner = self.__local_scan_process
+                    if local_root_invalidation is not None and isinstance(scanner, ScannerProcess):
+                        attempt.fence = NativeChildScanFence(scanner, scanner.session_token, local_root_invalidation[1])
+                        local_root_invalidation = None
+                    native_children.register(attempt)
             if local_root_invalidation is not None:
                 finish = getattr(
                     getattr(self, "_Controller__updater", None),
@@ -8333,7 +8366,7 @@ class Controller:
         roots = stage, final
         legacy_path, context = self.__retirement_binding(scope.child, scope.pair_id, source, destination, roots)
         path = os.path.join(os.path.dirname(legacy_path), scope.marker_name)
-        return retirement_journal.NativeRenameBinding(path, context, source, destination, roots)
+        return retirement_journal.NativeRenameBinding(path, context, source, destination, roots, scope.directory)
 
     @property
     def __native_children(self) -> NativeChildRecovery[_NativeChildAuthority]:
@@ -8394,6 +8427,9 @@ class Controller:
             for file_id, attempt in owner.snapshot():
                 scope = attempt.scope
                 if not attempt.preparing() and not getattr(self.__get_path_pair(scope.pair_id), "enabled", False):
+                    self.__reply_to_native_directory(
+                        attempt, CommandReply("Move retry is temporarily unavailable", 409),
+                    )
                     continue
                 if attempt.needs_fence(scanner, session):
                     if attempt.fence is not None and attempt.fence.token is not None:
@@ -8415,6 +8451,7 @@ class Controller:
                 if result is NativeChildStep.WAITING:
                     continue
                 if result is NativeChildStep.RETRY:
+                    self.__reply_to_native_directory(attempt, CommandReply("Final move failed", 500))
                     if attempt.retry(time.monotonic()):
                         self.logger.warning("Automatic child retirement awaits verified custody")
                     continue
@@ -8434,11 +8471,26 @@ class Controller:
                     self.logger.warning("Could not request the post-retirement child scan")
                     owner.rescan_failed(time.monotonic())
 
+    def __reply_to_native_directory(self, attempt: NativeChildAttempt, reply: CommandReply) -> None:
+        if (command := attempt.take_directory_command()) is not None:
+            reply.publish_dispatch(
+                command, self.__model.get_file(attempt.scope.file_id),
+                self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+            )
+
     def __advance_native_child_rename(
             self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority],
     ) -> NativeChildStep:
         move = attempt.placement
         step = move.poll() if move is not None else NativeChildStep.IDLE
+        scope = attempt.scope
+        if step is NativeChildStep.COMPLETED and scope.directory:
+            assert move is not None
+            paths = self.__resolve_safe_final_move_paths(scope.root, scope.pair_id)
+            if (self.__path_pair_refresh_requested or paths is None
+                    or move.binding != self.__native_child_binding(scope, paths)
+                    or not move.directory_final_is_current()):
+                return NativeChildStep.UNTOUCHED
         if step is NativeChildStep.RENAME_READY:
             assert move is not None
             return self.__harvest_prepared_native_child(file_id, attempt, move)
@@ -8446,7 +8498,6 @@ class Controller:
             return step
         if step is NativeChildStep.IDLE and move is not None and move.clear_rejection():
             return NativeChildStep.WAITING
-        scope = attempt.scope
         paths = self.__resolve_safe_final_move_paths(scope.child, scope.pair_id)
         rejected = attempt.bind_current(self.__native_child_binding(scope, paths) if paths is not None else None)
         if rejected is not None:
@@ -8458,16 +8509,31 @@ class Controller:
         if attempt.reservation is None:
             attempt.reservation = self._reserve_move_attempt(file_id)
             if attempt.reservation is None:
-                return NativeChildStep.RETRY
+                return NativeChildStep.WAITING if attempt.directory_command is not None else NativeChildStep.RETRY
         owner = self.__copy_ownership
         lane = owner.child_attempt(scope.pair_id, scope.root, file_id, native=True) if owner is not None else None
         if lane is None:
-            return NativeChildStep.RETRY
+            return NativeChildStep.WAITING if attempt.directory_command is not None else NativeChildStep.RETRY
         if step is NativeChildStep.IDLE:
             move.verify(lane)
             return NativeChildStep.WAITING
         if not move.receipt_is_current():
             return NativeChildStep.RETRY
+        if scope.directory:
+            if self.__path_pair_refresh_requested:
+                return NativeChildStep.WAITING
+            live_retry = attempt.directory_command is not None
+            if live_retry or file_id not in self.__persist.final_move_succeeded_file_names:
+                root_file = self.__model.get_file(file_id)
+                if root_file is None:
+                    root_file = ModelFile(scope.root, True)
+                    root_file.path_pair_id = scope.pair_id
+                self.__publish_retry_move_completion(
+                    root_file, MoveFromStagingResult.COMPLETED, already_proved_final=not live_retry,
+                )
+            self.__reply_to_native_directory(attempt, CommandReply())
+            move.handoff(lane, directory_publication_accepted=True)
+            return NativeChildStep.WAITING
         # Stop or refresh after the rename may supersede completion tracking.
         # Exact custody still needs durability and handoff, without reviving that lifecycle.
         authority = attempt.authority
@@ -9590,12 +9656,13 @@ class Controller:
             automatic_move_boundary: placement_publication.CopyPlacementBoundary | None = None,
             *, retirement_journal_enabled: bool = False,
             retirement_roots: Optional[tuple[str, str]] = None,
+            native_directory: retirement_journal.NativeRenameBinding | None = None,
     ) -> None:
         retirement = (placement_publication.RetirementBinding(
             getattr(mutation_tracker, "retirement_journal_path", None),
             getattr(mutation_tracker, "retirement_context", None), retirement_roots,
         ) if retirement_journal_enabled else None)
-        placement_publication.publish_staging_no_replace(
+        return placement_publication.publish_staging_no_replace(
             src, dst, mutation_tracker, automatic_move_boundary, retirement=retirement,
             final_verifier=automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
             native_retirement=automatic_move_boundary.native_retirement
@@ -9610,6 +9677,7 @@ class Controller:
             if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None,
             captured_stage=automatic_move_boundary.captured_stage_placement(src, dst)
             if isinstance(automatic_move_boundary, _ManualRetryMove) else None,
+            native_directory=native_directory,
         )
 
     @staticmethod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 import errno
@@ -32,6 +33,10 @@ from .storage_geometry import linux_mountinfo_roots, move_path_parts, path_is_wi
 
 class MovePublicationDeferred(Exception):
     """A fresh lifecycle or command gate refused publication before settlement."""
+
+
+class NativeDirectorySettlementDeferred(MovePublicationDeferred):
+    """The directory has been renamed; the durable intent owns settlement."""
 
 
 class NativeChildPublishStep(Enum):
@@ -988,6 +993,53 @@ def _require_retry_stage_rename(src: str, dst: str, proof: RetryStageRename) -> 
         raise MovePublicationDeferred()
 
 
+@dataclass
+class _DirectoryNativePublication:
+    binding: retirement_journal.NativeRenameBinding
+    stage: RetryStageRename
+    published: bool = False
+
+    def attempt(self, src: str, dst: str) -> tuple[bool, OSError | None]:
+        """Return a capability rejection only after proving the intent untouched."""
+        binding = self.binding
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as anchors:
+            source_parent = os.open(os.path.dirname(src), flags)
+            anchors.callback(os.close, source_parent)
+            final_parent = os.open(os.path.dirname(dst), flags)
+            anchors.callback(os.close, final_parent)
+            source = os.open(os.path.basename(src), flags, dir_fd=source_parent)
+            anchors.callback(os.close, source)
+            expected_source = os.fstat(source)
+            if (not same_path_identity(src, expected_source)
+                    or file_stamp(expected_source) != self.stage.source.directories[0][1]):
+                raise MovePublicationDeferred()
+            _require_retry_stage_rename(src, dst, self.stage)
+            prepared = binding.prepare(expected_source, directory_digest=self.stage.directory_digest)
+            record = prepared.record
+            if record is None:
+                # The filesystem cannot make an intent durable. Use the existing
+                # synchronous behavior with no newly installed recovery record.
+                return False, None
+            _require_retry_stage_rename(src, dst, self.stage)
+            if (not prepared.marker_is_current(binding.path) or not same_path_identity(src, os.fstat(source))
+                    or not same_path_identity(os.path.dirname(src), os.fstat(source_parent))
+                    or not same_path_identity(os.path.dirname(dst), os.fstat(final_parent))
+                    or not binding.parents_are_current(record, os.fstat(source_parent), os.fstat(final_parent))):
+                raise MovePublicationDeferred()
+            anchored_source = f"/proc/self/fd/{source_parent}/{os.path.basename(src)}"
+            anchored_final = f"/proc/self/fd/{final_parent}/{os.path.basename(dst)}"
+            try:
+                unavailable = strict_placement_rename(anchored_source, anchored_final)
+            except FileExistsError:
+                binding.clear_rejected(record, confirmed_destination_conflict=True)
+                raise
+            if unavailable is not None and not binding.clear_rejected(record):
+                raise MovePublicationDeferred() from unavailable
+            self.published = unavailable is None
+            return True, unavailable
+
+
 def rename_owned_directory(
         src: str, dst: str,
         mutation_tracker: Optional[_MoveMutationTracker] = None,
@@ -1141,6 +1193,7 @@ def rename_staging_no_replace(
         src: str, dst: str,
         mutation_tracker: Optional[_MoveMutationTracker] = None,
         *, retry_stage: RetryStageRename | None = None,
+        directory_publication: _DirectoryNativePublication | None = None,
 ) -> Optional[OSError]:
     """Try strict native rename, then the explicitly bounded directory move."""
     enabled = mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled()
@@ -1158,9 +1211,11 @@ def rename_staging_no_replace(
 
     started = publication_clock(enabled)
     try:
-        if retry_stage is not None:
-            _require_retry_stage_rename(src, dst, retry_stage)
-        unavailable = strict_placement_rename(src, dst)
+        attempted, unavailable = directory_publication.attempt(src, dst) if directory_publication else (False, None)
+        if not attempted:
+            if retry_stage is not None:
+                _require_retry_stage_rename(src, dst, retry_stage)
+            unavailable = strict_placement_rename(src, dst)
     except OSError as error:
         record("native_no_replace", 1, started, error, "failed", False)
         raise
@@ -1207,6 +1262,7 @@ def _try_publish_native_stage(
         *, defer_native_settlement: bool = False, prepared_native: PreparedNativeRename | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
         retry_stage: RetryStageRename | None = None,
+        directory: _DirectoryNativePublication | None = None,
 ) -> OSError | None:
     record = partial(_record_publication, tracker, src, dst, parent)
     try:
@@ -1235,7 +1291,7 @@ def _try_publish_native_stage(
                 raise MovePublicationDeferred()
             operation = partial(rename_staging_no_replace, src, dst, tracker)
             if retry_stage is not None:
-                operation = partial(operation, retry_stage=retry_stage)
+                operation = partial(operation, retry_stage=retry_stage, directory_publication=directory)
             unavailable = _attempt_no_replace(operation, boundary)
         else:
             def rename(*, require_single_link: bool = False) -> OSError | None:
@@ -1279,6 +1335,8 @@ def _try_publish_native_stage(
         if tracker is not None:
             tracker.mutated()
         record("publish")
+        if directory is not None and directory.published:
+            raise NativeDirectorySettlementDeferred()
         if intent is not None and defer_native_settlement:
             raise NativeChildMoveDeferred(NativeChildPublishStep.SETTLE)
         try:
@@ -1345,6 +1403,7 @@ def publish_staging_no_replace(
         rejected_native: OSError | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
         captured_stage: RetryStageCopy | RetryStageRename | None = None,
+        native_directory: retirement_journal.NativeRenameBinding | None = None,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1375,6 +1434,11 @@ def publish_staging_no_replace(
     copy_owner = cast(PreparedCopyBoundary, automatic_move_boundary) if isinstance(prepared_root, str) else None
     captured_copy = captured_stage if isinstance(captured_stage, RetryStageCopy) else None
     captured_rename = captured_stage if isinstance(captured_stage, RetryStageRename) else None
+    directory = (
+        _DirectoryNativePublication(native_directory, captured_rename)
+        if native_directory is not None and captured_rename is not None and captured_rename.directory_digest is not None
+        else None
+    )
     if captured_copy is not None and (copy_owner is None or rejected_native is not None or
                                       file_stamp(source_stat) != file_stamp(captured_copy.witness.root_stat) or
                                       not same_path_identity(prepared_root, captured_copy.final_parent)):
@@ -1426,6 +1490,7 @@ def publish_staging_no_replace(
             defer_native_settlement=defer_native_settlement, prepared_native=prepared_native,
             submit_native_rename=submit_native_rename if source_kind is not None and source_stat.st_nlink == 1 else None,
             retry_stage=captured_rename,
+            directory=directory,
         )
         if native_error is None:
             return

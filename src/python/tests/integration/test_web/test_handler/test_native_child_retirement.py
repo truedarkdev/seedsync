@@ -6,6 +6,7 @@ import inspect
 import json
 import multiprocessing
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -765,13 +766,13 @@ def _spawn_at_rename_boundary(sandbox, phase):
     raise AssertionError("the exact native child never reached the crash boundary")
 
 
-def _fresh_controller(sandbox):
+def _fresh_controller(sandbox, names=("stage", "remote", "final")):
     controller = _fixture_controller(sandbox)
     controller._Controller__persist = ControllerPersist.from_file(str(sandbox / "controller.persist"))
     controller._Controller__updater.sync_persist_to_all_builders()
     controller._Controller__startup_recovery_done = False
     controller._Controller__startup_recovered_path_pair_ids = set()
-    stage, remote, final = (str(sandbox / location) for location in ("stage", "remote", "final"))
+    stage, remote, final = (str(sandbox / location) for location in names)
     controller._Controller__path_pairs_by_id = {PAIR: PathPair(remote, final, name=PAIR, id=PAIR)}
     controller._Controller__path_pair_staging_paths = {PAIR: stage}
     active = MultiPathActiveScanner({PAIR: stage}, use_temp_file=False)
@@ -783,6 +784,223 @@ def _fresh_controller(sandbox):
         controller._Controller__remote_scan_process = scans
     controller._Controller__lftp.status.return_value = []
     return controller, scans
+
+
+def _spawn_native_directory_at_rename_boundary(sandbox, phase):
+    from tests.integration.test_web import test_web_app
+    from tests.integration.test_web.test_handler.test_retry_move_finalized_root import (
+        test_normal_retry_move_clears_only_proven_stale_folder_marker,
+    )
+
+    make_temp = test_web_app.tempfile.mkdtemp
+    native_rename = placement_publication.strict_placement_rename
+    native_fsync = os.fsync
+    native_write = retirement_journal.write
+    stage = sandbox / "stage-root" / "Already finalized"
+    final = sandbox / "finalized-root" / stage.name
+    scope = NativeChildScope(PAIR, stage.name)
+    marker = sandbox / "config" / scope.marker_name
+    durability = set()
+    observed = {}
+
+    def fixed_fixture_dir(*args, **kwargs):
+        return str(sandbox) if kwargs.get("prefix") == "test_web_app" else make_temp(*args, **kwargs)
+
+    def record_sync(descriptor):
+        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        native_fsync(descriptor)
+        if path.parent == marker.parent and path.name.startswith(".seedsync-retirement-write-"):
+            durability.add("file")
+        if path == marker.parent and marker.is_file():
+            durability.add("directory")
+
+    def exit_after_settled(path, record):
+        native_write(path, record)
+        if phase == "after-settled" and path == str(marker) and record["phase"] == "settled":
+            assert _inode_hash(final / "volume/one.bin") == observed["identity"]
+            (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
+            os._exit(CRASH_EXIT)
+
+    def cut_at_rename(src, dst):
+        if (Path(os.path.realpath(src)), Path(os.path.realpath(dst))) != (stage, final):
+            return native_rename(src, dst)
+        original = _inode_hash(stage / "volume/one.bin")
+        directory = stage.stat().st_ino
+        record = retirement_journal.read(str(marker))
+        assert durability == {"file", "directory"}
+        assert record["version"] == 5 and record["phase"] == "intent"
+        assert record["source_identity"][1] == directory
+        if phase == "before-rename":
+            assert stage.exists() and not final.exists()
+        else:
+            assert native_rename(src, dst) is None
+            assert not stage.exists() and final.stat().st_ino == directory
+            assert _inode_hash(final / "volume/one.bin") == original
+        observed.update({
+            "identity": original, "directory_inode": directory, "phase": phase,
+        })
+        if phase == "after-settled":
+            return None
+        (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
+        os._exit(CRASH_EXIT)
+
+    with patch.object(test_web_app.tempfile, "mkdtemp", fixed_fixture_dir), \
+            patch.object(placement_publication, "strict_placement_rename", cut_at_rename), \
+            patch.object(retirement_journal, "write", exit_after_settled), \
+            patch.object(os, "fsync", record_sync):
+        test_normal_retry_move_clears_only_proven_stale_folder_marker(
+            "held-native-payload-same-mount-same-pair", sandbox / "controller.persist",
+        )
+
+
+@pytest.mark.parametrize(("phase", "replacement"), [
+    ("before-rename", None), ("after-rename", None), ("after-rename", "root"),
+    ("after-rename", "leaf"), ("after-rename", "parent"), ("after-rename", "damaged"),
+    ("after-settled", None), ("after-rename", "held-recovery"),
+])
+def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, phase, replacement):
+    spawned = multiprocessing.get_context("spawn").Process(
+        target=_spawn_native_directory_at_rename_boundary, args=(tmp_path, phase),
+    )
+    spawned.start()
+    try:
+        spawned.join(8)
+        assert spawned.exitcode == CRASH_EXIT
+    finally:
+        if spawned.is_alive():
+            spawned.terminate()
+            spawned.join(3)
+
+    crash = json.loads((tmp_path / "directory-crash.json").read_text(encoding="utf-8"))
+    target = "Already finalized"
+    scope = NativeChildScope(PAIR, target)
+    marker = tmp_path / "config" / scope.marker_name
+    stage, final = (tmp_path / role / target for role in ("stage-root", "finalized-root"))
+    moved = phase != "before-rename"
+    conflicts = replacement in ("root", "leaf", "parent", "damaged")
+    sibling = stage.parent / "Held sibling/keep.bin"
+    untouched = _inode_hash(sibling)
+    physical = final if moved else stage
+    assert stage.exists() is not moved and final.exists() is moved
+    assert physical.stat().st_ino == crash["directory_inode"]
+    assert _inode_hash(physical / "volume/one.bin") == crash["identity"]
+    if replacement == "root":
+        retained = final.with_name("retained-original")
+        final.rename(retained)
+        shutil.copytree(retained, final, copy_function=shutil.copy2)
+        assert final.stat().st_ino != crash["directory_inode"]
+    elif replacement == "leaf":
+        leaf = final / "volume/one.bin"
+        old_leaf = leaf.with_suffix(".original")
+        leaf.rename(old_leaf)
+        shutil.copy2(old_leaf, leaf)
+        old_leaf.unlink()
+        assert final.stat().st_ino == crash["directory_inode"]
+        assert _inode_hash(leaf)[1] != crash["identity"][1]
+    elif replacement == "parent":
+        old_parent = final.parent.with_name("original-final-parent")
+        final.parent.rename(old_parent)
+        final.parent.mkdir()
+        (old_parent / target).rename(final)
+        assert final.stat().st_ino == crash["directory_inode"]
+    elif replacement == "damaged":
+        marker.write_text("invalid v5 journal", encoding="utf-8")
+    if moved:
+        assert _inode_hash(final / "volume/one.bin")[2] == crash["identity"][2]
+    if replacement == "held-recovery":
+        peer_root = tmp_path / "source-root" / "Recovery peer"
+        peer_root.mkdir()
+        (peer_root / "one.bin").write_bytes(b"independent recovery peer")
+
+    controller, scanners = _fresh_controller(tmp_path, ("stage-root", "source-root", "finalized-root"))
+    controller._Controller__context.config.file_path = str(marker.parent / "settings.cfg")
+    controller._Controller__updater.sync_persist_to_all_builders()
+    owner = controller._Controller__native_children
+    present_at_restart = _inode_hash(physical / "volume/one.bin")
+    entered, release = Event(), Event()
+    native_verify = retirement_journal._native_directory_matches
+
+    def held_directory_proof(path, *args):
+        if replacement == "held-recovery" and Path(path) == final and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return native_verify(path, *args)
+
+    web_fixture = None
+    try:
+        for scanner in scanners:
+            scanner.run_init()
+            scanner.run_loop()
+        if replacement == "held-recovery":
+            with patch.object(retirement_journal, "_native_directory_matches", held_directory_proof):
+                deadline = time.monotonic() + 2.0
+                while not entered.is_set() and time.monotonic() < deadline:
+                    controller.process()
+                    entered.wait(0.005)
+                assert entered.is_set()
+                web_fixture = web_fixtures.TestControllerHandler()
+                web_fixture.setUp()
+                web = WebAppBuilder(web_fixture.context, controller, web_fixture.auto_queue_persist, web_fixture.auth_store)
+                web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
+                app = WebTestApp(web.build(), extra_environ={
+                    "HTTP_AUTHORIZATION": "Bearer " + web_fixture.integration_admin_secret,
+                })
+                with ThreadPoolExecutor(max_workers=1) as network:
+                    peer = ModelFile.build_file_id("Recovery peer", PAIR)
+                    target_retry = _settle_request(network.submit(
+                        app.post, f"/server/command/retry_move/Already%20finalized?{urlencode({'file_id': scope.file_id})}",
+                        expect_errors=True,
+                    ), controller.process)
+                    assert target_retry.status_code == 409 and not release.is_set()
+                    response = _settle_request(network.submit(
+                        app.post, f"/server/command/queue/Recovery%20peer?{urlencode({'file_id': peer})}", expect_errors=True,
+                    ), controller.process)
+                    assert response.status_code == 200 and not release.is_set()
+                    assert marker.is_file() and scope.file_id not in controller._Controller__persist.final_move_succeeded_file_names
+                release.set()
+        deadline = time.monotonic() + 3.0
+        scans = 0
+        first_generation = scanners[1].generation
+        while time.monotonic() < deadline:
+            controller.process()
+            if replacement == "damaged":
+                scanners[1].force_scan(PAIR)
+                scanners[1].run_loop()
+                scans += 1
+            elif not scanners[1]._ScannerProcess__scan_target_queue.empty():
+                scanners[1].run_loop()
+            model = controller._Controller__model.get_file(scope.file_id)
+            if not conflicts and not marker.exists() and model is not None:
+                if not moved or model.state is ModelFile.State.DOWNLOADED:
+                    break
+            if conflicts and model is not None:
+                assert model.state is not ModelFile.State.DOWNLOADED
+                if replacement == "damaged" and scans >= 5 and owner.unresolved_root(PAIR, target):
+                    break
+                attempt = owner.find(scope.file_id)
+                if attempt is not None and attempt.retry_at:
+                    break
+            time.sleep(0.005)
+        persist = controller._Controller__persist
+        assert _inode_hash(physical / "volume/one.bin") == present_at_restart
+        assert _inode_hash(sibling) == untouched
+        assert stage.exists() is not moved and final.exists() is moved
+        assert marker.exists() is conflicts
+        assert (scope.file_id in persist.final_move_succeeded_file_names) is (moved and not conflicts)
+        assert scope.file_id in persist.stopped_file_names
+        assert model is not None
+        if moved:
+            assert (model.state is ModelFile.State.DOWNLOADED) is not conflicts
+        if replacement == "damaged":
+            assert scanners[1].generation >= first_generation + 5
+    finally:
+        release.set()
+        controller.exit()
+        for scanner in scanners:
+            scanner.close_queues()
+        if web_fixture is not None:
+            web_fixture.tearDown()
+            web_fixture.doCleanups()
 
 
 @pytest.mark.parametrize(("phase", "change"), [

@@ -619,6 +619,9 @@ class RetryMoveCoordinator:
                 operations.publish_completion(file, result, finalized)
                 return True
             if result is MoveFromStagingResult.DEFERRED:
+                if manual is not None and manual.directory_settlement_pending:
+                    # The native journal owner has the reply and the path fence.
+                    return False
                 pending = manual is not None and manual.waiting_for_copy and manual.continuation_is_current()
                 if pending:
                     return False
