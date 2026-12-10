@@ -757,6 +757,11 @@ class _ProgressiveScanAccumulator:
             )
             if not ids:
                 ids = {None}
+            files_by_pair: Optional[dict[Optional[str], list[SystemFile]]] = None
+            if len(ids) > 1:
+                files_by_pair = {}
+                for file in event.files:
+                    files_by_pair.setdefault(self.__pair_for_file(file, event), []).append(file)
             for pair_id in ids:
                 full_snapshot_ids = set(getattr(event, "full_snapshot_path_pair_ids", set()))
                 full_snapshot = bool(getattr(event, "is_full_snapshot", False)) \
@@ -774,18 +779,21 @@ class _ProgressiveScanAccumulator:
                 previous_generation = scan.generation if scan is not None else 0
                 event_outcomes = getattr(event, "root_scan_outcomes_by_pair", {})
                 pair_outcomes = event_outcomes.get(pair_id) if isinstance(event_outcomes, dict) else None
-                event_root_names = set()
-                event_root_objects = {}
-                for file in event.files:
-                    if self.__pair_for_file(file, event) != pair_id:
-                        continue
-                    event_root_names.add(file.name)
-                    if isinstance(file, SystemFile) and isinstance(file.name, str):
-                        event_root_objects[file.name] = file
+                pair_files: Sequence[SystemFile] = (
+                    event.files if files_by_pair is None else files_by_pair.get(pair_id, ())
+                )
                 entries_for_pair = [
                     (key, entries) for key, entries in self.__move_invalidations_by_root.items()
                     if key[0] == pair_id
                 ]
+                event_root_names = set()
+                event_root_objects = {}
+                for file in pair_files:
+                    if files_by_pair is None and self.__pair_for_file(file, event) != pair_id:
+                        continue
+                    event_root_names.add(file.name)
+                    if isinstance(file, SystemFile) and isinstance(file.name, str):
+                        event_root_objects[file.name] = file
                 for key, entries in entries_for_pair:
                     root_name = key[1]
                     for token, (captured_generation, status, completed_at) in list(entries.items()):
@@ -1085,10 +1093,7 @@ class _ProgressiveScanAccumulator:
                         continue
                 observed_maps = getattr(event, "regular_root_observed_at_by_pair", {})
                 observed_pair = observed_maps.get(pair_id, {}) if isinstance(observed_maps, dict) else {}
-                for file in event.files:
-                    file_pair = self.__pair_for_file(file, event)
-                    if file_pair != pair_id and len(ids) > 1:
-                        continue
+                for file in pair_files:
                     if file.name in protected_root_names:
                         continue
                     previous_file = (
