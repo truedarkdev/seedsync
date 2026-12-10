@@ -75,7 +75,8 @@ from .queue_retry import (
 from .queue_dispatch_registry import PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
-    dispatch_fields, queue_operation_flow_id, queue_submission_fields, queue_trace_correlation,
+    QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields, queue_operation_flow_id,
+    queue_submission_fields, queue_trace_correlation,
     readiness_fields, record_queue_trace, status_membership_fields,
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
@@ -171,8 +172,6 @@ from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
 
-_QUEUE_LIFECYCLE_TRACE_CATEGORY = "queue.lifecycle"
-_QUEUE_LIFECYCLE_TRACE_SCHEMA = "queue.lifecycle.v1"
 _QUEUE_EXECUTOR_INFO_SCHEMA = "queue.executor_info.v1"
 _QUEUE_EXECUTOR_INFO_PHASES = frozenset({"submit", "worker_start", "worker_terminal"})
 _QUEUE_EXECUTOR_INFO_OUTCOMES = frozenset({
@@ -185,72 +184,6 @@ _COMMAND_ADMISSION_TIMING_FIELDS = (
     "admission_complete_ns", "work_lock_attempt_ns", "work_lock_acquired_ns",
     "queue_get_ns", "model_resolved_ns", "previous_record_timing",
 )
-_QUEUE_LIFECYCLE_EVENTS = frozenset({
-    "queue_admitted", "executor_start", "executor_return", "executor_error",
-    "lftp_child", "status_membership", "root_default", "queue_retired",
-    "controller_force_close", "operation_scheduled", "operation_retired",
-})
-_QUEUE_LIFECYCLE_PHASES = frozenset({
-    "admission", "executor", "lftp", "status", "publication", "retirement",
-    "teardown", "precheck", "drain", "send", "prompt", "connecting",
-    "error_recovery", "unknown",
-})
-_QUEUE_LIFECYCLE_OUTCOMES = frozenset({
-    "accepted", "entered", "returned", "success", "observed", "present", "absent",
-    "ambiguous", "published", "retired", "scheduled", "error", "unknown",
-})
-_QUEUE_LIFECYCLE_ERROR_CLASSES = frozenset({
-    "none", "eof", "exit", "signal", "timeout", "command_error",
-    "parser_error", "terminal_backlog", "unhealthy_snapshot", "unknown",
-})
-_QUEUE_LIFECYCLE_JOB_TYPES = frozenset({"mirror", "pget", "get"})
-_QUEUE_LIFECYCLE_COMMAND_KINDS = frozenset({"queue", "status", "unknown"})
-_QUEUE_LIFECYCLE_COMMAND_OUTCOMES = frozenset({
-    "success", "prompt_timeout", "eof", "error", "unknown",
-})
-_QUEUE_LIFECYCLE_ENUM_FIELDS = {
-    "status_health": frozenset({"healthy", "unhealthy", "unknown"}),
-    "membership": frozenset({"present", "absent", "ambiguous", "unknown"}),
-    "status_parse": frozenset({"accepted_empty", "unknown"}),
-    "status_result_shape": frozenset({
-        "empty_or_prompt", "queue_done", "job_present", "ambiguous", "parse_error", "unknown",
-    }),
-    "status_recovery": frozenset({"none", "connection_grace", "unknown"}),
-    "status_state": frozenset({"queued", "running", "none", "unknown"}),
-    "membership_reason": frozenset({"filtered", "none", "unknown"}),
-    "root_state": frozenset({"default", "unknown"}),
-    "coverage": frozenset({"incomplete", "unknown"}),
-    "publication_outcome": frozenset({"default_incomplete", "unknown"}),
-    "read_buffer_source": frozenset({"public_buffer", "private_buffer", "unavailable"}),
-    "duration_bucket": frozenset({"0-4", "5-19", "20-99", "100-499", "500-1999", "2000+", "unknown"}),
-    "read_buffer_byte_length_bucket": frozenset({
-        "0", "1-64", "65-1024", "1025-16384", "16385-65536", "65537+", "unknown",
-    }),
-    "status_count_bucket": frozenset({"0", "1", "2+", "unknown"}),
-    "command_kind": _QUEUE_LIFECYCLE_COMMAND_KINDS,
-    "command_outcome": _QUEUE_LIFECYCLE_COMMAND_OUTCOMES,
-    "reaped": frozenset({"signal", "exit", "alive", "not_alive", "unknown"}),
-    # Future state is the only terminal fact not already expressed by the
-    # existing Queue lifecycle event names.  It retains no Future object.
-    "future_state": frozenset({"finalized", "pending", "unknown"}),
-}
-_QUEUE_LIFECYCLE_BOOL_FIELDS = frozenset({
-    "fresh", "healthy", "process_alive_before", "process_alive_after", "process_alive",
-    "pre_send_drain_queue_done", "pre_send_drain_job_or_progress", "pre_send_drain_prompt_or_echo",
-})
-_QUEUE_LIFECYCLE_BOUNDARIES = {
-    "queue_admitted": "queue_admission",
-    "executor_start": "executor",
-    "executor_return": "executor",
-    "executor_error": "executor",
-    "operation_scheduled": "executor",
-    "operation_retired": "retirement",
-    "lftp_child": "lftp_command",
-    "status_membership": "status_membership",
-    "root_default": "root_publication",
-    "queue_retired": "queue_retirement",
-    "controller_force_close": "teardown",
-}
 
 
 _AUTHORITY_HANDOFF_TRACE_CATEGORY = "queue.authority"
@@ -261,99 +194,6 @@ _AUTHORITY_HANDOFF_INTAKE_DISPOSITIONS = frozenset({
     "token_not_fresh", "token_recorded", "unknown_recorded",
 })
 
-
-def _queue_lifecycle_project(event: object, fields: object) -> Optional[dict[str, object]]:
-    """Project Queue lifecycle evidence before it reaches the breadcrumb sink."""
-    if not isinstance(event, str) or event not in _QUEUE_LIFECYCLE_EVENTS:
-        return None
-    source_fields = fields if isinstance(fields, dict) else {}
-    phase = {
-        "queue_admitted": "admission",
-        "executor_start": "executor",
-        "executor_return": "executor",
-        "executor_error": "executor",
-        "operation_scheduled": "executor",
-        "operation_retired": "retirement",
-        "lftp_child": source_fields.get("phase"),
-        "status_membership": "status",
-        "root_default": "publication",
-        "queue_retired": "retirement",
-        "controller_force_close": "teardown",
-    }.get(event)
-    if type(phase) is not str or phase not in _QUEUE_LIFECYCLE_PHASES:
-        phase = "unknown"
-    command_outcome = source_fields.get("command_outcome")
-    safe_command_outcome = command_outcome if (
-        type(command_outcome) is str and command_outcome in _QUEUE_LIFECYCLE_COMMAND_OUTCOMES
-    ) else "unknown"
-    classification = source_fields.get("classification")
-    if classification is None:
-        error_class = "none"
-    elif type(classification) is str and classification in _QUEUE_LIFECYCLE_ERROR_CLASSES:
-        error_class = classification
-    else:
-        error_class = "unknown"
-    if error_class == "none" and safe_command_outcome in {"prompt_timeout", "eof", "error"}:
-        error_class = {
-            "prompt_timeout": "timeout", "eof": "eof", "error": "command_error",
-        }[safe_command_outcome]
-    if error_class not in _QUEUE_LIFECYCLE_ERROR_CLASSES:
-        error_class = "unknown"
-    outcome = {
-        "queue_admitted": "accepted",
-        "executor_start": "entered",
-        "executor_return": "returned",
-        "executor_error": "error",
-        "operation_scheduled": "scheduled",
-        "operation_retired": "retired",
-        "lftp_child": (
-            safe_command_outcome if type(command_outcome) is str else "observed"
-        ),
-        "status_membership": (
-            source_fields.get("membership")
-            if type(source_fields.get("membership")) is str and
-            source_fields.get("membership") in _QUEUE_LIFECYCLE_ENUM_FIELDS["membership"]
-            else "unknown"
-        ),
-        "root_default": "published",
-        "queue_retired": "retired",
-        "controller_force_close": "error",
-    }.get(event)
-    if outcome not in _QUEUE_LIFECYCLE_OUTCOMES:
-        outcome = "unknown"
-    if event == "lftp_child" and outcome in {"prompt_timeout", "eof", "error"}:
-        outcome = "error"
-    if event == "status_membership" and outcome not in {"present", "absent", "ambiguous"}:
-        outcome = "unknown"
-    projected: dict[str, object] = {
-        "schema": _QUEUE_LIFECYCLE_TRACE_SCHEMA,
-        "event": event,
-        "source": "lftp" if event == "lftp_child" else "controller",
-        "phase": phase,
-        "outcome": outcome,
-        "error_class": error_class,
-        "boundary": _QUEUE_LIFECYCLE_BOUNDARIES[event],
-    }
-    for key, allowed in _QUEUE_LIFECYCLE_ENUM_FIELDS.items():
-        value = source_fields.get(key)
-        if isinstance(value, str) and value in allowed:
-            projected[key] = value
-    for key in _QUEUE_LIFECYCLE_BOOL_FIELDS:
-        value = source_fields.get(key)
-        if type(value) is bool:
-            projected[key] = value
-    if event == "status_membership":
-        job_type = source_fields.get("job_type")
-        if type(job_type) is str and job_type in _QUEUE_LIFECYCLE_JOB_TYPES:
-            projected["job_type"] = job_type
-        for key, prefix in (
-            ("job_correlation", "lftp-job:"),
-            ("poll_correlation", "lftp-poll:"),
-        ):
-            value = source_fields.get(key)
-            if type(value) is str and re.fullmatch(re.escape(prefix) + r"[0-9a-f]{16}", value):
-                projected[key] = value
-    return projected
 
 ActiveScannerRuntime = ActiveScanner | MultiPathActiveScanner
 LocalScannerRuntime = LocalScanner | MultiPathLocalScanner
@@ -2074,7 +1914,7 @@ class Controller:
                 return
             emitter = getattr(self, "_Controller__queue_executor_info_emitter", None)
             level = "warning" if outcome in {"rejected", "error", "cancelled"} else "info"
-            if not _breadcrumb_effectively_enabled(emitter, _QUEUE_LIFECYCLE_TRACE_CATEGORY, level):
+            if not _breadcrumb_effectively_enabled(emitter, QUEUE_LIFECYCLE_CATEGORY, level):
                 return
             details: dict[str, object] = {
                 "schema": _QUEUE_EXECUTOR_INFO_SCHEMA,
@@ -2093,7 +1933,7 @@ class Controller:
             emitter.record(
                 "controller", "queue_executor_edge", details,
                 stage="queue_executor", event_type="failure" if level == "warning" else "state_transition",
-                category=_QUEUE_LIFECYCLE_TRACE_CATEGORY, level=level,
+                category=QUEUE_LIFECYCLE_CATEGORY, level=level,
                 corr_id=flow_id, flow_id=flow_id, trace_scope="flow",
             )
         except Exception:
@@ -2239,100 +2079,13 @@ class Controller:
         self.__lftp_idle_status_authoritative = False
 
     def __incoming_recovery_flow_recorder(
-            self, file_id: object, operation_sequence: object, create: bool = True,
-            require_admission: bool = False,
-    ) -> Optional[Callable[[str, dict[str, object]], None]]:
-        del create, require_admission
-        if not isinstance(file_id, str) or type(operation_sequence) is not int or operation_sequence < 1:
-            return None
-        try:
-            flow_id = queue_operation_flow_id(file_id, operation_sequence)
-        except Exception:
-            return None
-        context = getattr(self, "_Controller__context", None)
-        breadcrumb_trace = getattr(context, "breadcrumb_trace", None)
-        if not any(
-                _breadcrumb_effectively_enabled(
-                    breadcrumb_trace, _QUEUE_LIFECYCLE_TRACE_CATEGORY, level,
-                )
-                for level in ("debug", "info", "warning")
-        ):
-            return None
-
-        def record(event: str, fields: dict[str, object]) -> None:
-            if not isinstance(event, str) or not isinstance(fields, dict):
-                return
-            detail_event = event in {"executor_start", "executor_return"}
-            if event == "lftp_child" and fields.get("phase") != "status":
-                detail_event = True
-            initial_failure = event in {"executor_error", "controller_force_close"}
-            try:
-                details = _queue_lifecycle_project(event, fields)
-                if details is None:
-                    return
-                failure = initial_failure or details["error_class"] not in {"none", "unknown"}
-                if event == "lftp_child" and details["outcome"] == "error":
-                    failure = True
-                # Retirement is the normal successful end of a Queue lifecycle.
-                # Keep it informational unless the handoff carries an actual
-                # backend/transport failure classification.
-                level = "warning" if failure else "debug" if detail_event else "info"
-                breadcrumb_enabled = _breadcrumb_effectively_enabled(
-                    breadcrumb_trace, _QUEUE_LIFECYCLE_TRACE_CATEGORY, level,
-                )
-                ordinary_log_enabled = _breadcrumb_effectively_enabled(
-                    breadcrumb_trace,
-                    _QUEUE_LIFECYCLE_TRACE_CATEGORY,
-                    "warning" if failure else "info",
-                )
-                if not breadcrumb_enabled and not ordinary_log_enabled:
-                    return
-                recorder = getattr(breadcrumb_trace, "record", None)
-                if breadcrumb_enabled and _breadcrumb_effectively_enabled(
-                        breadcrumb_trace, _QUEUE_LIFECYCLE_TRACE_CATEGORY, level,
-                ) and callable(recorder):
-                    recorder(
-                        "controller",
-                        "queue_lifecycle_{}".format(event),
-                        details,
-                        stage="queue_lifecycle",
-                        event_type="failure" if failure else "state_transition",
-                        category=_QUEUE_LIFECYCLE_TRACE_CATEGORY,
-                        level=level,
-                        corr_id=flow_id,
-                        flow_id=flow_id,
-                        trace_scope="flow",
-                    )
-                # BreadcrumbTrace is intentionally bounded and in-memory. Keep
-                # the same fixed projection in ordinary logs so historical log
-                # collection can retain the sparse info/warning boundaries.
-                ordinary_log_allowed = ordinary_log_enabled and _breadcrumb_effectively_enabled(
-                    breadcrumb_trace,
-                    _QUEUE_LIFECYCLE_TRACE_CATEGORY,
-                    "warning" if failure else "info",
-                )
-                if ordinary_log_allowed and event == "status_membership":
-                    ordinary_log_allowed = self.__pending_queues.record_membership(file_id, operation_sequence)
-                if ordinary_log_allowed:
-                    logger = getattr(self, "logger", None)
-                    log_method = getattr(logger, "warning" if level == "warning" else "info", None)
-                    if callable(log_method):
-                        # Ordinary history retains only ``details``. Copy the
-                        # already-opaque Queue flow correlation into that
-                        # projection so restart-retrieved logs remain
-                        # joinable without exposing the source file identity.
-                        ordinary_details = dict(details)
-                        ordinary_details["flow_id"] = flow_id
-                        log_method("Queue lifecycle %s", ordinary_details)
-            except Exception:
-                # Breadcrumb evidence is strictly best effort and must not
-                # affect Queue, LFTP, model, or teardown ownership.
-                try:
-                    self.logger.debug("Ignoring Queue lifecycle breadcrumb failure")
-                except Exception:
-                    pass
-
-        return record
+            self, file_id: object, operation_sequence: object,
+    ) -> Callable[[str, dict[str, object]], None] | None:
+        trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
+        return bind_lifecycle_recorder(
+            trace, getattr(self, "logger", None), file_id, operation_sequence,
+            lambda identity, sequence: self.__pending_queues.record_membership(identity, sequence),
+        )
 
     def __guarded_child_queue_current(
             self, file_id: str, dispatch: PendingQueueDispatch,
@@ -3072,7 +2825,7 @@ class Controller:
             if operation.action == "queue" and operation.file_id is not None and dispatch is not None and \
                     completion.definitively_accepted:
                 self.__pending_queues.acknowledge_final_folder(operation.file_id, dispatch)
-            recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence, create=False)
+            recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence)
             if recorder is not None:
                 recorder("operation_retired", completion.retirement_trace())
 
@@ -5214,18 +4967,14 @@ class Controller:
             stage_timer.switch(DURATION_MODEL_UPDATE)
             self.__sync_private_move_copies()
             self.__recover_native_child_renames()
-            diagnostic_roots = self.__incoming_recovery_downloading_roots()
-            status_snapshot_before = self.__last_lftp_statuses
+            trace = getattr(self.__context, "breadcrumb_trace", None)
+            diagnostic_roots = (self.__incoming_recovery_downloading_roots()
+                                if _breadcrumb_effectively_enabled(trace, QUEUE_LIFECYCLE_CATEGORY, "info")
+                                else [])
             self.__updater.update()
             self.__retire_verified_final_folder_resumes()
-            # ModelUpdater replaces the controller's status list only when it
-            # consumed a fresh poll; cached ticks retain the same list. Carry
-            # that existing snapshot identity across this local boundary
-            # without adding lifecycle state to Controller.
-            status_snapshot_fresh = self.__last_lftp_statuses is not status_snapshot_before
-            self.__record_incoming_recovery_root_defaults(
-                diagnostic_roots, status_snapshot_fresh=status_snapshot_fresh,
-            )
+            if diagnostic_roots:
+                self.__record_incoming_recovery_root_defaults(diagnostic_roots)
             stage_timer.switch(DURATION_CONTROLLER_AUXILIARY_REAP)
             self.__reap_idle_auxiliary_workers()
             stage_timer.switch(DURATION_CONTROLLER_DIAGNOSTICS)
@@ -6758,28 +6507,32 @@ class Controller:
         effective_level = level if level is not None else "info"
         if not _breadcrumb_effectively_enabled(breadcrumb_trace, effective_category, effective_level):
             return
-        if callable(details):
-            details = details()
-        metadata: dict[str, object] = {
-            "stage": stage,
-            "event_type": event_type,
-            "corr_id": corr_id if corr_id is not None else (file_id if file_id is not None else stage),
-            "flow_id": flow_id,
-            "file_id": file_id,
-            "path_pair_id": path_pair_id,
-            "path_pair_name": path_pair_name,
-            "trace_scope": trace_scope,
-        }
-        if category is not None:
-            metadata["category"] = category
-        if level is not None:
-            metadata["level"] = level
-        breadcrumb_trace.record(
-            "controller",
-            message,
-            {} if details is None else details,
-            **metadata,
-        )
+        try:
+            if callable(details):
+                details = details()
+            metadata: dict[str, object] = {
+                "stage": stage,
+                "event_type": event_type,
+                "corr_id": corr_id if corr_id is not None else (file_id if file_id is not None else stage),
+                "flow_id": flow_id,
+                "file_id": file_id,
+                "path_pair_id": path_pair_id,
+                "path_pair_name": path_pair_name,
+                "trace_scope": trace_scope,
+            }
+            if category is not None:
+                metadata["category"] = category
+            if level is not None:
+                metadata["level"] = level
+            breadcrumb_trace.record(
+                "controller",
+                message,
+                {} if details is None else details,
+                **metadata,
+            )
+        except Exception:
+            # Optional evidence must not interrupt lifecycle and progress work.
+            pass
 
     def _record_completion_scan_join_breadcrumb(
             self, file_id: str, message: str, details: dict[str, object],
@@ -7179,9 +6932,9 @@ class Controller:
         return any(
             _breadcrumb_effectively_enabled(breadcrumb_trace, category, level)
             for category, level in (
-                (_QUEUE_LIFECYCLE_TRACE_CATEGORY, "info"),
-                (_QUEUE_LIFECYCLE_TRACE_CATEGORY, "warning"),
-                (_QUEUE_LIFECYCLE_TRACE_CATEGORY, "debug"),
+                (QUEUE_LIFECYCLE_CATEGORY, "info"),
+                (QUEUE_LIFECYCLE_CATEGORY, "warning"),
+                (QUEUE_LIFECYCLE_CATEGORY, "debug"),
                 ("queue.readiness", "info"),
                 ("lftp.sidecar", "info"),
                 ("lftp.sidecar", "warning"),
@@ -11572,7 +11325,7 @@ class Controller:
             # Attribute a fresh poll only to the exact pending dispatch.
             try:
                 membership_recorder = self.__incoming_recovery_flow_recorder(
-                    file_id, dispatch.operation_sequence, create=False,
+                    file_id, dispatch.operation_sequence,
                 )
                 if membership_recorder is not None:
                     status_count = status_counts.get(file_id, 1 if file_id in operational_rows.active_ids else 0)
@@ -12797,21 +12550,18 @@ class Controller:
         return snapshot
 
     def __record_incoming_recovery_root_defaults(
-            self, roots: list[tuple[str, int]], *, status_snapshot_fresh: bool = False,
+            self, roots: list[tuple[str, int]],
     ) -> None:
-        del status_snapshot_fresh
-        if not roots:
-            return
         observations: list[tuple[str, int, dict[str, object]]] = []
         retirements: list[tuple[str, int]] = []
         try:
-            pending_ids = set(self.__pending_queues)
+            pending = self.__pending_queues
             with self.__model_lock:
                 for file_id, sequence in roots:
                     # A retained Queue dispatch still owns this lifecycle;
                     # do not describe it as retired merely because the model
                     # rendered a queued/default row for the current tick.
-                    if file_id in pending_ids:
+                    if file_id in pending:
                         continue
                     file = self.__model.get_file(file_id)
                     state_name = getattr(getattr(file, "state", None), "name", None)
@@ -12829,7 +12579,7 @@ class Controller:
             return
         for file_id, sequence, fields in observations:
             try:
-                recorder = self.__incoming_recovery_flow_recorder(file_id, sequence, create=False)
+                recorder = self.__incoming_recovery_flow_recorder(file_id, sequence)
                 if recorder is not None:
                     recorder("root_default", fields)
             except Exception:
@@ -12837,7 +12587,7 @@ class Controller:
         for file_id, sequence in retirements:
             try:
                 recorder = self.__incoming_recovery_flow_recorder(
-                    file_id, sequence, create=False,
+                    file_id, sequence,
                 )
                 if recorder is not None:
                     recorder("queue_retired", {
@@ -14492,7 +14242,7 @@ class Controller:
                                 self.__lftp_queue_flow_trace_is_enabled():
                             queue_kwargs["trace_flow_id"] = queue_trace_flow_id
                         queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(
-                            file.file_id, operation_sequence, require_admission=True,
+                            file.file_id, operation_sequence,
                         ) if asynchronous else None
                         download_start_before = self.__download_start_lifecycle_snapshot(file.file_id)
                         dispatch = PendingQueueDispatch(

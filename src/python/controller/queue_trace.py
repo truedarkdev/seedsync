@@ -1,4 +1,4 @@
-"""Publish Queue readiness and exclusion breadcrumbs with opaque identities."""
+"""Publish Queue readiness, lifecycle, and exclusion events with opaque identities."""
 
 import re
 from collections.abc import Callable
@@ -8,6 +8,229 @@ from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace
 from lftp import LftpJobStatus
 
 from .queue_admission import QueueSubmission
+
+
+QUEUE_LIFECYCLE_CATEGORY = "queue.lifecycle"
+_QUEUE_LIFECYCLE_TRACE_SCHEMA = "queue.lifecycle.v1"
+_QUEUE_LIFECYCLE_PHASES = frozenset({
+    "admission", "executor", "lftp", "status", "publication", "retirement",
+    "teardown", "precheck", "drain", "send", "prompt", "connecting",
+    "error_recovery", "unknown",
+})
+_QUEUE_LIFECYCLE_OUTCOMES = frozenset({
+    "accepted", "entered", "returned", "success", "observed", "present", "absent",
+    "ambiguous", "published", "retired", "scheduled", "error", "unknown",
+})
+_QUEUE_LIFECYCLE_ERROR_CLASSES = frozenset({
+    "none", "eof", "exit", "signal", "timeout", "command_error",
+    "parser_error", "terminal_backlog", "unhealthy_snapshot", "unknown",
+})
+_QUEUE_LIFECYCLE_JOB_TYPES = frozenset({"mirror", "pget", "get"})
+_QUEUE_LIFECYCLE_COMMAND_KINDS = frozenset({"queue", "status", "unknown"})
+_QUEUE_LIFECYCLE_COMMAND_OUTCOMES = frozenset({
+    "success", "prompt_timeout", "eof", "error", "unknown",
+})
+_QUEUE_LIFECYCLE_ENUM_FIELDS = {
+    "status_health": frozenset({"healthy", "unhealthy", "unknown"}),
+    "membership": frozenset({"present", "absent", "ambiguous", "unknown"}),
+    "status_parse": frozenset({"accepted_empty", "unknown"}),
+    "status_result_shape": frozenset({
+        "empty_or_prompt", "queue_done", "job_present", "ambiguous", "parse_error", "unknown",
+    }),
+    "status_recovery": frozenset({"none", "connection_grace", "unknown"}),
+    "status_state": frozenset({"queued", "running", "none", "unknown"}),
+    "membership_reason": frozenset({"filtered", "none", "unknown"}),
+    "root_state": frozenset({"default", "unknown"}),
+    "coverage": frozenset({"incomplete", "unknown"}),
+    "publication_outcome": frozenset({"default_incomplete", "unknown"}),
+    "read_buffer_source": frozenset({"public_buffer", "private_buffer", "unavailable"}),
+    "duration_bucket": frozenset({"0-4", "5-19", "20-99", "100-499", "500-1999", "2000+", "unknown"}),
+    "read_buffer_byte_length_bucket": frozenset({
+        "0", "1-64", "65-1024", "1025-16384", "16385-65536", "65537+", "unknown",
+    }),
+    "status_count_bucket": frozenset({"0", "1", "2+", "unknown"}),
+    "command_kind": _QUEUE_LIFECYCLE_COMMAND_KINDS,
+    "command_outcome": _QUEUE_LIFECYCLE_COMMAND_OUTCOMES,
+    "reaped": frozenset({"signal", "exit", "alive", "not_alive", "unknown"}),
+    # Future state is the only terminal fact not already expressed by the
+    # existing Queue lifecycle event names.  It retains no Future object.
+    "future_state": frozenset({"finalized", "pending", "unknown"}),
+}
+_QUEUE_LIFECYCLE_BOOL_FIELDS = frozenset({
+    "fresh", "healthy", "process_alive_before", "process_alive_after", "process_alive",
+    "pre_send_drain_queue_done", "pre_send_drain_job_or_progress", "pre_send_drain_prompt_or_echo",
+})
+_QUEUE_LIFECYCLE_EVENTS = {
+    # Event: (default phase, default outcome, boundary)
+    "queue_admitted": ("admission", "accepted", "queue_admission"),
+    "executor_start": ("executor", "entered", "executor"),
+    "executor_return": ("executor", "returned", "executor"),
+    "executor_error": ("executor", "error", "executor"),
+    "operation_scheduled": ("executor", "scheduled", "executor"),
+    "operation_retired": ("retirement", "retired", "retirement"),
+    "lftp_child": ("unknown", "observed", "lftp_command"),
+    "status_membership": ("status", "unknown", "status_membership"),
+    "root_default": ("publication", "published", "root_publication"),
+    "queue_retired": ("retirement", "retired", "queue_retirement"),
+    "controller_force_close": ("teardown", "error", "teardown"),
+}
+
+
+def _queue_lifecycle_project(event: object, fields: object) -> dict[str, object] | None:
+    """Project Queue lifecycle evidence before it reaches the breadcrumb sink."""
+    if not isinstance(event, str) or (rule := _QUEUE_LIFECYCLE_EVENTS.get(event)) is None:
+        return None
+    phase, outcome, boundary = rule
+    source_fields = fields if isinstance(fields, dict) else {}
+    if event == "lftp_child":
+        observed_phase = source_fields.get("phase")
+        if type(observed_phase) is str and observed_phase in _QUEUE_LIFECYCLE_PHASES:
+            phase = observed_phase
+    command_outcome = source_fields.get("command_outcome")
+    safe_command_outcome = command_outcome if (
+        type(command_outcome) is str and command_outcome in _QUEUE_LIFECYCLE_COMMAND_OUTCOMES
+    ) else "unknown"
+    classification = source_fields.get("classification")
+    if classification is None:
+        error_class = "none"
+    elif type(classification) is str and classification in _QUEUE_LIFECYCLE_ERROR_CLASSES:
+        error_class = classification
+    else:
+        error_class = "unknown"
+    if error_class == "none" and safe_command_outcome in {"prompt_timeout", "eof", "error"}:
+        error_class = {
+            "prompt_timeout": "timeout", "eof": "eof", "error": "command_error",
+        }[safe_command_outcome]
+    if event == "lftp_child" and type(command_outcome) is str:
+        outcome = safe_command_outcome
+    elif event == "status_membership":
+        membership = source_fields.get("membership")
+        if type(membership) is str and membership in _QUEUE_LIFECYCLE_ENUM_FIELDS["membership"]:
+            outcome = membership
+    if outcome not in _QUEUE_LIFECYCLE_OUTCOMES:
+        outcome = "unknown"
+    if event == "lftp_child" and outcome in {"prompt_timeout", "eof", "error"}:
+        outcome = "error"
+    if event == "status_membership" and outcome not in {"present", "absent", "ambiguous"}:
+        outcome = "unknown"
+    projected: dict[str, object] = {
+        "schema": _QUEUE_LIFECYCLE_TRACE_SCHEMA,
+        "event": event,
+        "source": "lftp" if event == "lftp_child" else "controller",
+        "phase": phase,
+        "outcome": outcome,
+        "error_class": error_class,
+        "boundary": boundary,
+    }
+    for key, allowed in _QUEUE_LIFECYCLE_ENUM_FIELDS.items():
+        value = source_fields.get(key)
+        if isinstance(value, str) and value in allowed:
+            projected[key] = value
+    for key in _QUEUE_LIFECYCLE_BOOL_FIELDS:
+        value = source_fields.get(key)
+        if type(value) is bool:
+            projected[key] = value
+    if event == "status_membership":
+        job_type = source_fields.get("job_type")
+        if type(job_type) is str and job_type in _QUEUE_LIFECYCLE_JOB_TYPES:
+            projected["job_type"] = job_type
+        for key, prefix in (
+            ("job_correlation", "lftp-job:"),
+            ("poll_correlation", "lftp-poll:"),
+        ):
+            value = source_fields.get(key)
+            if type(value) is str and re.fullmatch(re.escape(prefix) + r"[0-9a-f]{16}", value):
+                projected[key] = value
+    return projected
+
+def bind_lifecycle_recorder(
+        breadcrumb_trace: object, logger: Logger | None, file_id: object, operation_sequence: object,
+        record_membership: Callable[[str, int], bool],
+) -> Callable[[str, dict[str, object]], None] | None:
+    if not isinstance(file_id, str) or type(operation_sequence) is not int or operation_sequence < 1:
+        return None
+    if not any(breadcrumb_effectively_enabled(breadcrumb_trace, QUEUE_LIFECYCLE_CATEGORY, level)
+               for level in ("debug", "info", "warning")):
+        return None
+    try:
+        flow_id = queue_operation_flow_id(file_id, operation_sequence)
+    except Exception:
+        return None
+
+    def record(event: str, fields: dict[str, object]) -> None:
+        if not isinstance(event, str) or not isinstance(fields, dict):
+            return
+        detail_event = event in {"executor_start", "executor_return"}
+        if event == "lftp_child" and fields.get("phase") != "status":
+            detail_event = True
+        initial_failure = event in {"executor_error", "controller_force_close"}
+        try:
+            details = _queue_lifecycle_project(event, fields)
+            if details is None:
+                return
+            failure = initial_failure or details["error_class"] not in {"none", "unknown"}
+            if event == "lftp_child" and details["outcome"] == "error":
+                failure = True
+            # Retirement is the normal successful end of a Queue lifecycle.
+            # Keep it informational unless the handoff carries an actual
+            # backend/transport failure classification.
+            level = "warning" if failure else "debug" if detail_event else "info"
+            breadcrumb_enabled = breadcrumb_effectively_enabled(
+                breadcrumb_trace, QUEUE_LIFECYCLE_CATEGORY, level,
+            )
+            ordinary_log_enabled = breadcrumb_effectively_enabled(
+                breadcrumb_trace,
+                QUEUE_LIFECYCLE_CATEGORY,
+                "warning" if failure else "info",
+            )
+            if not breadcrumb_enabled and not ordinary_log_enabled:
+                return
+            recorder = getattr(breadcrumb_trace, "record", None)
+            if breadcrumb_enabled and breadcrumb_effectively_enabled(
+                    breadcrumb_trace, QUEUE_LIFECYCLE_CATEGORY, level,
+            ) and callable(recorder):
+                recorder(
+                    "controller",
+                    "queue_lifecycle_{}".format(event),
+                    details,
+                    stage="queue_lifecycle",
+                    event_type="failure" if failure else "state_transition",
+                    category=QUEUE_LIFECYCLE_CATEGORY,
+                    level=level,
+                    corr_id=flow_id,
+                    flow_id=flow_id,
+                    trace_scope="flow",
+                )
+            # BreadcrumbTrace is intentionally bounded and in-memory. Keep
+            # the same fixed projection in ordinary logs so historical log
+            # collection can retain the sparse info/warning boundaries.
+            ordinary_log_allowed = ordinary_log_enabled and breadcrumb_effectively_enabled(
+                breadcrumb_trace,
+                QUEUE_LIFECYCLE_CATEGORY,
+                "warning" if failure else "info",
+            )
+            if ordinary_log_allowed and event == "status_membership":
+                ordinary_log_allowed = record_membership(file_id, operation_sequence)
+            if ordinary_log_allowed:
+                log_method = getattr(logger, "warning" if level == "warning" else "info", None)
+                if callable(log_method):
+                    # Ordinary history retains only ``details``. Copy the
+                    # already-opaque Queue flow correlation into that
+                    # projection so restart-retrieved logs remain
+                    # joinable without exposing the source file identity.
+                    ordinary_details = dict(details)
+                    ordinary_details["flow_id"] = flow_id
+                    log_method("Queue lifecycle %s", ordinary_details)
+        except Exception:
+            # Breadcrumb evidence is strictly best effort and must not
+            # affect Queue, LFTP, model, or teardown ownership.
+            try:
+                if logger is not None:
+                    logger.debug("Ignoring Queue lifecycle breadcrumb failure")
+            except Exception:
+                pass
+
+    return record
 
 
 def queue_trace_correlation(file_id: str) -> str:

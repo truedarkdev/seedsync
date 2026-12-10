@@ -4869,6 +4869,44 @@ class TestController(unittest.TestCase):
         ):
             self.assertEqual(1, durations[metric]["count"], metric)
 
+    def test_process_observes_retired_queue_roots_only_when_traced(self):
+        controller = self.controller
+        controller._Controller__started = True
+        controller._Controller__process_commands = MagicMock()
+        controller._Controller__log_memory_usage = MagicMock()
+        file = ModelFile("example", True)
+        file.complete_local_coverage = False
+        controller._Controller__model.get_file.return_value = file
+        registry = controller._Controller__pending_queues
+        for policy in ("off", "info", "failing"):
+            with self.subTest(policy=policy):
+                trace = BreadcrumbTraceCollector(
+                    lambda: True, policy={"default": "info" if policy == "failing" else policy},
+                )
+                if policy == "failing":
+                    trace.record = MagicMock(side_effect=RuntimeError("sink failed"))
+                controller._Controller__context.breadcrumb_trace = trace
+                sequence = registry.next_sequence(file.file_id)
+                registry.admit(file.file_id, PendingQueueDispatch(1, operation_sequence=sequence))
+                update = controller._Controller__updater.update = MagicMock(
+                    side_effect=lambda: registry.retire_sequence(file.file_id, sequence),
+                )
+
+                with patch.object(registry, "items", wraps=registry.items) as census:
+                    controller.process()
+
+                update.assert_called_once_with()
+                self.assertNotIn(file.file_id, registry)
+                if policy == "off":
+                    census.assert_not_called()
+                else:
+                    census.assert_called_once_with()
+                entries = [event for event in trace.snapshot()["entries"]
+                           if event.get("message") == "queue_lifecycle_root_default"]
+                self.assertEqual(int(policy == "info"), len(entries))
+                if entries:
+                    self.assertEqual("default_incomplete", entries[0]["details"]["publication_outcome"])
+
     def test_process_clears_blank_lftp_settings_during_reconfigure(self):
         self.controller._Controller__started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
@@ -16704,7 +16742,10 @@ class TestController(unittest.TestCase):
                 )
                 self._settle_collision_compare()
                 self.assertEqual(3, calls)
+            executor = self.controller._Controller__collision_compare_executor
             self.controller._Controller__shutdown_collision_compare_worker()
+            # The normal shutdown schedules restoration without waiting.
+            executor.shutdown(wait=True)
 
     def test_collision_compare_rejects_over_budget_before_opening_a_leaf(self):
         source_signature = (1, 2, 16 * 1024 * 1024 * 1024 + 1, 4, 5, 6)
