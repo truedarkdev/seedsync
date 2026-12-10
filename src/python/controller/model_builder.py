@@ -7151,7 +7151,8 @@ class ModelBuilder:
             elif not progress.positive_counter_seen and raw is not None and raw > 0:
                 self.__startup_folder_progress[file_id] = replace(progress, positive_counter_seen=True)
 
-    def set_lftp_statuses(self, lftp_statuses: List[LftpJobStatus]) -> None:
+    def set_lftp_statuses(self, lftp_statuses: List[LftpJobStatus], *,
+                          retired_final_folder_file_ids: Iterable[str] = ()) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LFTP_STATUSES)
         try:
             prev_lftp_statuses = self.__lftp_statuses
@@ -7192,9 +7193,9 @@ class ModelBuilder:
                             snapshot.root_file_id in self.__ambiguous_lftp_status_file_ids:
                         snapshots.pop(snapshot_id, None)
             # Invalidate the cache
-            if self.__lftp_statuses != prev_lftp_statuses or \
+            if retired_final_folder_file_ids or self.__lftp_statuses != prev_lftp_statuses or \
                     self.__ambiguous_lftp_status_file_ids != prev_ambiguous_lftp_status_file_ids:
-                touched_file_ids = {
+                touched_file_ids = set(retired_final_folder_file_ids) | {
                     file_id for file_id in set(prev_lftp_statuses).union(self.__lftp_statuses).union(
                         prev_ambiguous_lftp_status_file_ids,
                         self.__ambiguous_lftp_status_file_ids,

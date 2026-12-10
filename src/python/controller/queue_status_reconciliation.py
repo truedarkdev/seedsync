@@ -20,6 +20,7 @@ class QueueDisposition(Enum):
     FUTURE_REJECTED = ("rejected", "rejected", "queue_future_rejected")
     COMPLETION_UNPROVEN = ("ambiguous", "pending", "physical_completion_unproven")
     IDLE_COMPLETION = ("idle_completion", "accepted", "fresh_idle_without_active_status")
+    IDLE_FINAL_FOLDER = ("idle_completion", "accepted", "fresh_idle_with_verified_final_folder")
 
 
 @dataclass(frozen=True)

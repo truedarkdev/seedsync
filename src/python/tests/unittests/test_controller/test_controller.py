@@ -37,7 +37,7 @@ from controller.model_updater import (
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import lftp_executor_exception_family
 from controller.private_move_copy import PrivateMoveCopy
-from controller.queue_dispatch_registry import QueueStatusRows
+from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueStatusRows
 from controller.queue_retry import InitialScanWait
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -9472,6 +9472,72 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({("file", None, None), ("directory", "pair-a", None)}, retired)
         self.assertEqual({}, self.controller._Controller__pending_queues._pending)
+
+    def test_idle_final_folder_queue_retires_only_its_current_proved_owner(self):
+        owner = self.controller
+        root = ModelFile("same-name", True)
+        root.path_pair_id = "pair-a"
+        peer_id = ModelFile.build_file_id(root.name, "pair-b")
+        source = SystemFile(root.name, 10, True)
+        owner._Controller__lftp = MagicMock(spec=Lftp)
+        owner._Controller__model.get_file.return_value = root
+        owner._Controller__path_pair_refresh_requested = False
+        owner._Controller__path_pair_refresh_generation = 2
+        owner._Controller__progress_publication_epoch = 3
+        registry = owner._Controller__pending_queues
+
+        for case in ("current", "equivalent_remote", "no_ack", "preexisting_final", "newer_owner",
+                     "queue_future", "status_future", "incomplete_census", "old_census",
+                     "filtered_status", "remote_changed", "remote_uncommitted", "local_unknown",
+                     "partial_final", "explicit_stop", "peer_active"):
+            with self.subTest(case=case):
+                registry.detach(root.file_id)
+                sequence = registry.next_sequence(root.file_id)
+                receipt = PendingFinalFolderQueue(
+                    source, None, 2, acknowledged=case != "no_ack", child_placed=case != "preexisting_final",
+                )
+                dispatch = PendingQueueDispatch(0.0, root.name, root.path_pair_id, True, sequence, final_folder=receipt)
+                previous_or_peer = PendingQueueDispatch(0.0, root.name, "pair-b", True, registry.next_sequence(peer_id))
+                registry.admit(root.file_id, dispatch)
+                registry.admit(peer_id, previous_or_peer)
+                if case == "newer_owner":
+                    registry.next_sequence(root.file_id)
+                owner._Controller__lftp_owner._operations = [
+                    _LftpOperation("queue", Future(), root.file_id, sequence),
+                ] if case == "queue_future" else []
+                owner._Controller__lftp_owner._status_future = Future() if case == "status_future" else None
+                remote = source
+                if case in ("equivalent_remote", "remote_changed", "remote_uncommitted"):
+                    remote = SystemFile(root.name, 11 if case == "remote_changed" else source.size, True)
+                owner._Controller__model_builder.get_remote_source_root.return_value = remote
+                owner._Controller__model_builder.has_verified_final_folder_identity.return_value = case != "partial_final"
+                owner._Controller__progressive_remote_scan_state = SimpleNamespace(
+                    accepted_root_source=MagicMock(return_value=None if case == "remote_uncommitted" else
+                                                   (remote, "accepted")),
+                )
+                statuses = []
+                if case == "peer_active":
+                    active = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.QUEUED, root.name, "")
+                    active.path_pair_id = "pair-b"
+                    statuses = [active]
+                census = ((), True, case != "incomplete_census", 2 if case == "old_census" else 3, "poll")
+                owner._Controller__private_status_census_snapshot = census
+                owner._Controller__status_diagnostic_snapshot = {
+                    "epoch": 3, "poll": "poll", "statuses": statuses, "membership_census": census,
+                }
+                retired = set()
+                with patch.object(owner, "is_path_pair_reconciled", return_value=True), \
+                        patch.object(owner, "_Controller__is_explicitly_stopped", return_value=case == "explicit_stop"), \
+                        patch.object(owner, "_Controller__current_local_root_scan_proof",
+                                     return_value=None if case == "local_unknown" else (source, "scan", 3)):
+                    self.assertEqual(set(), owner._reconcile_pending_queue_dispatches_from_fresh_status(
+                        statuses, set(), diagnostic_statuses=statuses, retired_final_folder_file_ids=retired,
+                        filtered_status_file_ids={root.file_id} if case == "filtered_status" else set(),
+                    ))
+                should_retire = case in ("current", "equivalent_remote")
+                self.assertEqual({root.file_id} if should_retire else set(), retired)
+                self.assertEqual(not should_retire, root.file_id in registry)
+                self.assertIs(previous_or_peer, registry[peer_id])
 
     def test_fresh_idle_queue_handoff_preserves_scoped_directory_identity_without_binding(self):
         file_dispatches = {

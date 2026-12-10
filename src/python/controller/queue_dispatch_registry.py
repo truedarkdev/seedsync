@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -14,8 +14,19 @@ from .queue_status_reconciliation import (
 )
 
 if TYPE_CHECKING:
+    from system import SystemFile
+
     from .controller import _GuardedChildQueue, _GuardedStagingQueue
     from .lftp_operation_settlement import LftpOperation
+
+
+@dataclass
+class PendingFinalFolderQueue:
+    source: SystemFile
+    fingerprint: str | None
+    refresh_generation: int
+    acknowledged: bool = False
+    child_placed: bool = False
 
 
 @dataclass
@@ -40,6 +51,7 @@ class PendingQueueDispatch:
     guarded_staging: _GuardedStagingQueue | None = None
     status_lifecycle_recorded: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None
+    final_folder: PendingFinalFolderQueue | None = None
 
 
 @dataclass(frozen=True)
@@ -137,9 +149,19 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
         dispatch.status_lifecycle_recorded = True
         return True
 
+    def acknowledge_final_folder(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
+        if dispatch.final_folder is not None and self.owns(file_id, dispatch):
+            dispatch.final_folder.acknowledged = True
+
+    def record_final_folder_child(self, root_file_id: str) -> None:
+        dispatch = self._pending.get(root_file_id)
+        if dispatch is not None and dispatch.final_folder is not None and self.owns(root_file_id, dispatch):
+            dispatch.final_folder.child_placed = True
+
     def observe(
             self, statuses: QueueStatusRows, operations: Iterable[LftpOperation],
             proven: set[str] | None,
+            *, final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
     ) -> Iterator[QueueStatusObservation]:
         idle_operations = None
         for file_id, dispatch in tuple(self._pending.items()):
@@ -155,10 +177,20 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 operation=idle_operations.get((file_id, dispatch.operation_sequence)),
                 completion_proven=proven is None or file_id in proven,
             )
+            folder = dispatch.final_folder
+            if (acknowledgement.disposition is QueueDisposition.COMPLETION_UNPROVEN
+                    and folder is not None and folder.acknowledged and folder.child_placed
+                    and final_folder_proven is not None and self.owns(file_id, dispatch)
+                    and final_folder_proven(file_id, dispatch, folder)):
+                acknowledgement = QueueAcknowledgement(
+                    QueueDisposition.IDLE_FINAL_FOLDER, acknowledgement.future_outcome,
+                )
             yield QueueStatusObservation(file_id, dispatch, acknowledgement)
 
     def settle_status(self, observation: QueueStatusObservation) -> bool:
         file_id, dispatch = observation.file_id, observation.dispatch
+        if observation.acknowledgement.disposition is QueueDisposition.IDLE_FINAL_FOLDER:
+            return self.owns(file_id, dispatch) and self.retire(file_id, dispatch)
         if observation.acknowledgement.disposition in (
                 QueueDisposition.RUNNING, QueueDisposition.FUTURE_REJECTED, QueueDisposition.IDLE_COMPLETION):
             return self.retire(file_id, dispatch)

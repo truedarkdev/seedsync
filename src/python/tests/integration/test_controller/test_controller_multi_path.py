@@ -11,6 +11,7 @@ import unittest
 import shlex
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from pathlib import Path
 from multiprocessing.process import BaseProcess
 from threading import Event
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -28,7 +29,7 @@ from controller import AutoQueuePersist, Controller, ControllerPersist
 from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
 from controller.scan import ScannerProcess
-from lftp import Lftp
+from lftp import Lftp, LftpJobStatus
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
 from web import WebAppBuilder
@@ -201,6 +202,85 @@ class TestControllerMultiPath(unittest.TestCase):
     def _start_controller(self):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
+
+    def test_fast_folder_queue_settles_after_children_reach_final(self):
+        name, leaf = "fast-folder", "part.bin"
+        targets = (
+            (self.movies_pair_id, self.remote_movies, self.local_movies, 256 * 1024),
+            (self.tv_pair_id, self.remote_tv, self.local_tv, 384 * 1024),
+        )
+        for _, remote, _, size in targets:
+            folder = Path(remote, name)
+            folder.mkdir()
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(remote)
+        selected = ModelFile.build_file_id(name, self.tv_pair_id)
+        selected_final = Path(self.local_tv, name, leaf)
+        first_queue_entered, release_first_queue = Event(), Event()
+        selected_queued, selected_running = Event(), Event()
+        empty_seen, release_empty = Event(), Event()
+        native_queue = Lftp.queue
+        native_snapshot = Lftp._status_with_private_census
+
+        def held_queue(backend, target, is_dir, **kwargs):
+            if target == name and kwargs["remote_base_dir_path"] == self.remote_movies:
+                first_queue_entered.set()
+                self.assertTrue(release_first_queue.wait(7))
+            return native_queue(backend, target, is_dir, **kwargs)
+
+        def held_snapshot(backend, *args, **kwargs):
+            statuses, healthy, census = native_snapshot(backend, *args, **kwargs)
+            if healthy and census:
+                for row in statuses:
+                    if row.file_id == selected:
+                        if row.state is LftpJobStatus.State.QUEUED:
+                            selected_queued.set()
+                        elif row.state is LftpJobStatus.State.RUNNING:
+                            selected_running.set()
+                if not statuses and selected_queued.is_set() and not empty_seen.is_set():
+                    empty_seen.set()
+                    self.assertTrue(release_empty.wait(7))
+            return statuses, healthy, census
+
+        self._start_controller()
+        owner = self.controller
+        self._process_until(lambda: all(owner.is_path_pair_reconciled(pair) for pair, *_ in targets),
+                            "Both Queue scopes must have current source and local scans")
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "fast-folder-api-keys.json"))
+        key = store.create_api_key("fast-folder", ["admin"])
+        app = WebTestApp(WebAppBuilder(self.context, owner, AutoQueuePersist(), store).build(),
+                         extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]})
+        with ThreadPoolExecutor(max_workers=1) as http, patch.object(Lftp, "queue", held_queue), \
+                patch.object(Lftp, "_status_with_private_census", held_snapshot):
+            try:
+                for pair, *_ in targets:
+                    file_id = ModelFile.build_file_id(name, pair)
+                    query = urlencode({"file_id": file_id, "path_pair_id": pair})
+                    response = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+                    self._process_until(lambda: first_queue_entered.is_set() and response.done(),
+                                        "The exact Queue did not acknowledge")
+                    self.assertEqual(200, response.result().status_int)
+                release_first_queue.set()
+                self._process_until(lambda: empty_seen.is_set() and selected_final.is_file() and
+                                    owner._Controller__model_builder.has_verified_final_folder_identity(selected),
+                                    "The selected Final scan did not settle during the held native poll")
+                self.assertIn(selected, owner._pending_queue_attempts())
+                self.assertEqual(ModelFile.State.QUEUED, owner._Controller__model.published_file(selected).state)
+                self.assertFalse(selected_running.is_set())
+                self.assertEqual(bytes([255]) * targets[1][3], selected_final.read_bytes())
+                release_empty.set()
+                for pair, _, local, size in targets:
+                    file_id = ModelFile.build_file_id(name, pair)
+                    self._process_until(lambda: owner._Controller__model.published_file(file_id).state ==
+                                        ModelFile.State.DOWNLOADED,
+                                        "Admitted folder did not settle to Final")
+                    self.assertEqual(bytes([255]) * size, Path(local, name, leaf).read_bytes())
+                self.assertNotIn(selected, owner._pending_queue_attempts())
+                self.assertNotIn((name, self.tv_pair_id, "TV"), owner._Controller__pending_completion_file_names)
+            finally:
+                release_first_queue.set()
+                release_empty.set()
 
     def _process_until(self, predicate, message: str):
         for _ in range(400):
