@@ -687,6 +687,39 @@ class TestLftpModel(unittest.TestCase):
         self.assertEqual(1, listener.model_version_changed.call_count)
         self.assertEqual(1, listener.model_version_published.call_count)
 
+    def test_published_move_pending_survives_until_the_replacement_clears_it(self):
+        root = ModelFile("folder", True)
+        root.path_pair_id = "selected"
+        peer = ModelFile(root.name, True)
+        peer.path_pair_id = "peer"
+        self.model.add_file(root)
+        self.model.add_file(peer)
+        listener = MagicMock(spec=IModelListener)
+        self.model.add_listener(listener)
+
+        moving = root.detached_snapshot()
+        moving.state = ModelFile.State.DOWNLOADED
+        moving.complete_local_coverage = True
+        moving.final_move_pending = True
+        self.model.update_file(moving)
+
+        published = self.model.published_file(root.file_id)
+        self.assertTrue(published.final_move_pending)
+        self.assertTrue(published.complete_local_coverage)
+        self.assertFalse(published.final_move_succeeded)
+        self.assertTrue(listener.file_updated.call_args.args[1].final_move_pending)
+        self.assertFalse(self.model.published_file(peer.file_id).final_move_pending)
+
+        complete = moving.detached_snapshot()
+        complete.final_move_pending = False
+        complete.final_move_succeeded = True
+        self.model.update_file(complete)
+
+        self.assertTrue(published.final_move_pending)
+        self.assertFalse(self.model.published_file(root.file_id).final_move_pending)
+        self.assertTrue(self.model.published_file(root.file_id).final_move_succeeded)
+        self.assertFalse(listener.file_updated.call_args.args[1].final_move_pending)
+
     def test_published_file_and_job_identity_are_read_as_one_snapshot(self):
         file = ModelFile("active", False)
         file.state = ModelFile.State.DOWNLOADING
