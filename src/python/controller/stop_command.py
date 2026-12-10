@@ -11,6 +11,7 @@ from model import ModelFile
 
 class StopRoute(Enum):
     DEFERRED_QUEUE = "deferred_queue_cancel"
+    SAVED_STARTUP = "saved_startup_queue_cancel"
     PENDING_COMPLETION = "pending_completion_cancel"
     TRANSFER = "lftp_kill"
     NOT_ACTIVE = "File '{}' is not Queued or Downloading"

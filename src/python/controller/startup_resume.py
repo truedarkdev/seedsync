@@ -6,20 +6,27 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import errno
+import hashlib
 import json
 import math
 import os
 import stat
 from threading import Thread
-from typing import AbstractSet, Callable, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Mapping, TypeVar
 
 from common import Constants
+from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from lftp import Lftp
 from model import ModelFile
+from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
 from .placement_commands import retry_paths_overlap
 from .scan.authority import PairId, ScanToken
+from .storage_geometry import safe_local_candidate
+
+if TYPE_CHECKING:
+    from .controller import Controller
 
 
 class FileResumePermission(Enum):
@@ -67,6 +74,163 @@ _STATUS_SUFFIX = ".lftp-pget-status"
 SafeStageEntry = Callable[[str, str, bool], str | None]
 
 
+def safe_recovery_staging_entry(root: str, name: str, is_dir: bool) -> str | None:
+    """Return one non-link staging artifact of the expected type, or None."""
+    candidate = safe_local_candidate(root, name)
+    if candidate is None:
+        return None
+    try:
+        root_stat = os.lstat(root)
+        entry_stat = os.lstat(candidate)
+    except OSError:
+        return None
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if any((
+            stat.S_ISLNK(root_stat.st_mode),
+            stat.S_ISLNK(entry_stat.st_mode),
+            reparse_point and getattr(root_stat, "st_file_attributes", 0) & reparse_point,
+            reparse_point and getattr(entry_stat, "st_file_attributes", 0) & reparse_point,
+    )):
+        return None
+    if bool(stat.S_ISDIR(entry_stat.st_mode)) != is_dir:
+        return None
+    return candidate
+
+
+def _stage_entry_identity(info: os.stat_result) -> tuple[int, ...]:
+    # Reading a sidecar can change atime. All content and replacement evidence
+    # remains bound to the named entry.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+@dataclass(frozen=True)
+class FolderStageProof:
+    entries: tuple[tuple[str, tuple[int, ...] | None], ...]
+    bytes_by_path: tuple[tuple[str, int], ...]
+
+    def is_current(self) -> bool:
+        for path, expected in self.entries:
+            try:
+                actual = _stage_entry_identity(os.lstat(path))
+            except FileNotFoundError:
+                actual = None
+            except OSError:
+                return False
+            if actual != expected:
+                return False
+        return True
+
+
+def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool) -> FolderStageProof | None:
+    """Count verified retained Stage coverage while validating the restart."""
+    try:
+        root = os.lstat(stage)
+        if not stat.S_ISDIR(root.st_mode):
+            return None
+    except FileNotFoundError:
+        # A committed Queue can precede its first staged write.
+        return FolderStageProof(((stage, None),), ())
+    remote = {}
+    pending = [("", source)]
+    while pending:
+        parent, node = pending.pop()
+        remote[parent] = node
+        if node.is_dir:
+            pending.extend(((parent + "/" if parent else "") + child.name, child)
+                           for child in node.iter_children())
+
+    def propagate(error: OSError) -> None:
+        raise error
+
+    suffix = Constants.LFTP_TEMP_FILE_SUFFIX
+    status_suffix = ".lftp-pget-status"
+    retained_bytes: dict[str, int] = {}
+    entries = {stage: _stage_entry_identity(root)}
+    for directory, directories, filenames in os.walk(stage, onerror=propagate, followlinks=False):
+        parent = os.path.relpath(directory, stage).replace(os.sep, "/")
+        prefix = "" if parent == "." else parent + "/"
+        filename_set = set(filenames)
+        for name in directories:
+            remote_dir = remote.get(prefix + name)
+            path = safe_recovery_staging_entry(stage, prefix + name, True)
+            if remote_dir is None or not remote_dir.is_dir or path is None:
+                return None
+            entries[path] = _stage_entry_identity(os.lstat(path))
+        for name in filenames:
+            relative = prefix + name
+            if safe_recovery_staging_entry(stage, relative, False) is None:
+                return None
+            location = os.path.join(directory, name)
+            local = os.lstat(location)
+            if not stat.S_ISREG(local.st_mode):
+                return None
+            identity = _stage_entry_identity(local)
+            if entries.setdefault(location, identity) != identity:
+                return None
+            if name.endswith(suffix) and name[:-len(suffix)] in filename_set:
+                return None
+            if relative not in remote and name.endswith(status_suffix):
+                payload = name[:-len(status_suffix)]
+                if payload not in filename_set:
+                    return None
+                relative_payload = prefix + payload
+                remote_payload = remote.get(relative_payload)
+                if relative_payload.endswith(suffix):
+                    alternate = remote.get(relative_payload[:-len(suffix)])
+                    if remote_payload is not None and alternate is not None:
+                        return None
+                    if alternate is not None:
+                        relative_payload = relative_payload[:-len(suffix)]
+                        remote_payload = alternate
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(location, flags), "rb") as handle:
+                    if _stage_entry_identity(os.fstat(handle.fileno())) != identity:
+                        return None
+                    status = parse_lftp_pget_status_bytes(handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1))
+                    if _stage_entry_identity(os.fstat(handle.fileno())) != identity:
+                        return None
+                payload_path = os.path.join(directory, payload)
+                payload_info = os.lstat(payload_path)
+                payload_identity = _stage_entry_identity(payload_info)
+                if entries.setdefault(payload_path, payload_identity) != payload_identity:
+                    return None
+                if remote_payload is None or remote_payload.is_dir or status is None or \
+                        status.total_size != remote_payload.size or \
+                        not stat.S_ISREG(payload_info.st_mode) or \
+                        not status.covered_size <= payload_info.st_size <= status.total_size or \
+                        (status.base_segment_overrun and payload_info.st_size != status.total_size):
+                    return None
+                retained_bytes[relative_payload] = status.covered_size
+            elif name + status_suffix in filename_set:
+                # The checkpoint's own entry verifies the exact payload.
+                if relative + status_suffix in remote:
+                    return None
+            elif single_stream_temp and relative not in remote and name.endswith(suffix):
+                # A one-connection mirror writes a contiguous .lftp partial
+                # without a pget map. The caller has already matched the
+                # saved source tree and the configured storage paths.
+                base_name = name[:-len(suffix)]
+                remote_payload = remote.get(prefix + base_name)
+                if remote_payload is None or remote_payload.is_dir or \
+                        remote_payload.mtime_ns is None or local.st_nlink != 1 or \
+                        not 0 <= local.st_size < remote_payload.size or \
+                        base_name + status_suffix in filename_set or \
+                        relative + status_suffix in remote or \
+                        prefix + base_name + status_suffix in remote:
+                    return None
+                if local.st_size and not Lftp.has_contiguous_prefix(location, local):
+                    return None
+                retained_bytes[prefix + base_name] = local.st_size
+            else:
+                remote_payload = remote.get(relative)
+                if remote_payload is None or remote_payload.is_dir or \
+                        remote_payload.mtime_ns is None or local.st_size != remote_payload.size or \
+                        local.st_mtime_ns // 1_000_000_000 != remote_payload.mtime_ns // 1_000_000_000:
+                    return None
+                retained_bytes[relative] = remote_payload.size
+    return FolderStageProof(tuple(entries.items()), tuple(retained_bytes.items()))
+
+
 @dataclass(frozen=True)
 class StartupCheckpoint:
     entry: str
@@ -84,7 +248,87 @@ class StartupCheckpointDecision(Enum):
 class FolderResumeProgress:
     source: SystemFile
     fingerprint: str
-    stage_bytes: Mapping[str, int]
+    stage_bytes: int
+
+
+@dataclass(frozen=True)
+class SavedFolderSource:
+    file_id: str
+    name: str
+    source: SystemFile = field(compare=False)
+    remote_path: str
+    stage_root: str
+    final_root: str
+    endpoint: tuple[object, ...]
+    excludes: str
+    single_stream_temp: bool
+
+    def paths(self) -> tuple[str, str] | None:
+        stage = safe_local_candidate(self.stage_root, self.name)
+        final = safe_local_candidate(self.final_root, self.name)
+        return (stage, final) if stage is not None and final is not None else None
+
+    def root_identities(self) -> tuple[tuple[str, str, int, int], ...] | None:
+        roots = []
+        for root in (self.stage_root, self.final_root):
+            info = os.lstat(root)
+            if not stat.S_ISDIR(info.st_mode):
+                return None
+            roots.append((os.path.abspath(root), os.path.realpath(root), info.st_dev, info.st_ino))
+        return tuple(roots)
+
+    def identity(self, roots: tuple[tuple[str, str, int, int], ...]) -> tuple[str, str]:
+        # Keep the existing persisted format portable across process and mounts.
+        binding = (self.file_id, *self.endpoint[:-1], self.remote_path, self.endpoint[-1], self.excludes,
+                   [root[:2] for root in roots])
+        return stream_root_fingerprint(self.source), hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class SavedFolderRequest:
+    source: SavedFolderSource
+    pair_id: PairId
+    saved_identity: tuple[str, str]
+    scans: tuple[object, ...] | None = field(compare=False)
+    refresh_generation: int
+    lifecycle_epoch: int
+    admitted_digest: str | None = field(compare=False, default=None)
+
+    def matches_binding(self, other: SavedFolderRequest) -> bool:
+        return self == other and (
+            self.source.source is other.source.source or other.admitted_digest == self.saved_identity[0]
+        )
+
+    def matches(self, other: SavedFolderRequest) -> bool:
+        return self.scans is not None and self.scans == other.scans and self.matches_binding(other)
+
+    def read(self) -> SavedFolderProof | None:
+        paths = self.source.paths()
+        roots = self.source.root_identities() if paths is not None else None
+        if roots is None or self.source.identity(roots) != self.saved_identity:
+            return None
+        stage = verify_folder_stage(paths[0], self.source.source, self.source.single_stream_temp)
+        return SavedFolderProof(self, roots, stage) if stage is not None else None
+
+
+@dataclass(frozen=True)
+class SavedFolderProof:
+    request: SavedFolderRequest
+    root_identities: tuple[tuple[str, str, int, int], ...]
+    stage: FolderStageProof
+
+    def stage_is_current(self) -> bool:
+        source = self.request.source
+        try:
+            return source.root_identities() == self.root_identities and self.stage.is_current()
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
+class SavedFolderReadResult:
+    request: SavedFolderRequest
+    proof: SavedFolderProof | OSError | None
 
 
 def startup_recovery_paths(file_ids: Iterable[str], pair_id: PairId) -> set[str]:
@@ -169,6 +413,13 @@ class _StageRead:
     reading: tuple[StartupStageBinding, Future[StartupStageListing]] | None = None
 
 
+@dataclass
+class _FolderRead:
+    command: Controller.Command
+    requested: SavedFolderRequest
+    reading: tuple[SavedFolderRequest, Future[SavedFolderProof | None]] | None = None
+
+
 class StartupStageReads:
     """Keep staged directory reads scoped to their startup recovery authority."""
 
@@ -176,22 +427,73 @@ class StartupStageReads:
 
     def __init__(self) -> None:
         self._work: dict[PairId, _StageRead] = {}
+        self._folders: dict[str, _FolderRead] = {}
+        self._closed = False
 
     def __bool__(self) -> bool:
         return bool(self._work)
 
     def request(self, pair_id: PairId, binding: StartupStageBinding) -> None:
+        if self._closed:
+            return
         if pair_id in self._work:
             self._work[pair_id].requested = binding
         else:
             self._work[pair_id] = _StageRead(binding)
+
+    def request_folder(self, command: Controller.Command, request: SavedFolderRequest) -> None:
+        if self._closed:
+            return
+        existing = self._folders.get(request.source.file_id)
+        if existing is None:
+            self._folders[request.source.file_id] = _FolderRead(command, request)
+        elif not existing.requested.matches(request):
+            existing.command = command
+            existing.requested = request
+
+    def pending_folder(self, file_id: str) -> SavedFolderRequest | None:
+        work = self._folders.get(file_id)
+        return work.requested if work is not None else None
+
+    def close(self) -> None:
+        self._closed = True
+        # In-flight readers are daemon threads and own no transfer or writes.
+        self._work.clear()
+        self._folders.clear()
+
+    def advance_folders(
+            self, wake: Callable[[], None],
+    ) -> list[tuple[Controller.Command, SavedFolderReadResult]]:
+        active = sum(work.reading is not None and not work.reading[1].done() for work in self._work.values())
+        active += self._active_folder_reads()
+        ready = []
+        for file_id, work in tuple(self._folders.items()):
+            reading = work.reading
+            if reading is not None and reading[1].done():
+                if reading[0].matches(work.requested):
+                    del self._folders[file_id]
+                    try:
+                        proof = reading[1].result()
+                    except OSError as error:
+                        proof = error
+                    ready.append((work.command, SavedFolderReadResult(reading[0], proof)))
+                    continue
+                work.reading = None
+            if work.reading is None:
+                if active < self._MAX_ACTIVE_READS:
+                    work.reading = (work.requested, _start_stage_read(work.requested.read, wake))
+                    active += 1
+        return ready
+
+    def _active_folder_reads(self) -> int:
+        return sum(work.reading is not None and not work.reading[1].done() for work in self._folders.values())
 
     def advance(
             self, current_binding: Callable[[PairId], StartupStageBinding | None], wake: Callable[[], None],
     ) -> dict[PairId, StartupStageListing | OSError]:
         ready: dict[PairId, StartupStageListing | OSError] = {}
         waiting: list[_StageRead] = []
-        active = 0
+        active = self._active_folder_reads()
         for pair_id, work in tuple(self._work.items()):
             reading = work.reading
             if reading is not None and not reading[1].done():
@@ -224,20 +526,31 @@ def start_startup_stage_listing(
         path: str, wake: Callable[[], None], saved_folders: frozenset[str] = frozenset(),
 ) -> Future[StartupStageListing]:
     """Read immutable names and lexical hints for the owner's fresh checks."""
-    result: Future[StartupStageListing] = Future()
+
+    def listing() -> StartupStageListing:
+        identity = _stage_directory_identity(path)
+        names = tuple(os.listdir(path))
+        nested = tuple(
+            _stage_relative_file(root, name)
+            for root, files in _nested_stage_files(path, saved_folders)
+            for name in _possible_pget_files(files)
+        )
+        if _stage_directory_identity(path) != identity:
+            raise OSError(errno.EAGAIN, "Startup staging directory changed during enumeration")
+        return StartupStageListing(path, identity, names, nested)
+
+    return _start_stage_read(listing, wake)
+
+
+_Read = TypeVar("_Read")
+
+
+def _start_stage_read(job: Callable[[], _Read], wake: Callable[[], None]) -> Future[_Read]:
+    result: Future[_Read] = Future()
 
     def read() -> None:
         try:
-            identity = _stage_directory_identity(path)
-            names = tuple(os.listdir(path))
-            nested = tuple(
-                _stage_relative_file(root, name)
-                for root, files in _nested_stage_files(path, saved_folders)
-                for name in _possible_pget_files(files)
-            )
-            if _stage_directory_identity(path) != identity:
-                raise OSError(errno.EAGAIN, "Startup staging directory changed during enumeration")
-            result.set_result(StartupStageListing(path, identity, names, nested))
+            result.set_result(job())
         except OSError as error:
             result.set_exception(error)
         except Exception as error:

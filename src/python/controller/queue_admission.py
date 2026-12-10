@@ -49,6 +49,7 @@ class QueueStagingAuthority(Enum):
     CURRENT = "current"
     CHANGED = "changed"
     WORK_LOCK_BUSY = "work_lock_busy"
+    SCAN_PENDING = "scan_pending"
     EXPIRED = "expired"
 
 

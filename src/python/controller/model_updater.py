@@ -4473,7 +4473,7 @@ class ModelUpdater(_ControllerCoreAccess):
         self.__child_reconcile_requested_this_cycle: set[str] = set()
         self.__remote_refresh_overlay = RemoteRefreshOverlay()
         self.__startup_local_refresh_remote_tokens: dict[str, tuple[str, int]] = {}
-        self.__startup_stage_reads = StartupStageReads()
+        self.startup_stage_reads = StartupStageReads()
         self.__malformed_status_rechecks: dict[str, _MalformedStatusRecheck] = {}
         self.__active_scan_observed_session: Optional[str] = None
         self.__active_scan_observed_generation = -1
@@ -4516,6 +4516,25 @@ class ModelUpdater(_ControllerCoreAccess):
         token = accumulator.completed_pair_token(pair_id)
         return token if self._current_pair_scan_token(process, pair_id, token) else None
 
+    def saved_folder_scan_authority(self, pair_id: Optional[str]) -> tuple[object, ...] | None:
+        controller = self._controller
+        if not controller.is_path_pair_reconciled(pair_id):
+            return None
+        local = controller._Controller__local_scan_process
+        remote = controller._Controller__remote_scan_process
+        local_session, remote_session = scan_session_token(local), scan_session_token(remote)
+        if pair_id is not None:
+            for process, session, state in (
+                    (local, local_session, controller._Controller__progressive_local_scan_state),
+                    (remote, remote_session, controller._Controller__progressive_remote_scan_state)):
+                if isinstance(process, ScannerProcess):
+                    admitted = state.completed_pair_token(pair_id)
+                    if admitted is None or admitted[0] != session:
+                        return None
+        # A newer scan in flight does not invalidate the admitted pair or its
+        # exact retained Remote root. Queue checks both again at native handoff.
+        return (local, local_session, remote, remote_session)
+
     def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[StartupStageBinding]:
         controller = self._controller
         if (pair_id in controller._Controller__startup_recovered_path_pair_ids
@@ -4556,13 +4575,13 @@ class ModelUpdater(_ControllerCoreAccess):
             if pair_id not in has_source or stage_path(pair_id) is None:
                 immediate.add(pair_id)
             elif (binding := self.__startup_stage_binding(pair_id)) is not None and binding.eligible:
-                self.__startup_stage_reads.request(pair_id, binding)
+                self.startup_stage_reads.request(pair_id, binding)
         if immediate:
             controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=immediate, stage_listings={})
 
     def __advance_startup_stage_reads(self) -> None:
         controller = self._controller
-        ready = self.__startup_stage_reads.advance(self.__startup_stage_binding, controller.wake_process)
+        ready = self.startup_stage_reads.advance(self.__startup_stage_binding, controller.wake_process)
         if ready:
             scopes = set(ready)
             roots = controller._Controller__model_builder.remote_source_roots_snapshot(scopes)
@@ -6991,7 +7010,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 child_candidate_trace_enabled=child_candidate_trace_enabled,
                 child_candidate_events=child_candidate_events,
             )
-            if self.__startup_stage_reads:
+            if self.startup_stage_reads:
                 self.__advance_startup_stage_reads()
             succeeded = True
             return result

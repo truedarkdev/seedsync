@@ -40,7 +40,7 @@ from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
 from controller.queue_retry import DeferredQueueRetirement, InitialScanWait
-from controller.startup_resume import StartupCheckpoint
+from controller.startup_resume import StartupCheckpoint, verify_folder_stage
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
@@ -26216,7 +26216,6 @@ class TestController(unittest.TestCase):
     def test_startup_folder_restart_requires_full_payload_length_for_base_segment_overrun(self):
         remote = SystemFile("folder", 0, True)
         remote.add_child(SystemFile("media.bin", 100, False))
-        file = ModelFile("folder", True)
         with tempfile.TemporaryDirectory() as root:
             stage = Path(root) / "Stage" / "folder"
             stage.mkdir(parents=True)
@@ -26224,66 +26223,68 @@ class TestController(unittest.TestCase):
             (stage / "media.bin.lftp.lftp-pget-status").write_bytes(
                 b"size=100\n0.pos=46\n0.limit=40\n1.pos=50\n1.limit=100\n",
             )
-            paths = (str(stage.parent), root, str(stage), str(Path(root) / "folder"))
-            with patch.object(self.controller, "_Controller__resolve_safe_final_move_paths", return_value=paths):
-                for length, expected in ((90, None), (100, {"media.bin": 46}), (101, None)):
-                    with self.subTest(length=length):
-                        payload.write_bytes(b"x" * length)
-                        self.assertEqual(expected, self.controller._Controller__folder_resume_staging_bytes(file, remote))
+            for length, expected in ((90, None), (100, {"media.bin": 46}), (101, None)):
+                with self.subTest(length=length):
+                    payload.write_bytes(b"x" * length)
+                    proof = verify_folder_stage(str(stage), remote, False)
+                    self.assertEqual(expected, dict(proof.bytes_by_path) if proof is not None else None)
 
     @unittest.skipUnless(hasattr(os, "SEEK_HOLE") and hasattr(os, "O_NOFOLLOW"), "requires POSIX extent probing")
     def test_startup_folder_restart_checks_unmapped_single_stream_mirror_partial(self):
         remote = SystemFile("folder", 0, True)
         remote.add_child(SystemFile("media.bin", 32768, False, mtime_ns=1_000_000_000))
-        file = ModelFile("folder", True)
         config = self.controller._Controller__context.config.lftp
         config.use_temp_file = True
         config.num_max_connections_per_dir_file = 1
-        matches = self.controller._Controller__folder_resume_staging_bytes
 
         with tempfile.TemporaryDirectory() as root:
             stage = Path(root) / "Stage" / "folder"
             stage.mkdir(parents=True)
             payload = stage / "media.bin.lftp"
-            paths = (str(stage.parent), root, str(stage), str(Path(root) / "folder"))
-            with patch.object(self.controller, "_Controller__resolve_safe_final_move_paths", return_value=paths):
-                payload.write_bytes(b"x" * 8192)
-                with payload.open("rb") as reader:
-                    try:
-                        if os.lseek(reader.fileno(), 0, os.SEEK_HOLE) != 8192:
-                            self.skipTest("fixture filesystem lacks precise extent reporting")
-                    except OSError:
-                        self.skipTest("fixture filesystem lacks extent reporting")
-                self.assertEqual({"media.bin": 8192}, matches(file, remote))
 
-                config.num_max_connections_per_dir_file = 4
-                self.assertFalse(matches(file, remote))
-                config.num_max_connections_per_dir_file = 1
-                config.use_temp_file = False
-                self.assertFalse(matches(file, remote))
-                config.use_temp_file = True
+            def matches():
+                proof = verify_folder_stage(
+                    str(stage), remote, config.use_temp_file is True and config.num_max_connections_per_dir_file == 1,
+                )
+                return dict(proof.bytes_by_path) if proof is not None else None
 
-                competing = stage / "media.bin"
-                competing.write_bytes(b"x")
-                self.assertFalse(matches(file, remote))
-                competing.unlink()
+            payload.write_bytes(b"x" * 8192)
+            with payload.open("rb") as reader:
+                try:
+                    if os.lseek(reader.fileno(), 0, os.SEEK_HOLE) != 8192:
+                        self.skipTest("fixture filesystem lacks precise extent reporting")
+                except OSError:
+                    self.skipTest("fixture filesystem lacks extent reporting")
+            self.assertEqual({"media.bin": 8192}, matches())
 
-                linked_elsewhere = Path(root) / "linked-elsewhere"
-                linked_elsewhere.hardlink_to(payload)
-                self.assertFalse(matches(file, remote))
-                linked_elsewhere.unlink()
+            config.num_max_connections_per_dir_file = 4
+            self.assertFalse(matches())
+            config.num_max_connections_per_dir_file = 1
+            config.use_temp_file = False
+            self.assertFalse(matches())
+            config.use_temp_file = True
 
-                checkpoint = stage / "media.bin.lftp-pget-status"
-                checkpoint.write_bytes(b"unmapped")
-                self.assertFalse(matches(file, remote))
-                checkpoint.unlink()
+            competing = stage / "media.bin"
+            competing.write_bytes(b"x")
+            self.assertFalse(matches())
+            competing.unlink()
 
-                payload.write_bytes(b"x" * 32768)
-                self.assertFalse(matches(file, remote))
-                with payload.open("wb") as writer:
-                    writer.seek(8192)
-                    writer.write(b"y" * 4096)
-                self.assertFalse(matches(file, remote))
+            linked_elsewhere = Path(root) / "linked-elsewhere"
+            linked_elsewhere.hardlink_to(payload)
+            self.assertFalse(matches())
+            linked_elsewhere.unlink()
+
+            checkpoint = stage / "media.bin.lftp-pget-status"
+            checkpoint.write_bytes(b"unmapped")
+            self.assertFalse(matches())
+            checkpoint.unlink()
+
+            payload.write_bytes(b"x" * 32768)
+            self.assertFalse(matches())
+            with payload.open("wb") as writer:
+                writer.seek(8192)
+                writer.write(b"y" * 4096)
+            self.assertFalse(matches())
 
     def test_recover_interrupted_downloads_requeues_single_path_temp_file(self):
         self.controller._Controller__persist.downloaded_file_names = set()
@@ -27079,9 +27080,8 @@ class TestController(unittest.TestCase):
             st_mode=stat.S_IFDIR,
             st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400),
         )
-        with patch.object(
-                Controller, "_Controller__safe_final_move_candidate", return_value="C:\\staging\\sample-directory",
-        ), patch("controller.controller.os.lstat", side_effect=[root_stat, reparse_stat]):
+        with patch("controller.startup_resume.safe_local_candidate", return_value="C:\\staging\\sample-directory"), \
+                patch("controller.startup_resume.os.lstat", side_effect=[root_stat, reparse_stat]):
             self.assertIsNone(Controller._Controller__safe_recovery_staging_entry(
                 "C:\\staging", "sample-directory", True,
             ))

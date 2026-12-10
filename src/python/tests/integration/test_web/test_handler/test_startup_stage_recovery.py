@@ -1,6 +1,7 @@
 """Exercise startup Stage enumeration through the real scanner and Queue routes."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import errno
 import os
 from threading import Event, current_thread
@@ -18,8 +19,9 @@ from controller.queue_trace import startup_dispatch_trace
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import (
-    StartupCheckpoint, classify_startup_checkpoint, eligible_saved_folder, index_startup_sources,
-    plan_startup_checkpoints, start_startup_stage_listing, startup_recovery_paths,
+    SavedFolderRequest, SavedFolderSource, StartupCheckpoint, classify_startup_checkpoint, eligible_saved_folder,
+    index_startup_sources,
+    plan_startup_checkpoints, start_startup_stage_listing, startup_recovery_paths, verify_folder_stage,
 )
 from model import ModelFile
 from system import SystemFile
@@ -82,6 +84,43 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
     assert startup_recovery_paths([source.name, '["selected", "legacy"]'], None) == {
         source.name, '["selected", "legacy"]',
     }
+
+
+def test_saved_folder_scan_loss_keeps_binding_but_cannot_authorize_resume():
+    original = SystemFile("saved", 16, True)
+    source = SavedFolderSource("selected/saved", original.name, original, "/remote", "/stage", "/final", (), "", False)
+    admitted = SavedFolderRequest(source, "selected", ("digest", "binding"), ("local", "remote"), 3, 5)
+    pending = replace(admitted, scans=None)
+    assert admitted.matches_binding(pending)
+    assert not admitted.matches(pending)
+    assert not admitted.matches_binding(replace(pending, lifecycle_epoch=6))
+    assert not admitted.matches_binding(replace(pending, refresh_generation=4))
+    replacement = replace(source, source=SystemFile(original.name, 16, True))
+    assert not admitted.matches_binding(replace(pending, source=replacement))
+    assert admitted.matches_binding(replace(pending, source=replacement, admitted_digest="digest"))
+
+
+def test_saved_folder_stage_proof_rejects_late_in_place_checkpoint_change(tmp_path):
+    stage = tmp_path / "saved"
+    nested = stage / "nested"
+    nested.mkdir(parents=True)
+    root = SystemFile(stage.name, 16, True)
+    directory = SystemFile(nested.name, 16, True)
+    root.add_child(directory)
+    directory.add_child(SystemFile("part.bin", 16, False, mtime_ns=1_700_000_000_000_000_000))
+    (nested / "part.bin").write_bytes(b"first 8 ")
+    sidecar = nested / "part.bin.lftp-pget-status"
+    sidecar.write_bytes(b"size=16\n0.pos=8\n0.limit=16\n")
+    proof = verify_folder_stage(str(stage), root, False)
+    assert proof is not None and proof.is_current()
+    assert dict(proof.bytes_by_path) == {"nested/part.bin": 8}
+    before = sidecar.stat()
+    sidecar.write_bytes(b"size=16\n0.pos=x\n0.limit=16\n")
+    os.utime(sidecar, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert os.path.samestat(before, sidecar.stat())
+    assert sidecar.stat().st_size == before.st_size
+    assert not proof.is_current()
+    assert verify_folder_stage(str(stage), root, False) is None
 
 
 @pytest.mark.parametrize("submission,fields", [
@@ -234,7 +273,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                             selected_scan(pair, scanners[1])
                         controller.process()
                         assert not controller.is_path_pair_reconciled(pair)
-                        reads = controller._Controller__updater._ModelUpdater__startup_stage_reads
+                        reads = controller._Controller__updater.startup_stage_reads
                         release.set()
                         reads._work[pair].reading[1].result(timeout=2)
                         controller.process()

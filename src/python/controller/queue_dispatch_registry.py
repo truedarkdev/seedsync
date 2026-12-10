@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from .controller import DownloadStartLifecycleEntry, _FolderQueueAuthority, _FolderQueueSource
     from .controller_persist import FolderIntentWrite
     from .lftp_operation_settlement import LftpOperation
+    from .startup_resume import FolderResumeProgress
 
 
 @dataclass
@@ -58,6 +59,8 @@ class PendingQueueDispatch:
     folder_resume_before_write: tuple[str, str] | None = None
     final_folder: PendingFinalFolderQueue | None = None
     download_start_before: DownloadStartLifecycleEntry | None = None
+    startup_folder_progress: FolderResumeProgress | None = None
+    startup_folder_ack_pending: bool = False
 
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
