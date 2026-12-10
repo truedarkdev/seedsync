@@ -11176,11 +11176,6 @@ class Controller:
         file_id = getattr(file, "file_id", None)
         return file_id if isinstance(file_id, str) and file_id else command.filename
 
-    @property
-    def __deferred_delete_command_refs(self) -> list[Command]:
-        # Publication gates still inspect parked commands under the command lock.
-        return list(self.__command_processes.admissions.parked_commands())
-
     def _has_active_command_for_file(self, file_id: str, action: Command.Action | None = None) -> bool:
         with self.__command_state_lock():
             return bool(self.__command_processes.admissions.native_for(file_id, action))

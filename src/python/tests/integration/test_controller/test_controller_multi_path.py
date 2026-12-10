@@ -1240,8 +1240,9 @@ class TestControllerMultiPath(unittest.TestCase):
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     with self.controller._Controller__command_state_lock():
-                        pending = ([owner.command for owner in self.controller._Controller__command_processes]
-                                   if native_start else self.controller._Controller__deferred_delete_command_refs)
+                        processes = self.controller._Controller__command_processes
+                        pending = ([owner.command for owner in processes]
+                                   if native_start else processes.admissions.parked_commands())
                         if any(command.filename == selected.file_id and len(command.callbacks) == 2 for command in pending):
                             break
                     time.sleep(0.03)
