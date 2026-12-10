@@ -4045,9 +4045,10 @@ class Controller:
             return reject("baseline_unavailable")
         baseline_session, baseline_generation = baseline
         proof = self.__current_local_root_scan_proof(file, diagnostic)
-        token = proof[1:] if proof is not None else (
-            self.__queue_missing_root_token(file, probe=True) if intent.phase == "initial_rescan" else None
-        )
+        inspect_absence = proof is None and intent.phase == "initial_rescan"
+        token = proof[1:] if proof is not None else None
+        if inspect_absence:
+            token = self.__queue_missing_root_token(file, probe=True)
         if token is None:
             return False
         run_matches = token[0] == baseline_session
@@ -4061,7 +4062,14 @@ class Controller:
         if not run_matches:
             return reject("baseline_run_mismatch")
         if token[1] <= baseline_generation:
-            return reject("baseline_not_newer")
+            # A new no-follow check of both namespaces can prove absence
+            # before the Local successor publishes. Use it only on the
+            # unreconciled path, which repeats the check at dispatch.
+            if (not inspect_absence or token[1] != baseline_generation or intent.joined_rescan_tokens or
+                    intent.rescan_failure_reason is not None or
+                    self.is_path_pair_reconciled(file.path_pair_id) or
+                    token != self.__queue_missing_root_token(file, probe=False)):
+                return reject("baseline_not_newer")
         record_diagnostic(result="accepted", reason="accepted")
         return True
 

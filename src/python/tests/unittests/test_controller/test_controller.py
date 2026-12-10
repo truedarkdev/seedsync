@@ -18538,6 +18538,68 @@ class TestController(unittest.TestCase):
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
 
+    @unittest.skipUnless(os.stat in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"),
+                         "Exact namespace checks require no-follow directory descriptors")
+    def test_manual_directory_queue_accepts_fresh_local_absence_after_remote_successor(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        pair = file.path_pair_id
+        local = controller._Controller__local_scan_process
+        remote = controller._Controller__remote_scan_process
+        local.generation = 4
+        local.root_scan_authority_snapshot.return_value = (local.session_token, 4, 4)
+        remote.generation = 7
+        controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = {pair}
+        controller._Controller__context.config.file_path = None
+
+        with tempfile.TemporaryDirectory() as work:
+            stage, final = Path(work, "stage"), Path(work, "final")
+            stage.mkdir()
+            final.mkdir()
+            controller._Controller__path_pair_staging_paths[pair] = str(stage)
+            controller._Controller__path_pairs_by_id[pair].local_path = str(final)
+            original = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+            callback = MagicMock()
+            original.add_callback(callback)
+            controller.queue_command(original)
+            controller._Controller__process_commands()
+            intent = controller._Controller__deferred_queue_intents[file.file_id]
+            self.assertEqual(((local.session_token, 4), (remote.session_token, 7)), intent.rescan_generations)
+
+            tokens = controller._Controller__scan_authority_tokens = {
+                "local": {}, "remote": {pair: (remote.session_token, 7)},
+            }
+            controller._Controller__reconciled_remote_path_pair_ids.add(pair)
+            controller._Controller__process_commands()
+            controller._Controller__lftp.queue.assert_not_called()
+
+            remote.generation = 8
+            tokens["remote"][pair] = (remote.session_token, 8)
+            tokens["local"][pair] = (local.session_token, 4)
+            controller._Controller__reconciled_local_path_pair_ids.add(pair)
+            unknown_pairs = controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot
+            unknown_pairs.return_value = set()
+            controller._Controller__process_commands()
+            controller._Controller__lftp.queue.assert_not_called()
+            unknown_pairs.return_value = {pair}
+
+            for root in (stage, final):
+                with self.subTest(root=root.name):
+                    arrival = root / file.name
+                    arrival.mkdir()
+                    controller._Controller__process_commands()
+                    controller._Controller__lftp.queue.assert_not_called()
+                    self.assertIs(intent, controller._Controller__deferred_queue_intents[file.file_id])
+                    arrival.rename(Path(work, f"retained-{root.name}"))
+
+            controller._Controller__process_commands()
+            controller._Controller__lftp.queue.assert_called_once_with(
+                file.name, True, remote_base_dir_path="/remote", local_base_dir_path=str(stage),
+            )
+            self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+
     def test_manual_directory_queue_initial_authority_succeeds_at_96_seconds(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         callback = MagicMock()
