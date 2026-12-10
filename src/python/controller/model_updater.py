@@ -476,6 +476,7 @@ def _private_status_join_model(model: object, target: str) -> dict[str, object]:
 
 if TYPE_CHECKING:
     from .controller import Controller
+    from .download_start_lifecycle import DownloadStartLifecycle
 
 
 _COMPLETION_GATE_LFTP_SOURCES = frozenset({
@@ -4357,6 +4358,7 @@ class _ControllerCoreAccess:
     _Controller__model_lock: RLock
     _Controller__MAX_MOVE_FAILURES: int
     _Controller__MOVE_RETRY_DELAYS: tuple[int, ...]
+    _download_starts: DownloadStartLifecycle
 
     def _get_lftp_status_snapshot(self) -> tuple[list[LftpJobStatus], bool] | None: ...
     def _has_current_complete_lftp_membership(self, statuses: list[LftpJobStatus]) -> bool: ...
@@ -4370,7 +4372,6 @@ class _ControllerCoreAccess:
             retired_final_folder_file_ids: Optional[set[str]] = None,
     ) -> set[tuple[str, Optional[str], Optional[str]]]: ...
     def _confirm_fresh_healthy_download_starts(self, statuses: list[LftpJobStatus]) -> None: ...
-    def _complete_download_start_lifecycle(self, file_id: str) -> None: ...
     def _record_download_completion(self, file: ModelFile) -> None: ...
     def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None: ...
     def _discard_pending_completion_admission(self, file_id: str) -> None: ...
@@ -9664,7 +9665,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     protected_file_ids.update(
                         file_id for file_id in delete_items if isinstance(file_id, str)
                     )
-            prune_lifecycles = getattr(controller, "_prune_download_start_lifecycles", None)
+            download_starts = getattr(controller, "_download_starts", None)
+            prune_lifecycles = getattr(download_starts, "prune", None)
             # Download-start lifecycle pruning establishes remote absence. It
             # requires this remote scan's authoritative coverage, but a
             # concurrent local scan outage must not retain stale remote
@@ -11357,7 +11359,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         if isinstance(invalidation_token, int) and callable(token_matches_file) and \
                                 token_matches_file(invalidation_token, file.file_id):
                             applied_builder_invalidation_tokens.add(invalidation_token)
-                    controller._complete_download_start_lifecycle(file.file_id)
+                    controller._download_starts.complete(file.file_id)
                     controller.clear_extracted_marker(file)
                     if controller._Controller__target_archive_trace_selector_matches_file(
                         file.file_id,

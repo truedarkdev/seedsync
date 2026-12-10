@@ -54,13 +54,16 @@ from controller.scan import (
 )
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
-    ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
+    ControllerError, DeferredQueueIntent, PendingQueueDispatch,
     _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _PendingFolderIntentWrite, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
 )
 from controller.controller_persist import FolderIntentWrite
+from controller.download_start_lifecycle import (
+    DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartMetadataListener,
+)
 from controller.persist_keys import KEY_SEP, persist_key
 from controller.stop_command import StopRoute
 from common import AppError, Config, Constants, MultiprocessingLogger, PathPairError, PathPairManager
@@ -149,9 +152,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_lock = MagicMock()
         self.controller._Controller__remote_delete_success_listeners = []
         self.controller._Controller__remote_delete_success_listeners_lock = Lock()
-        self.controller._Controller__download_start_listeners = []
-        self.controller._Controller__download_start_state = {}
-        self.controller._Controller__download_start_lock = Lock()
+        self.controller._download_starts = DownloadStartLifecycle()
         self.controller._Controller__path_pair_refresh_lock = Lock()
         self.controller._Controller__path_pair_refresh_requested = False
         self.controller._Controller__path_pair_refresh_generation = 0
@@ -2071,7 +2072,7 @@ class TestController(unittest.TestCase):
         )
         registry.admit(file_id, attempt)
         self.assertTrue(registry.retire(file_id, attempt))
-        self.controller._Controller__download_start_state = {file_id: current, peer_id: peer_entry}
+        self.controller._download_starts._entries = {file_id: current, peer_id: peer_entry}
 
         future = Future()
         future.set_exception(LftpError("Queue backend failed"))
@@ -2080,7 +2081,7 @@ class TestController(unittest.TestCase):
         ]
         self.controller._Controller__drain_lftp_operations()
 
-        entries = self.controller._Controller__download_start_state
+        entries = self.controller._download_starts._entries
         self.assertIs(previous, entries[file_id])
         self.assertIs(peer_entry, entries[peer_id])
         self.assertNotIn(file_id, registry)
@@ -2212,7 +2213,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_queues._pending = {}
         listener = MagicMock()
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._Controller__pending_queues._pending[file.file_id] = PendingQueueDispatch(
             0.0, file.name, file.path_pair_id, file.is_dir, 1
         )
@@ -2262,7 +2263,7 @@ class TestController(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             first_operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
         self.controller.queue_command(
             Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -2290,7 +2291,7 @@ class TestController(unittest.TestCase):
         operation_future = Future()
         operation_future.set_exception(RuntimeError("stale queue failed"))
         newer_lifecycle = DownloadStartLifecycleEntry("eligible", None, datetime.now())
-        self.controller._Controller__download_start_state[file_id] = newer_lifecycle
+        self.controller._download_starts._entries[file_id] = newer_lifecycle
         self.controller._Controller__pending_queues._pending = {
             file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 2),
         }
@@ -2310,7 +2311,7 @@ class TestController(unittest.TestCase):
             2,
             self.controller._Controller__pending_queues._pending[file_id].operation_sequence,
         )
-        self.assertIs(newer_lifecycle, self.controller._Controller__download_start_state[file_id])
+        self.assertIs(newer_lifecycle, self.controller._download_starts._entries[file_id])
 
     def _configure_real_model_autoqueue_pipeline(self, pair: PathPair, auto_delete_remote: bool = False):
         """Use production ModelUpdater/AutoQueue wiring, not listener mocks."""
@@ -2370,7 +2371,7 @@ class TestController(unittest.TestCase):
         started_at = datetime(2026, 1, 1, 0, 0, 2)
 
         with patch.object(Controller, "_download_timestamp_clock", return_value=started_at):
-            self.controller._record_download_start(file)
+            self.controller._record_download_start(file.file_id)
 
         self.assertEqual(
             {file.file_id: started_at.timestamp()},
@@ -2382,7 +2383,7 @@ class TestController(unittest.TestCase):
         listener = MagicMock()
         self.controller._Controller__model.get_file.return_value = file
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         queued = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, file.name, "")
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
@@ -2393,11 +2394,65 @@ class TestController(unittest.TestCase):
             self.controller._confirm_fresh_healthy_download_starts([running])
 
         listener.assert_called_once()
-        self.assertEqual("notified", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
         self.assertEqual(
             {file.file_id: started_at.timestamp()},
             self.controller._Controller__persist.downloaded_timestamps,
         )
+
+    def test_download_start_callbacks_keep_selected_order_during_reentry(self):
+        controller = self.controller
+        file = ModelFile("release", False)
+        controller._Controller__model.get_file.return_value = file
+        controller._download_starts.arm(file.file_id)
+        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
+        received = []
+
+        def late(snapshot):
+            received.append(("late", snapshot))
+
+        def last(snapshot):
+            received.append(("last", snapshot))
+
+        def first(snapshot):
+            received.append(("first", snapshot))
+            self.assertIn(file.file_id, controller._Controller__persist.downloaded_timestamps)
+            controller.remove_download_start_listener(last)
+            controller.add_download_start_listener(late)
+            controller._confirm_fresh_healthy_download_starts([running])
+            raise RuntimeError("synthetic observer failure")
+
+        controller.add_download_start_listener(first)
+        controller.add_download_start_listener(DownloadStartMetadataListener(
+            lambda metadata: received.append(("metadata", metadata)),
+        ))
+        controller.add_download_start_listener(last)
+        controller._confirm_fresh_healthy_download_starts([running])
+
+        self.assertEqual(["first", "metadata", "last"], [name for name, _ in received])
+        self.assertEqual(file.name, received[1][1].name)
+        self.assertIs(received[0][1], received[2][1])
+        self.assertIsNot(received[0][1], file)
+
+    def test_download_start_snapshot_failure_preserves_recency_and_metadata(self):
+        controller = self.controller
+        file = ModelFile("release", False)
+        controller._Controller__model.get_file.return_value = file
+        controller._download_starts.arm(file.file_id)
+        listener = MagicMock()
+        metadata = MagicMock()
+        controller.add_download_start_listener(listener)
+        controller.add_download_start_listener(DownloadStartMetadataListener(metadata))
+        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
+        with patch.object(ModelFile, "detached_snapshot", side_effect=RuntimeError("synthetic snapshot failure")):
+            controller._confirm_fresh_healthy_download_starts([running])
+        timestamp = controller._Controller__persist.downloaded_timestamps[file.file_id]
+        controller._confirm_fresh_healthy_download_starts([running])
+
+        listener.assert_not_called()
+        metadata.assert_called_once()
+        self.assertEqual(timestamp, controller._Controller__persist.downloaded_timestamps[file.file_id])
+        self.assertEqual("notified", controller._download_starts.snapshot(file.file_id).state)
 
     def test_download_start_lifecycle_stop_suppresses_resume(self):
         file = ModelFile("release", False)
@@ -2405,15 +2460,15 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file.return_value = file
         self.controller._Controller__persist.downloaded_timestamps = {file.file_id: 100.0}
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
-        self.controller._Controller__suppress_download_start_lifecycle(file.file_id)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
+        self.controller._download_starts.suppress(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
         self.controller._confirm_fresh_healthy_download_starts([running])
 
         listener.assert_not_called()
-        self.assertEqual("suppressed", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("suppressed", self.controller._download_starts._entries[file.file_id].state)
         self.assertEqual(
             {file.file_id: 100.0}, self.controller._Controller__persist.downloaded_timestamps
         )
@@ -2425,10 +2480,10 @@ class TestController(unittest.TestCase):
         self.controller.add_download_start_listener(listener)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._confirm_fresh_healthy_download_starts([running])
-        self.controller._clear_download_start_lifecycle(file.file_id)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.clear(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._confirm_fresh_healthy_download_starts([running])
 
         self.assertEqual(2, listener.call_count)
@@ -2444,8 +2499,8 @@ class TestController(unittest.TestCase):
             tv.file_id: tv,
         }[file_id]
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(movies.file_id)
-        self.controller._Controller__arm_download_start_lifecycle(tv.file_id)
+        self.controller._download_starts.arm(movies.file_id)
+        self.controller._download_starts.arm(tv.file_id)
         movies_status = LftpJobStatus(
             0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, movies.name, ""
         )
@@ -2454,39 +2509,39 @@ class TestController(unittest.TestCase):
         self.controller._confirm_fresh_healthy_download_starts([movies_status])
 
         listener.assert_called_once()
-        self.assertEqual("notified", self.controller._Controller__download_start_state[movies.file_id].state)
-        self.assertEqual("eligible", self.controller._Controller__download_start_state[tv.file_id].state)
+        self.assertEqual("notified", self.controller._download_starts._entries[movies.file_id].state)
+        self.assertEqual("eligible", self.controller._download_starts._entries[tv.file_id].state)
 
     def test_download_start_completion_clears_terminal_states_without_retaining_completed_entries(self):
         for index in range(250):
             file_id = "completed-{}".format(index)
-            self.controller._Controller__download_start_state[file_id] = DownloadStartLifecycleEntry(
+            self.controller._download_starts._entries[file_id] = DownloadStartLifecycleEntry(
                 "notified" if index % 2 == 0 else "suppressed", None, datetime.now()
             )
-            self.controller._complete_download_start_lifecycle(file_id)
+            self.controller._download_starts.complete(file_id)
 
-        self.assertEqual({}, self.controller._Controller__download_start_state)
+        self.assertEqual({}, self.controller._download_starts._entries)
 
     def test_authoritative_scan_prunes_absent_legacy_entries_but_preserves_remote_present(self):
         transitioned_at = datetime.now()
-        self.controller._Controller__download_start_state = {
+        self.controller._download_starts._entries = {
             "absent": DownloadStartLifecycleEntry("eligible", None, transitioned_at),
             "stopped-absent": DownloadStartLifecycleEntry("suppressed", None, transitioned_at),
             "present": DownloadStartLifecycleEntry("eligible", None, transitioned_at),
         }
 
-        self.controller._prune_download_start_lifecycles(
+        self.controller._download_starts.prune(
             transitioned_at + timedelta(seconds=1),
             {None},
             {"present"},
             set(),
         )
 
-        self.assertEqual({"present"}, set(self.controller._Controller__download_start_state))
+        self.assertEqual({"present"}, set(self.controller._download_starts._entries))
 
     def test_authoritative_scan_respects_timestamp_scope_and_protected_ids(self):
         transitioned_at = datetime.now()
-        self.controller._Controller__download_start_state = {
+        self.controller._download_starts._entries = {
             "legacy-old-scan": DownloadStartLifecycleEntry("eligible", None, transitioned_at),
             ModelFile.build_file_id("live", "movies"): DownloadStartLifecycleEntry(
                 "eligible", "movies", transitioned_at
@@ -2499,13 +2554,13 @@ class TestController(unittest.TestCase):
             ),
         }
 
-        self.controller._prune_download_start_lifecycles(
+        self.controller._download_starts.prune(
             transitioned_at - timedelta(seconds=1),
             {None, "movies"},
             set(),
             set(),
         )
-        self.controller._prune_download_start_lifecycles(
+        self.controller._download_starts.prune(
             transitioned_at + timedelta(seconds=1),
             {"movies"},
             set(),
@@ -2518,7 +2573,7 @@ class TestController(unittest.TestCase):
                 ModelFile.build_file_id("disabled", "disabled"),
                 ModelFile.build_file_id("protected", "movies"),
             },
-            set(self.controller._Controller__download_start_state),
+            set(self.controller._download_starts._entries),
         )
 
     def test_authoritative_scan_bulk_prunes_absent_and_keeps_live_or_protected(self):
@@ -2526,16 +2581,16 @@ class TestController(unittest.TestCase):
         absent = {"absent-{}".format(index) for index in range(200)}
         live = {"live-{}".format(index) for index in range(25)}
         protected = {"protected-{}".format(index) for index in range(25)}
-        self.controller._Controller__download_start_state = {
+        self.controller._download_starts._entries = {
             file_id: DownloadStartLifecycleEntry("eligible", None, transitioned_at)
             for file_id in absent | live | protected
         }
 
-        self.controller._prune_download_start_lifecycles(
+        self.controller._download_starts.prune(
             transitioned_at + timedelta(seconds=1), {None}, live, protected
         )
 
-        self.assertEqual(live | protected, set(self.controller._Controller__download_start_state))
+        self.assertEqual(live | protected, set(self.controller._download_starts._entries))
 
     def test_delete_command_snapshot_protects_active_queued_and_deferred_identities(self):
         active_command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "active")
@@ -3785,7 +3840,7 @@ class TestController(unittest.TestCase):
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
         self.controller._Controller__model.get_file.return_value = file
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._Controller__lftp.status.return_value = [status]
         self.controller._Controller__lftp.last_status_poll_healthy = True
 
@@ -3799,7 +3854,7 @@ class TestController(unittest.TestCase):
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
         self.controller._Controller__model.get_file.return_value = file
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._Controller__lftp.status.return_value = [status]
         self.controller._Controller__lftp.last_status_poll_healthy = False
 
@@ -3813,7 +3868,7 @@ class TestController(unittest.TestCase):
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
         self.controller._Controller__model.get_file.return_value = file
         self.controller.add_download_start_listener(listener)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._Controller__last_lftp_statuses = [status]
         self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
 
@@ -3824,7 +3879,7 @@ class TestController(unittest.TestCase):
     def test_update_model_prunes_only_from_successful_authoritative_remote_scan(self):
         transitioned_at = datetime.now()
         file_id = "absent"
-        self.controller._Controller__download_start_state[file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file_id] = DownloadStartLifecycleEntry(
             "eligible", None, transitioned_at
         )
         self.controller._Controller__startup_recovery_done = True
@@ -3842,7 +3897,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertIn(file_id, self.controller._Controller__download_start_state)
+        self.assertIn(file_id, self.controller._download_starts._entries)
         healthy_scan = SimpleNamespace(
             timestamp=transitioned_at + timedelta(seconds=2),
             files=[],
@@ -3857,12 +3912,12 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertNotIn(file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file_id, self.controller._download_starts._entries)
 
     def test_update_model_authoritative_prune_protects_runtime_and_persisted_identities(self):
         transitioned_at = datetime.now()
         protected_ids = {"queued", "pending", "stopped", "deleting"}
-        self.controller._Controller__download_start_state = {
+        self.controller._download_starts._entries = {
             file_id: DownloadStartLifecycleEntry("eligible", None, transitioned_at)
             for file_id in protected_ids
         }
@@ -3886,12 +3941,12 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertEqual(protected_ids, set(self.controller._Controller__download_start_state))
+        self.assertEqual(protected_ids, set(self.controller._download_starts._entries))
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models")
     def test_update_model_transient_removal_preserves_notified_download_start_lifecycle(self, diff_models):
         file = ModelFile("a", False)
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__model_builder.has_changes.return_value = True
@@ -3906,8 +3961,8 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertEqual("notified", self.controller._Controller__download_start_state[file.file_id].state)
-        self.controller._Controller__arm_download_start_lifecycle(file.file_id)
+        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
+        self.controller._download_starts.arm(file.file_id)
         self.controller._Controller__model.get_file.return_value = file
         listener = MagicMock()
         self.controller.add_download_start_listener(listener)
@@ -6900,11 +6955,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
-        self.controller._Controller__download_start_state[added_file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[added_file.file_id] = DownloadStartLifecycleEntry(
             "notified", added_file.path_pair_id, datetime.now()
         )
-        complete_lifecycle = self.controller._complete_download_start_lifecycle
-        self.controller._complete_download_start_lifecycle = MagicMock(
+        complete_lifecycle = self.controller._download_starts.complete
+        self.controller._download_starts.complete = MagicMock(
             side_effect=lambda file_id: (
                 self.assertIn(file_id, self.controller._Controller__persist.downloaded_file_names),
                 complete_lifecycle(file_id),
@@ -6918,7 +6973,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({added_file.file_id}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), self.controller._Controller__persist.extracted_file_names)
-        self.assertNotIn(added_file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(added_file.file_id, self.controller._download_starts._entries)
         self.controller._Controller__model_builder.set_extracted_files.assert_called_with(set())
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models")
@@ -8375,7 +8430,7 @@ class TestController(unittest.TestCase):
             local_base_dir_path="/local/movies/incomplete",
             exclude_patterns="*.nfo,Sample/"
         )
-        self.assertEqual("eligible", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("eligible", self.controller._download_starts._entries[file.file_id].state)
 
     def test_process_commands_queue_uses_nested_pair_relative_path(self):
         root = ModelFile("release", True)
@@ -10340,7 +10395,7 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         # Resume preserves the existing download-start listener contract: it
         # must not create a second fresh-download notification lifecycle.
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
     def test_process_commands_queue_then_stop_same_drain_uses_pending_identity(self):
         file = ModelFile("cancel-pending", False)
@@ -10629,13 +10684,13 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
     def test_process_commands_failed_queue_preserves_local_delete_fresh_token(self):
         file = ModelFile("dup", False)
         file.remote_size = 10
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "fresh_after_delete", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__model.get_file.return_value = file
@@ -10644,7 +10699,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertEqual("fresh_after_delete", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
 
     def test_process_commands_existing_queued_file_does_not_backfill_download_start(self):
         file = ModelFile("dup", False)
@@ -10655,7 +10710,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
     def _seed_pending_completion_command_recovery(self, file):
         identity = (7, LftpJobStatus.Type.PGET.value)
@@ -11322,7 +11377,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
     def test_process_commands_queue_clears_stopped_file_identity(self):
         file = ModelFile("dup", False)
@@ -11340,7 +11395,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
     def test_process_commands_queue_does_not_match_or_clear_legacy_stopped_name_identity(self):
         file = ModelFile("dup", False)
@@ -11588,7 +11643,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
         self.assertEqual({file.file_id}, self.controller._Controller__persist.stopped_file_names)
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
     def test_process_commands_delete_local_defers_when_delete_cap_reached(self):
         file = ModelFile("dup", False)
@@ -12411,7 +12466,7 @@ class TestController(unittest.TestCase):
             file.file_id: (10, 10)
         })
         self.controller._Controller__successful_final_move_handoff_file_ids = {file.file_id}
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
 
@@ -12451,12 +12506,12 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.assertEqual({}, completion_progress_field(self.controller, 'counters'))
         self.assertEqual(set(), self.controller._Controller__successful_final_move_handoff_file_ids)
-        self.assertEqual("fresh_after_delete", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
         self.controller._Controller__model.get_file.return_value = file
         file.remote_size = 10
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.assertEqual("eligible", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("eligible", self.controller._download_starts._entries[file.file_id].state)
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
         snapshot = diagnostics.snapshot()
         for metric in (
@@ -12610,7 +12665,7 @@ class TestController(unittest.TestCase):
         file.local_size = 10
         file.state = ModelFile.State.DEFAULT
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
 
@@ -12640,7 +12695,7 @@ class TestController(unittest.TestCase):
         process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
         process.close_queues.assert_called_once_with()
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
-        self.assertEqual("notified", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
         snapshot = diagnostics.snapshot()
         self.assertEqual(1, snapshot["durations"][DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION]["count"])
         self.assertEqual(1, snapshot["durations"][DURATION_CONTROLLER_CLEANUP_CALLBACKS]["count"])
@@ -12712,7 +12767,7 @@ class TestController(unittest.TestCase):
         post_callback = self.controller._Controller__remote_scan_process.force_scan
         remote_delete_listener = MagicMock()
         self.controller.add_remote_delete_success_listener(remote_delete_listener)
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__persist.downloaded_file_names = {file.file_id}
@@ -12752,7 +12807,7 @@ class TestController(unittest.TestCase):
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         remote_delete_listener.assert_not_called()
-        self.assertEqual("notified", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
         self.assertEqual({file.file_id}, self.controller._Controller__persist.downloaded_file_names)
 
     def test_cleanup_commands_delete_remote_permission_reports_safe_fixed_message(self):
@@ -12795,7 +12850,7 @@ class TestController(unittest.TestCase):
         post_callback = self.controller._Controller__remote_scan_process.force_scan
         remote_delete_listener = MagicMock()
         self.controller.add_remote_delete_success_listener(remote_delete_listener)
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__persist.downloaded_file_names = {file.file_id}
@@ -12827,7 +12882,7 @@ class TestController(unittest.TestCase):
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         remote_delete_listener.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._Controller__download_start_state)
+        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
         self.assertEqual(set(), self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({}, self.controller._Controller__persist.downloaded_timestamps)
         self.assertEqual((0, 1), self.controller.remote_delete_lifecycle_token(file))
@@ -12839,7 +12894,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.DEFAULT
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.assertEqual("eligible", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("eligible", self.controller._download_starts._entries[file.file_id].state)
         completed_file = remote_delete_listener.call_args.args[0]
         self.assertEqual(file.file_id, completed_file.file_id)
 
@@ -13461,7 +13516,7 @@ class TestController(unittest.TestCase):
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
         file = self._prepare_absent_terminal_move_delete()
-        self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         callback = MagicMock()
@@ -13479,7 +13534,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({file.file_id}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({file.file_id: 123.0}, self.controller._Controller__persist.downloaded_timestamps)
         self.assertEqual({file.file_id}, self.controller._Controller__persist.stopped_file_names)
-        self.assertEqual("fresh_after_delete", self.controller._Controller__download_start_state[file.file_id].state)
+        self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
         self.controller._Controller__model_builder.set_move_failed_files.assert_called_with(set())
         self.controller._Controller__model_builder.has_unresolved_staging_collision.assert_not_called()
 
@@ -26368,7 +26423,7 @@ class TestController(unittest.TestCase):
             local_base_dir_path="/local/incomplete"
         )
         self.assertIsNone(exclude_patterns.call_args.args[2])
-        self.assertEqual({}, self.controller._Controller__download_start_state)
+        self.assertEqual({}, self.controller._download_starts._entries)
 
     def test_recover_interrupted_downloads_uses_async_owner_for_real_lftp(self):
         self.controller._Controller__persist.downloaded_file_names = set()

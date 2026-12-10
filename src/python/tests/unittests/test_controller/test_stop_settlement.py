@@ -363,8 +363,8 @@ def test_current_stop_failure_restores_only_owned_admission(outcome, newer_inten
     sequence = registry.next_sequence(file_id)
     prior = PendingQueueDispatch(0.0, target.name, operation_sequence=sequence)
     registry.admit(file_id, prior)
-    controller._Controller__arm_download_start_lifecycle(file_id)
-    original_lifecycle = controller._Controller__download_start_lifecycle_snapshot(file_id)
+    controller._download_starts.arm(file_id)
+    original_lifecycle = controller._download_starts.snapshot(file_id)
     entered, release = threading.Event(), threading.Event()
 
     def kill(*_args, **_kwargs):
@@ -411,7 +411,7 @@ def test_current_stop_failure_restores_only_owned_admission(outcome, newer_inten
             expected = old
         assert persist.folder_resume_intents.get(file_id) == expected
         assert registry.get(file_id) is (None if predecessor_failed else prior)
-        assert controller._Controller__download_start_lifecycle_snapshot(file_id) == original_lifecycle
+        assert controller._download_starts.snapshot(file_id) == original_lifecycle
     finally:
         release.set()
         if owner._executor is not None:

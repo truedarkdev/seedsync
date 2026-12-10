@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from controller import placement_publication
 from controller import retirement_journal
+from controller.download_start_lifecycle import DownloadStartLifecycle
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.active_progress_publication import (
     admit_direct_root_counters, direct_root_status_rejection, replacement_status_evidence,
@@ -153,6 +154,10 @@ class _SynchronousStatusController(SimpleNamespace):
     _clear_move_retry_state = Controller._clear_move_retry_state
     _reset_move_retry_rebuild_gate = Controller._reset_move_retry_rebuild_gate
     _discard_pending_completion_admission = Controller._discard_pending_completion_admission
+
+    def __init__(self, **attributes):
+        super().__init__(**attributes)
+        self._download_starts = DownloadStartLifecycle()
 
     def _get_lftp_status_snapshot(self):
         backend = self._Controller__lftp
@@ -2355,6 +2360,7 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_record_download_completion_clears_floor_for_direct_and_already_completed_paths(self):
         file = ModelFile("terminal.bin", False)
+        completed_at = datetime(2026, 1, 1)
         persist = SimpleNamespace(
             display_progress_floors={file.file_id: (90, 90, 100, 1, 100)},
             downloaded_timestamps={},
@@ -2362,14 +2368,16 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__persist=persist,
             _Controller__model_builder=SimpleNamespace(set_downloaded_timestamps=MagicMock()),
-            _download_timestamp_clock=lambda: datetime.now(),
+            _download_timestamp_clock=MagicMock(return_value=completed_at),
         )
         controller._Controller__backfill_download_completion_timestamp = (
-            Controller._Controller__backfill_download_completion_timestamp.__get__(controller, Controller)
+            Controller._Controller__backfill_download_completion_timestamp.__get__(controller)
         )
         Controller._record_download_completion(controller, file)
+        Controller._record_download_completion(controller, file)
         self.assertEqual({}, persist.display_progress_floors)
-        self.assertIn(file.file_id, persist.downloaded_timestamps)
+        self.assertEqual({file.file_id: completed_at.timestamp()}, persist.downloaded_timestamps)
+        controller._download_timestamp_clock.assert_called_once_with()
 
     def test_new_queue_lifecycle_clears_same_source_floor_before_next_harvest(self):
         file_id = ModelFile.build_file_id("queued.bin", None)
@@ -6910,7 +6918,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._complete_download_start_lifecycle = MagicMock()
+        controller._download_starts = DownloadStartLifecycle()
+        controller._download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -7007,7 +7016,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._complete_download_start_lifecycle = MagicMock()
+        controller._download_starts = DownloadStartLifecycle()
+        controller._download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -7055,8 +7065,6 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp_operation_is_current = (
             Controller._Controller__lftp_operation_is_current.__get__(controller, Controller)
         )
-        controller._Controller__download_start_lock = RLock()
-        controller._Controller__download_start_state = {}
         controller._Controller__record_lftp_executor_observation = MagicMock()
         controller._Controller__drain_lftp_operations = (
             Controller._Controller__drain_lftp_operations.__get__(controller, Controller)
@@ -10682,7 +10690,8 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._record_completion_scan_join_breadcrumb = MagicMock()
         controller._record_download_completion = MagicMock()
-        controller._complete_download_start_lifecycle = MagicMock()
+        controller._download_starts = DownloadStartLifecycle()
+        controller._download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -11282,7 +11291,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._complete_download_start_lifecycle = MagicMock()
+        controller._download_starts = DownloadStartLifecycle()
+        controller._download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -15775,7 +15785,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._complete_download_start_lifecycle = MagicMock()
+        controller._download_starts = DownloadStartLifecycle()
+        controller._download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -17515,7 +17526,7 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__move_from_staging.assert_not_called()
         controller._record_download_completion.assert_not_called()
-        controller._complete_download_start_lifecycle.assert_not_called()
+        controller._download_starts.complete.assert_not_called()
         controller._mark_successful_final_move_handoff.assert_not_called()
         controller._mark_current_process_final_publication.assert_not_called()
         controller.clear_extracted_marker.assert_not_called()
@@ -24947,7 +24958,8 @@ class TestModelUpdater(unittest.TestCase):
                 return_value=Controller.MoveFromStagingResult.COMPLETED,
             )
             controller._record_download_completion = MagicMock()
-            controller._complete_download_start_lifecycle = MagicMock()
+            controller._download_starts = DownloadStartLifecycle()
+            controller._download_starts.complete = MagicMock()
             controller.clear_extracted_marker = MagicMock()
             controller._mark_successful_final_move_handoff = MagicMock()
             controller._mark_current_process_final_publication = MagicMock()

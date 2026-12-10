@@ -48,6 +48,10 @@ from .scan import (
 )
 from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, PendingAuxiliaryStarts
 from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
+from .download_start_lifecycle import (
+    DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartListener, DownloadStartMetadata,
+    DownloadStartMetadataListener,
+)
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
@@ -527,13 +531,6 @@ class _ControllerProcessStageTimer:
 
 
 @dataclass(frozen=True)
-class DownloadStartLifecycleEntry:
-    state: str
-    path_pair_id: Optional[str]
-    transitioned_at: datetime
-
-
-@dataclass(frozen=True)
 class _QueueLaunch:
     command: Controller.Command
     file: ModelFile
@@ -945,8 +942,7 @@ class Controller:
     __lftp_status_cache_expires_at: Optional[datetime]
     __command_processes: CommandProcesses
     __remote_delete_success_listeners: list[Callable[[ModelFile], None]]
-    __download_start_listeners: list[Callable[[ModelFile], None]]
-    __download_start_state: dict[str, DownloadStartLifecycleEntry]
+    _download_starts: DownloadStartLifecycle
     __startup_validation_error: Optional[str]
     __path_pair_runtime_error: Optional[str]
     __stop_resume_trace_cycle_id: int
@@ -1647,9 +1643,7 @@ class Controller:
         }
         self.__remote_delete_success_listeners = []
         self.__remote_delete_success_listeners_lock = Lock()
-        self.__download_start_listeners = []
-        self.__download_start_state = {}
-        self.__download_start_lock = Lock()
+        self._download_starts = DownloadStartLifecycle()
         self.__path_pair_refresh_lock = Lock()
         self.__path_pair_refresh_requested = False
         self.__path_pair_refresh_generation = 0
@@ -2513,12 +2507,6 @@ class Controller:
                     parent_id, session, generation, expected_source=source[0],
                 ) is True)
 
-    def __download_start_lifecycle_snapshot(
-            self, file_id: str
-    ) -> Optional[DownloadStartLifecycleEntry]:
-        with self.__download_start_lock:
-            return self.__download_start_state.get(file_id)
-
     def __clear_accepted_queue_stop(
             self, file: ModelFile, stopped_marked: bool, *, operation_sequence: int | None = None,
             clear_descendants: bool = False,
@@ -2572,11 +2560,9 @@ class Controller:
                 file_id for file_id, count in self.__persist.move_failure_counts.items()
                 if count >= Controller.__MAX_MOVE_FAILURES
             })
-            self.__arm_download_start_lifecycle(
-                file.file_id,
-                file.full_path,
-                file.path_pair_id,
-                is_resume=stopped_marked,
+            self._download_starts.arm(
+                file.file_id, file.path_pair_id, is_resume=stopped_marked,
+                previously_downloaded=self.__is_previously_downloaded(file.full_path, file.path_pair_id),
             )
         self.__clear_accepted_queue_stop(
             file, stopped_marked, operation_sequence=operation_sequence,
@@ -2641,12 +2627,7 @@ class Controller:
 
         # Status may already have retired the row. Preserve noneligible state
         # from the original attempt so a failed Queue cannot rearm it.
-        previous = attempt.download_start_before
-        with self.__download_start_lock:
-            if previous is not None and previous.state != "eligible":
-                self.__download_start_state[file_id] = previous
-            else:
-                self.__download_start_state.pop(file_id, None)
+        self._download_starts.rollback_queue(file_id, attempt.download_start_before)
 
     def __rollback_stop_admission(
             self, file_id: str, admission: StopAdmission, *, backend_outcome: str,
@@ -2666,9 +2647,7 @@ class Controller:
                 self.__write_folder_resume_intent(*folder)
             if admission.dispatch is not None:
                 self.__pending_queues.restore(file_id, admission.dispatch)
-        if admission.download_start is not None:
-            with self.__download_start_lock:
-                self.__download_start_state[file_id] = admission.download_start
+        self._download_starts.restore_stop(file_id, admission.download_start)
         marker_after = file_id in stopped
         self.__record_transfer_stop_breadcrumb(
             file_id, source="rollback", marker_before=marker_before, marker_after=marker_after,
@@ -5902,67 +5881,23 @@ class Controller:
             if listener not in self.__remote_delete_success_listeners:
                 self.__remote_delete_success_listeners.append(listener)
 
-    def add_download_start_listener(self, listener: Callable[[ModelFile], None]):
-        with self.__download_start_lock:
-            if listener not in self.__download_start_listeners:
-                self.__download_start_listeners.append(listener)
+    def add_download_start_listener(self, listener: DownloadStartListener) -> None:
+        self._download_starts.add_listener(listener)
 
-    def remove_download_start_listener(self, listener: Callable[[ModelFile], None]):
-        with self.__download_start_lock:
-            if listener in self.__download_start_listeners:
-                self.__download_start_listeners.remove(listener)
-
-    def __arm_download_start_lifecycle(
-        self,
-        file_id: str,
-        file_name: Optional[str] = None,
-        path_pair_id: Optional[str] = None,
-        is_resume: bool = False,
-    ) -> None:
-        with self.__download_start_lock:
-            entry = self.__download_start_state.get(file_id)
-            if entry is not None and entry.state == "fresh_after_delete":
-                self.__download_start_state[file_id] = DownloadStartLifecycleEntry(
-                    "eligible", path_pair_id, datetime.now()
-                )
-                return
-            if entry is not None or is_resume:
-                return
-            if file_name is not None and self.__is_previously_downloaded(file_name, path_pair_id):
-                return
-            self.__download_start_state[file_id] = DownloadStartLifecycleEntry(
-                "eligible", path_pair_id, datetime.now()
-            )
-
-    def __suppress_download_start_lifecycle(self, file_id: str) -> None:
-        with self.__download_start_lock:
-            entry = self.__download_start_state.get(file_id)
-            if entry is not None and entry.state == "eligible":
-                self.__download_start_state[file_id] = DownloadStartLifecycleEntry(
-                    "suppressed", entry.path_pair_id, datetime.now()
-                )
-
-    def _clear_download_start_lifecycle(self, file_id: str) -> None:
-        with self.__download_start_lock:
-            self.__download_start_state.pop(file_id, None)
-
-    def _complete_download_start_lifecycle(self, file_id: str) -> None:
-        with self.__download_start_lock:
-            entry = self.__download_start_state.get(file_id)
-            if entry is not None and entry.state in ("notified", "suppressed"):
-                self.__download_start_state.pop(file_id, None)
+    def remove_download_start_listener(self, listener: DownloadStartListener) -> None:
+        self._download_starts.remove_listener(listener)
 
     @staticmethod
     def _download_timestamp_clock() -> datetime:
         """Single clock source for persisted download-recency timestamps."""
         return datetime.now()
 
-    def _record_download_start(self, file: ModelFile) -> None:
+    def _record_download_start(self, file_id: str) -> None:
         """Record a confirmed fresh start using the canonical path-pair identity."""
         timestamp = self._download_timestamp_clock().timestamp()
         if not isinstance(getattr(self.__persist, "downloaded_timestamps", None), dict):
             self.__persist.downloaded_timestamps = {}
-        self.__persist.downloaded_timestamps[file.file_id] = timestamp
+        self.__persist.downloaded_timestamps[file_id] = timestamp
         self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
 
     def _record_download_completion(self, file: ModelFile, *, resume_retirement_handled: bool = False) -> None:
@@ -6016,62 +5951,46 @@ class Controller:
             self._final_move_succeeded_files_for_model()
         )
 
-    def __reset_download_start_after_local_delete(
-        self, file_id: str, path_pair_id: Optional[str]
-    ) -> None:
-        with self.__download_start_lock:
-            self.__download_start_state[file_id] = DownloadStartLifecycleEntry(
-                "fresh_after_delete", path_pair_id, datetime.now()
-            )
-
     def _snapshot_delete_command_file_ids(self) -> Set[str]:
         with self.__command_state_lock():
             return self.__command_processes.admissions.file_ids()
 
-    def _prune_download_start_lifecycles(
-        self,
-        scan_timestamp: datetime,
-        scanned_path_pair_ids: Set[Optional[str]],
-        remote_file_ids: Set[str],
-        protected_file_ids: Set[str],
-    ) -> None:
-        with self.__download_start_lock:
-            stale_ids = [
-                file_id
-                for file_id, entry in self.__download_start_state.items()
-                if entry.path_pair_id in scanned_path_pair_ids
-                and file_id not in remote_file_ids
-                and file_id not in protected_file_ids
-                and scan_timestamp >= entry.transitioned_at
-            ]
-            for file_id in stale_ids:
-                self.__download_start_state.pop(file_id, None)
-
     def _confirm_fresh_healthy_download_starts(self, statuses: List[LftpJobStatus]) -> None:
-        notifications: list[ModelFile] = []
-        with self.__download_start_lock:
-            listeners = list(self.__download_start_listeners)
-            for status in statuses:
-                if status.state != LftpJobStatus.State.RUNNING:
-                    continue
-                entry = self.__download_start_state.get(status.file_id)
-                if entry is None or entry.state != "eligible":
-                    continue
+        # Controller.process and ModelUpdater serialize base-model updates and
+        # recency writes with the outer Persist and Work locks. Capture listener
+        # payloads before any callback can re-enter that update.
+        listeners, candidates = self._download_starts.confirmation_candidates(
+            status.file_id for status in statuses if status.state == LftpJobStatus.State.RUNNING
+        )
+        needs_snapshot = any(not isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
+        needs_metadata = any(isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
+        notifications: list[tuple[DownloadStartMetadata | None, ModelFile | None]] = []
+        for file_id, entry in candidates:
+            try:
+                file = self.__model.get_file(file_id)
+            except ModelError:
+                continue
+            if not self._download_starts.confirm(file_id, entry):
+                continue
+            self._record_download_start(file.file_id)
+            if not listeners:
+                continue
+            metadata = DownloadStartMetadata(file.name, file.path_pair_id, file.path_pair_name) if needs_metadata else None
+            snapshot = None
+            if needs_snapshot:
                 try:
-                    file = self.__model.get_file(status.file_id).detached_snapshot()
-                except ModelError:
-                    continue
-                # Commit the once-per-lifecycle decision before any listener
-                # can re-enter controller or notification code.
-                self.__download_start_state[status.file_id] = DownloadStartLifecycleEntry(
-                    "notified", entry.path_pair_id, datetime.now()
-                )
-                self._record_download_start(file)
-                notifications.append(file)
-        for file in notifications:
+                    snapshot = file.detached_snapshot()
+                except Exception:
+                    self.logger.warning("Download start listener snapshot failed", exc_info=True)
+            notifications.append((metadata, snapshot))
+        for metadata, snapshot in notifications:
             for listener in listeners:
                 try:
-                    listener(file)
+                    if isinstance(listener, DownloadStartMetadataListener):
+                        assert metadata is not None
+                        listener.notify(metadata)
+                    elif snapshot is not None:
+                        listener(snapshot)
                 except Exception:
                     self.logger.warning("Download start listener failed", exc_info=True)
 
@@ -11043,7 +10962,7 @@ class Controller:
                 self._mark_current_process_final_publication(file.file_id)
             else:
                 self.__record_current_process_final_publication(file.file_id)
-        self._complete_download_start_lifecycle(file.file_id)
+        self._download_starts.complete(file.file_id)
         if history is _PlacementHistory.PROJECT:
             self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
         elif history is _PlacementHistory.CLEAR_EXTRACTED:
@@ -11103,7 +11022,7 @@ class Controller:
             failed_file_id for failed_file_id, count in self.__persist.move_failure_counts.items()
             if count >= Controller.__MAX_MOVE_FAILURES
         })
-        self.__reset_download_start_after_local_delete(file_id, path_pair_id)
+        self._download_starts.reset_after_local_delete(file_id, path_pair_id)
         if isinstance(file_name, str):
             self.__clear_resume_source_if_staging_absent(file_id, file_name, path_pair_id)
         return self.__invalidate_pending_completion_ancestor_contexts(file_path, path_pair_id)
@@ -12999,7 +12918,7 @@ class Controller:
         self.__persist.stopped_file_names.add(file_id)
         dispatch = None if launch.route is StopRoute.DEFERRED_QUEUE else pending_dispatches.detach(file_id)
         stopped_queue_ids.add(file_id)
-        self.__suppress_download_start_lifecycle(file_id)
+        self._download_starts.suppress(file_id)
         return StopAdmission(
             launch.marker_before, folder, dispatch, download_start,
             predecessor_sequence=launch.predecessor_sequence if launch.durable else None,
@@ -13168,7 +13087,7 @@ class Controller:
             else:
                 remote_path, local_path, remote_base, local_base = paths
             marker_before = launch.marker_before
-            lifecycle_before = self.__download_start_lifecycle_snapshot(file_id)
+            lifecycle_before = self._download_starts.snapshot(file_id)
             self.__log_stop_resume_trace(
                 "stop", file_id, file.name, pair_id, file.is_dir, getattr(file.state, "name", file.state),
                 remote_base, local_base, marker_before,
@@ -14875,7 +14794,7 @@ class Controller:
                 ) if asynchronous else None
                 if queue_diagnostic_recorder is not None:
                     queue_kwargs["diagnostic_recorder"] = queue_diagnostic_recorder
-                download_start_before = self.__download_start_lifecycle_snapshot(file.file_id)
+                download_start_before = self._download_starts.snapshot(file.file_id)
                 dispatch = PendingQueueDispatch(
                     time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, operation_sequence,
                     source_identity if not allow_resume else None, download_start_before=download_start_before,
@@ -15453,7 +15372,7 @@ class Controller:
 
     def __complete_delete_remote_lifecycle(self, file_id: str, event_file: Optional[ModelFile]) -> None:
         self.__advance_transfer_lifecycle(file_id)
-        self._clear_download_start_lifecycle(file_id)
+        self._download_starts.clear(file_id)
         if not isinstance(getattr(self.__persist, "downloaded_timestamps", None), dict):
             self.__persist.downloaded_timestamps = {}
         self.__persist.downloaded_timestamps.pop(file_id, None)

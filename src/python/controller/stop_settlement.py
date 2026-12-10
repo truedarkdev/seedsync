@@ -11,7 +11,7 @@ from lftp import LftpJobStatus
 from model import ModelFile
 
 if TYPE_CHECKING:
-    from .controller import DownloadStartLifecycleEntry
+    from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .queue_dispatch_registry import PendingQueueDispatch
 
 

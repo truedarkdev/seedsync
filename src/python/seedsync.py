@@ -24,6 +24,7 @@ from common import Localization, Status, ConfigError, Persist, PersistError
 from common import PathPairManager, legacy_default_path_pair_id
 from common.json_formatter import JsonFormatter
 from controller import Controller, ControllerJob, ControllerPersist, AutoQueue, AutoQueuePersist
+from controller.download_start_lifecycle import DownloadStartMetadataListener
 from web import MigrationWebRuntime, WebAppJob, WebAppBuilder
 from controller.notifier import NotificationService
 from web.auth_store import ApiKeyStore, append_api_key_store_history
@@ -416,7 +417,8 @@ class Seedsync:
         )
 
         controller.add_model_listener(notifier)
-        controller.add_download_start_listener(notifier.download_started)
+        download_start_listener = DownloadStartMetadataListener(notifier.download_started)
+        controller.add_download_start_listener(download_start_listener)
         controller.add_remote_delete_success_listener(notifier.remote_delete_completed)
         notifier.start()
 
@@ -481,7 +483,7 @@ class Seedsync:
             self._log_shutdown_cause(e)
 
             controller.remove_model_listener(notifier)
-            controller.remove_download_start_listener(notifier.download_started)
+            controller.remove_download_start_listener(download_start_listener)
             controller.remove_remote_delete_success_listener(notifier.remote_delete_completed)
             notifier.stop()
 

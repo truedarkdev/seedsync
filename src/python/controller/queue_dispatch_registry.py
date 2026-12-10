@@ -17,8 +17,9 @@ from .queue_status_reconciliation import (
 if TYPE_CHECKING:
     from system import SystemFile
 
-    from .controller import DownloadStartLifecycleEntry, _FolderQueueAuthority, _FolderQueueSource
+    from .controller import _FolderQueueAuthority, _FolderQueueSource
     from .controller_persist import FolderIntentWrite
+    from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .lftp_operation_settlement import LftpOperation
     from .startup_resume import FolderResumeProgress
 

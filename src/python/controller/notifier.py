@@ -26,6 +26,8 @@ from urllib.parse import urlsplit
 from common import Config, overrides
 from model import IModelListener, ModelFile
 
+from .download_start_lifecycle import DownloadStartMetadata
+
 
 logger = logging.getLogger(__name__)
 _MAX_RESPONSE_BYTES = 4096
@@ -129,7 +131,7 @@ class NotificationEvent:
     occurred_at: str
 
     @classmethod
-    def create(cls, event_type: str, file: ModelFile) -> "NotificationEvent":
+    def create(cls, event_type: str, file: ModelFile | DownloadStartMetadata) -> "NotificationEvent":
         return cls(
             event_type=event_type,
             file_name=file.name,
@@ -515,7 +517,7 @@ class NotificationService(IModelListener):
         if settings.enabled and settings.delete_complete:
             self.enqueue(NotificationEvent.create("delete_complete", file))
 
-    def download_started(self, file: ModelFile) -> None:
+    def download_started(self, file: ModelFile | DownloadStartMetadata) -> None:
         with self._settings_lock:
             settings = self._settings
         if settings.enabled and settings.download_start:

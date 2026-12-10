@@ -29,7 +29,7 @@ from common import Args, Config, Context, Status, overrides
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation
 from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
-from controller.controller import DownloadStartLifecycleEntry, _LftpOperation
+from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
 from controller.queue_admission import StagingQueueGuard
 from controller.scan import ScannerProcess
@@ -1460,9 +1460,11 @@ class TestControllerMultiPath(unittest.TestCase):
         self._process_until(lambda: controller.is_path_pair_reconciled(pair) and any(
             identity[0] == file_id for identity in controller.get_model_file_command_identities()
         ), "The unsafe transfer name must be visible to the normal Queue endpoint")
-        start_state = controller._Controller__download_start_state
-        previous = DownloadStartLifecycleEntry("suppressed", pair, datetime.now())
-        start_state[file_id] = previous
+        starts = controller._download_starts
+        starts.arm(file_id, pair)
+        starts.suppress(file_id)
+        previous = starts.snapshot(file_id)
+        self.assertEqual("suppressed", previous.state)
         app = self._authenticated_delete_app()
         encoded = quote(quote(name, safe=""), safe="")
         url = f"/server/command/queue/{encoded}?{urlencode({'file_id': file_id})}"
@@ -1474,7 +1476,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertEqual(0, controller._Controller__pending_queues.sequence(file_id))
         self.assertNotIn(file_id, controller._pending_queue_attempts())
         self.assertNotIn(file_id, self.controller_persist.folder_resume_intents)
-        self.assertIs(previous, start_state.get(file_id))
+        self.assertIs(previous, starts.snapshot(file_id))
 
     def test_authenticated_folder_stop_preserves_same_name_peer_during_native_kill(self):
         name, leaf = "stop-folder", "part.bin"
