@@ -1,11 +1,56 @@
 from dataclasses import replace
 import errno
+import hashlib
+from contextlib import contextmanager
 from pathlib import Path
 import os
 
 import pytest
 
 from controller import retirement_journal as journal
+
+
+def test_retirement_tree_budget_stops_during_wide_directory_enumeration(tmp_path, monkeypatch):
+    limit = journal.MAX_COPY_RECOVERY_FINAL_ENTRIES
+    for index in range(limit + 64):
+        (tmp_path / f"child_{index}").touch()
+    original = os.scandir
+    discovered = 0
+
+    @contextmanager
+    def observe_scan(path):
+        def count(entries):
+            nonlocal discovered
+            for entry in entries:
+                discovered += 1
+                yield entry
+
+        with original(path) as entries:
+            yield count(entries)
+
+    observed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(journal.os, "scandir", observe_scan)
+        with pytest.raises(journal._CopyRecoveryTreeLimit):
+            journal.source_tree_snapshot(str(tmp_path), max_entries=limit, observed=observed)
+    assert discovered == limit
+    assert [path for path, _ in observed] == [str(tmp_path)]
+
+
+def test_retirement_tree_snapshot_preserves_sorted_depth_first_digest(tmp_path):
+    (tmp_path / "z").touch()
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "z").touch()
+    (tmp_path / "a" / "b").touch()
+    (tmp_path / "b").touch()
+    relative_paths = (".", "./a", "./a/b", "./a/z", "./b", "./z")
+    expected = hashlib.sha256()
+    for relative in relative_paths:
+        native_relative = relative.replace("/", os.sep)
+        expected.update(journal.retirement_entry(native_relative, (tmp_path / relative).lstat(), None))
+    path = str(tmp_path)
+    assert journal.source_tree_snapshot(path, max_entries=len(relative_paths)) == expected.digest()
+    assert journal.source_tree_witness(path).snapshot == expected.digest()
 
 
 def test_keyed_and_source_local_markers_keep_distinct_namespaces(tmp_path):

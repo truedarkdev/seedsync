@@ -1379,7 +1379,7 @@ def test_detached_v2_marker_keeps_the_existing_recovery_contract(tmp_path, bound
     assert not source.exists() and _inode_hash(destination / "payload") == expected
 
 
-def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase):
+def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, large):
     controller, scanners, roots, _, _, _, _, peer_id = _collision_controller(sandbox, PAIR)
     name = "recovered"
     file_id = ModelFile.build_file_id(name, PAIR)
@@ -1389,6 +1389,11 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase):
         (folder / "nested").mkdir(parents=True)
         (folder / "nested" / "payload").write_bytes(b"fixture settled directory")
         os.utime(folder / "nested" / "payload", ns=(1_700_000_000_000_000_000,) * 2)
+        if large:
+            for index in range(retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT):
+                sibling = folder / "nested" / f"payload-{index}"
+                sibling.write_bytes(b"fixture sibling payload")
+                os.utime(sibling, ns=(1_700_000_000_000_000_000,) * 2)
     binding = str(stage_root), str(final_root)
     marker, context = controller._Controller__retirement_binding(name, PAIR, str(source), str(destination), binding)
     witness = retirement_journal.source_tree_witness(str(source))
@@ -1486,13 +1491,15 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase):
     raise AssertionError(f"v2 recovery did not reach {boundary}")
 
 
-@pytest.mark.parametrize(("boundary", "starting_phase"), [
-    ("after-commit", "settled"), ("before-settle", "deleting"),
-    ("after-settle", "deleting"), ("after-commit", "deleting"),
+@pytest.mark.parametrize(("boundary", "starting_phase", "large"), [
+    ("after-commit", "settled", False), ("before-settle", "deleting", False),
+    ("after-settle", "deleting", False), ("after-commit", "deleting", False),
+    ("before-settle", "deleting", True), ("after-settle", "deleting", True),
+    ("after-commit", "deleting", True),
 ])
-def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, starting_phase):
+def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, starting_phase, large):
     child = multiprocessing.get_context("spawn").Process(
-        target=_exit_at_automatic_copy_recovery_commit, args=(tmp_path, boundary, starting_phase),
+        target=_exit_at_automatic_copy_recovery_commit, args=(tmp_path, boundary, starting_phase, large),
     )
     child.start()
     try:
@@ -1566,6 +1573,8 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     (PAIR, "completion-queue"), (PAIR, "completion-late-leaf"),
     (PAIR, "completion-permit-queue"), (PAIR, "completion-permit-rewrite"), (PAIR, "completion-permit-stage"),
     (PAIR, "completion-large"), (PAIR, "settling-large"), (PAIR, "settling-resume-owned"),
+    (PAIR, "completion-large-proof"), ("pair-b", "settling-large-proof"), (PAIR, "settling-large-proof-late"),
+    ("pair-b", "completion-large-proof-balanced"),
     (PAIR, "settling-proof"), ("pair-b", "settling-proof"), (PAIR, "settling-late-leaf"),
     (PAIR, "settling-permit-stage"), (PAIR, "settling-permit-stop"), (PAIR, "settling-permit-refresh"),
 ], ids=["same-pair", "cross-pair", "settled", "stage-arrives", "claim-arrives", "final-changes", "final-changes-after-read",
@@ -1573,7 +1582,8 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
         "marker-temp-sync", "marker-parent-sync", "marker-temp-late", "completion-proof", "completion-proof-cross-pair",
         "completion-resume", "completion-queue", "completion-late-leaf", "completion-permit-queue",
         "completion-permit-rewrite", "completion-permit-stage", "completion-large", "settling-large",
-        "settling-resume-owned", "settling-proof",
+        "settling-resume-owned", "completion-large-proof", "settling-large-proof-cross-pair",
+        "settling-large-proof-late", "completion-large-proof-balanced", "settling-proof",
         "settling-proof-cross-pair", "settling-late-leaf", "settling-permit-stage", "settling-permit-stop",
         "settling-permit-refresh"])
 def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, case, monkeypatch):
@@ -1581,17 +1591,38 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     stage_root, remote_root, final_root = roots[PAIR]
     recovery_name = "recovered"
     recovery_id = ModelFile.build_file_id(recovery_name, PAIR)
+    large_proof = "-large-proof" in case
+    balanced_proof = case.endswith("-balanced")
+    late_large_replacement = case == "settling-large-proof-late"
+    if case.endswith("-large"):
+        # Exercise the fallback with the same real tree. The wide-journal unit
+        # control checks the actual production budget during discovery.
+        monkeypatch.setattr(retirement_journal, "MAX_COPY_RECOVERY_FINAL_ENTRIES",
+                            retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT)
     stage, remote, final = (parent / recovery_name for parent in (stage_root, remote_root, final_root))
     for folder in (stage, remote, final):
         (folder / "nested").mkdir(parents=True)
         leaf = folder / "nested" / "payload"
         leaf.write_bytes(b"fixture retirement data")
         os.utime(leaf, ns=(1_700_000_000_000_000_000,) * 2)
-        if case.endswith("-large"):
+        if balanced_proof:
+            for group in range(16):
+                directory = folder / f"group-{group}"
+                directory.mkdir()
+                for index in range(32):
+                    payload = directory / f"payload-{index}"
+                    payload.write_bytes(b"fixture sibling payload")
+                    os.utime(payload, ns=(1_700_000_000_000_000_000,) * 2)
+        elif case.endswith("-large") or large_proof:
             for index in range(retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT):
                 sibling = folder / "nested" / f"payload-{index}"
                 sibling.write_bytes(b"fixture sibling payload")
                 os.utime(sibling, ns=(1_700_000_000_000_000_000,) * 2)
+        if large_proof:
+            tail = folder / "z-tail" / "payload"
+            tail.parent.mkdir()
+            tail.write_bytes(b"fixture late subtree")
+            os.utime(tail, ns=(1_700_000_000_000_000_000,) * 2)
     source, destination = str(stage), str(final)
     placement_roots = str(stage_root), str(final_root)
     marker, context = controller._Controller__retirement_binding(
@@ -1599,7 +1630,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     )
     expected = _inode_hash(final / "nested" / "payload")
     starts_settled = case in ("settled", "final-changes-after-accept") or case.startswith("completion-")
-    completion_proof = case in ("completion-proof", "settling-proof")
+    completion_proof = case in ("completion-proof", "settling-proof") or (large_proof and not late_large_replacement)
     child = multiprocessing.get_context("spawn").Process(
         target=_exit_at_copy_retirement,
         args=(tmp_path, "settled" if starts_settled else "removed",
@@ -1634,6 +1665,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     temp_sync = case in ("marker-temp-sync", "marker-temp-late")
     parent_sync = case in ("marker-parent-sync", "final-changes-during-marker-sync")
     entered, release = Event(), Event()
+    replaced_tail = Event()
     checked_after_sync = Event()
     owners = []
     scandir = os.scandir
@@ -1653,6 +1685,11 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         assert release.wait(7), "native v2 recovery barrier expired"
 
     def held_final_recovery_read(path):
+        if large_proof:
+            if (path == str(final / "z-tail") and not entered.is_set() and
+                    any(frame.function in ("confirm", "recover") for frame in inspect.stack(context=0))):
+                hold("oversized_final_proof")
+            return scandir(path)
         if case.startswith(("completion-", "settling-")):
             if (path == str(final / "nested") and not entered.is_set() and
                     any(frame.function == "confirm" for frame in inspect.stack(context=0))):
@@ -1696,6 +1733,16 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
 
     def change_after_read(path, *args, **kwargs):
         digest = snapshot(path, *args, **kwargs)
+        if (late_large_replacement and path == destination and kwargs.get("observed")
+                and not replaced_tail.is_set() and any(frame.function == "confirm" for frame in inspect.stack(context=0))):
+            tail = final / "z-tail" / "payload"
+            before, root = tail.stat(), final.stat()
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(tail.read_bytes())
+            os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+            os.replace(replacement, tail)
+            assert final.stat() == root and not os.path.samestat(before, tail.stat())
+            replaced_tail.set()
         late_final_proof = case in ("completion-late-leaf", "settling-late-leaf") and any(
             frame.function == "confirm" for frame in inspect.stack(context=0)
         )
@@ -2011,12 +2058,14 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     time.sleep(0.005)
                 assert checked_after_sync.is_set()
         if case in ("stage-arrives", "marker-temp-late", "claim-arrives", "final-changes", "final-changes-after-read",
-                    "final-changes-during-marker-sync", "completion-late-leaf", "settling-late-leaf"):
+                    "final-changes-during-marker-sync", "completion-late-leaf", "settling-late-leaf",
+                    "settling-large-proof-late"):
             for _ in range(10):
                 controller.process()
             assert recovery_id not in persist.final_move_succeeded_file_names
             expected_phase = "settled" if case in (
                 "final-changes-during-marker-sync", "completion-late-leaf", "settling-late-leaf",
+                "settling-large-proof-late",
             ) else "deleting"
             assert retirement_journal.read(marker)["phase"] == expected_phase
             if case in ("stage-arrives", "marker-temp-late"):
@@ -2024,6 +2073,10 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 assert _inode_hash(final / "nested" / "payload") == expected
             elif case == "claim-arrives":
                 assert (claim / "later").read_bytes() == b"unowned Stage payload" and not stage.exists()
+                assert _inode_hash(final / "nested" / "payload") == expected
+            elif late_large_replacement:
+                assert replaced_tail.is_set() and not stage.exists()
+                assert (final / "z-tail" / "payload").read_bytes() == b"fixture late subtree"
                 assert _inode_hash(final / "nested" / "payload") == expected
             else:
                 assert not stage.exists() and (final / "nested" / "payload").read_bytes() == b"fixture updated content"

@@ -40,6 +40,7 @@ _MARKER_NAME = re.compile(r"\.seedsync-retirement-[0-9a-f]{64}\.json")
 _NATIVE_PENDING_NAME = re.compile(r"\.seedsync-retirement-native-([0-9a-f]{64})-[0-9a-f]{64}\.pending")
 _CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 NATIVE_DIRECTORY_MANIFEST_LIMIT = 128
+MAX_COPY_RECOVERY_FINAL_ENTRIES = 2048
 
 
 class RetirementRecord(TypedDict):
@@ -470,7 +471,7 @@ class PreparedCopyRecovery:
     def confirm_bounded(self, layout_is_disjoint: Callable[[], bool]) -> bool | None:
         """A larger tree stays on the legacy route, independently of a failed proof."""
         try:
-            return self.confirm(max_entries=NATIVE_DIRECTORY_MANIFEST_LIMIT, layout_is_disjoint=layout_is_disjoint)
+            return self.confirm(max_entries=MAX_COPY_RECOVERY_FINAL_ENTRIES, layout_is_disjoint=layout_is_disjoint)
         except _CopyRecoveryTreeLimit:
             return None
 
@@ -568,7 +569,8 @@ def prepare_copy_recovery(
 
     def verify_final() -> None:
         entries.clear()
-        if source_tree_snapshot(destination, max_entries=NATIVE_DIRECTORY_MANIFEST_LIMIT,
+        limit = MAX_COPY_RECOVERY_FINAL_ENTRIES if detached else NATIVE_DIRECTORY_MANIFEST_LIMIT
+        if source_tree_snapshot(destination, max_entries=limit,
                                 observed=entries).hex() != record["final_snapshot"]:
             raise OSError(errno.EAGAIN, "retirement publication identity changed", dst)
         require_entries_current()
@@ -1159,18 +1161,36 @@ class SourceTreeDigest:
         return SourceTreeWitness(root, self._snapshot.digest(), self._claim.digest())
 
 
-def _read_source_tree(path: str, record: Callable[[str, os.stat_result, str | None], None]) -> os.stat_result:
-    def visit(candidate: str, relative: str) -> os.stat_result:
+def _read_source_tree(
+        path: str, record: Callable[[str, os.stat_result, str | None], None], *, max_entries: int | None = None,
+) -> os.stat_result:
+    # Charge discovered children before sorting. The proof and pending work
+    # share one entry budget even for a single very wide directory.
+    remaining = max_entries - 1 if max_entries is not None else None
+    if remaining is not None and remaining < 0:
+        raise _CopyRecoveryTreeLimit()
+    pending = [(path, ".")]
+    root = None
+    while pending:
+        candidate, relative = pending.pop()
         info = os.lstat(candidate)
+        if root is None:
+            root = info
         target = os.readlink(candidate) if stat.S_ISLNK(info.st_mode) else None
         record(relative, info, target)
         if stat.S_ISDIR(info.st_mode):
             with os.scandir(candidate) as entries:
-                for entry in sorted(entries, key=lambda item: item.name):
-                    visit(entry.path, os.path.join(relative, entry.name))
-        return info
-
-    return visit(path, ".")
+                names = []
+                for entry in entries:
+                    if remaining is not None:
+                        if remaining == 0:
+                            raise _CopyRecoveryTreeLimit()
+                        remaining -= 1
+                    names.append(entry.name)
+            pending.extend((os.path.join(candidate, name), os.path.join(relative, name))
+                           for name in sorted(names, reverse=True))
+    assert root is not None
+    return root
 
 
 def source_tree_snapshot(
@@ -1181,16 +1201,11 @@ def source_tree_snapshot(
     digest = hashlib.sha256()
 
     def record(relative: str, info: os.stat_result, target: str | None) -> None:
-        nonlocal max_entries
-        if max_entries is not None:
-            if max_entries <= 0:
-                raise _CopyRecoveryTreeLimit()
-            max_entries -= 1
         if observed is not None:
             observed.append((path if relative == "." else os.path.join(path, relative), file_stamp(info)))
         digest.update(retirement_entry(relative, info, target, ignore_root_ctime=ignore_root_ctime))
 
-    _read_source_tree(path, record)
+    _read_source_tree(path, record, max_entries=max_entries)
     return digest.digest()
 
 
