@@ -17,7 +17,7 @@ from typing import Callable, Optional, Protocol, Tuple, cast
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
-from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, StagingArtifactWitness
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, StagingArtifactWitness, is_lftp_artifact
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .placement_namespace import (
     PRIVATE_COLLISION_ARTIFACT, can_copy_instead_of_link, file_stamp, is_no_replace_capability_error,
@@ -26,7 +26,7 @@ from .placement_namespace import (
 from .retirement_journal import PreparedNativeRename
 from .placement_observation import _MoveMutationTracker, publication_clock, publication_elapsed, publication_timing
 from .private_move_copy import PreparedMoveCopy
-from .retry_root_proof import RetryStageCopy
+from .retry_root_proof import RetryStageCopy, RetryStageRename
 from .storage_geometry import linux_mountinfo_roots, move_path_parts, path_is_within
 
 
@@ -978,9 +978,20 @@ def publish_temporary_no_replace(
     os.unlink(temporary_path)
 
 
+def _require_retry_stage_rename(src: str, dst: str, proof: RetryStageRename) -> None:
+    try:
+        proof.directories.require_current()
+    except StagingArtifactBlocked as error:
+        raise MovePublicationDeferred() from error
+    if (not same_path_identity(os.path.dirname(dst), proof.final_parent) or
+            has_linux_mountpoint_at_or_below(src)):
+        raise MovePublicationDeferred()
+
+
 def rename_owned_directory(
         src: str, dst: str,
         mutation_tracker: Optional[_MoveMutationTracker] = None,
+        *, retry_stage: RetryStageRename | None = None,
 ) -> Optional[OSError]:
     """Move a real directory over our empty, exclusively created directory.
 
@@ -1049,6 +1060,8 @@ def rename_owned_directory(
                 not same_path_identity(source_parent, os.fstat(source_parent_fd)):
             raise OSError(errno.EAGAIN, "directory move source or confinement changed")
         try:
+            if retry_stage is not None:
+                _require_retry_stage_rename(src, dst, retry_stage)
             os.rename(source_name, destination_name,
                       src_dir_fd=source_parent_fd, dst_dir_fd=destination_parent_fd)
         except OSError as error:
@@ -1127,6 +1140,7 @@ def _attempt_no_replace(
 def rename_staging_no_replace(
         src: str, dst: str,
         mutation_tracker: Optional[_MoveMutationTracker] = None,
+        *, retry_stage: RetryStageRename | None = None,
 ) -> Optional[OSError]:
     """Try strict native rename, then the explicitly bounded directory move."""
     enabled = mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled()
@@ -1144,6 +1158,8 @@ def rename_staging_no_replace(
 
     started = publication_clock(enabled)
     try:
+        if retry_stage is not None:
+            _require_retry_stage_rename(src, dst, retry_stage)
         unavailable = strict_placement_rename(src, dst)
     except OSError as error:
         record("native_no_replace", 1, started, error, "failed", False)
@@ -1158,7 +1174,10 @@ def rename_staging_no_replace(
         return unavailable
     started = publication_clock(enabled)
     try:
-        unavailable = rename_owned_directory(src, dst, mutation_tracker)
+        if retry_stage is None:
+            unavailable = rename_owned_directory(src, dst, mutation_tracker)
+        else:
+            unavailable = rename_owned_directory(src, dst, mutation_tracker, retry_stage=retry_stage)
     except BaseException as error:
         record("owned_directory_reservation", 2, started, error, "failed", False)
         raise
@@ -1187,6 +1206,7 @@ def _try_publish_native_stage(
         native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
         *, defer_native_settlement: bool = False, prepared_native: PreparedNativeRename | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
+        retry_stage: RetryStageRename | None = None,
 ) -> OSError | None:
     record = partial(_record_publication, tracker, src, dst, parent)
     try:
@@ -1202,7 +1222,19 @@ def _try_publish_native_stage(
         # the source inode. Use the independent manifest only on the legacy route.
         manifest = publication_tree_manifest(src) if intent is None else None
         if intent is None:
-            unavailable = _attempt_no_replace(lambda: rename_staging_no_replace(src, dst, tracker), boundary)
+            if retry_stage is not None and any(
+                    kind == stat.S_IFLNK or (
+                        kind != stat.S_IFDIR and is_lftp_artifact(
+                            relative, retry_stage.artifacts.remote_leaf_exists,
+                        )
+                    )
+                    for relative, kind, _, _, _, _ in manifest
+            ):
+                raise MovePublicationDeferred()
+            operation = partial(rename_staging_no_replace, src, dst, tracker)
+            if retry_stage is not None:
+                operation = partial(operation, retry_stage=retry_stage)
+            unavailable = _attempt_no_replace(operation, boundary)
         else:
             def rename(*, require_single_link: bool = False) -> OSError | None:
                 if retirement_journal.path_exists(dst):
@@ -1310,7 +1342,7 @@ def publish_staging_no_replace(
         prepared_native: PreparedNativeRename | None = None,
         rejected_native: OSError | None = None,
         submit_native_rename: NativeChildRenameSubmission | None = None,
-        captured_stage: RetryStageCopy | None = None,
+        captured_stage: RetryStageCopy | RetryStageRename | None = None,
 ) -> None:
     """Publish staging content once; preserve src on collision or failure.
 
@@ -1339,9 +1371,11 @@ def publish_staging_no_replace(
         stat.S_ISDIR(source_kind) or stat.S_ISREG(source_kind)
     ) and callable(private_copy_root) else None
     copy_owner = cast(PreparedCopyBoundary, automatic_move_boundary) if isinstance(prepared_root, str) else None
-    if captured_stage is not None and (copy_owner is None or rejected_native is not None or
-                                       file_stamp(source_stat) != file_stamp(captured_stage.witness.root_stat) or
-                                       not same_path_identity(prepared_root, captured_stage.final_parent)):
+    captured_copy = captured_stage if isinstance(captured_stage, RetryStageCopy) else None
+    captured_rename = captured_stage if isinstance(captured_stage, RetryStageRename) else None
+    if captured_copy is not None and (copy_owner is None or rejected_native is not None or
+                                      file_stamp(source_stat) != file_stamp(captured_copy.witness.root_stat) or
+                                      not same_path_identity(prepared_root, captured_copy.final_parent)):
         raise MovePublicationDeferred()
     journal_eligible = retirement is not None and (
         source_kind is None or stat.S_ISREG(source_kind) or stat.S_ISDIR(source_kind)
@@ -1370,7 +1404,7 @@ def publish_staging_no_replace(
                             operation=operation, side=side)
 
     try:
-        use_private_route = captured_stage is not None or (
+        use_private_route = captured_copy is not None or (
             copy_owner is not None and (copy_owner.owns_prepared_copy(src, dst) is True or
                                         source_stat.st_dev != os.stat(destination_parent).st_dev)
         )
@@ -1389,6 +1423,7 @@ def publish_staging_no_replace(
             src, dst, destination_parent, mutation_tracker, automatic_move_boundary, native_retirement,
             defer_native_settlement=defer_native_settlement, prepared_native=prepared_native,
             submit_native_rename=submit_native_rename if source_kind is not None and source_stat.st_nlink == 1 else None,
+            retry_stage=captured_rename,
         )
         if native_error is None:
             return
@@ -1414,7 +1449,9 @@ def publish_staging_no_replace(
             return
 
     observe("reserve_start", operation="reserve", side="destination_parent")
-    stage_witness = captured_stage.witness if captured_stage is not None else retirement_journal.source_tree_witness(src)
+    stage_witness = captured_copy.witness if captured_copy is not None else retirement_journal.source_tree_witness(src)
+    if captured_rename is not None:
+        _require_retry_stage_rename(src, dst, captured_rename)
     source_stat = stage_witness.root_stat
     temporary_root: Optional[str] = None
     prepared_copy: Optional[PreparedMoveCopy] = None
