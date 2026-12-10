@@ -4054,6 +4054,11 @@ class _ProgressiveScanAccumulator:
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool:
         return bool(self.__move_invalidations_by_root.get((path_pair_id, root_name)))
 
+    def awaits_post_move_scan(self, path_pair_id: Optional[str], root_name: str) -> bool:
+        entries = self.__move_invalidations_by_root.get((path_pair_id, root_name), {})
+        return any(state == "committed" and completed_at is not None
+                   for _, state, completed_at in entries.values())
+
     def begin_root_invalidation(
             self, path_pair_id: Optional[str], root_name: str, generation: int,
     ) -> Optional[int]:
@@ -15446,6 +15451,20 @@ class ModelUpdater(_ControllerCoreAccess):
                 for diff in timed_model_diff_application():
                     old_file = getattr(diff, "old_file", None)
                     new_file = getattr(diff, "new_file", None)
+                    if (diff.change == ModelDiff.Change.UPDATED and old_file is not None and new_file is not None
+                            and old_file.state == ModelFile.State.DOWNLOADED and old_file.complete_local_coverage
+                            and new_file.is_dir and new_file.state == ModelFile.State.DEFAULT
+                            and not new_file.complete_local_coverage and not new_file.explicitly_stopped
+                            and new_file.remote_present and old_file.remote_present
+                            and new_file.remote_size == old_file.remote_size
+                            and new_file.remote_modified_timestamp == old_file.remote_modified_timestamp
+                            and new_file.file_id in controller._Controller__current_process_final_publication_file_ids
+                            and new_file.file_id in persist.final_move_succeeded_file_names
+                            and isinstance(local_accumulator, _ProgressiveScanAccumulator)
+                            and local_accumulator.awaits_post_move_scan(new_file.path_pair_id, new_file.name)):
+                        # The completed move still fences the old Local result.
+                        # Retain the committed row until its post-move scan arrives.
+                        continue
                     raw_old_state = "unknown"
                     raw_candidate_state = "unknown"
                     floor_disposition = "none"
