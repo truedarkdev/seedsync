@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 import errno
 import math
@@ -18,6 +18,7 @@ from system import SystemFile
 
 from .queue_admission import QueueSubmission
 from .queue_trace import dispatch_fields
+from .scan.authority import PairId, ScanToken
 
 
 class FileResumePermission(Enum):
@@ -113,6 +114,74 @@ class StartupStageListing:
         if self.path != path or _stage_directory_identity(path) != self.identity:
             raise OSError(errno.EAGAIN, "Startup staging directory changed before recovery")
         return list(self.names)
+
+
+@dataclass(frozen=True)
+class StartupStageBinding:
+    path: str
+    refresh_generation: int | None
+    local_scanner: tuple[object, str | None, int | None]
+    remote_scanner: tuple[object, ScanToken | None]
+    local_token: ScanToken | None = field(compare=False)
+    eligible: bool = field(compare=False)
+    saved_folders: frozenset[str] = field(compare=False)
+
+
+@dataclass
+class _StageRead:
+    requested: StartupStageBinding
+    reading: tuple[StartupStageBinding, Future[StartupStageListing]] | None = None
+
+
+class StartupStageReads:
+    """Keep staged directory reads scoped to their startup recovery authority."""
+
+    _MAX_ACTIVE_READS = 2
+
+    def __init__(self) -> None:
+        self._work: dict[PairId, _StageRead] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._work)
+
+    def request(self, pair_id: PairId, binding: StartupStageBinding) -> None:
+        if pair_id in self._work:
+            self._work[pair_id].requested = binding
+        else:
+            self._work[pair_id] = _StageRead(binding)
+
+    def advance(
+            self, current_binding: Callable[[PairId], StartupStageBinding | None], wake: Callable[[], None],
+    ) -> dict[PairId, StartupStageListing | OSError]:
+        ready: dict[PairId, StartupStageListing | OSError] = {}
+        waiting: list[_StageRead] = []
+        active = 0
+        for pair_id, work in tuple(self._work.items()):
+            reading = work.reading
+            if reading is not None and not reading[1].done():
+                active += 1
+                continue
+            current = current_binding(pair_id)
+            if current is None or current != work.requested:
+                del self._work[pair_id]
+                continue
+            # Local scan churn can postpone adoption without restarting the read.
+            if not current.eligible or current.local_token != work.requested.local_token:
+                continue
+            if reading is not None and reading[0] == current and reading[0].saved_folders <= current.saved_folders:
+                del self._work[pair_id]
+                try:
+                    ready[pair_id] = reading[1].result()
+                except OSError as error:
+                    ready[pair_id] = error
+                continue
+            work.requested = current
+            waiting.append(work)
+        # A blocked read retains its slot while a second pair can advance.
+        for work in waiting[:self._MAX_ACTIVE_READS - active]:
+            binding = work.requested
+            work.reading = (binding, start_startup_stage_listing(binding.path, wake, binding.saved_folders))
+        return ready
 
 
 def start_startup_stage_listing(

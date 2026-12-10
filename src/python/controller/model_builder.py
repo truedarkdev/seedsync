@@ -7,7 +7,7 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Set, Tuple, cast
 import math
 import json
 import re
@@ -580,10 +580,14 @@ class ModelBuilder:
         if local_sources_changed or inventory is None or inventory.state != "up_to_date":
             self.record_local_inventory_completion({path_pair_id})
 
-    def remote_source_roots_snapshot(self) -> tuple[SystemFile, ...]:
-        """Return an on-demand ownership-census snapshot of remote roots."""
+    def remote_source_roots_snapshot(
+            self, pair_ids: Optional[AbstractSet[Optional[str]]] = None,
+    ) -> tuple[SystemFile, ...]:
+        """Return the retained remote roots for the requested recovery scopes."""
         return tuple(
-            file for files in self.__remote_files_by_pair.values() for file in files.values()
+            file for pair_id, files in self.__remote_files_by_pair.items()
+            if pair_ids is None or pair_id in pair_ids
+            for file in files.values()
         )
 
     def __invalidate_cache(

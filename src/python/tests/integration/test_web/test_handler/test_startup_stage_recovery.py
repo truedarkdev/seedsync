@@ -203,9 +203,9 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                             selected_scan(pair, scanners[1])
                         controller.process()
                         assert not controller.is_path_pair_reconciled(pair)
-                        work = controller._Controller__updater._ModelUpdater__startup_stage_work[pair]
+                        reads = controller._Controller__updater._ModelUpdater__startup_stage_reads
                         release.set()
-                        work.reading[1].result(timeout=2)
+                        reads._work[pair].reading[1].result(timeout=2)
                         controller.process()
                         assert pair not in recovered and a_queue_count() == 0
                         selected_scan(pair, scanners[1])

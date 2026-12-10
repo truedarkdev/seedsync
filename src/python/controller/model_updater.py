@@ -26,7 +26,6 @@ from functools import cache
 from itertools import islice
 from types import SimpleNamespace
 from enum import Enum
-from concurrent.futures import Future
 from threading import Lock, RLock, get_ident
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
@@ -149,7 +148,7 @@ from .scan.source_settlement import (
     OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
     collect_local_root_sources, completed_pair_sources,
 )
-from .startup_resume import StartupStageListing, start_startup_stage_listing
+from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
 from .private_move_copy import PreparedMoveCopy
@@ -4465,27 +4464,9 @@ def _unaffected_local_proofs_match(builder, selected_pair, retained, candidate):
     return old_directories == new_directories and regular_current
 
 
-@dataclass(frozen=True)
-class _StartupStageBinding:
-    path: str
-    refresh_generation: Optional[int]
-    local_scanner: tuple[object, Optional[str], Optional[int]]
-    remote_scanner: tuple[object, Optional[ScanToken]]
-    local_token: Optional[ScanToken] = field(compare=False)
-    eligible: bool = field(compare=False)
-    saved_folders: frozenset[str] = field(compare=False)
-
-
-@dataclass
-class _StartupStageWork:
-    requested: _StartupStageBinding
-    reading: Optional[tuple[_StartupStageBinding, Future[StartupStageListing]]] = None
-
-
 class ModelUpdater(_ControllerCoreAccess):
     """Runs the per-tick model update loop for a controller instance."""
 
-    _MAX_STARTUP_STAGE_READS = 2
     # LFTP persists pget checkpoints every two seconds. Keep the active
     # scanner responsive to that cadence without changing the user's normal
     # scan interval or waking it on every controller tick.
@@ -4518,7 +4499,7 @@ class ModelUpdater(_ControllerCoreAccess):
         self.__child_reconcile_requested_this_cycle: set[str] = set()
         self.__remote_refresh_overlay = RemoteRefreshOverlay()
         self.__startup_local_refresh_remote_tokens: dict[str, tuple[str, int]] = {}
-        self.__startup_stage_work: dict[Optional[str], _StartupStageWork] = {}
+        self.__startup_stage_reads = StartupStageReads()
         self.__malformed_status_rechecks: dict[str, _MalformedStatusRecheck] = {}
         self.__active_scan_observed_session: Optional[str] = None
         self.__active_scan_observed_generation = -1
@@ -4553,7 +4534,7 @@ class ModelUpdater(_ControllerCoreAccess):
         token = accumulator.completed_pair_token(pair_id)
         return token if self._current_pair_scan_token(process, pair_id, token) else None
 
-    def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[_StartupStageBinding]:
+    def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[StartupStageBinding]:
         controller = self._controller
         if (pair_id in controller._Controller__startup_recovered_path_pair_ids
                 or getattr(controller, "_Controller__path_pair_refresh_requested", False)):
@@ -4575,18 +4556,11 @@ class ModelUpdater(_ControllerCoreAccess):
         # A scoped Local scan authorizes apply. Its generation does not bind
         # the Stage listing. Legacy recovery retains its generation binding.
         legacy_generation = local_token[1] if pair_id is None and local_token is not None else None
-        return _StartupStageBinding(
+        return StartupStageBinding(
             path, getattr(controller, "_Controller__path_pair_refresh_generation", None),
             (local, scan_session_token(local), legacy_generation), (remote, remote_token), local_token, eligible,
             controller._startup_recovery_saved_folders(pair_id),
         )
-
-    def __request_startup_stage_read(self, pair_id: Optional[str], binding: _StartupStageBinding) -> None:
-        work = self.__startup_stage_work.get(pair_id)
-        if work is None:
-            self.__startup_stage_work[pair_id] = _StartupStageWork(binding)
-        else:
-            work.requested = binding
 
     def __request_startup_recovery(self, roots: list[SystemFile], scopes: set[Optional[str]]) -> None:
         controller = self._controller
@@ -4600,50 +4574,18 @@ class ModelUpdater(_ControllerCoreAccess):
             if pair_id not in has_source or stage_path(pair_id) is None:
                 immediate.add(pair_id)
             elif (binding := self.__startup_stage_binding(pair_id)) is not None and binding.eligible:
-                self.__request_startup_stage_read(pair_id, binding)
+                self.__startup_stage_reads.request(pair_id, binding)
         if immediate:
             controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=immediate, stage_listings={})
 
     def __advance_startup_stage_reads(self) -> None:
         controller = self._controller
-        stage_work = self.__startup_stage_work
-        active = 0
-        ready: dict[Optional[str], StartupStageListing | OSError] = {}
-        to_start: list[_StartupStageWork] = []
-        for pair_id, work in tuple(stage_work.items()):
-            reading = work.reading
-            if reading is not None and not reading[1].done():
-                active += 1
-                continue
-            current = self.__startup_stage_binding(pair_id)
-            if current is None or current != work.requested:
-                del stage_work[pair_id]
-                continue
-            # Keep the read through Local scan churn and wait for startup's
-            # scan gate to admit the current completed Local observation.
-            if not current.eligible or current.local_token != work.requested.local_token:
-                continue
-            # Every subtree skipped by the reader still needs a saved folder owner.
-            if reading is not None and reading[0] == current and reading[0].saved_folders <= current.saved_folders:
-                del stage_work[pair_id]
-                try:
-                    ready[pair_id] = reading[1].result()
-                except OSError as error:
-                    ready[pair_id] = error
-                continue
-            work.requested = current
-            to_start.append(work)
-        # A hung filesystem read keeps its slot. A second pair can
-        # enumerate independently, and Controller never waits for either.
-        for work in to_start[:self._MAX_STARTUP_STAGE_READS - active]:
-            binding = work.requested
-            work.reading = (binding, start_startup_stage_listing(
-                binding.path, controller.wake_process, binding.saved_folders,
-            ))
+        ready = self.__startup_stage_reads.advance(self.__startup_stage_binding, controller.wake_process)
         if ready:
-            roots = controller._Controller__model_builder.remote_source_roots_snapshot()
+            scopes = set(ready)
+            roots = controller._Controller__model_builder.remote_source_roots_snapshot(scopes)
             controller._Controller__recover_interrupted_downloads(
-                [root for root in roots if root.path_pair_id in ready], path_pair_ids=set(ready), stage_listings=ready,
+                list(roots), path_pair_ids=scopes, stage_listings=ready,
             )
 
     def __request_startup_local_refresh(self, pair_id: Optional[str], builder: ModelBuilder) -> bool:
@@ -7115,7 +7057,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 child_candidate_trace_enabled=child_candidate_trace_enabled,
                 child_candidate_events=child_candidate_events,
             )
-            if self.__startup_stage_work:
+            if self.__startup_stage_reads:
                 self.__advance_startup_stage_reads()
             succeeded = True
             return result
@@ -13636,7 +13578,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     recovery_scopes.add(pair_id)
             if recovery_scopes:
                 self.__request_startup_recovery(
-                    [root for root in model_builder.remote_source_roots_snapshot() if root.path_pair_id in recovery_scopes],
+                    list(model_builder.remote_source_roots_snapshot(recovery_scopes)),
                     recovery_scopes,
                 )
 
