@@ -154,6 +154,8 @@ from .scan.source_settlement import (
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
 from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
+from .placement_completion import DownloadCompletion, commit_terminal_markers
+from .settled_copy_recovery import CopyRecoverySource
 from .private_move_copy import PreparedMoveCopy
 
 
@@ -3599,6 +3601,12 @@ class _AutomaticMoveBoundary:
 
     def directory_recovery_attempt(self) -> Optional[MoveCopyAttempt]:
         return self.__private_copy if self.__file.is_dir else None
+
+    def directory_recovery_source(self) -> CopyRecoverySource | None:
+        published = self.__snapshot[6]
+        if not self.__file.is_dir or not published[0] or published[2] is None or self.__requires_pending_regular:
+            return None
+        return CopyRecoverySource(published[1], self.__file.remote_size, self.__file.remote_modified_timestamp)
 
     def active_scratch_directory(self) -> Optional[str]:
         return self.__private_copy.scratch_directory() if self.__private_copy else None
@@ -11311,18 +11319,14 @@ class ModelUpdater(_ControllerCoreAccess):
                         file_id for file_id, failures in persist.move_failure_counts.items()
                         if failures >= controller._Controller__MAX_MOVE_FAILURES
                     })
-                    if final_move_succeeded:
-                        persist.final_move_succeeded_file_names.add(file.file_id)
-                        persist.resume_source_identities.pop(file.file_id, None)
-                    else:
-                        persist.final_move_succeeded_file_names.discard(file.file_id)
+                    outcome = DownloadCompletion.PLACED if final_move_succeeded else DownloadCompletion.LOCAL
+                    inserted = commit_terminal_markers(persist, file.file_id, outcome)
                     controller._sync_final_move_succeeded_files_to_model()
                     if final_move_succeeded:
                         controller._mark_successful_final_move_handoff(file.file_id)
                     if current_process_publication:
                         controller._mark_current_process_final_publication(file.file_id)
-                    if file.file_id not in persist.downloaded_file_names:
-                        persist.downloaded_file_names.add(file.file_id)
+                    if inserted:
                         if file.parent is None:
                             controller._record_completion_scan_join_breadcrumb(
                                 file.file_id, "downloaded_marker_added",

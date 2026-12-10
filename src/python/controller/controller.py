@@ -60,6 +60,8 @@ from .placement_boundary import (
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
     PlacementControls as _PlacementControls, PlacementFence as _PlacementFence,
 )
+from .placement_completion import DownloadCompletion, commit_terminal_markers
+from .settled_copy_recovery import CopyRecoveryPaths, CopyRecoverySource, SettledCopyRecovery
 from .placement_commands import (
     PlacementCommand, PlacementCommandScope, ScopedOwnerOverlap, command_affects_transfer_paths, retry_paths_overlap,
 )
@@ -829,6 +831,12 @@ _RETIREMENT_CLEANUP_REASONS = frozenset((
 ))
 
 
+class _PlacementHistory(Enum):
+    RETAIN = "retain"
+    CLEAR_EXTRACTED = "clear_extracted"
+    PROJECT = "project"
+
+
 class Controller:
     """
     Top-level class that controls the behaviour of the app
@@ -1544,6 +1552,7 @@ class Controller:
                                            if controller_persist_path is not None else persist_controller_state)
         self.__folder_queue_writer: ThreadPoolExecutor | None = None
         self.__pending_folder_queue_writes: dict[str, _PendingFolderIntentWrite] = {}
+        self.__settled_copy_recovery = SettledCopyRecovery()
         self.logger = context.logger.getChild("Controller")
         self.__process_wake_condition = Condition()
         self.__process_wake_generation = 0
@@ -4345,6 +4354,7 @@ class Controller:
             *, pending_completion_scope: Optional[str] = None,
             ignored_pending_completion_file_id: Optional[str] = None,
             ignored_move_attempt: Optional[_ManualRetryMove[Controller.Command]] = None,
+            ignored_deferred_move_file_id: Optional[str] = None,
             publication_controls: Optional[_PlacementControls] = None) -> set[str]:
         """Snapshot parent-owned dispatch and worker state without reading subprocess queues."""
         file_ids: set[str] = set()
@@ -4372,7 +4382,8 @@ class Controller:
         with self.__move_attempt_lock if publication_controls is None else nullcontext():
             pending_ids = {file_id for file_id, owner in self.__move_attempt_reservations.items()
                            if ignored_move_attempt is None or owner is not ignored_move_attempt}
-            pending_ids.update(self.__deferred_move_file_ids)
+            pending_ids.update(file_id for file_id in self.__deferred_move_file_ids
+                               if file_id != ignored_deferred_move_file_id)
             pending_ids.update(self.__pending_auto_purge_file_ids)
         file_ids.update(file_id for file_id in pending_ids if self.__file_id_targets_path_pair(file_id, pair_id))
         for status in self.__last_lftp_statuses or []:
@@ -4477,6 +4488,7 @@ class Controller:
         return (self.__path_pair_refresh_completed_generation >= self.__path_pair_refresh_generation and
                 (retirement is None or retirement.available()) and
                 (native_children is None or not native_children.has_rename_permits()) and
+                not self.__settled_copies.projection_due and
                 not self.__copy_marker_commit_scopes() and
                 not any(move.retirement_admitted for move in self.__manual_retry_moves()))
 
@@ -5024,6 +5036,7 @@ class Controller:
             stage_timer.switch(DURATION_MODEL_UPDATE)
             self.__sync_private_move_copies()
             self.__recover_native_child_renames(native_publications)
+            self.__project_automatic_copy_recoveries(native_publications)
             trace = getattr(self.__context, "breadcrumb_trace", None)
             diagnostic_roots = (self.__incoming_recovery_downloading_roots()
                                 if _breadcrumb_effectively_enabled(trace, QUEUE_LIFECYCLE_CATEGORY, "info")
@@ -5091,6 +5104,7 @@ class Controller:
             self.__command_processes.begin_close(self.__command_state_lock(), self.__clear_cancelled_delete_stop)
         with self.__work_state_lock:
             self.__native_children.stop_admitting()
+            self.__settled_copies.close()
         self.__close_folder_queue_writes()
         lock_monitor = getattr(self, "_Controller__lock_monitor", None)
         if lock_monitor is not None:
@@ -7785,10 +7799,15 @@ class Controller:
                     if (path_pair_id is not None and recovery_lane is not None and os.path.basename(name) == name
                             and isinstance(self.__local_scan_process, ScannerProcess)):
                         recovery = self.__check_copy_retirement(
-                            recovery_lane, name, path_pair_id,
-                            (staging_path, final_path), src, dst, journal_path, retirement_context,
+                            recovery_lane, name, path_pair_id, CopyRecoveryPaths(
+                                source=src, final=dst, journal=journal_path, roots=(staging_path, final_path),
+                                context=retirement_context,
+                            ),
+                            automatic_move_boundary.directory_recovery_source(),
                         )
                         if recovery is not None:
+                            if recovery.published:
+                                return Controller.MoveFromStagingResult.DEFERRED
                             operation = recovery.confirm
                     if automatic_move_boundary.publish_no_replace(lambda: result_holder.append(operation())) is not True:
                         return Controller.MoveFromStagingResult.DEFERRED
@@ -8173,10 +8192,10 @@ class Controller:
         return path, context
 
     def __check_copy_retirement(
-            self, lane: MoveCopyAttempt, name: str, pair_id: str, roots: tuple[str, str], source: str, final: str,
-            path: str, context: list,
+            self, lane: MoveCopyAttempt, name: str, pair_id: str, paths: CopyRecoveryPaths,
+            publication_source: CopyRecoverySource | None,
     ) -> retirement_journal.PreparedCopyRecovery | None:
-        scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *roots))
+        scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *paths.roots))
         fence = self._placement_fence(scope)
         file_id = fence.child_id
         idle_statuses = self.__last_lftp_statuses
@@ -8184,30 +8203,38 @@ class Controller:
         scanner_session = scanner.session_token
         peers = tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
                       for root in (self.__get_staging_path(key), pair.local_path))
+        if self.__has_copy_recovery_resume_owner(scope):
+            publication_source = None
+        remote_scanner = self.__remote_scan_process
+        remote_session = remote_scanner.session_token
+        tokens = self.__scan_authority_tokens
+        scan_receipt = tuple(tokens[side].get(pair_id) for side in ("local", "remote"))
 
-        def current(proof: retirement_journal.PreparedCopyRecovery, controls: Optional[_PlacementControls]) -> bool:
+        def layout_is_disjoint() -> bool:
+            return retry_root_layout_is_disjoint(name, *paths.roots, peers, self.__linux_mountinfo_roots())
+
+        def current(controls: Optional[_PlacementControls]) -> bool:
             if controls is None:
                 raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery permit busy")
             return (len(controls.queued) <= 64 and fence.is_current()
                     and not controls.stopped(name, pair_id) and not controls.overlaps(scope)
                     and self.__lftp_idle_status_authoritative and self.__last_lftp_statuses is idle_statuses
-                    and self.__local_scan_process is scanner and scanner.session_token == scanner_session
-                    and proof.namespace_is_current())
+                    and self.__local_scan_process is scanner and scanner.session_token == scanner_session)
 
         def accept(proof: retirement_journal.PreparedCopyRecovery) -> bool:
             with self.__try_placement_commit() as controls:
-                return current(proof, controls)
+                return current(controls) and proof.namespace_is_current()
 
         @contextmanager
         def commit(proof: retirement_journal.PreparedCopyRecovery, install: Callable[[], None]) -> Iterator[None]:
             with self.__try_placement_commit() as controls:
-                if not current(proof, controls):
-                    raise OSError(errno.EAGAIN, "copy recovery authority changed", path)
+                if not current(controls) or not proof.namespace_is_current():
+                    raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
                 reservations = self.__move_attempt_reservations
                 if file_id in reservations or any(
                         self.__move_scope_overlaps(scope, other) or self.__move_scope_overlaps(owner, file_id)
                         for other, owner in reservations.items()):
-                    raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", path)
+                    raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", paths.journal)
                 install()
                 reservations[file_id] = scope
             try:
@@ -8215,18 +8242,80 @@ class Controller:
             finally:
                 self._release_move_attempt(file_id, scope)
 
-        binding = (roots, source, final, path, context, fence.refresh_generation, fence.lifecycle_epochs,
-                   (id(idle_statuses), idle_statuses), scanner_session)
-        read = partial(retirement_journal.prepare_copy_recovery, source, final, path, context, roots, accept, commit,
-                       lambda: retry_root_layout_is_disjoint(name, *roots, peers, self.__linux_mountinfo_roots()))
-        future = lane.check_copy_recovery(binding, read)
-        if future is None:
-            raise OSError(errno.EAGAIN, "copy retirement proof pending", path)
+        def publish(proof: retirement_journal.PreparedCopyRecovery) -> bool:
+            assert publication_source is not None
+            with self.__try_placement_commit() as controls:
+                return (controls is not None and current(controls) and self.__remote_scan_process is remote_scanner
+                        and remote_scanner.session_token == remote_session
+                        and tuple(self.__scan_authority_tokens[side].get(pair_id) for side in ("local", "remote")) == scan_receipt
+                        and lane.available() and proof.namespace_is_current()
+                        and self.__commit_automatic_copy_recovery(fence, controls, publication_source, paths))
+
+        binding = (paths, fence.refresh_generation, fence.lifecycle_epochs,
+                   (id(idle_statuses), idle_statuses), scanner_session, remote_session, scan_receipt, publication_source)
+        return self.__settled_copies.check(
+            lane, binding, paths, accept, commit, layout_is_disjoint, publish if publication_source is not None else None,
+        )
+
+    @property
+    def __settled_copies(self) -> SettledCopyRecovery:
+        owner = getattr(self, "_Controller__settled_copy_recovery", None)
+        if owner is None:
+            self.__settled_copy_recovery = owner = SettledCopyRecovery()
+        return owner
+
+    def __commit_automatic_copy_recovery(
+            self, fence: _PlacementFence, controls: _PlacementControls, publication_source: CopyRecoverySource,
+            paths: CopyRecoveryPaths,
+    ) -> bool:
+        """Commit the exact no-payload result. The ordinary Controller turn projects it."""
+        file_id, scope, persist = fence.child_id, fence.scope, self.__persist
+        if (scope.pair_id in self.__path_pair_relocation_reservations
+                or self.__has_copy_recovery_resume_owner(scope)
+                or self.__native_children.unresolved_root(scope.pair_id, scope.root)
+                or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
+                or any(scope.overlaps_path(other) or self.__move_scope_overlaps(owner, file_id)
+                       for other, owner in self.__move_attempt_reservations.items())):
+            return False
+        if not self.__model_lock.acquire(blocking=False):
+            return False
         try:
-            return future.result()
-        except retirement_journal.CopyRecoveryPermitUnavailable:
-            lane.check_copy_recovery(binding, read)
-            raise
+            published, job = self.__model.published_file_with_job_identity(file_id)
+            if published is None or not publication_source.matches(published, job):
+                return False
+            if any(scope.overlaps_path(value) for value in self.__path_pair_busy_file_ids_locked(
+                    scope.pair_id, ignored_pending_completion_file_id=file_id,
+                    ignored_deferred_move_file_id=file_id, publication_controls=controls,
+            )):
+                return False
+            return self.__settled_copies.commit(persist, fence, self._download_timestamp_clock)
+        finally:
+            self.__model_lock.release()
+
+    def __has_copy_recovery_resume_owner(self, scope: PlacementCommandScope) -> bool:
+        return (any(scope.overlaps_path(file_id) for file_id in self.__persist.folder_resume_intents)
+                or any(scope.overlaps_path(file_id) for file_id in getattr(self, "_Controller__pending_folder_queue_writes", {})))
+
+    def __project_automatic_copy_recoveries(self, publications: list[Callable[[], None]]) -> None:
+        owner = self.__settled_copies
+        if not owner.projection_due:
+            return
+        with self.__work_state_lock, self.__model_lock:
+            with self.__path_pair_refresh_lock:
+                projections = owner.take_projection(self.__persist)
+            for fence in projections:
+                file_id = fence.child_id
+                try:
+                    file = self.__model.get_file(file_id)
+                except ModelError:
+                    file = ModelFile(fence.scope.root, True)
+                    file.path_pair_id = fence.scope.pair_id
+                self._clear_move_retry_state(file_id, clear_failure_marker=False)
+                ModelUpdater._clear_pending_completion_progress_floor(self, file_id)
+                self.__project_completed_placement(
+                    file, MoveFromStagingResult.COMPLETED, history=_PlacementHistory.PROJECT, request_scans=False,
+                )
+                publications.append(partial(self.__wake_native_active_scan, self.__active_scan_process))
 
     def _has_retirement_journal(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -10872,36 +10961,42 @@ class Controller:
             markers_committed: bool = False,
     ) -> None:
         self._clear_move_retry_state(file.file_id, clear_failure_marker=not markers_committed)
-        if not already_proved_final:
-            if markers_committed:
-                self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
-            elif resume_retirement_handled:
-                self._record_download_completion(file, resume_retirement_handled=True)
-            else:
-                self._record_download_completion(file)
+        history = _PlacementHistory.RETAIN
         if not markers_committed:
-            self.__persist.downloaded_file_names.add(file.file_id)
+            if not already_proved_final:
+                if resume_retirement_handled:
+                    self._record_download_completion(file, resume_retirement_handled=True)
+                else:
+                    self._record_download_completion(file)
+                history = _PlacementHistory.CLEAR_EXTRACTED
+            outcome = (DownloadCompletion.PLACED if result == MoveFromStagingResult.COMPLETED
+                       else DownloadCompletion.ALREADY_PLACED)
+            commit_terminal_markers(self.__persist, file.file_id, outcome)
+        elif not already_proved_final:
+            history = _PlacementHistory.PROJECT
+        self.__project_completed_placement(file, result, history=history, request_scans=request_scans)
+
+    def __project_completed_placement(
+            self, file: ModelFile, result: MoveFromStagingResult, *, history: _PlacementHistory, request_scans: bool,
+    ) -> None:
+        if history is _PlacementHistory.PROJECT:
+            self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
         if file.parent is None:
             self._record_completion_scan_join_breadcrumb(
                 file.file_id, "downloaded_marker_added",
                 {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
             )
-        if not markers_committed:
-            self.__persist.resume_source_identities.pop(file.file_id, None)
         if result == MoveFromStagingResult.COMPLETED:
-            if not markers_committed:
-                self.__persist.final_move_succeeded_file_names.add(file.file_id)
             self._mark_successful_final_move_handoff(file.file_id)
             if request_scans:
                 self._mark_current_process_final_publication(file.file_id)
             else:
                 self.__record_current_process_final_publication(file.file_id)
         self._complete_download_start_lifecycle(file.file_id)
-        if not already_proved_final:
-            if markers_committed:
-                self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
-            else:
-                self.clear_extracted_marker(file)
+        if history is _PlacementHistory.PROJECT:
+            self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
+        elif history is _PlacementHistory.CLEAR_EXTRACTED:
+            self.clear_extracted_marker(file)
         self._discard_pending_completion_admission(file.file_id)
         self.__pending_completion_progress.clear_completed_presentation(file.file_id)
         self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
@@ -10920,7 +11015,7 @@ class Controller:
             file_id for file_id, count in self.__persist.move_failure_counts.items()
             if count >= Controller.__MAX_MOVE_FAILURES
         })
-        if request_scans and not already_proved_final:
+        if request_scans and history is not _PlacementHistory.RETAIN:
             args = (file.path_pair_id,) if file.path_pair_id is not None else ()
             try:
                 force_scan_with_caller(self.__local_scan_process, *args, caller="manual_move_retry")

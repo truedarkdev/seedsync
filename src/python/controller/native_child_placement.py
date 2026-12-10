@@ -705,7 +705,10 @@ class NativeChildRecovery(Generic[_Authority]):
     def overlaps(self, source: str, final: str, ignore: NativeChildPlacement | None = None) -> bool:
         if not self._attempts:
             return False
-        paths = os.path.realpath(source), os.path.realpath(final)
+        return self.overlaps_bound_paths(os.path.realpath(source), os.path.realpath(final), ignore)
+
+    def overlaps_bound_paths(self, source: str, final: str, ignore: NativeChildPlacement | None = None) -> bool:
+        paths = source, final
         return any(move is not ignore and local_path_pairs_overlap(move.custody_paths, paths)
                    for move in (attempt.placement for attempt in self._attempts.values()))
 

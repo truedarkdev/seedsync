@@ -439,7 +439,7 @@ def _bind_copy_recovery(
 
 @dataclass(frozen=True)
 class PreparedCopyRecovery:
-    """A freshly verified v2 directory publication with no payload to retire."""
+    """A bound v2 directory record with no payload to retire."""
 
     source: str
     destination: str
@@ -448,6 +448,8 @@ class PreparedCopyRecovery:
     record: RetirementRecord
     marker_stamp: tuple[int, ...]
     final_stamp: tuple[int, ...]
+    detached_confirmation: bool = False
+    published: bool = False
 
     def namespace_is_current(self) -> bool:
         return (file_stamp(_no_link_stat(self.path)) == self.marker_stamp
@@ -455,12 +457,22 @@ class PreparedCopyRecovery:
                 and roots_proof(self.source, self.destination, self.roots) == self.record["root_authority"]
                 and not path_exists(self.source) and not path_exists(self.record["claim"]))
 
-    def confirm(self) -> bool:
-        # The updater may take the durable receipt long after its worker
-        # checked Final. Keep the final custody proof in the publishing turn.
+    def confirm(self, *, max_entries: int | None = None, layout_is_disjoint: Callable[[], bool] | None = None) -> bool:
+        # Always verify Final in the publishing operation that uses this proof.
+        observed = [] if max_entries is not None else None
         return (self.namespace_is_current()
-                and source_tree_snapshot(self.destination).hex() == self.record["final_snapshot"]
-                and self.namespace_is_current())
+                and source_tree_snapshot(self.destination, max_entries=max_entries,
+                                         observed=observed).hex() == self.record["final_snapshot"]
+                and (layout_is_disjoint is None or layout_is_disjoint())
+                and self.namespace_is_current()
+                and (observed is None or all(file_stamp(os.lstat(path)) == stamp for path, stamp in observed)))
+
+    def confirm_bounded(self, layout_is_disjoint: Callable[[], bool]) -> bool | None:
+        """A larger tree stays on the legacy route, independently of a failed proof."""
+        try:
+            return self.confirm(max_entries=NATIVE_DIRECTORY_MANIFEST_LIMIT, layout_is_disjoint=layout_is_disjoint)
+        except _CopyRecoveryTreeLimit:
+            return None
 
     def settle(
             self, commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
@@ -512,7 +524,7 @@ def prepare_copy_recovery(
         src: str, dst: str, path: str, context: list | None, roots: tuple[str, str],
         accept: Callable[[PreparedCopyRecovery], bool],
         commit: Callable[[PreparedCopyRecovery, Callable[[], None]], ContextManager[None]],
-        layout_is_disjoint: Callable[[], bool],
+        layout_is_disjoint: Callable[[], bool], *, detach_settled_confirmation: bool = False,
 ) -> PreparedCopyRecovery | None:
     """Verify only no-payload directory replays. Other records keep the existing recovery path."""
     marker = _no_link_stat(path)
@@ -537,6 +549,11 @@ def prepare_copy_recovery(
     final = _no_link_stat(destination)
     if not stat.S_ISDIR(final.st_mode):
         raise OSError(errno.EAGAIN, "retirement destination changed", dst)
+    detached = record["phase"] == "settled" and detach_settled_confirmation and layout_is_disjoint()
+    prepared = PreparedCopyRecovery(source, destination, path, roots, record, file_stamp(marker), file_stamp(final),
+                                    detached_confirmation=detached)
+    if detached:
+        return prepared
     entries: list[tuple[str, tuple[int, ...]]] = []
 
     def require_entries_current() -> None:
@@ -559,7 +576,6 @@ def prepare_copy_recovery(
         verify_final()
     except _CopyRecoveryTreeLimit:
         return None
-    prepared = PreparedCopyRecovery(source, destination, path, roots, record, file_stamp(marker), file_stamp(final))
     if record["phase"] == "deleting":
         prepared = prepared.settle(commit, require_rename_current)
     if not accept(prepared):
