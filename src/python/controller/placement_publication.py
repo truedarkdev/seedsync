@@ -56,8 +56,13 @@ class UnpublishedCopyRetry(MovePublicationDeferred):
         self.unavailable = unavailable
 
 
+class CopyRetirementRetry(MovePublicationDeferred):
+    """A verified Final's Stage retirement needs a fresh grant."""
+
+
 CopyPublicationPermit = Callable[[Callable[[], None]], bool]
 PreparedDirectoryPublication = Callable[[int, int, CopyPublicationPermit, Callable[[os.stat_result], None]], bytes]
+PreparedCopyRetirement = Callable[[Callable[[], bool]], bytes]
 
 
 class NativeChildPublishStep(Enum):
@@ -115,6 +120,10 @@ class FinalVerificationOwner(Protocol):
             self, destination: str, tracker: _MoveMutationTracker, publish: PreparedDirectoryPublication,
             settle: Callable[[Future[bytes]], None],
     ) -> bool: ...
+
+    def defer_prepared_retirement(
+            self, source: str, journal: str, retire: PreparedCopyRetirement,
+    ) -> None: ...
 
 
 def settle_retirement_journal(
@@ -1606,6 +1615,7 @@ def publish_staging_no_replace(
 
     def settle_verified_copy(
             renamed_identity: os.stat_result | None, final_snapshot: bytes | None = None,
+            *, begin_retirement: Callable[[], bool] | None = None,
     ) -> None:
         nonlocal temporary_path
         if renamed_identity is not None and mutation_tracker is not None:
@@ -1619,7 +1629,12 @@ def publish_staging_no_replace(
             with _MoveMutationTracker.retirement_phase(retirement_diagnostics, "outer_source_recheck", metrics=publication_metrics):
                 if retirement_journal.source_tree_snapshot(src) != stage_witness.snapshot:
                     raise OSError(errno.EAGAIN, "staging source changed during publication", src)
-            if final_snapshot is not None:
+            if begin_retirement is not None:
+                if has_linux_mountpoint_at_or_below(src):
+                    raise OSError(errno.EXDEV, "mounted path appeared before Stage retirement", src)
+                if not begin_retirement():
+                    raise CopyRetirementRetry()
+            elif final_snapshot is not None:
                 assert final_verifier is not None
                 if not final_verifier.run_if_scope_current():
                     raise MovePublicationDeferred()
@@ -1659,14 +1674,15 @@ def publish_staging_no_replace(
                     retirement_diagnostics=retirement_diagnostics,
                 )
 
-    def settle_detached_copy(future: Future[bytes], published: os.stat_result | None) -> None:
+    def verified_copy_snapshot(future: Future[bytes]) -> bytes:
         try:
-            final_snapshot = future.result()
+            return future.result()
         except BaseException as error:
             observe("verify", error)
             raise
-        assert published is not None
-        settle_verified_copy(published, final_snapshot)
+
+    def settle_detached_copy(future: Future[bytes], published: os.stat_result) -> None:
+        settle_verified_copy(published, verified_copy_snapshot(future))
 
     def verify_bound_final(parent_fd: int, published: os.stat_result, manifest: TreeManifest, identity: bytes) -> bytes:
         parent = f"/proc/self/fd/{parent_fd}"
@@ -1700,7 +1716,7 @@ def publish_staging_no_replace(
 
                 defer_publish = getattr(final_verifier, "defer_prepared_publication", None)
                 rejected_copy_publication = getattr(final_verifier, "prepared_publication_rejection", None)
-                if (check_on_worker and journal_eligible and mutation_tracker is not None
+                if (check_on_worker and journal_eligible and journal_path is not None and mutation_tracker is not None
                         and prepared_copy.tree_identity is not None and callable(defer_publish)
                         and rejected_copy_publication is None):
                     temporary_manifest = prepared_copy.manifest
@@ -1750,7 +1766,15 @@ def publish_staging_no_replace(
                                                   prepared_copy.tree_identity)
 
                     def settle_worker_publication(future: Future[bytes]) -> None:
-                        settle_detached_copy(future, worker_published_stat)
+                        final_snapshot = verified_copy_snapshot(future)
+                        assert worker_published_stat is not None
+                        assert final_verifier is not None and journal_path is not None
+
+                        def retire(begin: Callable[[], bool]) -> bytes:
+                            settle_verified_copy(worker_published_stat, final_snapshot, begin_retirement=begin)
+                            return final_snapshot
+
+                        final_verifier.defer_prepared_retirement(src, journal_path, retire)
 
                     defer_publish(dst, mutation_tracker, publish_and_verify, settle_worker_publication)
                     verification_deferred = True

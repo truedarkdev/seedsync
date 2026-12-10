@@ -137,6 +137,14 @@ def _settle_request(request, turn):
     "held-native-payload-final-tree-shutdown", "held-native-payload-final-tree-after-proof",
     "held-native-payload-final-tree-stage-witnesses",
     "held-native-payload-final-tree-no-legacy-claims",
+    "held-native-payload-retirement-same-pair",
+    "held-native-payload-retirement-cross-pair",
+    "held-native-payload-retirement-stop-before",
+    "held-native-payload-retirement-refresh-before",
+    "held-native-payload-retirement-admitted-same-pair",
+    "held-native-payload-retirement-admitted-cross-pair",
+    "held-native-payload-retirement-admitted-claim-sync",
+    "held-native-payload-retirement-admitted-stop-after",
     "held-native-payload-manifest-late-final", "held-native-payload-manifest-replaced-scratch",
     "held-native-payload-manifest-fallback", "held-native-payload-manifest-fallback-mismatched-receipt",
     "held-native-payload-manifest-fallback-foreign-final", "held-native-payload-manifest-atomic-mismatched-receipt",
@@ -236,16 +244,21 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         stage_digest_parent = stage_digest_probe and case.endswith("-parent-during-proof")
         hold_stage_digest = stage_digest_probe and not (stage_digest_changed_before or stage_digest_changed_after or stage_digest_busy)
         copy_mount_guard = stage_digest_probe or case.startswith("held-native-payload-copy-mount-guard-")
+        held_copy_retirement = case.startswith("held-native-payload-retirement-")
+        retirement_granted = held_copy_retirement and "-admitted-" in case
+        retirement_claim_sync = retirement_granted and case.endswith("-claim-sync")
+        retirement_stop = held_copy_retirement and case.endswith(("-stop-before", "-stop-after"))
+        retirement_refresh = held_copy_retirement and case.endswith("-refresh-before")
         late_copy_mount = copy_mount_guard and case.endswith(("-late-mount", "-late-root-mount"))
         stop_at_copy_mount_guard = copy_mount_guard and case.endswith("-stop")
-        cross_peer = (same_mount or copy_mount_guard) and case.endswith("-cross-pair")
+        cross_peer = (same_mount or copy_mount_guard or held_copy_retirement) and case.endswith("-cross-pair")
         progress_pair = "pair-b" if cross_peer else pair
-        held_artifact = case == "held-native-payload-artifact-proof" or same_mount or copy_mount_guard
+        held_artifact = case == "held-native-payload-artifact-proof" or same_mount or copy_mount_guard or held_copy_retirement
         held_final_sync = case.startswith("held-native-payload-final-sync")
         held_final_tree = case.startswith("held-native-payload-final-tree")
         check_stage_witnesses = case == "held-native-payload-final-tree-stage-witnesses"
         no_legacy_claims = case == "held-native-payload-final-tree-no-legacy-claims"
-        final_published = held_final_sync or held_final_tree
+        final_published = held_final_sync or held_final_tree or held_copy_retirement
         held_manifest = case.startswith("held-native-payload-manifest")
         check_stage_retry = case == "held-native-payload-manifest-stage-retry"
         force_fallback = case.startswith("held-native-payload-manifest-fallback")
@@ -317,7 +330,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             (final / "volume/one.bin").rename(stage / "volume/one.bin")
         progress_remote = Path(fixture.temp_dir) / "peer-remote" if cross_peer else remote_root
         peer_stage, peer_final = (Path(fixture.temp_dir) / role for role in ("peer-stage", "peer-final"))
-        if copy_mount_guard and cross_peer:
+        if (copy_mount_guard or held_copy_retirement) and cross_peer:
             peer_stage_temp, peer_final_temp = (TemporaryDirectory(dir=root.parent) for root in (stage_root, final_root))
             fixture.addCleanup(peer_stage_temp.cleanup)
             fixture.addCleanup(peer_final_temp.cleanup)
@@ -334,7 +347,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     selected = stage if case.endswith("-stage") else final
                     location.symlink_to(selected / "volume", target_is_directory=True)
                 else:
-                    location.mkdir(exist_ok=copy_mount_guard and cross_peer)
+                    location.mkdir(exist_ok=(copy_mount_guard or held_copy_retirement) and cross_peer)
             peer_pair = "pair-b"
             controller._Controller__path_pairs_by_id[peer_pair] = PathPair(
                 str(progress_remote if cross_peer else remote_root / "another-pair"),
@@ -833,7 +846,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 patch.object(ControllerHandler, "_ACTION_TIMEOUT", 1.5 if long_payload or fallback_proof_timeout else 5), \
                 patch.object(controller, "_Controller__move_from_staging",
                                        wraps=controller._Controller__move_from_staging) as move, \
-                ThreadPoolExecutor(max_workers=3 if stop_at_copy_mount_guard else 2) as requests:
+                ThreadPoolExecutor(max_workers=3 if stop_at_copy_mount_guard or held_copy_retirement else 2) as requests:
             url = "/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id})
             if held_operation:
                 controller._FINALIZED_RETRY_INSPECTION_SECONDS = 5.0
@@ -990,10 +1003,32 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     entered.set()
                     assert release.wait(5), "native fallback Final proof barrier expired"
 
+                retired_claim = None
+
+                def hold_copy_retirement(phase):
+                    locks = (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
+                             persist._ControllerPersist__lock)
+                    held = tuple(hold is not None and hold.thread_id == get_ident()
+                                 for hold in (lock._hold for lock in locks))
+                    print(f"{case}: {phase}_work_flow_persist={held}", flush=True)
+                    entered.set()
+                    assert release.wait(5), "native Stage retirement barrier expired"
+
                 def held_scandir(path):
                     if held_fallback_sync or stage_digest_busy:
                         return scandir(path)
-                    if hold_stage_digest:
+                    if retirement_claim_sync:
+                        return scandir(path)
+                    if held_copy_retirement:
+                        if not entered.is_set() and not isinstance(path, int) and Path(os.path.realpath(path)) == stage / "volume":
+                            frame = sys._getframe(1)
+                            held_phase = "plan_copy_claim" if retirement_granted else "settle_verified_copy"
+                            while frame is not None and frame.f_code.co_name != held_phase:
+                                frame = frame.f_back
+                            if frame is not None:
+                                assert stage.is_dir() and final.is_dir()
+                                hold_copy_retirement(held_phase)
+                    elif hold_stage_digest:
                         if not entered.is_set() and not isinstance(path, int) and Path(os.path.realpath(path)) == stage / "volume":
                             frame = sys._getframe(1)
                             while frame is not None and frame.f_code.co_name not in ("prepared_source_current", "publish_and_verify"):
@@ -1160,6 +1195,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 config_sync_rejected = Event()
                 native_sync_directory = retirement_journal.sync_directory
 
+                def held_claim_parent_sync(path, **kwargs):
+                    nonlocal retired_claim
+                    if path == str(stage.parent) and not stage.exists() and not entered.is_set():
+                        claims = list(stage.parent.glob(".seedsync-retire-*"))
+                        if claims and Path(claims[0] / "volume/one.bin").is_file():
+                            retired_claim, = claims
+                            assert os.path.samestat(payload, (retired_claim / "volume/one.bin").stat())
+                            hold_copy_retirement("claim_parent_sync")
+                    return native_sync_directory(path, **kwargs)
+
                 def fail_one_config_sync(path, **kwargs):
                     if path == str(config) and not config_sync_rejected.is_set() and handoff_entered.is_set():
                         frame = sys._getframe(1)
@@ -1217,6 +1262,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                          check_artifacts_before_publish),
                     ):
                         guards.enter_context(guard)
+                    if retirement_granted and not retirement_stop:
+                        runtime_refresh = guards.enter_context(patch.object(
+                            controller, "_Controller__replace_path_pair_runtime", return_value=None,
+                        ))
+                        stage_hashes = tuple(hashlib.sha256((stage / "volume" / leaf).read_bytes()).digest()
+                                             for leaf in ("one.bin", "two.bin"))
+                    if retirement_claim_sync:
+                        guards.enter_context(patch.object(retirement_journal, "sync_directory", held_claim_parent_sync))
                     retry = requests.submit(app.post, url, expect_errors=True)
                     try:
                         assert dequeued.wait(1), "Retry Move did not reach command admission"
@@ -1230,6 +1283,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert time.monotonic() < admission_deadline, "Retry Move did not reach its native operation"
                         if fallback_stage_proof and not entered.is_set():
                             assert retry.result(timeout=1).status_code == 200 and not fallback_tree_reads
+                        if retirement_granted and not retirement_stop:
+                            generation = controller._Controller__path_pair_refresh_generation
+                            controller.refresh_path_pairs()
+                            assert not controller._Controller__path_pair_refresh_requested
+                            assert controller._Controller__path_pair_refresh_generation == generation
+                            assert controller._Controller__deferred_path_pair_refresh is not None
                         if (held_artifact or held_manifest or final_published) and peer_progress:
                             peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({
                                 "file_id": ModelFile.build_file_id(peer.name, progress_pair),
@@ -1244,7 +1303,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                                  persist._ControllerPersist__lock):
                                         assert not lock.acquire(blocking=False), "legacy intent write released a shared lock"
                                     print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
-                                if hold_stage_digest:
+                                if hold_stage_digest or held_copy_retirement:
                                     assert not queue.done()
                                     print(f"{case}: held_digest_peer_queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}", flush=True)
                                 pytest.fail("peer Queue did not reach command admission during the held native operation")
@@ -1258,14 +1317,18 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert not queue.done()
                             pytest.fail("ordinary placement held peer Queue during unnecessary legacy marker scandir")
                         if final_published:
-                            assert final.is_dir() and stage.is_dir()
+                            assert final.is_dir() and ((retired_claim is not None and retired_claim.is_dir()
+                                                       and not stage.exists()) if retirement_claim_sync else stage.is_dir())
                             assert file_id not in persist.final_move_succeeded_file_names
                             try:
                                 work.result(timeout=0.5)
                             except TimeoutError:
                                 if peer_progress:
                                     assert not queue.done(), "peer Queue settled during the old owner-thread fsync"
-                                phase = "tree verification" if held_final_tree else "parent fsync"
+                                if held_copy_retirement:
+                                    print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}", flush=True)
+                                phase = ("Stage retirement witness" if held_copy_retirement else
+                                         "tree verification" if held_final_tree else "parent fsync")
                                 pytest.fail(f"held native Final {phase} still owns the controller turn with peer Queue pending")
                         elif held_artifact:
                             try:
@@ -1327,7 +1390,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         elif held_payload:
                             assert not retry.done(), "Retry Move replied before its physical proof"
                             assert final.exists() is final_published
-                            assert os.path.samestat(payload, (stage / "volume/one.bin").stat())
+                            assert os.path.samestat(payload, ((retired_claim or stage) / "volume/one.bin").stat())
                             if copy_mount_guard:
                                 assert copy_mount_locks == [(False, False, False)]
                         else:
@@ -1454,21 +1517,61 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                     if controller._Controller__lftp_owner.status_future is None:
                                         controller._Controller__next_lftp_status_poll_at = datetime.now()
                                     controller.process()
-                                    scoped = controller.get_model_root_updates(progress_pair, [peer_id])
-                                    if scoped["records"][0]["transferred_size"] == transferred:
+                                    if held_copy_retirement:
+                                        scoped = app.get(f"/server/model/v1/pairs/{progress_pair}/roots").json
+                                        row, = (record for record in scoped["records"] if record["file_id"] == peer_id)
+                                        assert row["path_pair_id"] == progress_pair
+                                    else:
+                                        scoped = controller.get_model_root_updates(progress_pair, [peer_id])
+                                        row = scoped["records"][0]
+                                    if row["transferred_size"] == transferred:
                                         versions.append(scoped["model_version"])
                                         progress_ms.append(round((time.monotonic() - produced) * 1000, 1))
                                         break
                                     time.sleep(0.005)
                                 else:
                                     pytest.fail(f"same-pair browser model never published {transferred} bytes: "
-                                                f"{scoped['records'][0]}, status polls "
+                                                f"{row}, status polls "
                                                 f"{backend._status_with_private_census.call_count}, "
                                                 f"accepted {controller._Controller__last_lftp_statuses}")
                                 assert (terminal_scan or fallback_stage_proof or stop_at_copy_mount_guard or not retry.done())
                                 assert not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
                             print(f"{case}: queue_http_ms={queue_ms:.1f} scoped_progress_ms={progress_ms}")
+                        if held_copy_retirement:
+                            attempt, = controller._Controller__manual_retry_moves()
+                            assert attempt.retirement_admitted is retirement_granted
+                            assert not release.is_set()
+                            if retirement_granted:
+                                conflict = requests.submit(app.post, url.replace("/retry_move/", "/queue/"), expect_errors=True)
+                                assert _settle_request(conflict, controller.process).status_code == 409
+                                assert not release.is_set()
+                                if not retirement_stop:
+                                    assert not controller._Controller__path_pair_refresh_requested
+                                    assert controller._Controller__path_pair_refresh_generation == generation
+                                    assert controller._Controller__deferred_path_pair_refresh is not None
+                                    runtime_refresh.assert_not_called()
+                                    if cross_peer:
+                                        # An unavailable later poll must not keep an admitted,
+                                        # physically settled retirement blocking runtime refresh.
+                                        guards.enter_context(patch.object(
+                                            controller, "_Controller__has_current_lftp_ownership_census", return_value=False,
+                                        ))
+                            if retirement_stop or retirement_refresh:
+                                before = tuple(map(topology, observed_roots))
+                                if retirement_stop:
+                                    stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
+                                    assert _settle_request(stop, controller.process).status_code == 200
+                                else:
+                                    controller.refresh_path_pairs()
+                                    with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                                        controller.process()
+                                if retirement_granted:
+                                    assert controller._Controller__manual_retry_moves() == (attempt,)
+                                    assert not retry.done()
+                                else:
+                                    assert _settle_request(retry, controller.process).status_code == 409
+                                assert stage.is_dir() and final.is_dir() and not release.is_set()
                         if stage_digest_refresh:
                             prior_generation = controller._Controller__path_pair_refresh_generation
                             controller.refresh_path_pairs()
@@ -1806,6 +1909,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         success = (peer_alias or long_payload or (post_handoff and not changed_post_handoff) or final_local
                    or reject_effects or retry_handoff_sync or fallback_stage_proof or fallback_worker_proof or same_mount_limit
                    or fallback_final_proof or fallback_owned_error
+                   or (held_copy_retirement and not (retirement_stop or retirement_refresh))
                    or (copy_mount_guard and not (late_copy_mount or stop_at_copy_mount_guard or stage_digest_changed_before
                                                  or stage_digest_changed_after or stage_digest_busy or stage_digest_refresh
                                                  or stage_digest_mount or stage_digest_parent))
@@ -1875,7 +1979,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert not list(final_root.glob(".seedsync-publish-*"))
             reservations = controller._Controller__move_attempt_reservations
             assert set(reservations) <= ({file_id} if unresolved_fallback or resume_unconfirmed or changed_handoff else set())
-        if final_published and not success:
+        if final_published and not success and not (retirement_granted and retirement_stop):
             assert (stage / "volume/one.bin").read_bytes() == b"one.bin"
             assert file_id not in persist.final_move_succeeded_file_names
             if case == "held-native-payload-final-sync-replaced":
@@ -1896,10 +2000,18 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             if force_fallback:
                 assert (final / "top-level.bin").read_bytes() == b"another root entry"
             assert file_id in persist.final_move_succeeded_file_names
+            if retirement_granted:
+                assert tuple(hashlib.sha256((final / "volume" / leaf).read_bytes()).digest()
+                             for leaf in ("one.bin", "two.bin")) == stage_hashes
+            if retirement_claim_sync:
+                assert retired_claim is not None and not retired_claim.exists()
             if same_mount:
                 assert (final.stat().st_ino == original_inode) is not fallback_to_copy
                 if not fallback_to_copy:
                     assert native_reads == ([(True, True)] if same_mount_limit else [])
+        elif retirement_granted and retirement_stop:
+            assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
+            assert file_id not in persist.final_move_succeeded_file_names
         elif stage_digest_changed_after:
             assert stage_digest_update.is_set()
             assert topology(stage) == before[0]

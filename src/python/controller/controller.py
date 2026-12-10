@@ -4476,7 +4476,8 @@ class Controller:
         native_children = getattr(self, "_Controller__native_child_recovery", None)
         return (self.__path_pair_refresh_completed_generation >= self.__path_pair_refresh_generation and
                 (retirement is None or retirement.available()) and
-                (native_children is None or not native_children.has_rename_permits()))
+                (native_children is None or not native_children.has_rename_permits()) and
+                not any(move.retirement_admitted for move in self.__manual_retry_moves()))
 
     def __admit_path_pair_refresh_locked(self) -> int:
         self.__path_pair_refresh_requested = True
@@ -7818,7 +7819,7 @@ class Controller:
                 return Controller.MoveFromStagingResult.COMPLETED if recovered else Controller.MoveFromStagingResult.DEFERRED
             if not native_only:
                 self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
-        if not os.path.exists(src):
+        if not (pending_final is not None and pending_final.retiring) and not os.path.exists(src):
             if pending_final is not None:
                 return Controller.MoveFromStagingResult.DEFERRED
             if require_collision_proof:
@@ -10354,7 +10355,7 @@ class Controller:
             receipt[1].kind in (RootProofKind.STAGED, RootProofKind.UNPROVEN_STORAGE_LAYOUT)
         covered = staged and coverage(file.file_id)
         # Queue ingress can introduce an overlap while the coverage tree is built.
-        if self.__finalized_retry_has_live_owner(file, scopes, copy):
+        if (copy is None or not copy.retirement_admitted) and self.__finalized_retry_has_live_owner(file, scopes, copy):
             return rejected
         return RetryMoveAdmissionSnapshot(covered, stopped_root, target, deadline)
 
@@ -10382,11 +10383,11 @@ class Controller:
             if callable(finish):
                 finish(root, target.pair_id, token, mutated)
 
-        def capture_copy_permit() -> placement_publication.CopyPublicationPermit:
+        def capture_copy_permit(retiring: bool) -> placement_publication.CopyPublicationPermit:
             remote = self.__model_builder.get_remote_source_root(target.file_id)
             token = self.__scan_authority_tokens.get("remote", {}).get(target.pair_id)
             receipt = command.retry_root_result
-            return partial(self.__try_prepared_copy_publication, move, remote, token, receipt)
+            return partial(self.__try_prepared_copy_publication, move, remote, token, receipt, retiring)
 
         scope = PlacementCommandScope.retry(target.name, target.pair_id, target.logical_scopes)
         move = _ManualRetryMove(self._placement_fence(scope), command, authority, attempt, (staging, final),
@@ -10395,7 +10396,8 @@ class Controller:
 
     def __try_prepared_copy_publication(
             self, move: _ManualRetryMove[Command], remote: Optional[SystemFile], token: object,
-            receipt: Optional[tuple[RootProofAuthority, Optional[RootProof]]], operation: Callable[[], None],
+            receipt: Optional[tuple[RootProofAuthority, Optional[RootProof]]], retiring: bool,
+            operation: Callable[[], None],
     ) -> bool:
         target = move.authority.target
         with self.__try_placement_commit() as controls:
@@ -10407,7 +10409,8 @@ class Controller:
                     or self.__retirement_config_path() != target.config_path
                     or target.pair_id not in self.__reconciled_remote_path_pair_ids
                     or self.__move_attempt_reservations.get(target.file_id) is not move
-                    or not move.native_completion_is_current(controls)
+                    or not (move.prepared_retirement_is_current(controls) if retiring else
+                            move.native_completion_is_current(controls))
                     or move.command.retry_root_result is not receipt
                     or remote is None or self.__model_builder.get_remote_source_root(target.file_id) is not remote
                     or self.__scan_authority_tokens.get("remote", {}).get(target.pair_id) != token):
@@ -10417,7 +10420,7 @@ class Controller:
             except ModelError:
                 return False
             if (file is None or self.__finalized_retry_has_live_owner(file, target.logical_scopes, move, controls)
-                    or receipt is None or receipt[1] is None or not receipt[1].is_current()):
+                    or receipt is None or receipt[1] is None or (not retiring and not receipt[1].is_current())):
                 return False
             operation()
             return True
@@ -14460,7 +14463,9 @@ class Controller:
             if command.action in (Controller.Command.Action.QUEUE, Controller.Command.Action.RETRY_MOVE,
                                   Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE,
                                   Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE) and \
-                    self.__native_child_io_blocks_file(file, own_native):
+                    (self.__native_child_io_blocks_file(file, own_native) or
+                     any(move is not retry_copy and move.retirement_admitted and
+                         self.__retry_root_overlaps(move.authority, file.file_id) for move in self.__manual_retry_moves())):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)
                 continue
             if not self.__begin_command_dispatch(file.file_id, file.path_pair_id, drain_file_ids):

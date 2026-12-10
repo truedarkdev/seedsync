@@ -15,8 +15,8 @@ from .native_child_placement import NativeChildPlacement
 from .placement_commands import PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
 from .placement_publication import (
-    CopyPublicationPermit, MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep,
-    PreparedDirectoryPublication, UnpublishedCopyRetry, prepare_native_directory,
+    CopyPublicationPermit, CopyRetirementRetry, MovePublicationDeferred, NativeChildMoveDeferred, NativeChildPublishStep,
+    PreparedCopyRetirement, PreparedDirectoryPublication, UnpublishedCopyRetry, prepare_native_directory,
 )
 from .private_move_copy import PreparedMoveCopy
 from .retry_root_proof import RetryStageCopy, RetryStageRename, RootProof, RootProofAuthority
@@ -166,6 +166,10 @@ class ChildPublicationBoundary:
         return (self._prepared_source_current is None
                 and self._controls_allow_publication(controls, native_already_renamed=True))
 
+    def prepared_retirement_is_current(self, controls: PlacementControls) -> bool:
+        return (self._prepared_source_current is not None
+                and self._controls_allow_publication(controls, native_already_renamed=False))
+
     def _controls_allow_publication(
             self, controls: PlacementControls, native_already_renamed: bool,
             additional_scope: PlacementCommandScope | None = None,
@@ -188,6 +192,7 @@ class _PendingFinalVerification:
     settle: Callable[[Future[bytes]], None]
     tracker: _MoveMutationTracker
     invalidation: tuple[str, int] | None = None
+    retiring: bool = False
 
 
 class _RetryPlacementCommand(Protocol):
@@ -204,13 +209,14 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
     def __init__(self, fence: PlacementFence, command: _RetryCommand, authority: RootProofAuthority,
                  attempt: MoveCopyAttempt, copy_paths: tuple[str, str],
                  finish_invalidation: Callable[[str, int, bool], None],
-                 capture_copy_permit: Callable[[], CopyPublicationPermit]) -> None:
+                 capture_copy_permit: Callable[[bool], CopyPublicationPermit]) -> None:
         self.command = command
         self.authority = authority
         self.waiting_for_copy = False
         self.copy_ready = False
         self.copy_started = False
         self.pending_final_verification: _PendingFinalVerification | None = None
+        self.retirement_admitted = False
         self.directory_settlement_pending = False
         self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
         self._prepared_copy_receipt: PreparedMoveCopy | None = None
@@ -314,7 +320,7 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
             return False
         authority, proof = receipt
         assert authority is self.authority
-        permit = self._capture_copy_permit()
+        permit = self._capture_copy_permit(False)
 
         def remember_final(identity: os.stat_result) -> None:
             published = proof.with_published_final(destination, identity)
@@ -331,6 +337,39 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
             return False
         self.pending_final_verification = _PendingFinalVerification(future, settle, tracker)
         return True
+
+    def defer_prepared_retirement(
+            self, source: str, journal: str, retire: PreparedCopyRetirement,
+    ) -> None:
+        pending = self.pending_final_verification
+        receipt = self.command.retry_root_result
+        assert pending is not None and receipt is not None and receipt[1] is not None
+        if self._copy is None or not self._copy.resume_unpublished(pending.future):
+            raise MovePublicationDeferred()
+        authority, proof = receipt
+        permit = self._capture_copy_permit(True)
+
+        def reserve() -> None:
+            self.retirement_admitted = True
+
+        def verify_and_retire(_parent: int, _scratch: int) -> bytes:
+            final_snapshot = retire(lambda: permit(reserve))
+            retired = proof.with_retired_stage(source, journal, os.lstat(journal))
+            self.command.retry_root_result = (authority, retired)
+            self.bind_prepared_source(retired.is_current)
+            return final_snapshot
+
+        def settle(future: Future[bytes]) -> None:
+            if isinstance(future.exception(), CopyRetirementRetry):
+                self.defer_prepared_retirement(source, journal, retire)
+            future.result()
+
+        future = self._copy.with_prepared_publication(verify_and_retire)
+        if future is None:
+            raise MovePublicationDeferred()
+        self.pending_final_verification = _PendingFinalVerification(future, settle, pending.tracker, retiring=True)
+        self.waiting_for_copy = True
+        raise MovePublicationDeferred()
 
     def resume_unpublished_copy(self) -> None:
         pending = self.pending_final_verification
@@ -349,6 +388,11 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         pending = self.pending_final_verification
         return (pending is not None and pending.future.done() and self.continuation_is_current()
                 and isinstance(pending.future.exception(), FileExistsError))
+
+    def retirement_failed(self) -> bool:
+        pending = self.pending_final_verification
+        return (pending is not None and pending.retiring and pending.future.done() and self.continuation_is_current()
+                and (error := pending.future.exception()) is not None and not isinstance(error, MovePublicationDeferred))
 
     def settle_final_verification(self, source: str, destination: str) -> None:
         pending = self.pending_final_verification

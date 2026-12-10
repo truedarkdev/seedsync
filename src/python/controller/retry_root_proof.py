@@ -82,6 +82,13 @@ class RootProof:
             return None
         return RootProof(self.kind, ((path, _stamp(identity)), *self.boundaries[1:]))
 
+    def with_retired_stage(self, source: str, journal: str, identity: os.stat_result) -> RootProof:
+        """Advance only the two names changed by the admitted retirement."""
+        return RootProof(self.kind, tuple(
+            (path, None if path == source else _stamp(identity) if path == journal else expected)
+            for path, expected in self.boundaries
+        ))
+
 
 def _mount_id(descriptor: int) -> int | None:
     """Distinguish Linux mounts even when they share st_dev."""

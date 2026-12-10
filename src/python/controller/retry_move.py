@@ -281,6 +281,13 @@ class RetryMoveCoordinator:
         for attempt in attempts:
             authority = attempt.authority
             target = authority.target
+            pending = attempt.pending_final_verification
+            if attempt.retirement_admitted:
+                # The grant already proved membership, and overlapping
+                # mutation stays fenced until this receipt is harvested.
+                if pending is not None and pending.future.done():
+                    yield attempt.command
+                continue
             if attempt.continuation_is_current():
                 if not census_current(target.pair_id):
                     continue
@@ -305,7 +312,7 @@ class RetryMoveCoordinator:
         if attempt is None and command.retry_root_result is not None:
             authority, _ = command.retry_root_result
             self._operations.release(authority.target.file_id, authority)
-        if (attempt is not None and attempt.continuation_is_current() and
+        if (attempt is not None and not attempt.retirement_admitted and attempt.continuation_is_current() and
                 not census_current(attempt.authority.target.pair_id)):
             # A disjoint command earlier in the drain may have invalidated membership.
             return False
@@ -512,7 +519,7 @@ class RetryMoveCoordinator:
     ) -> bool:
         # A deferred command leaves its callback with the associated owner.
         manual = command.retry_move_copy
-        if manual is not None and manual.unpublished_copy_conflicted():
+        if manual is not None and (manual.unpublished_copy_conflicted() or manual.retirement_failed()):
             fail(RetryMoveFailure("Final move failed", 500))
             self.finish(command)
             return False

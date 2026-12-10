@@ -1206,6 +1206,79 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         test_normal_retry_move_clears_only_proven_stale_folder_marker(case, persist_path)
 
 
+def _exit_at_copy_retirement(sandbox, boundary):
+    source, destination = (sandbox / side / "selected" for side in ("stage", "final"))
+    marker = sandbox / "retirement.json"
+    roots = str(source.parent), str(destination.parent)
+    witness = retirement_journal.source_tree_witness(str(source))
+    write = retirement_journal.write
+    sync_directory = retirement_journal.sync_directory
+
+    def exit_after_write(path, record):
+        write(path, record)
+        if record["phase"] == boundary:
+            os._exit(CRASH_EXIT)
+
+    def exit_after_remaining_parent_sync(path, **kwargs):
+        sync_directory(path, **kwargs)
+        if path == roots[0] and boundary == "removed":
+            record = retirement_journal.read(str(marker))
+            if record["phase"] == "deleting" and not Path(record["claim"]).exists():
+                os._exit(CRASH_EXIT)
+
+    with patch.object(retirement_journal, "write", exit_after_write), \
+            patch.object(retirement_journal, "sync_directory", exit_after_remaining_parent_sync):
+        placement_publication.remove_published_source(
+            str(source), witness.root_stat, witness.claim_snapshot,
+            verified_destination=str(destination), retirement_journal_path=str(marker),
+            retirement_roots=roots,
+            expected_root_authority=retirement_journal.roots_proof(str(source), str(destination), roots),
+            expected_final_snapshot=retirement_journal.source_tree_snapshot(str(destination)),
+        )
+        placement_publication.settle_retirement_journal(str(source), str(destination), str(marker), None, roots)
+    raise AssertionError("copy retirement never reached its selected durable phase")
+
+
+@pytest.mark.parametrize("boundary", ["planned", "deleting", "removed", "settled"])
+def test_fresh_process_keeps_v2_copy_retirement_custody(tmp_path, boundary):
+    source, destination = (tmp_path / side / "selected" for side in ("stage", "final"))
+    for root in (source, destination):
+        (root / "nested").mkdir(parents=True)
+        (root / "nested" / "payload").write_bytes(b"synthetic copy retirement data")
+    stage_identity = _inode_hash(source / "nested" / "payload")
+    final_identity = _inode_hash(destination / "nested" / "payload")
+    spawned = multiprocessing.get_context("spawn").Process(
+        target=_exit_at_copy_retirement, args=(tmp_path, boundary),
+    )
+    spawned.start()
+    try:
+        spawned.join(8)
+        assert spawned.exitcode == CRASH_EXIT
+    finally:
+        if spawned.is_alive():
+            spawned.terminate()
+            spawned.join(3)
+
+    marker = str(tmp_path / "retirement.json")
+    roots = str(source.parent), str(destination.parent)
+    record = retirement_journal.read(marker)
+    claim = Path(record["claim"])
+    assert record["version"] == 2 and record["phase"] == ("deleting" if boundary == "removed" else boundary)
+    if boundary == "planned":
+        with pytest.raises(OSError, match="retirement publication identity changed"):
+            placement_publication.settle_retirement_journal(str(source), str(destination), marker, None, roots)
+        assert not claim.exists() and _inode_hash(source / "nested" / "payload") == stage_identity
+    else:
+        settled = placement_publication.settle_retirement_journal(str(source), str(destination), marker, None, roots)
+        assert settled is (boundary != "deleting")
+        assert not source.exists()
+        if boundary == "deleting":
+            assert _inode_hash(claim / "nested" / "payload") == stage_identity
+        else:
+            assert not claim.exists() and retirement_journal.read(marker)["phase"] == "settled"
+    assert _inode_hash(destination / "nested" / "payload") == final_identity
+
+
 @pytest.mark.parametrize(("phase", "replacement"), [
     ("before-rename", None), ("after-rename", None), ("after-rename", "root"),
     ("after-rename", "leaf"), ("after-rename", "parent"), ("after-rename", "damaged"),
