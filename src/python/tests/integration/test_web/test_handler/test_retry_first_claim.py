@@ -19,14 +19,38 @@ import pytest
 from webtest import TestApp as WebTestApp
 
 from controller import Controller, ControllerPersist, collision_claim
+from controller.placement_artifacts import StagingArtifactBlocked, StagingArtifactScope
 from lftp import Lftp
 from model import ModelFile
+from system import SystemFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
 from tests.integration.test_web.test_handler.test_native_child_retirement import _fresh_controller, _inode_hash
 from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller, _status
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
+
+
+def test_native_stage_artifact_scope_uses_admitted_remote_names(tmp_path):
+    source = tmp_path / "folder"
+    source.mkdir()
+    remote = SystemFile("folder", 3, is_dir=True)
+    remote.children.extend(SystemFile(name, 1) for name in ("notes", "notes.lftp", "video"))
+    scope = StagingArtifactScope(str(tmp_path), str(source), remote)
+    guard = collision_claim.placement_publication.reject_nested_mounts_or_reparse_points
+    (source / "notes.lftp").write_bytes(b"n")
+    witness = guard(str(source), artifacts=scope)
+    witness.require_current()
+
+    (source / "video.lftp").write_bytes(b"v")
+    with pytest.raises(StagingArtifactBlocked):
+        witness.require_current()
+    with pytest.raises(StagingArtifactBlocked):
+        guard(str(source), artifacts=scope)
+    (source / "video.lftp").unlink()
+    (source / "notes.lftp-pget-status").write_bytes(b"s")
+    with pytest.raises(StagingArtifactBlocked):
+        guard(str(source), artifacts=scope)
 
 
 def _crash_at_earlier_rmdir(sandbox, removed):
@@ -112,6 +136,12 @@ def test_restart_on_either_side_of_earlier_empty_removal(tmp_path, removed):
     ("pair-a", "first-merge-walk-sibling-earlier-native-rmdir"), ("pair-b", "first-merge-walk-sibling-earlier-native-rmdir"),
     ("pair-a", "first-merge-walk-sibling-earlier-native-rmdir-stop"),
     ("pair-a", "first-merge-walk-sibling-earlier-native-rmdir-payload"),
+    ("pair-a", "first-merge-walk-sibling-earlier-artifact-walk"),
+    ("pair-b", "first-merge-walk-sibling-earlier-artifact-walk"),
+    ("pair-a", "first-merge-walk-sibling-earlier-artifact-walk-stop"),
+    ("pair-a", "first-merge-walk-sibling-earlier-artifact-walk-arrival"),
+    ("pair-a", "first-merge-walk-sibling-earlier-artifact-after-stage"),
+    ("pair-a", "first-merge-walk-sibling-earlier-artifact-after-sidecar"),
     ("pair-a", "refresh"), ("pair-a", "shutdown"), ("pair-a", "rename-stop"),
     ("pair-a", "renew-census"), ("pair-a", "final-replaced"), ("pair-a", "unscoped-owner"),
     ("pair-a", "final-merge"), ("pair-b", "final-merge"),
@@ -126,6 +156,9 @@ def test_restart_on_either_side_of_earlier_empty_removal(tmp_path, removed):
     ("pair-a", "final-merge-nested-mount-scan-sibling"), ("pair-b", "final-merge-nested-mount-scan-sibling"),
     ("pair-a", "final-merge-nested-mount-scan-sibling-stop"),
     ("pair-a", "final-merge-nested-mount-scan-sibling-tree"),
+    ("pair-a", "final-merge-nested-mount-scan-sibling-artifact-walk"),
+    ("pair-b", "final-merge-nested-mount-scan-sibling-artifact-walk"),
+    ("pair-a", "final-merge-nested-mount-scan-sibling-artifact-after-stage"),
     ("pair-a", "final-merge-nested-executor-rejected"), ("pair-a", "final-merge-nested-rejected-shutdown"),
     ("pair-a", "final-merge-nested-mount-scan"), ("pair-b", "final-merge-nested-mount-scan"),
     ("pair-a", "final-merge-nested-mount-scan-stage-arrived"), ("pair-a", "final-merge-nested-mount-scan-final-replaced"),
@@ -152,8 +185,11 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
     stage, remote, final = roots["pair-a"]
     first_walk_sibling = case.startswith("first-merge-walk-sibling")
     earlier_sibling = case.startswith("first-merge-walk-sibling-earlier")
+    artifact_walk = "-artifact-walk" in case
+    artifact_after_sidecar = case.endswith("-artifact-after-sidecar")
+    artifact_after_stage = case.endswith("-artifact-after-stage") or artifact_after_sidecar
     multiple_collisions = case.endswith("-sibling-multiple")
-    first_walk_rename = case == "first-merge-walk-rename-stop"
+    first_walk_rename = case == "first-merge-walk-rename-stop" or artifact_after_sidecar
     nested = first_walk or case.startswith("final-merge-nested")
     nested_error = case == "final-merge-nested-error"
     empty_sibling = case == "final-merge-nested-empty-sibling" or "mount-scan-sibling" in case
@@ -194,6 +230,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 item.write_bytes(b"second collision")
                 os.utime(item, ns=(1_700_000_000_000_000_000,) * 2)
         later_identity = later_stage.stat().st_ino, later_final.stat().st_ino
+    if artifact_after_stage:
+        for root in (stage, remote, final):
+            (root / "collision" / "z-tail").mkdir()
     additional = remote / "collision" / "remaining.bin"
     additional_final = final / "collision" / additional.name
     additional_final.write_bytes(additional.read_bytes())
@@ -356,14 +395,17 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
 
             def held_final_mount_scan(path):
                 previous_removal = source.parent.parent if root_scan else source.parent
-                if path == str(destination.parent) and not held.is_set() and (
+                held_directory = stage / "collision" if artifact_walk else destination.parent
+                if path == str(held_directory) and not held.is_set() and (
                         not ancestor_scan or not previous_removal.exists()):
                     frames = [frame.function for frame in inspect.stack(context=0)]
-                    if "reject_nested_mounts_or_reparse_points" in frames:
+                    if "reject_nested_mounts_or_reparse_points" in frames or (
+                            artifact_walk and "__source_has_lftp_temp_artifact" in frames):
                         if first_walk_rename and "begin_comparison" not in frames:
                             return native_scandir(path)
-                        assert {"__merge_staging_directory_no_replace", "remove_and_sync", "verify"} & set(frames)
-                        print(f"Final mount scan frames={frames[:14]}")
+                        if not artifact_walk:
+                            assert {"__merge_staging_directory_no_replace", "remove_and_sync", "verify"} & set(frames)
+                        print(f"Held placement scan frames={frames[:14]}")
                         hold()
                 return native_scandir(path)
 
@@ -559,6 +601,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                                 "first-merge-walk-sibling-stop",
                                 "first-merge-walk-sibling-earlier-stop",
                                 "first-merge-walk-sibling-earlier-native-rmdir-stop",
+                                "first-merge-walk-sibling-earlier-artifact-walk-stop",
                                 "final-merge-nested-mount-scan-sibling-stop",
                                 "final-merge-stop", "final-merge-nested-stop",
                                 "final-merge-nested-mount-scan-stop", "final-merge-nested-mount-scan-ancestor-stop"):
@@ -637,6 +680,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         os.utime(replacement, ns=(destination.stat().st_atime_ns, destination.stat().st_mtime_ns))
                         replacement.replace(destination)
                         final_ino = destination.stat().st_ino
+                    elif artifact_after_stage or case.endswith("-artifact-walk-arrival"):
+                        artifact = (stage / "collision" / "z-tail" / "late.lftp-pget-status"
+                                    if artifact_after_stage else source.with_suffix(source.suffix + ".lftp"))
+                        artifact.write_bytes(b"synthetic active transfer residue")
                     elif earlier_sibling and case.endswith("-payload"):
                         late_stage = later_stage / "new.bin"
                         late_stage.write_bytes(b"synthetic new earlier Stage payload")
@@ -711,6 +758,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         "final-merge-nested-mount-scan-sibling": 200,
                         "final-merge-nested-mount-scan-sibling-stop": 409,
                         "final-merge-nested-mount-scan-sibling-tree": 200,
+                        "final-merge-nested-mount-scan-sibling-artifact-walk": 200,
+                        "final-merge-nested-mount-scan-sibling-artifact-after-stage": 409,
                         "final-merge-nested-executor-rejected": 409,
                         "final-merge-nested-mount-scan": 200,
                         "final-merge-nested-mount-scan-stage-arrived": 409,
@@ -772,6 +821,8 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert later_stage.exists() is (response.status_code != 200)
                         if later_stage.exists():
                             assert later_stage.stat().st_ino == later_identity[0]
+                    if artifact_after_stage:
+                        assert artifact.read_bytes() == b"synthetic active transfer residue"
                     if nested_error:
                         assert (later_stage.stat().st_ino, later_final.stat().st_ino) == later_identity
                         assert later_final not in nested_syncs
@@ -779,6 +830,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 if not multiple_collisions and case not in (
                         "complete", "renew-census", "first-merge-walk", "first-merge-walk-sibling",
                         "first-merge-walk-sibling-earlier", "first-merge-walk-sibling-earlier-native-rmdir",
+                        "first-merge-walk-sibling-earlier-artifact-walk",
                 ):
                     response = retry.result(timeout=2) if case == "shutdown" else _settle_request(retry, controller_turn)
                     expected = {"shutdown": 503, "first-merge-walk-final-replaced": 500,
@@ -799,13 +851,15 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert not (destination.parent / late_stage.name).exists()
                     if first_walk_sibling:
                         assert later_final.stat().st_ino == later_identity[1]
-                        if case.endswith("-earlier-native-rmdir-stop"):
+                        if case.endswith("-earlier-native-rmdir-stop") or artifact_after_sidecar:
                             assert not later_stage.exists()
                         else:
                             assert later_stage.stat().st_ino == later_identity[0]
                     if earlier_sibling and case.endswith("-payload"):
                         assert late_stage.read_bytes() == b"synthetic new earlier Stage payload"
                         assert not (later_final / late_stage.name).exists()
+                    if artifact_after_stage or case.endswith("-artifact-walk-arrival"):
+                        assert artifact.read_bytes() == b"synthetic active transfer residue"
                     return
 
                 retry_response = _settle_request(retry, controller_turn)

@@ -17,6 +17,7 @@ from typing import Callable, Optional, Protocol, Tuple, cast
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, StagingArtifactWitness
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .placement_namespace import (
     PRIVATE_COLLISION_ARTIFACT, can_copy_instead_of_link, file_stamp, is_no_replace_capability_error,
@@ -211,18 +212,31 @@ def _sync_final_parent_and_verify(
     _require_final_tree(path, identity, manifest, changed=changed, tree_changed=tree_changed)
 
 
-def reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directory: Optional[str] = None) -> None:
+def reject_nested_mounts_or_reparse_points(
+        path: str, *, ignored_private_directory: Optional[str] = None,
+        artifacts: StagingArtifactScope | None = None,
+) -> StagingArtifactWitness | None:
     """Fail closed before recursively copying or deleting a directory."""
     root_stat = os.lstat(path)
     reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     root_attributes = getattr(root_stat, "st_file_attributes", 0)
     if reparse_point and root_attributes & reparse_point:
         raise OSError(errno.EXDEV, "reparse point staging root", path)
+    if artifacts is not None:
+        if path != artifacts.source or not stat.S_ISDIR(root_stat.st_mode):
+            raise StagingArtifactBlocked(path)
+        staging_root = os.path.realpath(artifacts.staging_root)
+        artifacts.check_entry(path, root_stat, staging_root)
+    else:
+        staging_root = ""
     if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
-        return
+        return None
     _reject_linux_nested_mounts(path, ignored_private_directory)
+    directories = []
 
-    def visit(candidate: str) -> None:
+    def visit(candidate: str, info: os.stat_result) -> None:
+        if artifacts is not None:
+            directories.append((candidate, file_stamp(info)))
         with os.scandir(candidate) as entries:
             for entry in entries:
                 if entry.path == ignored_private_directory:
@@ -231,12 +245,15 @@ def reject_nested_mounts_or_reparse_points(path: str, *, ignored_private_directo
                 attributes = getattr(child_stat, "st_file_attributes", 0)
                 if reparse_point and attributes & reparse_point:
                     raise OSError(errno.EXDEV, "reparse point in staging tree", entry.path)
+                if artifacts is not None:
+                    artifacts.check_entry(entry.path, child_stat, staging_root)
                 if stat.S_ISDIR(child_stat.st_mode) and not stat.S_ISLNK(child_stat.st_mode):
                     if child_stat.st_dev != root_stat.st_dev or os.path.ismount(entry.path):
                         raise OSError(errno.EXDEV, "nested mount in staging tree", entry.path)
-                    visit(entry.path)
+                    visit(entry.path, child_stat)
 
-    visit(path)
+    visit(path, root_stat)
+    return StagingArtifactWitness(tuple(directories)) if artifacts is not None else None
 
 
 def _reject_linux_nested_mounts(path: str, ignored_private_directory: str | None = None) -> None:
@@ -465,10 +482,12 @@ class FirstCollisionTree:
     directories: tuple[_MergeDirectory, ...]
     later_siblings: tuple[tuple[str, ...], ...]
     preceding: EmptyDirectoryMerge | None = None
+    artifacts: StagingArtifactScope | None = None
 
     @classmethod
     def bind(
             cls, stage: str, final: str, source: str, destination: str, max_depth: int,
+            *, artifacts: StagingArtifactScope | None = None,
     ) -> FirstCollisionTree | None:
         parts = move_path_parts(os.path.relpath(source, stage))
         if parts is None or len(parts) > max_depth or os.path.join(final, *parts) != destination:
@@ -478,7 +497,7 @@ class FirstCollisionTree:
             return None
         later_siblings = _stage_merge_order(directories)
         if later_siblings is not None:
-            return cls(directories, later_siblings)
+            return cls(directories, later_siblings, artifacts=artifacts)
         for directory in directories:
             with os.scandir(directory.source) as entries:
                 first = min((entry.name for entry in entries), default=None)
@@ -489,13 +508,13 @@ class FirstCollisionTree:
             if first > directory.child or PRIVATE_COLLISION_ARTIFACT.fullmatch(first) is not None:
                 return None
             earlier_stage, earlier_final = os.path.join(directory.source, first), os.path.join(directory.final, first)
-            preceding = EmptyDirectoryMerge.bind(stage, final, earlier_stage, earlier_final, max_depth)
+            preceding = EmptyDirectoryMerge.bind(stage, final, earlier_stage, earlier_final, max_depth, artifacts=artifacts)
             if preceding is None or not preceding.directories[-1].has_only_expected_stage_child():
                 return None
             later_siblings = _stage_merge_order(directories, earlier_stage)
             if later_siblings is None:
                 return None
-            return cls(directories, later_siblings, preceding)
+            return cls(directories, later_siblings, preceding, artifacts)
         return None
 
     def preceding_is_current(self) -> bool:
@@ -513,11 +532,13 @@ class FirstCollisionTree:
 
         exact_stage_chain()
         root = self.directories[0]
-        reject_nested_mounts_or_reparse_points(root.source)
+        witness = reject_nested_mounts_or_reparse_points(root.source, artifacts=self.artifacts)
         reject_nested_mounts_or_reparse_points(root.final)
         _reject_linux_nested_mounts(root.source)
         _reject_linux_nested_mounts(root.final)
         exact_stage_chain()
+        if witness is not None:
+            witness.require_current()
 
 
 DirectoryRemoval = Callable[[Callable[[], bool]], bool]
@@ -525,6 +546,7 @@ DirectoryRemoval = Callable[[Callable[[], bool]], bool]
 
 class EmptyMergeDisposition(Enum):
     FALLBACK = auto()
+    STAGING_ARTIFACT = auto()
 
 
 @dataclass(frozen=True)
@@ -535,11 +557,13 @@ class EmptyDirectoryMerge:
     directories: tuple[_MergeDirectory, ...]
     resume: tuple[tuple[str, tuple[str, ...]], ...]
     max_depth: int
+    artifacts: StagingArtifactScope | None
 
     @classmethod
     def bind(
             cls, source: str, final: str, source_directory: str, final_directory: str, max_depth: int,
             *, resume: tuple[tuple[str, tuple[str, ...]], ...] = (),
+            artifacts: StagingArtifactScope | None = None,
     ) -> EmptyDirectoryMerge | None:
         if not sys.platform.startswith("linux") or os.rmdir not in os.supports_dir_fd:
             return None
@@ -555,7 +579,7 @@ class EmptyDirectoryMerge:
             receipt = MergedDirectorySync.bind(last.source, last.final)
             if receipt is None:
                 return None
-            return cls(receipt, directories, resume, max_depth)
+            return cls(receipt, directories, resume, max_depth, artifacts)
         except OSError:
             return None
 
@@ -619,10 +643,12 @@ class EmptyDirectoryMerge:
                     return False
                 root = directories[0]
                 source_root, final_root = root.source, root.final
-                reject_nested_mounts_or_reparse_points(source_root)
+                witness = reject_nested_mounts_or_reparse_points(source_root, artifacts=self.artifacts)
                 reject_nested_mounts_or_reparse_points(final_root)
                 if _stage_merge_order(directories) != order:
                     return False
+                if witness is not None:
+                    witness.require_current()
 
                 def remove(permit: Callable[[], bool]) -> bool:
                     if not all(directory.is_current() for directory in directories):

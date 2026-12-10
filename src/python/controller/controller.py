@@ -55,6 +55,7 @@ from .native_child_placement import (
     NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
 from . import placement_publication
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, is_lftp_artifact
 from .placement_boundary import (
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
     PlacementControls as _PlacementControls, PlacementFence as _PlacementFence,
@@ -7980,24 +7981,6 @@ class Controller:
                     "result": "same_path",
                 })
             return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
-        # A published copy already passed this walk. Its settlement requires the
-        # exact pre-publication Stage tree, including every nested entry, and the
-        # continuation revalidates the remote source used to classify artifacts.
-        if pending_final is None and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id):
-            self.logger.warning(
-                "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
-                name,
-                staging_path,
-                final_path,
-            )
-            if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "deferred_temp_files",
-                })
-            return Controller.MoveFromStagingResult.DEFERRED
-
         local_root_invalidation: Optional[tuple[str, int]] = None
         move_completed_at: Optional[datetime] = None
         if pending_final is None:
@@ -8010,8 +7993,33 @@ class Controller:
                 current = self.__resolve_safe_final_move_paths(name, path_pair_id)
                 if current is None or current[2:] != (src, dst):
                     return Controller.MoveFromStagingResult.FAILED
-                if not self.__ensure_safe_final_move_parent(final_path, name):
-                    return Controller.MoveFromStagingResult.FAILED
+            if pending_final is None and (retry_first_claim is not None or retired_collision is not None) and \
+                    self.__safe_existing_directory(src) and self.__safe_existing_directory(dst):
+                if (
+                        retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux") and
+                        self.__prepare_next_retry_merge_claim(retry_first_claim, src, dst, required_collision_sources)
+                ) or (
+                        retired_collision is not None and
+                        self.__start_retired_empty_retry_merge(src, dst, mutation_tracker, retired_collision)
+                ):
+                    return Controller.MoveFromStagingResult.DEFERRED
+            # A published copy already proved the exact pre-publication Stage
+            # tree. Native directory Retry workers prove artifacts in their own
+            # Stage traversal. Leaves and the unowned fallback stay here.
+            if pending_final is None and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id):
+                self.logger.warning(
+                    "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
+                    name, staging_path, final_path,
+                )
+                if should_trace:
+                    self.__trace_target_archive_event("move_from_staging_result", {
+                        "file_id": trace_file_id,
+                        "file_name": name,
+                        "result": "deferred_temp_files",
+                    })
+                return Controller.MoveFromStagingResult.DEFERRED
+            if anchored_paths is None and not self.__ensure_safe_final_move_parent(final_path, name):
+                return Controller.MoveFromStagingResult.FAILED
             local_generation = getattr(self.__local_scan_process, "generation", None)
             updater = getattr(self, "_Controller__updater", None)
             invalidate = getattr(updater, "begin_final_move_local_root_invalidation", None)
@@ -8033,39 +8041,9 @@ class Controller:
                     # The accepted route owns an absent destination. Leave a
                     # newly appeared tree for normal collision admission.
                     return Controller.MoveFromStagingResult.DEFERRED
-                if (
-                        retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux") and
-                        self.__prepare_next_retry_merge_claim(
-                            retry_first_claim, src, dst, required_collision_sources,
-                        )
-                ):
-                    return Controller.MoveFromStagingResult.DEFERRED
                 self.__collision_merge_deferred = False
                 receipt = retired_collision.merge_receipt if retired_collision is not None else None
-                scanner = self.__local_scan_process
-                empty_merge = None
-                scan_floor = None
-                if retired_collision is not None and not retired_collision.required_sources and \
-                        not retired_collision.merge_fallback and \
-                        local_root_invalidation is not None and isinstance(scanner, ScannerProcess) and \
-                        self.__collision_lane_idle() and getattr(self, "_Controller__collision_settlement", None) is None:
-                    snapshot = scanner.root_scan_authority_snapshot(retired_collision.authority.target.pair_id)
-                    if snapshot is not None:
-                        scan_floor = snapshot[2]
-                        claim = retired_collision.claim
-                        previous_stage = receipt.source if receipt is not None else claim.original
-                        previous_final = receipt.final if receipt is not None else claim.destination
-                        stage_directory, final_directory = os.path.dirname(previous_stage), os.path.dirname(previous_final)
-                        remaining = dict(receipt.remaining_children).get(stage_directory) if receipt is not None else None
-                        if remaining:
-                            stage_directory = os.path.join(stage_directory, remaining[0])
-                            final_directory = os.path.join(final_directory, remaining[0])
-                        if receipt is not None or stage_directory != src:
-                            empty_merge = placement_publication.EmptyDirectoryMerge.bind(
-                                src, dst, stage_directory, final_directory, self._FINALIZED_RETRY_MAX_DEPTH,
-                                resume=receipt.remaining_children if receipt is not None else (),
-                            )
-                merged = empty_merge.receipt if empty_merge is not None else self.__merge_staging_directory_no_replace(
+                merged = self.__merge_staging_directory_no_replace(
                         src, dst, path_pair_id, required_collision_sources, mutation_tracker,
                         automatic_move_boundary=automatic_move_boundary, retry_first_claim=retry_first_claim,
                         defer_merge_sync=retired_collision is not None and local_root_invalidation is not None,
@@ -8079,9 +8057,8 @@ class Controller:
                     assert retired_collision is not None and local_root_invalidation is not None
                     scope = RetryCollisionSettlement(
                         root=root_name, pair_id=retired_collision.authority.target.pair_id,
-                        scanner=scanner, invalidation=local_root_invalidation[1],
+                        scanner=self.__local_scan_process, invalidation=local_root_invalidation[1],
                         tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merged,
-                        empty_merge=empty_merge, empty_merge_floor=scan_floor,
                     )
                     if not self.__start_collision_terminal(retired_collision.claim, scope):
                         raise OSError(errno.EAGAIN, "could not settle retry merge durability")
@@ -8705,8 +8682,11 @@ class Controller:
                 return None
             merge_tree = None
             if owner.merge_roots is not None:
+                assert isinstance(owner.intent, _RetryFirstClaim)
+                target = owner.intent.target
                 merge_tree = placement_publication.FirstCollisionTree.bind(
                     *owner.merge_roots, owner.source, owner.destination, self._FINALIZED_RETRY_MAX_DEPTH,
+                    artifacts=StagingArtifactScope(target.staging_root, owner.merge_roots[0], target.remote),
                 )
                 if merge_tree is None:
                     return None
@@ -8836,8 +8816,11 @@ class Controller:
                 self.__deferred_queue_intents_map().get(file_id) is not intent
         result = None
         failed = False
+        artifact_blocked = False
         try:
             result = owner.future.result()
+        except StagingArtifactBlocked:
+            artifact_blocked = True
         except Exception as error:
             failed = True
             if not stale:
@@ -8857,7 +8840,7 @@ class Controller:
             stale = True
 
         claim = result if isinstance(result, CollisionClaim) else None
-        if (stale or failed) and (claim is not None or owner.sidecar is not None):
+        if (stale or failed or artifact_blocked) and (claim is not None or owner.sidecar is not None):
             owner.cancelled.set()
             if owner.restore is None:
                 if time.monotonic() >= owner.retry_restore_at:
@@ -8878,7 +8861,7 @@ class Controller:
                 owner.retry_restore_at = time.monotonic() + 0.25
                 return
             claim = None
-        fallback = not stale and not failed and claim is None and owner.sidecar is None
+        fallback = not (stale or failed or artifact_blocked) and claim is None and owner.sidecar is None
         if not retry:
             if stale and not intent.stop_requested:
                 intent.collision_claim_failure = owner.trace
@@ -9035,6 +9018,55 @@ class Controller:
             self.__collision_compare_claim is (None if retired else cancellation.claim) and \
             getattr(self, "_Controller__collision_compare_epoch", 0) == cancellation.epoch
 
+    def __start_retired_empty_retry_merge(
+            self, src: str, dst: str, tracker: _MoveMutationTracker, retired: RetiredRetryCollision,
+    ) -> bool:
+        scanner, target = self.__local_scan_process, retired.authority.target
+        if retired.required_sources or retired.merge_fallback or not isinstance(scanner, ScannerProcess) or \
+                not self.__collision_lane_idle() or getattr(self, "_Controller__collision_settlement", None) is not None:
+            return False
+        snapshot = scanner.root_scan_authority_snapshot(target.pair_id)
+        if snapshot is None:
+            return False
+
+        receipt, claim = retired.merge_receipt, retired.claim
+        previous_stage = receipt.source if receipt is not None else claim.original
+        previous_final = receipt.final if receipt is not None else claim.destination
+        stage_directory, final_directory = os.path.dirname(previous_stage), os.path.dirname(previous_final)
+        resume = receipt.remaining_children if receipt is not None else ()
+        remaining = dict(resume).get(stage_directory)
+        if remaining:
+            stage_directory = os.path.join(stage_directory, remaining[0])
+            final_directory = os.path.join(final_directory, remaining[0])
+        if receipt is None and stage_directory == src:
+            return False
+        empty_merge = placement_publication.EmptyDirectoryMerge.bind(
+            src, dst, stage_directory, final_directory, self._FINALIZED_RETRY_MAX_DEPTH,
+            resume=resume, artifacts=StagingArtifactScope(target.staging_root, src, target.remote),
+        )
+        if empty_merge is None:
+            return False
+        invalidate = getattr(getattr(self, "_Controller__updater", None), "begin_final_move_local_root_invalidation", None)
+        if not callable(invalidate):
+            return False
+        invalidation = invalidate(target.name, target.pair_id, scanner.generation)
+        if not isinstance(invalidation, int):
+            return False
+        scope = RetryCollisionSettlement(
+            root=target.name, pair_id=target.pair_id, scanner=scanner, invalidation=invalidation,
+            tracker=tracker, command=None, retired=retired, merge_sync=empty_merge.receipt,
+            empty_merge=empty_merge, empty_merge_floor=snapshot[2],
+        )
+        started = False
+        try:
+            started = self.__start_collision_terminal(claim, scope)
+            if not started:
+                raise OSError(errno.EAGAIN, "could not settle retry merge durability")
+            return True
+        finally:
+            if not started:
+                self.__updater.finish_final_move_local_root_invalidation(target.name, target.pair_id, invalidation, False)
+
     def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
         merge_sync = scope.merge_sync if isinstance(scope, RetryCollisionSettlement) else None
         with self.__collision_compare_lock:
@@ -9106,7 +9138,10 @@ class Controller:
                 collision_claim.retired_collision_is_current(settlement.claim) and remove(permit),
             )
 
-        return scope.empty_merge.remove_and_sync(scope.tracker, commit)
+        try:
+            return scope.empty_merge.remove_and_sync(scope.tracker, commit)
+        except StagingArtifactBlocked:
+            return placement_publication.EmptyMergeDisposition.STAGING_ARTIFACT
 
     def __perform_collision_terminal(
             self, settlement: _CollisionSettlement, compared: Future,
@@ -9289,6 +9324,9 @@ class Controller:
         if isinstance(scope, RetryCollisionSettlement):
             if empty_merge and not superseded and result is placement_publication.EmptyMergeDisposition.FALLBACK:
                 self.__commit_retry_collision(settlement, scope, replace(scope.retired, merge_fallback=True))
+                return
+            if empty_merge and not superseded and result is placement_publication.EmptyMergeDisposition.STAGING_ARTIFACT:
+                self.__commit_retry_collision(settlement, scope, scope.RETRY_LATER)
                 return
             if empty_merge and isinstance(result, placement_publication.MergedDirectorySync):
                 scope.merge_sync = result
@@ -9989,16 +10027,10 @@ class Controller:
             if stat.S_ISLNK(candidate_stat.st_mode):
                 return True
             if not stat.S_ISDIR(candidate_stat.st_mode):
-                name = os.path.basename(candidate)
-                if name.endswith(".lftp-pget-status"):
-                    return True
-                if not relative_path or not name.endswith(suffix):
-                    return False
                 # A remote leaf really named ``foo.lftp`` is payload.  An
                 # otherwise absent ``foo.lftp`` beside remote ``foo`` is the
                 # pget artifact and must remain in staging.
-                return not remote_leaf_exists(relative_path) and \
-                    remote_leaf_exists(relative_path[:-len(suffix)])
+                return is_lftp_artifact(relative_path, remote_leaf_exists)
             try:
                 with os.scandir(candidate) as entries:
                     for entry in entries:
