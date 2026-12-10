@@ -60,7 +60,7 @@ from .child_transfer_projection import (
 )
 from .effective_local_source import (
     EffectiveLocalObservations, RetainedSourceEvidence, SplitLeafProof, SplitSourceEvidence,
-    select_effective_local_source,
+    effective_local_covers_completion, has_staging_descendant, select_effective_local_source,
 )
 from .extract import ExtractStatus, Extract
 from .final_leaf_inventory import (
@@ -1647,7 +1647,7 @@ class ModelBuilder:
         }
 
         def staging_leaf_count(candidate: Optional[SystemFile]) -> int:
-            if candidate is None or not ModelBuilder.__has_staging_descendant(candidate):
+            if candidate is None or not has_staging_descendant(candidate):
                 return 0
             if not candidate.is_dir:
                 return 1 if candidate.is_staging else 0
@@ -2638,7 +2638,7 @@ class ModelBuilder:
         the established size-based behavior for child and single-file nodes.
         """
         if remote_file is not None and remote_file.is_dir:
-            if ModelBuilder.__effective_local_tree_proves_completion(
+            if effective_local_covers_completion(
                     remote_file, local_file):
                 return True
             return retained_size_local is not None and \
@@ -2820,7 +2820,7 @@ class ModelBuilder:
 
         verified_mirror_subset = verified_mirror_final_bytes is not None
         has_split_credit = verified_mirror_subset or (
-            local_file is not None and ModelBuilder.__has_staging_descendant(local_file)
+            local_file is not None and has_staging_descendant(local_file)
         )
         transfer = retain_split_root_live_floor(
             counters.transfer, matching_snapshot, use_subset_floor=mirror and has_split_credit,
@@ -3089,9 +3089,9 @@ class ModelBuilder:
             local_scan_scope_tokens,
         )
         local_file = self.__build_effective_local_files(
-            local_scan_authority=local_scan_authority,
+            local_scan_authority=local_scan_authority, only_file_id=file_id,
         ).get(file_id)
-        return self.__effective_local_tree_proves_completion(remote_file, local_file)
+        return effective_local_covers_completion(remote_file, local_file)
 
     @staticmethod
     def __matching_staging_leaves(
@@ -3229,7 +3229,7 @@ class ModelBuilder:
         return self.__trees_have_verified_complete_remote_identity(
             self.__remote_file(file_id),
             self.__build_effective_local_files(
-                local_scan_authority=local_scan_authority,
+                local_scan_authority=local_scan_authority, only_file_id=file_id,
             ).get(file_id),
         )
 
@@ -3239,7 +3239,7 @@ class ModelBuilder:
         return isinstance(source, SystemFile) and not source.is_dir and \
             ModelFile.build_file_id(source.name, source.path_pair_id) == file_id and \
             self.__trees_have_verified_complete_remote_identity(remote, source) and \
-            self.__effective_local_tree_proves_completion(remote, source)
+            effective_local_covers_completion(remote, source)
 
     def has_verified_complete_staging_remote_identity_for_authoritative_pair(
             self, file_id: str, pair_build: _AuthoritativePairBuild,
@@ -3348,7 +3348,7 @@ class ModelBuilder:
 
     def has_unresolved_staging_collision(self, file_id: str) -> bool:
         """Whether the effective root still has an unproven staging collision."""
-        local_file = self.__build_effective_local_files().get(file_id)
+        local_file = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
         if local_file is None:
             return False
         return self.__has_staging_collision_descendant(local_file)
@@ -3392,7 +3392,7 @@ class ModelBuilder:
         ):
             return False
         remote_root = self.__remote_file(file_id)
-        effective_root = self.__build_effective_local_files().get(file_id)
+        effective_root = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
         active_root = self.__active_files.get(file_id)
         if remote_root is None:
             return False
@@ -3431,7 +3431,7 @@ class ModelBuilder:
                     for name, child in effective_children.items():
                         if name in remote_names or (not child.is_dir and prefix + name in claim_artifacts):
                             continue
-                        if child.is_staging or ModelBuilder.__has_staging_descendant(child):
+                        if child.is_staging or has_staging_descendant(child):
                             return False
                 return all(
                     visit(
@@ -3461,7 +3461,7 @@ class ModelBuilder:
 
     def get_staging_collision_relative_paths(self, file_id: str) -> tuple[str, ...]:
         """Return current remote-relative leaves covered by collision metadata."""
-        effective_root = self.__build_effective_local_files().get(file_id)
+        effective_root = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
         if effective_root is None:
             return ()
         paths: list[str] = []
@@ -4283,7 +4283,7 @@ class ModelBuilder:
         """Reconstruct stopped directory progress from the current staging scan."""
         if remote is None or local is None or not remote.is_dir or not local.is_dir:
             return None
-        if ModelBuilder.__effective_local_tree_proves_completion(remote, local):
+        if effective_local_covers_completion(remote, local):
             return None
         staged_bytes = ModelBuilder.__staged_remote_leaf_bytes(remote, local)
         final_bytes = ModelBuilder.__trusted_final_leaf_bytes(remote, local)
@@ -4297,7 +4297,7 @@ class ModelBuilder:
             None,
             None,
         )
-        if ModelBuilder.__has_staging_descendant(local):
+        if has_staging_descendant(local):
             staged_state = project_split_root_counters(
                 staged_state, remote.size, None, mirror=False, pget=False,
             ).transfer
@@ -4781,13 +4781,6 @@ class ModelBuilder:
             ModelBuilder.__mark_active_tree_staging(child)
 
     @staticmethod
-    def __has_staging_descendant(system_file: SystemFile) -> bool:
-        return getattr(system_file, "is_staging", False) or any(
-            ModelBuilder.__has_staging_descendant(child)
-            for child in system_file.iter_children()
-        )
-
-    @staticmethod
     def __has_staging_collision_descendant(system_file: SystemFile) -> bool:
         return system_file.has_staging_collision or any(
             ModelBuilder.__has_staging_collision_descendant(child)
@@ -4950,40 +4943,6 @@ class ModelBuilder:
         return merged
 
     @staticmethod
-    def __directory_leaves_cover_remote(remote_file: Optional[SystemFile],
-                                        local_file: Optional[SystemFile]) -> bool:
-        """Whether every remote leaf has a non-ambiguous complete local leaf."""
-        if remote_file is None or local_file is None or remote_file.is_dir != local_file.is_dir:
-            return False
-        if local_file.has_staging_collision:
-            return False
-        if not remote_file.is_dir:
-            if local_file.is_staging:
-                return local_file.size >= remote_file.size
-            # Directory completion historically accepts a complete final leaf
-            # without scan provenance; reserve raw-mtime identity for split-root
-            # trust/exclusion.  Collision metadata still fails closed above.
-            return local_file.size >= remote_file.size
-        local_children = {child.name: child for child in local_file.iter_children()}
-        remote_children = {child.name: child for child in remote_file.iter_children()}
-        # A fresh active staging tree can contain obsolete or unrelated
-        # entries.  They must not inflate a complete-looking directory into a
-        # move candidate, while ordinary final-only local structure remains
-        # non-blocking for compatibility with existing local scans.
-        if any(
-                child.has_staging_collision or ModelBuilder.__has_staging_descendant(child)
-                for name, child in local_children.items()
-                if name not in remote_children
-        ):
-            return False
-        return all(
-            ModelBuilder.__directory_leaves_cover_remote(
-                remote_child, local_children.get(remote_child.name)
-            )
-            for remote_child in remote_children.values()
-        )
-
-    @staticmethod
     def __directory_leaves_cover_remote_for_presentation(
             remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
             child_predicate: Optional[Callable[[SystemFile, Optional[SystemFile]], bool]] = None,
@@ -4992,7 +4951,7 @@ class ModelBuilder:
 
         Presentation coverage is intentionally independent of unmatched local
         staging branches.  Those branches remain lifecycle ambiguity and are
-        rejected by ``__directory_leaves_cover_remote`` and the strict
+        rejected by ``effective_local_covers_completion`` and the strict
         completion predicates below; the model view only needs to report
         whether each remote leaf has a locally present complete counterpart.
         """
@@ -5031,25 +4990,6 @@ class ModelBuilder:
         return result
 
     @staticmethod
-    def __effective_local_tree_proves_completion(remote_file: Optional[SystemFile],
-                                                 local_file: Optional[SystemFile]) -> bool:
-        """Apply split-root collision and staging-extra completion rules."""
-        if remote_file is None or local_file is None or remote_file.is_dir != local_file.is_dir:
-            return False
-        if local_file.has_staging_collision:
-            return False
-        if remote_file.is_dir:
-            if ModelBuilder.__directory_leaves_cover_remote(remote_file, local_file):
-                return True
-            # Some backends only report a staged root total while a remote
-            # child has no size.  With no scanned local children there is no
-            # split-root branch (or staging-only extra) to arbitrate, so keep
-            # the established root-total recovery behavior.
-            return local_file.is_staging and not tuple(local_file.iter_children()) and \
-                local_file.size >= remote_file.size
-        return local_file.size >= remote_file.size
-
-    @staticmethod
     def __effective_local_tree_covers_remote_leaves_allowing_collision(
             remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
             leaf_observer: Optional[Callable[[SystemFile, SystemFile, bool], None]] = None,
@@ -5077,7 +5017,7 @@ class ModelBuilder:
         remote_children = {child.name: child for child in remote_file.iter_children()}
         local_children = {child.name: child for child in local_file.iter_children()}
         if any(
-                child.is_staging or ModelBuilder.__has_staging_descendant(child)
+                child.is_staging or has_staging_descendant(child)
                 for name, child in local_children.items()
                 if name not in remote_children
         ):
@@ -5184,7 +5124,7 @@ class ModelBuilder:
             self, file_id: str, existing: SystemFile, remote: SystemFile, active: SystemFile,
             authority: Optional[_LocalScanAuthority], observations: Optional[EffectiveLocalObservations],
     ) -> SplitSourceEvidence:
-        staging = self.__has_staging_descendant(existing)
+        staging = has_staging_descendant(existing)
         collision = None if staging else self.__has_staging_collision_descendant(existing)
         if not staging and not collision:
             return SplitSourceEvidence(staging, collision)
@@ -5250,13 +5190,23 @@ class ModelBuilder:
             local_scan_authority: Optional[_LocalScanAuthority] = None,
             private_selection: Optional[dict] = None,
             retain_final_for_model: bool = False,
+            only_file_id: Optional[str] = None,
     ) -> Dict[str, SystemFile]:
-        effective_local_files = self.__local_files()
-        if not self.__active_files:
+        if only_file_id is None:
+            effective_local_files = self.__local_files()
+            active_files = self.__active_files.items()
+        else:
+            # Keep the same last-bucket precedence as the flattened library.
+            retained = next((files[only_file_id] for files in reversed(self.__local_files_by_pair.values())
+                             if only_file_id in files), None)
+            effective_local_files = {only_file_id: retained} if retained is not None else {}
+            active = self.__active_files.get(only_file_id)
+            active_files = ((only_file_id, active),) if active is not None else ()
+        if not active_files:
             return effective_local_files
         observations = EffectiveLocalObservations(input_witness, private_selection) \
             if input_witness is not None or private_selection is not None else None
-        for file_id, active_file in self.__active_files.items():
+        for file_id, active_file in active_files:
             # Descendant PGET rows are inserted while building the owned root.
             if self.__nested_active_file_root_file_id(active_file) is not None:
                 if observations is not None:
@@ -7278,7 +7228,7 @@ class ModelBuilder:
                 # A zero-byte staging scan is the explicit reset boundary;
                 # retaining the retired floor would resurrect the old job.
                 return False
-            return not self.__effective_local_tree_proves_completion(remote, local)
+            return not effective_local_covers_completion(remote, local)
         # Completion/reset evidence is not available yet. Keep the retired
         # same-job floor until an authoritative source supplies either proof.
         return source_unavailable
@@ -8432,7 +8382,7 @@ class ModelBuilder:
             # quiet.
             trace_enabled = self.__is_stop_resume_trace_enabled("queue.exclusion", "info")
             if trace_enabled:
-                effective_tree_proof = self.__effective_local_tree_proves_completion(remote, local)
+                effective_tree_proof = effective_local_covers_completion(remote, local)
                 has_root_lifecycle_marker = (
                     file_id in (self.__downloaded_files or set()) or
                     file_id in self.__final_move_succeeded_files or
@@ -9277,7 +9227,7 @@ class ModelBuilder:
 
         if model_file.state == ModelFile.State.DOWNLOADING and \
                 self.__local_file_proves_download_completion(local, remote) and \
-                self.__effective_local_tree_proves_completion(remote, local):
+                effective_local_covers_completion(remote, local):
             self.__evict_transfer_completion_snapshots(
                 file_id,
                 status.file_id if status is not None else model_file.file_id
@@ -9295,7 +9245,7 @@ class ModelBuilder:
                 local is not None and \
                 getattr(local, "is_staging", False) and \
                 local.size >= remote.size and \
-                self.__effective_local_tree_proves_completion(remote, local) and \
+                effective_local_covers_completion(remote, local) and \
                 not self.__has_incomplete_remote_file_children(model_file) and \
                 self.__resolve_recent_live_transfer_snapshot(
                     file_id,
@@ -9321,7 +9271,7 @@ class ModelBuilder:
                     model_file.local_size is not None and \
                     model_file.remote_size is not None and \
                     self.__is_authoritative_local_file(local) and \
-                    self.__effective_local_tree_proves_completion(remote, local) and \
+                    effective_local_covers_completion(remote, local) and \
                     model_file.local_size >= model_file.remote_size:
                 # root is a finished single file
                 model_file.state = ModelFile.State.DOWNLOADED
@@ -9331,7 +9281,7 @@ class ModelBuilder:
                     model_file.local_size is not None and \
                     model_file.remote_size is not None and \
                     getattr(local, "is_staging", False) and \
-                    self.__effective_local_tree_proves_completion(remote, local) and \
+                    effective_local_covers_completion(remote, local) and \
                     model_file.local_size >= model_file.remote_size:
                 # Keep scan-only recovery for full-size staging copies so
                 # they can leave incomplete and continue through the
@@ -9354,7 +9304,7 @@ class ModelBuilder:
                         not is_stopped and \
                         local is not None and \
                         getattr(local, "is_staging", False) and \
-                        self.__effective_local_tree_proves_completion(remote, local) and \
+                        effective_local_covers_completion(remote, local) and \
                         local.size >= model_file.remote_size:
                     # A fully staged directory copy should be treated as complete even
                     # if live transfer state has already disappeared.
@@ -9390,7 +9340,7 @@ class ModelBuilder:
                         remote, local
                     )
                     if has_downloadable_children and (all_downloaded or trusted_split_completion) and \
-                            self.__effective_local_tree_proves_completion(remote, local):
+                            effective_local_covers_completion(remote, local):
                         model_file.state = ModelFile.State.DOWNLOADED
                         if trusted_split_completion and status is None and not is_stopped:
                             arbitration_source = "staging_completion_without_live_status"

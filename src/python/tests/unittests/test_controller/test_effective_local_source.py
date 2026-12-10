@@ -1,6 +1,7 @@
 """Scoped Stage evidence through the actual scanner and model renderers."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -8,6 +9,7 @@ from controller.model_builder import ModelBuilder
 from controller.scan import LocalScanner, MultiPathActiveScanner
 from lftp import LftpJobStatus
 from model import ModelFile
+from system import SystemFile
 
 
 EPOCH = 1_700_000_000_000_000_000
@@ -124,3 +126,37 @@ def test_source_selection_keeps_split_and_empty_stage_reasons_distinct():
         selected_final_over_empty_stage=True,
     )) == ("local", "selected_final_retained_over_empty_staging")
     assert select_effective_local_source(split, RetainedSourceEvidence()) == ("active", "active_selected")
+
+
+def test_single_root_coverage_uses_only_selected_split_source():
+    builder = ModelBuilder()
+    remote, local, active = [], [], []
+    for pair in ("selected", "same-name-peer"):
+        source = SystemFile("release", 20, True)
+        retained = SystemFile("release", 14, True)
+        stage = SystemFile("release", 10, True)
+        for root in (source, retained, stage):
+            root.path_pair_id = pair
+        source.add_child(SystemFile("final", 10, mtime_ns=EPOCH))
+        source.add_child(SystemFile("current", 10, mtime_ns=EPOCH))
+        retained.add_child(SystemFile("final", 10, mtime_ns=EPOCH))
+        retained.add_child(SystemFile("current", 4, is_staging=True, mtime_ns=EPOCH))
+        stage.add_child(SystemFile("current", 10, mtime_ns=EPOCH))
+        remote.append(source)
+        local.append(retained)
+        active.append(stage)
+    builder.set_remote_files(remote)
+    builder.set_local_files(local)
+    builder.set_active_files(active)
+    selected = ModelFile.build_file_id("release", "selected")
+    select_split = builder._ModelBuilder__effective_local_split_evidence
+
+    def select_exact(file_id, *args):
+        assert file_id == selected
+        return select_split(file_id, *args)
+
+    with patch.object(builder, "_ModelBuilder__effective_local_split_evidence", side_effect=select_exact):
+        assert builder.has_complete_local_coverage(selected)
+        assert builder.has_verified_complete_staging_remote_identity(selected)
+        assert not builder.has_unresolved_staging_collision(selected)
+        assert builder.get_staging_collision_relative_paths(selected) == ()

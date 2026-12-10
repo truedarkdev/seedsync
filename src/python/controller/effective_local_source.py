@@ -57,6 +57,33 @@ def select_effective_local_source(
     return EffectiveLocalSelection("active", "active_selected")
 
 
+def has_staging_descendant(source: SystemFile) -> bool:
+    return getattr(source, "is_staging", False) or any(
+        has_staging_descendant(child) for child in source.iter_children()
+    )
+
+
+def effective_local_covers_completion(remote: SystemFile | None, local: SystemFile | None) -> bool:
+    """Apply collision and staging-extra coverage on a selected Local tree."""
+    def covers(source: SystemFile | None, effective: SystemFile | None, *, root: bool = False) -> bool:
+        if source is None or effective is None or source.is_dir != effective.is_dir or effective.has_staging_collision:
+            return False
+        if not source.is_dir:
+            return effective.size >= source.size
+        local_children = {child.name: child for child in effective.iter_children()}
+        remote_children = {child.name: child for child in source.iter_children()}
+        # Some backends report a complete Stage total without a child scan.
+        # Such a checkpoint cannot substitute for a nested remote subtree.
+        if root and not local_children and effective.is_staging and effective.size >= source.size:
+            return True
+        if any(child.has_staging_collision or has_staging_descendant(child)
+               for name, child in local_children.items() if name not in remote_children):
+            return False
+        return all(covers(child, local_children.get(name)) for name, child in remote_children.items())
+
+    return covers(remote, local, root=True)
+
+
 class EffectiveLocalObservations:
     """Record bounded render observations without granting source authority."""
 
