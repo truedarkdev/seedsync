@@ -1,15 +1,37 @@
 #!/usr/bin/env bash
-# Verify the exact runtime image digest and inventory its final rootfs.
+# Check the tested digest and final rootfs before release promotion.
+# Local debugging packages use --local-data-roots with the exact ID before tagging.
 set -euo pipefail
 
 usage() {
     echo "Usage: $0 <image-reference> <sha256:digest> [platform]" >&2
+    echo "       $0 --local-data-roots <sha256:image-id>" >&2
 }
 
 die() {
     echo "runtime image artifact gate: $*" >&2
     exit 1
 }
+
+docker_bin="${SEEDSYNC_DOCKER_BIN:-docker}"
+python_bin="${SEEDSYNC_PYTHON_BIN:-python3}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+verify_data_roots() {
+    local image_id="$1"
+    [[ "${image_id}" =~ ^sha256:[0-9a-f]{64}$ ]] || die "expected an immutable sha256 image ID"
+    command -v "${docker_bin}" >/dev/null 2>&1 || die "Docker CLI not found: ${docker_bin}"
+    command -v "${python_bin}" >/dev/null 2>&1 || die "Python CLI not found: ${python_bin}"
+    "${docker_bin}" image save "${image_id}" |
+        "${python_bin}" "${script_dir}/verify_image_data_roots.py" "${image_id}"
+    echo "runtime image data gate passed for ${image_id}"
+}
+
+if [[ "${1:-}" == "--local-data-roots" ]]; then
+    [[ $# -eq 2 ]] || { usage; exit 1; }
+    verify_data_roots "$2"
+    exit 0
+fi
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
     usage
@@ -19,7 +41,6 @@ fi
 image_reference="$1"
 expected_digest="$2"
 platform="${3:-${SEEDSYNC_PLATFORM:-}}"
-docker_bin="${SEEDSYNC_DOCKER_BIN:-docker}"
 
 [[ -n "${image_reference}" && "${image_reference}" != *[[:space:]]* ]] \
     || die "image reference must be a non-empty value without whitespace"
@@ -46,7 +67,7 @@ container_id=""
 cleanup() {
     set +e
     if [[ -n "${container_id}" ]]; then
-        "${docker_bin}" rm "${container_id}" >/dev/null 2>&1
+        "${docker_bin}" rm -v "${container_id}" >/dev/null 2>&1
     fi
     rm -rf -- "${workdir}"
 }
@@ -57,8 +78,11 @@ if [[ -n "${platform}" ]]; then
     create_args+=(--platform "${platform}")
 fi
 create_args+=("${image_reference}@${expected_digest}")
-container_id="$("${docker_bin}" "${create_args[@]}")"
-[[ -n "${container_id}" ]] || die "Docker did not return a container id"
+created_id="$("${docker_bin}" "${create_args[@]}")"
+[[ "${created_id}" =~ ^[0-9a-f]{64}$ ]] || die "Docker did not return a valid container id"
+container_id="${created_id}"
+image_id="$("${docker_bin}" container inspect --format '{{.Image}}' "${container_id}")"
+verify_data_roots "${image_id}"
 
 rootfs_tar="${workdir}/rootfs.tar"
 "${docker_bin}" export --output "${rootfs_tar}" "${container_id}" >/dev/null
