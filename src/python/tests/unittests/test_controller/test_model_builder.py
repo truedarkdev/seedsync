@@ -5638,6 +5638,28 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.build_model()
         self.assertTrue(self.model_builder.has_complete_local_coverage("release"))
 
+    def test_saved_folder_resume_uses_one_selected_local_root(self):
+        builder = self.model_builder
+        remote = SystemFile("release", 16, True)
+        remote.add_child(SystemFile("payload.bin", 16, False, mtime_ns=1))
+        builder.set_remote_files([remote])
+        project = builder._ModelBuilder__build_effective_local_files
+
+        for size, collision, allowed in ((None, False, True), (8, False, True),
+                                         (16, False, False), (8, True, False)):
+            with self.subTest(size=size, collision=collision):
+                local = []
+                if size is not None:
+                    root = SystemFile("release", size, True)
+                    leaf = SystemFile("payload.bin", size, False, mtime_ns=1)
+                    leaf.has_staging_collision = collision
+                    root.add_child(leaf)
+                    local.append(root)
+                builder.set_local_files(local)
+                with patch.object(builder, "_ModelBuilder__build_effective_local_files", wraps=project) as build:
+                    self.assertIs(builder.allows_saved_folder_resume("release"), allowed)
+                    build.assert_called_once_with(only_file_id="release")
+
     def test_active_staging_overlay_keeps_coarse_matching_final_sibling_for_coverage(self):
         epoch = 1_786_400_003_000_000_000
         remote_fractional_mtime = epoch + 400_000_000

@@ -14215,6 +14215,7 @@ class Controller:
                 return None
             self.__deferred_queue_intents.pop(file.file_id, None)
         folder_resume_progress = None
+        collision = QueueCollisionObservation()
         if command.origin == "startup_recovery":
             stopped_paths = startup_recovery_paths(
                 self.__persist.stopped_file_names, file.path_pair_id,
@@ -14236,19 +14237,16 @@ class Controller:
                         self.__updater.startup_stage_reads.request_folder(command, request)
                         self.wake_process()
                         return None
-                    elif read.request.matches(request):
-                        if isinstance(read.proof, OSError):
-                            raise read.proof
-                        if read.proof is not None:
-                            folder_resume_progress = replace(read.proof, request=request)
+                    else:
+                        folder_resume_progress = read.proof_for(request)
             except OSError:
                 self.__retry_startup_recovery_scope(file.path_pair_id)
                 return None
-            if (folder_resume_progress is None or self.__model_builder.has_complete_local_coverage(file.file_id)
-                    or self.__model_builder.has_unresolved_staging_collision(file.file_id)):
+            if folder_resume_progress is None or not self.__model_builder.allows_saved_folder_resume(file.file_id):
                 self.__retire_startup_folder_presentation(file.file_id)
                 self.logger.info("Saved folder resume is waiting for verified source and staging")
                 return None
+            collision = QueueCollisionObservation("absent", verified_file_id=file.file_id)
 
         startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
         if any(
@@ -14314,8 +14312,8 @@ class Controller:
             deferred_queue_intent.staging_scan_wait is not None else None
         # A waiting staging Queue uses this early authority check. Ordinary
         # Queue reads collision authority later, in preflight.
-        collision = observe_queue_collision(file.file_id, self.__model_builder) \
-            if staging_owner is not None else QueueCollisionObservation()
+        if staging_owner is not None:
+            collision = observe_queue_collision(file.file_id, self.__model_builder)
         is_dir = file.is_dir
         remote_available = file.remote_size is not None
         remote_transferable = file.remote_has_transferable_content

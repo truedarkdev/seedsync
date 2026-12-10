@@ -19,7 +19,8 @@ from controller.queue_trace import startup_dispatch_trace
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import (
-    SavedFolderRequest, SavedFolderSource, StartupCheckpoint, classify_startup_checkpoint, eligible_saved_folder,
+    SavedFolderReadResult, SavedFolderRequest, SavedFolderSource, StartupCheckpoint, classify_startup_checkpoint,
+    eligible_saved_folder,
     index_startup_sources,
     plan_startup_checkpoints, start_startup_stage_listing, startup_recovery_paths, verify_folder_stage,
 )
@@ -98,6 +99,11 @@ def test_saved_folder_scan_loss_keeps_binding_but_cannot_authorize_resume():
     replacement = replace(source, source=SystemFile(original.name, 16, True))
     assert not admitted.matches_binding(replace(pending, source=replacement))
     assert admitted.matches_binding(replace(pending, source=replacement, admitted_digest="digest"))
+    failed = SavedFolderReadResult(admitted, OSError("read failed"))
+    assert failed.proof_for(pending) is None
+    assert failed.proof_for(replace(admitted, lifecycle_epoch=6)) is None
+    with pytest.raises(OSError, match="read failed"):
+        failed.proof_for(admitted)
 
 
 def test_saved_folder_stage_proof_rejects_late_in_place_checkpoint_change(tmp_path):

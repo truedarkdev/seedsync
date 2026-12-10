@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 import errno
 import hashlib
@@ -335,6 +335,13 @@ class SavedFolderProof:
 class SavedFolderReadResult:
     request: SavedFolderRequest
     proof: SavedFolderProof | OSError | None
+
+    def proof_for(self, current: SavedFolderRequest) -> SavedFolderProof | None:
+        if not self.request.matches(current) or self.proof is None:
+            return None
+        if isinstance(self.proof, OSError):
+            raise self.proof
+        return replace(self.proof, request=current)
 
 
 @dataclass(frozen=True, eq=False)

@@ -3032,6 +3032,12 @@ class ModelBuilder:
         ).get(file_id)
         return effective_local_covers_completion(remote_file, local_file)
 
+    def allows_saved_folder_resume(self, file_id: str) -> bool:
+        """Use one effective Local root for both completion and collision proof."""
+        local = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
+        return local is None or (not effective_local_covers_completion(self.__remote_file(file_id), local)
+                                 and not has_staging_collision_descendant(local))
+
     @staticmethod
     def __matching_staging_leaves(
             remote_root: SystemFile, local_root: SystemFile,
