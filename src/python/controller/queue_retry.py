@@ -8,7 +8,7 @@ from enum import Enum, auto
 import math
 import time
 
-from .scan.authority import ScanToken, generation_order, read_scan_token
+from .scan.authority import PairId, ScanSide, ScanToken, generation_order, read_scan_token, scan_baseline, token_parts
 
 
 def classify_rescan_ack(value: object, baseline: ScanToken) -> tuple[str, ScanToken | None]:
@@ -19,6 +19,46 @@ def classify_rescan_ack(value: object, baseline: ScanToken) -> tuple[str, ScanTo
     if token[0] != baseline[0]:
         return "run_mismatch", token
     return generation_order(token[1], baseline[1]), token
+
+
+def read_rescan_baselines(generations: object) -> tuple[ScanToken | None, ScanToken | None]:
+    return (read_scan_token(scan_baseline(generations, "local"), nonempty=False),
+            read_scan_token(scan_baseline(generations, "remote"), nonempty=False))
+
+
+def scoped_rescan_ack(tokens: dict, side: ScanSide, pair_id: PairId) -> object:
+    by_pair = tokens.get(side)
+    return by_pair.get(pair_id) if isinstance(by_pair, dict) else None
+
+
+@dataclass(frozen=True, slots=True)
+class RescanRefusal:
+    reason: str
+    side: ScanSide
+    ack_state: str
+    token: ScanToken | None
+
+
+def fresh_rescan_acknowledgements(
+        baselines: tuple[ScanToken, ScanToken], tokens: dict, pair_id: PairId, *,
+        selected_root: bool, remote_process: ScanToken | None = None,
+) -> dict[ScanSide, ScanToken] | RescanRefusal:
+    """Apply the receipt fence before any scanner lock or dispatch reservation."""
+    fresh: dict[ScanSide, ScanToken] = {}
+    sides: tuple[ScanSide, ScanSide] = ("local", "remote")
+    for side, baseline in zip(sides, baselines, strict=True):
+        acknowledged = scoped_rescan_ack(tokens, side, pair_id)
+        state, token = classify_rescan_ack(acknowledged, baseline)
+        if side == "remote" and selected_root and (
+                remote_process is None or remote_process[0] != baseline[0] or remote_process[1] < baseline[1]
+                or token_parts(acknowledged)[0] != remote_process[0]):
+            return RescanRefusal("remote_process_mismatch", side, state, token)
+        if state == "newer" and token is not None:
+            fresh[side] = token
+        elif side != "local" or not selected_root:
+            reason = side + ("_run_mismatch" if state == "run_mismatch" else "_ack_" + state)
+            return RescanRefusal(reason, side, state, token)
+    return fresh
 
 
 class InitialScanWait(Enum):

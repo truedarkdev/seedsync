@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 # my libs
 from .scan.scanner_process import force_scan_with_caller
 from .scan.authority import (
-    ScanAuthorityIntake, external_scan_failure_reason, generation_order, read_scan_token, scan_baseline, token_parts,
+    ScanAuthorityIntake, ScanSide, external_scan_failure_reason, generation_order, read_scan_token, scan_baseline,
 )
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
 from .scan.intake import current_pair_scan_cohort
@@ -68,7 +68,8 @@ from .placement_observation import (
 )
 from .queue_admission import QueueRoute, QueueSubmission, plan_queue, submit_queue
 from .queue_retry import (
-    DeferredQueueState, InitialScanHandoff, InitialScanWait, classify_rescan_ack, is_recoverable_initial_local_failure,
+    DeferredQueueState, InitialScanHandoff, InitialScanWait, RescanRefusal, fresh_rescan_acknowledgements,
+    is_recoverable_initial_local_failure, read_rescan_baselines, scoped_rescan_ack,
 )
 from .queue_dispatch_registry import PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
 from .queue_status_reconciliation import QueueDisposition
@@ -11450,6 +11451,19 @@ class Controller:
             return self.__deferred_queue_intents
         return cast(dict[str, DeferredQueueIntent], intents)
 
+    def __record_queue_rescan_request(
+            self, intent: DeferredQueueIntent, outcome: str, reason: str, joined: Mapping[str, object] | None = None,
+    ) -> None:
+        origin = getattr(intent.command, "origin", "manual")
+        fields = readiness_fields(
+            "rescan_request", origin="auto_queue" if origin == "auto_queue" else "manual",
+            outcome=outcome, reason=reason,
+        )
+        if joined is not None:
+            fields.update(joined_local_scan="local" in joined, joined_remote_scan="remote" in joined)
+        fields["ready"] = False
+        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", fields)
+
     def __queue_scoped_rescan(
             self, intent: DeferredQueueIntent, phase: str = "rescan", *, join_active: bool = True,
     ) -> bool:
@@ -11464,7 +11478,7 @@ class Controller:
         can_join = join_active and phase == "initial_rescan" and isinstance(pair_id, str) and \
             getattr(intent.command, "origin", "manual") == "manual"
 
-        def baseline(side: str, process: object) -> Optional[tuple[str, int]]:
+        def baseline(side: ScanSide, process: object) -> Optional[tuple[str, int]]:
             if can_join and isinstance(process, ScannerProcess):
                 current = process.current_targeted_scan_token(pair_id)
                 if current is not None:
@@ -11483,9 +11497,7 @@ class Controller:
                 generation = getattr(process, "generation", None)
             if type(session_token) is not str or not session_token or type(generation) is not int:
                 return None
-            side_tokens = scan_tokens.get(side)
-            prior = side_tokens.get(pair_id) if isinstance(side_tokens, dict) else None
-            prior_token = read_scan_token(prior, nonempty=False)
+            prior_token = read_scan_token(scoped_rescan_ack(scan_tokens, side, pair_id), nonempty=False)
             if prior_token is not None and prior_token[0] == session_token:
                 generation = max(generation, prior_token[1])
             return session_token, generation
@@ -11493,14 +11505,7 @@ class Controller:
         local_baseline = baseline("local", self.__local_scan_process)
         remote_baseline = baseline("remote", self.__remote_scan_process)
         if local_baseline is None or remote_baseline is None:
-            self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
-                "schema": "queue_readiness.v1",
-                "phase": "rescan_request",
-                "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                "outcome": "rejected",
-                "reason": "scoped_rescan_token_unknown",
-                "ready": False,
-            })
+            self.__record_queue_rescan_request(intent, "rejected", "scoped_rescan_token_unknown")
             return False
         intent.rescan_generations = (
             local_baseline,
@@ -11529,27 +11534,11 @@ class Controller:
         except Exception:
             self.logger.debug("Queue collision scoped rescan request failed", exc_info=True)
             intent.abort_scan_request()
-            self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
-                "schema": "queue_readiness.v1",
-                "phase": "rescan_request",
-                "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                "outcome": "rejected",
-                "reason": "scoped_rescan_request_failed",
-                "ready": False,
-            })
+            self.__record_queue_rescan_request(intent, "rejected", "scoped_rescan_request_failed")
             return False
         initial_timeout = self._initial_rescan_timeout_seconds() if phase == "initial_rescan" else 0.0
         intent.accept_scan_request(phase, initial_timeout)
-        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", {
-            "schema": "queue_readiness.v1",
-            "phase": "rescan_request",
-            "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-            "outcome": "pending",
-            "reason": "scoped_rescan_requested",
-            "joined_local_scan": "local" in joined,
-            "joined_remote_scan": "remote" in joined,
-            "ready": False,
-        })
+        self.__record_queue_rescan_request(intent, "pending", "scoped_rescan_requested", joined)
         return True
 
     def __deferred_collision_claim_match(
@@ -11753,8 +11742,7 @@ class Controller:
                    pair_ready: Optional[bool] = None) -> bool:
             if isinstance(diagnostic, dict):
                 try:
-                    diagnostic["reason"] = reason
-                    diagnostic["proof"] = proof_state
+                    diagnostic.update(reason=reason, proof=proof_state)
                     if side is not None:
                         diagnostic[side + "_ack_state"] = ack_state
                         diagnostic[side + "_ack_generation"] = ack_token[1] if ack_token is not None else None
@@ -11767,22 +11755,18 @@ class Controller:
 
         if not intent.rescan_requested:
             return reject("not_requested")
-        local = read_scan_token(scan_baseline(intent.rescan_generations, "local"), nonempty=False)
-        remote = read_scan_token(scan_baseline(intent.rescan_generations, "remote"), nonempty=False)
+        local, remote = read_rescan_baselines(intent.rescan_generations)
         if local is None or remote is None:
             return reject("fence_unknown")
         if isinstance(diagnostic, dict):
             try:
-                diagnostic["fence_known"] = True
-                diagnostic["local_base"] = local[1]
-                diagnostic["remote_base"] = remote[1]
+                diagnostic.update(fence_known=True, local_base=local[1], remote_base=remote[1])
             except Exception:
                 pass
         scan_tokens = getattr(self, "_Controller__scan_authority_tokens", None)
         if not isinstance(scan_tokens, dict):
             return reject("token_store_unknown")
         local_root_proof_fresh = False
-        fresh_tokens: dict[str, tuple[str, int]] = {}
         if allow_recoverable_local_root_proof and \
                 getattr(intent.command, "origin", "manual") == "manual":
             if file is None:
@@ -11793,40 +11777,34 @@ class Controller:
             if isinstance(file, ModelFile):
                 local_root_proof_fresh = self.__has_fresh_local_root_scan_proof(file, intent)
                 proof_state = "fresh" if local_root_proof_fresh else "rejected"
-        for side, baseline in (("local", local), ("remote", remote)):
-            side_tokens = scan_tokens.get(side)
-            acknowledged = side_tokens.get(intent.path_pair_id) \
-                if isinstance(side_tokens, dict) else None
-            state, token = classify_rescan_ack(acknowledged, baseline)
-            if side == "remote" and local_root_proof_fresh:
-                process = getattr(self, "_Controller__remote_scan_process", None)
-                current = read_scan_token((getattr(process, "session_token", None),
-                                           getattr(process, "generation", None)))
-                if current is None or current[0] != baseline[0] or current[1] < baseline[1] or \
-                        token_parts(acknowledged)[0] != current[0]:
-                    return reject("remote_process_mismatch", side=side, ack_state=state, ack_token=token)
-            if state == "newer" and token is not None:
-                fresh_tokens[side] = token
-            elif side != "local" or not local_root_proof_fresh:
-                reason = side + ("_run_mismatch" if state == "run_mismatch" else "_ack_" + state)
-                return reject(reason, side=side, ack_state=state, ack_token=token)
+        current_remote = None
+        if local_root_proof_fresh:
+            process = getattr(self, "_Controller__remote_scan_process", None)
+            current_remote = read_scan_token((getattr(process, "session_token", None),
+                                              getattr(process, "generation", None)))
+        fresh_tokens = fresh_rescan_acknowledgements(
+            (local, remote), scan_tokens, intent.path_pair_id,
+            selected_root=local_root_proof_fresh, remote_process=current_remote,
+        )
+        if isinstance(fresh_tokens, RescanRefusal):
+            return reject(fresh_tokens.reason, side=fresh_tokens.side, ack_state=fresh_tokens.ack_state,
+                          ack_token=fresh_tokens.token)
         try:
             pair_ready = self.is_path_pair_reconciled(intent.path_pair_id)
         except Exception:
             pair_ready = False
-        ready = pair_ready
-        if not ready and local_root_proof_fresh:
-            remote_reconciled = getattr(
-                self, "_Controller__reconciled_remote_path_pair_ids", set(),
-            )
-            ready = isinstance(remote_reconciled, set) and intent.path_pair_id in remote_reconciled
-        if not ready:
-            return reject("pair_unreconciled", pair_ready=False)
+        if not pair_ready:
+            remote_reconciled = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None) \
+                if local_root_proof_fresh else None
+            if not isinstance(remote_reconciled, set) or intent.path_pair_id not in remote_reconciled:
+                return reject("pair_unreconciled", pair_ready=False)
         if intent.joined_rescan_tokens:
             if not isinstance(file, ModelFile) or file.file_id != intent.file_id \
                     or file.path_pair_id != intent.path_pair_id:
                 return reject("joined_file_identity_unproven", pair_ready=True)
-            processes = (("local", self.__local_scan_process), ("remote", self.__remote_scan_process))
+            processes: tuple[tuple[ScanSide, ScannerProcess], ...] = (
+                ("local", self.__local_scan_process), ("remote", self.__remote_scan_process),
+            )
             with ExitStack() as locks:
                 # Take both current floors at one boundary. Never wait here
                 # while a scanner starts, and release before any Queue work.
@@ -11850,7 +11828,7 @@ class Controller:
                     # The exact modeled root must still have its accepted
                     # source even after a completed pair result arrived.
                     proof = self.__current_local_root_scan_proof(file, allow_reconciled=True)
-                    if proof is None or proof[1:] != scan_tokens.get("local", {}).get(intent.path_pair_id):
+                    if proof is None or proof[1:] != scoped_rescan_ack(scan_tokens, "local", intent.path_pair_id):
                         return reject("joined_local_root_unproven", pair_ready=True)
                 if dispatch_reservation is not None:
                     self.__pending_queues.admit(file.file_id, dispatch_reservation)
@@ -11874,13 +11852,10 @@ class Controller:
         return True
 
     def __record_deferred_queue_wait(
-            self, intent: DeferredQueueIntent, observation: Mapping[str, object],
+            self, intent: DeferredQueueIntent, observation: Mapping[str, object], *, file: ModelFile | None = None,
     ) -> None:
         """Emit a bounded snapshot of an intent that remains deferred."""
-        try:
-            if not self.queue_http_wait_trace_enabled():
-                return
-        except Exception:
+        if not self.__queue_retry_diagnostics_enabled():
             return
         try:
             now = time.monotonic()
@@ -11922,10 +11897,9 @@ class Controller:
                 "pair_unreconciled", "comparison_pending",
             }
             reason = reason if isinstance(reason, str) and reason in allowed_reasons else "unknown"
-            generations = intent.rescan_generations
-            fence_known = isinstance(generations, tuple) and len(generations) == 2 and all(
-                isinstance(item, tuple) and len(item) == 2 and type(item[0]) is str and
-                type(item[1]) is int and 0 <= item[1] <= 2**63 - 1 for item in generations
+            fence_known = all(
+                token is not None and 0 <= token[1] <= 2**63 - 1
+                for token in read_rescan_baselines(intent.rescan_generations)
             )
             facts = {
                 "phase": phase,
@@ -11958,6 +11932,15 @@ class Controller:
                 "deferred_intent": facts,
             }
             fresh_root_proof = observation.get("fresh_root_proof")
+            if file is not None:
+                # This observation has passed the throttle. Its evidence is
+                # independent of the earlier authority decision.
+                try:
+                    proof: dict[str, object] = {}
+                    self.__has_fresh_local_root_scan_proof(file, intent, proof)
+                    fresh_root_proof = proof
+                except Exception:
+                    pass
             if isinstance(fresh_root_proof, dict):
                 details["fresh_root_proof"] = fresh_root_proof
             self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", details)
@@ -11971,15 +11954,11 @@ class Controller:
         failure_reason = intent.rescan_failure_reason
         if failure_reason is not None and not is_recoverable_initial_local_failure(failure_reason):
             return failure_reason
-        generations = intent.rescan_generations
-        if not isinstance(generations, tuple) or len(generations) != 2:
-            return failure_reason
-        for side, process, baseline in zip(
+        for side, process, baseline_token in zip(
                 ("local", "remote"),
                 (self.__local_scan_process, self.__remote_scan_process),
-                generations,
+                read_rescan_baselines(intent.rescan_generations),
         ):
-            baseline_token = read_scan_token(baseline, nonempty=False)
             if baseline_token is None:
                 continue
             session_token = getattr(process, "session_token", None)
@@ -12182,36 +12161,14 @@ class Controller:
         return None
 
     def __ordinary_queue_rescan_ready(self, intent: DeferredQueueIntent, file: ModelFile) -> bool:
-        readiness_observation = {} if self.__queue_retry_diagnostics_enabled() else None
-        if not self.__queue_scoped_rescan_ready(
-                intent,
-                allow_recoverable_local_root_proof=True,
-                diagnostic=readiness_observation,
+        observation = {} if self.__queue_retry_diagnostics_enabled() else None
+        if self.__queue_scoped_rescan_ready(
+                intent, allow_recoverable_local_root_proof=True, diagnostic=observation,
         ):
-            if readiness_observation is not None:
-                try:
-                    now = time.monotonic()
-                    last_wait = intent.diagnostic_last_wait_monotonic
-                    recent_wait = type(last_wait) in (int, float) and \
-                        math.isfinite(float(last_wait)) and now >= last_wait and \
-                        now - last_wait < 10.0
-                    if type(now) in (int, float) and math.isfinite(float(now)) and \
-                            not recent_wait:
-                        proof_diagnostic = {}
-                        # This is an observation only. The
-                        # readiness decision above remains the
-                        # authority result.
-                        self.__has_fresh_local_root_scan_proof(
-                            file, intent, proof_diagnostic,
-                        )
-                        readiness_observation["fresh_root_proof"] = proof_diagnostic
-                except Exception:
-                    # Optional proof observation cannot change
-                    # whether this intent remains deferred.
-                    pass
-                self.__record_deferred_queue_wait(intent, readiness_observation)
-            return False
-        return True
+            return True
+        if observation is not None:
+            self.__record_deferred_queue_wait(intent, observation, file=file)
+        return False
 
     def __prepare_deferred_queue_retries(self) -> dict[Command, tuple[DeferredQueueIntent, bool]]:
         """Put only ready intents back into the normal command flow."""
@@ -12219,13 +12176,12 @@ class Controller:
         intents = self.__deferred_queue_intents_map()
         if not intents:
             return joined_commands
+        queued_stops, queued_commands = set(), set()
         with self.__command_queue.mutex:
-            queued_stops = {
-                command.filename
-                for command in self.__command_queue.queue
-                if command.action == Controller.Command.Action.STOP
-            }
-            queued_commands = {id(command) for command in self.__command_queue.queue}
+            for command in self.__command_queue.queue:
+                queued_commands.add(id(command))
+                if command.action == Controller.Command.Action.STOP:
+                    queued_stops.add(command.filename)
         for file_id, intent in list(intents.items()):
             if intents.get(file_id) is not intent:
                 continue

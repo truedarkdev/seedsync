@@ -23630,7 +23630,9 @@ class TestController(unittest.TestCase):
                     side_effect=proof_reader), patch.object(
                         self.controller, "_Controller__queue_scoped_rescan_ready", return_value=False,
                     ):
-                Controller._Controller__prepare_deferred_queue_retries(self.controller)
+                for now in (100.0, 109.0, 110.0):
+                    with patch("controller.controller.time.monotonic", return_value=now):
+                        Controller._Controller__prepare_deferred_queue_retries(self.controller)
 
             states.append((intent.phase, intent.rescan_requested, intent.rescan_failure_reason,
                            file_id in self.controller._Controller__deferred_queue_intents,
@@ -23643,8 +23645,8 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(states[0], states[1])
         self.assertEqual(states[0], states[2])
-        self.assertEqual([True, True], proof_calls)
-        self.assertEqual([], enabled_waits[0])
+        self.assertEqual([True] * 4, proof_calls)
+        self.assertEqual([0, 2, 2], [len(rows) for rows in enabled_waits])
         self.assertEqual("rejected", enabled_waits[1][0]["fresh_root_proof"]["result"])
         self.assertEqual("source_absent", enabled_waits[1][0]["fresh_root_proof"]["reason"])
         self.assertNotIn("fresh_root_proof", enabled_waits[2][0])
