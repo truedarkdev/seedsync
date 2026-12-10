@@ -70,6 +70,13 @@ def marker_path(config_path: Optional[str], file_id: str, src: str) -> str:
     return os.path.join(directory, marker_name(file_id)) if directory else source_marker_path(src)
 
 
+def placement_context(
+        file_id: str, remote: str | None, source: str, final: str, roots: tuple[str, str],
+) -> list:
+    return [file_id, remote, os.path.realpath(source), os.path.realpath(final),
+            [os.path.abspath(root) for root in roots]]
+
+
 def _config_directory(config_path: str | None) -> str | None:
     return os.path.dirname(os.path.abspath(config_path)) if isinstance(config_path, str) and config_path else None
 

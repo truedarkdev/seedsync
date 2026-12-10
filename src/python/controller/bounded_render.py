@@ -2,9 +2,7 @@
 
 from concurrent.futures import Future
 from contextlib import ExitStack
-from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime
 import posixpath
 from threading import Thread, get_ident
 from time import monotonic, monotonic_ns
@@ -19,8 +17,6 @@ from .scan.scanner_process import ScannerProcess
 from .storage_geometry import linux_mountinfo_roots, retry_root_layout_is_disjoint
 
 
-_GRAPH_LIMIT = 4096
-_GRAPH_DEPTH = 32
 _RENDER_DEADLINE = 8.0
 
 
@@ -241,63 +237,12 @@ class OrdinaryStopPeerProgress:
         self._accepted = self._witness = None
 
 
-def _mutable_render_inputs(root):
-    """Validate a bounded render graph and collect its mutable identities."""
-    seen = set()
-    mutable = set()
-    work = [(root, 0)]
-    count = 0
-    while work:
-        value, depth = work.pop()
-        count += 1
-        if count > _GRAPH_LIMIT or depth > _GRAPH_DEPTH:
-            raise ValueError("detached render input exceeds bounds")
-        kind = type(value)
-        if kind in (type(None), str, bytes, int, float, bool, datetime):
-            continue
-        key = id(value)
-        if key in seen:
-            continue
-        seen.add(key)
-        if kind is dict:
-            mutable.add(key)
-            if len(value) * 2 > _GRAPH_LIMIT - count - len(work):
-                raise ValueError("detached render mapping exceeds bounds")
-            work.extend((item, depth + 1) for pair in value.items() for item in pair)
-        elif kind in (list, tuple):
-            if len(value) > _GRAPH_LIMIT - count - len(work):
-                raise ValueError("detached render sequence exceeds bounds")
-            if kind is list:
-                mutable.add(key)
-            work.extend((item, depth + 1) for item in value)
-        elif kind is SystemFile:
-            mutable.add(key)
-            work.extend((getattr(value, "_SystemFile" + slot if slot.startswith("__") else slot), depth + 1)
-                        for slot in SystemFile.__slots__)
-        else:
-            raise TypeError("undocumented detached render input")
-    return mutable
-
-
-def _copy_local_sources(roots):
-    live = _mutable_render_inputs(roots)
-    captured = deepcopy(roots)
-    if _mutable_render_inputs(captured) & live:
-        raise ValueError("detached render retained a live object")
-    return captured
-
-
-def _render(renderer: ModelBuilder):
-    return renderer, renderer.build_model()
-
-
-def _run_render(future, renderer, *, source_layout=None):
+def _run_render(future: Future[Model | None], renderer: ModelBuilder, *, source_layout: tuple):
     if not future.set_running_or_notify_cancel():
         return
     try:
-        rendered = _render(renderer)
-        if source_layout is not None and not retry_root_layout_is_disjoint(
-                *source_layout, linux_mountinfo_roots()):
+        rendered = renderer.build_model()
+        if not retry_root_layout_is_disjoint(*source_layout, linux_mountinfo_roots()):
             rendered = None
     except BaseException as error:
         future.set_exception(error if isinstance(error, Exception) else RuntimeError("detached render failed"))
@@ -308,13 +253,14 @@ def _run_render(future, renderer, *, source_layout=None):
 @dataclass(frozen=True)
 class _LocalAddition:
     file: SystemFile
+    captured_file: SystemFile
     file_id: str
     scanner_tokens: tuple
     path_generation: int
     lifecycle_epoch: int
     layout: tuple
     deadline: float
-    future: Future
+    future: Future[Model | None]
 
 
 class OrdinaryLocalAdditionRender:
@@ -322,7 +268,7 @@ class OrdinaryLocalAdditionRender:
 
     def __init__(self):
         self.pending: _LocalAddition | None = None
-        self._running: Future | None = None
+        self._running: Thread | None = None
 
     @staticmethod
     def _layout(controller, source):
@@ -361,14 +307,13 @@ class OrdinaryLocalAdditionRender:
         return evidence.completed_pair_root(source.path_pair_id, source.name, token) is source
 
     def start(self, controller, model, builder, source, result, statuses):
-        if (self.pending is not None or self._running is not None and not self._running.done()
+        if (self.pending is not None or self._running is not None and self._running.is_alive()
                 or not controller._Controller__startup_recovery_done
                 or controller._Controller__path_pair_refresh_requested
                 or model.has_pairless_roots() or not statuses
                 or not all(isinstance(row, LftpJobStatus) and row.path_pair_id not in (None, source.path_pair_id)
                            for row in statuses)
-                or not any(row.state is LftpJobStatus.State.RUNNING for row in statuses)
-                or not builder.can_adopt_new_local_file(source)):
+                or not any(row.state is LftpJobStatus.State.RUNNING for row in statuses)):
             return False
         pair = source.path_pair_id
         file_id = ModelFile.build_file_id(source.name, pair)
@@ -380,22 +325,24 @@ class OrdinaryLocalAdditionRender:
         if tokens is None or layout is None or not self._local_root_current(controller, source, tokens):
             return False
         try:
-            renderer = builder.snapshot_new_local_file_renderer(source, _copy_local_sources)
-            if renderer is None:
+            snapshot = builder.snapshot_new_local_file_renderer(source)
+            if snapshot is None:
                 return False
+            renderer, captured_file = snapshot
             future = Future()
             future.add_done_callback(lambda _: controller.wake_process())
             cut = _LocalAddition(
-                source, file_id, tokens, controller._Controller__path_pair_refresh_generation,
+                source, captured_file, file_id, tokens, controller._Controller__path_pair_refresh_generation,
                 controller._Controller__transfer_lifecycle_epochs.get(file_id, 0), layout,
                 monotonic() + _RENDER_DEADLINE, future,
             )
-            Thread(target=_run_render, args=(future, renderer), kwargs={"source_layout": layout},
-                   name="model-render", daemon=True).start()
+            worker = Thread(target=_run_render, args=(future, renderer), kwargs={"source_layout": layout},
+                            name="model-render", daemon=True)
+            worker.start()
         except (RuntimeError, ValueError, TypeError):
             return False
         self.pending = cut
-        self._running = future
+        self._running = worker
         return True
 
     def abandon(self, controller):
@@ -420,13 +367,12 @@ class OrdinaryLocalAdditionRender:
         if not cut.future.done():
             return None
         try:
-            result = cut.future.result()
+            rendered = cut.future.result()
         except Exception:
-            result = None
-        if result is None:
+            rendered = None
+        if rendered is None:
             self.abandon(controller)
             return None
-        renderer, rendered = result
         pair = cut.file.path_pair_id
         file_id = cut.file_id
         with controller._Controller__model_lock, ExitStack() as scans:
@@ -446,7 +392,7 @@ class OrdinaryLocalAdditionRender:
                            and not controller._Controller__is_explicitly_stopped(cut.file.name, pair)
                            and not controller._has_active_collision_comparison(cut.file.name, pair)
                            and builder.can_adopt_new_local_file(cut.file, model)
-                           and renderer.new_local_render_matches(cut.file, rendered))
+                           and builder.new_local_render_matches(cut.file, cut.captured_file, rendered))
                 if current:
                     protected = controller._partial_local_scan_protected_roots(pair)
                     if protected is None:

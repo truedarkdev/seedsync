@@ -54,7 +54,7 @@ from controller.scan import (
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, DownloadStartLifecycleEntry, PendingQueueDispatch,
-    _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _PendingFolderIntentWrite,
+    _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _PendingFolderIntentWrite, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
@@ -18811,6 +18811,35 @@ class TestController(unittest.TestCase):
         waiter_callback.on_failure.assert_called_once_with(*error)
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertTrue(self.controller._Controller__command_queue.empty())
+
+    def test_guarded_queue_deadline_retires_queued_waiters_before_reentrant_queue(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        peer_id = ModelFile.build_file_id(file.name, "disjoint-pair")
+        command, waiter, later = (Controller.Command(Controller.Command.Action.QUEUE, file.file_id) for _ in range(3))
+        peer = Controller.Command(Controller.Command.Action.QUEUE, peer_id)
+        owner_callback, waiter_callback, later_callback, peer_callback = (MagicMock() for _ in range(4))
+        command.add_callback(owner_callback)
+        waiter.add_callback(waiter_callback)
+        later.add_callback(later_callback)
+        peer.add_callback(peer_callback)
+        owner_callback.on_failure.side_effect = lambda *_: controller.queue_command(later)
+        command.queue_deadline_monotonic = 0.0
+        wait = _StagingQueueScanWait(SystemFile(file.name, 0, True), ("/remote", "/final", "/stage"), (), (), ("scan", 1))
+        controller._Controller__defer_staging_queue_scan(command, file, wait)
+        for queued in (command, waiter, peer, waiter):
+            controller.queue_command(queued)
+
+        controller._Controller__prepare_deferred_queue_retries()
+
+        error = ("Queue preflight cancelled: initial_scan_authority_deadline", 409)
+        owner_callback.on_failure.assert_called_once_with(*error)
+        waiter_callback.on_failure.assert_called_once_with(*error)
+        self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents_map())
+        self.assertEqual([peer, later], list(controller._Controller__command_queue.queue))
+        later_callback.on_failure.assert_not_called()
+        peer_callback.on_failure.assert_not_called()
+        controller._Controller__lftp.queue.assert_not_called()
 
     def test_deferred_queue_missing_file_delivers_the_requeued_owner_once(self):
         file = self._seed_manual_directory_scan_readiness_fixture()

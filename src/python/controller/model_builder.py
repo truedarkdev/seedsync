@@ -2,7 +2,7 @@
 
 import os
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -7156,9 +7156,24 @@ class ModelBuilder:
                 and inventory is not None and inventory.state in ("scanning", "up_to_date")
                 and inventory.file_count is not None and inventory.size is not None)
 
-    def snapshot_new_local_file_renderer(self, source: SystemFile, copy_roots):
+    def snapshot_new_local_file_renderer(self, source: SystemFile) -> Optional[tuple["ModelBuilder", SystemFile]]:
         if not self.can_adopt_new_local_file(source):
             return None
+        # A regular scanner leaf can share immutable scalars with the owner.
+        # Anything richer stays on the ordinary reconciliation path.
+        if (source.has_children or type(source.name) is not str or type(source.size) is not int
+                or source.mtime_ns is not None and type(source.mtime_ns) is not int
+                or any(value is not None and
+                       (type(value) is not datetime or value.tzinfo is not None and type(value.tzinfo) is not timezone)
+                       for value in (source.timestamp_created, source.timestamp_modified))):
+            return None
+        witness = source.active_stat_witness
+        if witness is not None and (type(witness) is not tuple or len(witness) != 5
+                                    or any(type(value) is not int for value in witness[:4])
+                                    or type(witness[4]) is not str):
+            return None
+        captured = source.copy()
+        captured.active_stat_witness = witness
         pair = source.path_pair_id
         file_id = ModelFile.build_file_id(source.name, pair)
         renderer = ModelBuilder()
@@ -7167,9 +7182,9 @@ class ModelBuilder:
         renderer.__local_root_paths = dict(self.__local_root_paths)
         renderer.__local_staging_paths = dict(self.__local_staging_paths)
         renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        renderer.__local_files_by_pair[pair] = copy_roots({file_id: source})
+        renderer.__local_files_by_pair[pair] = {file_id: captured}
         renderer.__refresh_local_root_name_counts()
-        return renderer
+        return renderer, captured
 
     def install_new_local_file(self, source: SystemFile) -> None:
         """Install the prevalidated source as one owner transaction with model publication."""
@@ -7186,10 +7201,10 @@ class ModelBuilder:
             {pair: previous}, {pair: current}, {pair: current}, "authoritative_pair_commit",
         )
 
-    def new_local_render_matches(self, source: SystemFile, rendered: Model) -> bool:
+    @staticmethod
+    def new_local_render_matches(source: SystemFile, captured: SystemFile, rendered: Model) -> bool:
         file_id = ModelFile.build_file_id(source.name, source.path_pair_id)
-        snapshot = self.__local_file(file_id)
-        return (snapshot is not None and snapshot.same_entry_metadata(source)
+        return (captured.same_entry_metadata(source)
                 and getattr(rendered, "_model_builder_candidate_local_source_origins", {}).get(file_id) == "final")
 
     def adopt_applied_model(

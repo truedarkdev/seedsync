@@ -2,18 +2,22 @@
 
 import errno
 import json
+import os
 import stat
 import sys
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
 import pytest
 
 from controller import native_child_placement, retirement_journal
+from controller.move_copy_ownership import MoveCopyAttempt
 from controller.native_child_placement import (
     DamagedNativeRoot, NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
-    NativeChildScanFence, NativeChildScope, NativeChildStep,
+    NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
+from controller.private_move_copy import PrivateMoveCopy
 
 
 def _record(scope, directory):
@@ -97,6 +101,16 @@ def test_native_inventory_keeps_original_paths_after_pair_changes(tmp_path, dire
     )
     assert attempt.placement.binding == binding
     assert attempt.bind_current(rebound) is NativeChildStep.RETRY
+    ready = Event()
+    lane = PrivateMoveCopy(str(tmp_path), ready.set, lambda _: False)
+    try:
+        runtime = NativeChildRuntime(config, "/remote", *rebound_roots)
+        assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.IDLE
+        attempt.placement.verify(MoveCopyAttempt(lane, scope.file_id, lambda: True), scope, runtime)
+        assert ready.wait(2)
+        assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.RETRY
+    finally:
+        lane.close()
     assert attempt.placement.binding == binding
     assert original_source.exists() and not destination.exists()
     assert retirement_journal.read(binding.path) == prepared.record
@@ -428,3 +442,67 @@ def test_native_attempt_retry_and_overlap_use_the_exact_live_owner(tmp_path):
     assert recovery.overlaps(final, str(tmp_path / "unrelated"))
     assert not recovery.overlaps(final, str(tmp_path / "unrelated"), ignore=move)
     assert not recovery.overlaps(str(tmp_path / "stage" / "other"), str(tmp_path / "final" / "other"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native journal and directory sync")
+@pytest.mark.parametrize("change", [None, "symlink-parent", "configured-root", "leaf", "marker", "runtime"])
+def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp_path, change):
+    child = "folder/leaf.bin" if change == "symlink-parent" else "folder"
+    scope = NativeChildScope("pair-a", child)
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    source, destination = stage / child, final / child
+    source.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True)
+    leaf = source
+    digest = None
+    if scope.directory:
+        source.mkdir()
+        leaf = source / "leaf.bin"
+    leaf.write_bytes(b"fixture")
+    if scope.directory:
+        digest = retirement_journal.source_tree_snapshot(str(source), ignore_root_ctime=True).hex()
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(stage), str(final))
+    binding = runtime.binding(scope)
+    assert binding is not None
+    binding.prepare(source.stat(), directory_digest=digest)
+    source.rename(destination)
+    moved = destination / leaf.name if scope.directory else destination
+    original = moved.stat()
+    attempt = NativeChildAttempt(scope, NativeChildPlacement(binding))
+    ready = Event()
+    owner = PrivateMoveCopy(str(tmp_path), ready.set, lambda _: False)
+    lane = MoveCopyAttempt(owner, scope.file_id, lambda: True)
+    try:
+        attempt.placement.verify(lane, scope, runtime)
+        assert ready.wait(2)
+        settled = retirement_journal.read(binding.path)
+        assert settled is not None and settled["phase"] == "settled"
+        if change in ("symlink-parent", "configured-root"):
+            parent = destination.parent
+            moved_parent = parent.with_name("relocated")
+            parent.rename(moved_parent)
+            parent.symlink_to(moved_parent, target_is_directory=True)
+        elif change == "leaf":
+            os.utime(moved, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+        elif change == "marker":
+            # Replacing a receipt with equal data still changes its inode.
+            retirement_journal.write(binding.path, settled)
+        elif change == "runtime":
+            runtime = replace(runtime, remote="/replacement-remote")
+        with patch.object(NativeChildRuntime, "binding", side_effect=AssertionError("duplicate path resolution")):
+            step = attempt.recovery_step(runtime, refreshing=False)
+            assert os.path.samestat(original, moved.stat()) and moved.read_bytes() == b"fixture"
+            assert retirement_journal.read(binding.path) == settled
+            if change == "runtime":
+                assert step is NativeChildStep.RETRY
+            else:
+                assert step is NativeChildStep.VERIFIED
+                assert attempt.placement.receipt_is_current() is (change is None)
+            if change is None:
+                ready.clear()
+                attempt.placement.handoff(lane, directory_publication_accepted=True)
+                assert ready.wait(2)
+                assert attempt.recovery_step(runtime, refreshing=False) is NativeChildStep.COMPLETED
+                assert retirement_journal.read(binding.path) is None
+    finally:
+        owner.close()

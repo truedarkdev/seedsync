@@ -53,6 +53,7 @@ def _settle_request(request, turn):
     "held-native-payload-same-mount-fallback-unresolved",
     "held-native-payload-same-mount-refresh",
     "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
+    "held-native-payload-same-mount-final-proof-binding", "held-native-payload-same-mount-final-proof-binding-cross-pair",
     "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
     "held-native-payload-same-mount-intent-sync-stop", "held-native-payload-same-mount-intent-sync-refresh",
     "held-native-payload-manifest", "held-native-payload-manifest-stage-retry", "held-native-payload-manifest-stop",
@@ -99,6 +100,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         same_mount_stop = case == "held-native-payload-same-mount-stop"
         same_mount_refresh = case == "held-native-payload-same-mount-refresh"
         directory_final_proof = case.startswith("held-native-payload-same-mount-final-proof")
+        directory_recovery_binding = case.startswith("held-native-payload-same-mount-final-proof-binding")
         directory_intent_sync = case.startswith("held-native-payload-same-mount-intent-sync")
         intent_stop = directory_intent_sync and case.endswith("-stop")
         intent_refresh = directory_intent_sync and case.endswith("-refresh")
@@ -531,6 +533,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 scandir = os.scandir
                 copyfile = shutil.copyfile
                 fsync = os.fsync
+                lstat = os.lstat
                 payload = (stage / "volume/one.bin").stat() if held_payload else None
                 witness_reads = []
                 witness_code = (retirement_journal.source_tree_witness.__code__,
@@ -565,6 +568,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             entered.set()
                             assert release.wait(5), "native directory intent write barrier expired"
                     return fsync(descriptor)
+
+                def held_recovery_binding(path, *args, **kwargs):
+                    if path == str(final) and not entered.is_set() and not stage.exists():
+                        frame = sys._getframe(1)
+                        if (frame.f_code.co_name == "safe_local_candidate" and
+                                frame.f_globals.get("__name__") == "controller.storage_geometry"):
+                            entered.set()
+                            assert release.wait(5), "native directory binding barrier expired"
+                    return lstat(path, *args, **kwargs)
 
                 def held_scandir(path):
                     if directory_final_proof:
@@ -668,7 +680,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         return digest
 
                     journal_patch = patch.object(retirement_journal, "source_tree_snapshot", arrive_before_owned_rename)
-                if directory_intent_sync:
+                if directory_recovery_binding:
+                    hold_native = patch.object(os, "lstat", held_recovery_binding)
+                elif directory_intent_sync:
                     hold_native = patch.object(os, "fsync", held_directory_intent_sync)
                 elif held_final_sync:
                     hold_native = patch.object(os, "fsync", held_final_parent_sync)
@@ -733,7 +747,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 for lock in (controller._Controller__work_state_lock, persist._ControllerPersist__lock):
                                     assert not lock.acquire(blocking=False), "legacy walk released a shared lock"
                                 print(f"{case}: queue_pending_ms={(time.monotonic() - started_at) * 1000:.1f}")
-                                phase = ("directory Final proof" if directory_final_proof else
+                                phase = ("directory recovery binding" if directory_recovery_binding else
+                                         "directory Final proof" if directory_final_proof else
                                          "metadata manifest" if same_mount else "artifact proof")
                                 pytest.fail(f"native Stage {phase} still owns the controller turn with peer Queue pending")
                         else:
@@ -1003,7 +1018,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             "held-native-payload-same-mount-same-pair", "held-native-payload-same-mount-cross-pair",
             "held-native-payload-same-mount-fallback", "held-native-payload-same-mount-manifest-limit",
             "held-native-payload-same-mount-final-proof", "held-native-payload-same-mount-final-proof-cross-pair",
-    "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
+            "held-native-payload-same-mount-final-proof-binding", "held-native-payload-same-mount-final-proof-binding-cross-pair",
+            "held-native-payload-same-mount-intent-sync", "held-native-payload-same-mount-intent-sync-cross-pair",
             "held-native-payload-manifest-fallback", "held-native-payload-manifest-stage-retry",
             "held-native-payload-final-sync", "held-native-payload-final-tree",
             "held-native-payload-final-tree-stage-witnesses",

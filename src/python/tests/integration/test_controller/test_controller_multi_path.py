@@ -479,6 +479,151 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertEqual(witness, selected_final.read_bytes())
         self.assertEqual(bytes([255]) * size, peer_final.read_bytes())
 
+    def test_guarded_queue_waits_for_current_periodic_local_scan(self):
+        self._exercise_guarded_queue_during_local_scan("queue")
+
+    def test_stop_cancels_guarded_queue_waiting_for_local_scan(self):
+        self._exercise_guarded_queue_during_local_scan("stop")
+
+    def test_guarded_queue_rejects_stopped_child_during_local_scan(self):
+        self._exercise_guarded_queue_during_local_scan("conflict")
+
+    def test_guarded_queue_rejects_changed_remote_source_during_local_scan(self):
+        self._exercise_guarded_queue_during_local_scan("source_change")
+
+    def _exercise_guarded_queue_during_local_scan(self, mode):
+        name, complete, leaf = "periodic-folder", "complete.bin", "transfer.bin"
+        pair, peer = self.movies_pair_id, self.tv_pair_id
+        file_id, peer_id = (ModelFile.build_file_id(name, scope) for scope in (pair, peer))
+        child_id = ModelFile.build_file_id(f"{name}/{complete}", pair)
+        for remote, size in ((self.remote_movies, 1024 * 1024), (self.remote_tv, 4 * 1024 * 1024)):
+            path = Path(remote, name)
+            path.mkdir()
+            self._write_file(path, leaf, size)
+            self._allow_group_access(remote)
+        complete_source = Path(self.remote_movies, name, complete)
+        witness = b"selected Stage witness" * 1024
+        stamp = 1_700_000_000_000_000_000
+        complete_source.write_bytes(witness)
+        os.utime(complete_source, ns=(stamp, stamp))
+        self._allow_group_access(self.remote_movies)
+        self.context.config.controller.interval_ms_local_scan = 500
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        saved_path = Path(self.work_dir, "controller-state.json")
+        self.controller = Controller(self.context, self.controller_persist, controller_persist_path=str(saved_path))
+        controller = self.controller
+        stage = Path(controller._Controller__get_staging_path(pair), name, complete)
+        stage.parent.mkdir(parents=True)
+        stage.write_bytes(witness)
+        os.utime(stage, ns=(stamp, stamp))
+        before = stage.stat()
+        peer_stage = Path(controller._Controller__get_staging_path(peer), name, leaf)
+        reservation = controller._reserve_move_attempt(child_id)
+        self.assertIsNotNone(reservation)
+
+        scanner = controller._Controller__local_scan_process
+        native_scanner = scanner._ScannerProcess__scanner
+        scan = native_scanner.scan
+        arm, held, release = (Event() for _ in range(3))
+        pending_floor = []
+
+        def held_scan():
+            if arm.is_set() and not held.is_set() and scanner._ScannerProcess__inline_scan_target_path_pair_ids is None:
+                pending_floor.append(scanner.root_scan_authority_snapshot(pair))
+                held.set()
+                self.assertTrue(release.wait(10))
+            return scan()
+
+        controller.start()
+        app = self._authenticated_delete_app()
+        native_queue = controller._Controller__lftp.queue
+        selected_calls = []
+
+        def observe_queue(*args, **kwargs):
+            if kwargs.get("remote_base_dir_path") == self.remote_movies:
+                selected_calls.append(scanner.root_scan_authority_snapshot(pair))
+                controller._release_move_attempt(child_id, reservation)
+            return native_queue(*args, **kwargs)
+
+        def action(verb, scope):
+            query = urlencode({"file_id": ModelFile.build_file_id(name, scope), "path_pair_id": scope})
+            return app.post(f"/server/command/{verb}/{name}?{query}", expect_errors=True)
+
+        def peer_progress(after):
+            records = controller.get_model_root_updates(peer, [peer_id])["records"]
+            return records and (records[0]["transferred_size"] or 0) > after and \
+                peer_stage.is_file() and peer_stage.stat().st_size > after
+
+        with patch.object(native_scanner, "scan", held_scan), \
+                patch.object(controller._Controller__lftp, "queue", observe_queue), ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)),
+                                    "Both source paths must reconcile")
+                peer_queue = pool.submit(action, "queue", peer)
+                self._process_until(peer_queue.done, "Peer Queue did not settle")
+                self.assertEqual(200, peer_queue.result().status_int)
+                self._process_until(lambda: peer_progress(0) and controller.is_path_pair_reconciled(pair) and
+                                    controller._Controller__has_current_lftp_ownership_census() and
+                                    controller._Controller__current_local_root_scan_proof(
+                                        controller._Controller__model.get_file(file_id), allow_reconciled=True,
+                                    ) is not None, "Peer progress and selected Stage custody never coincided")
+                old_floor = scanner.root_scan_authority_snapshot(pair)
+                arm.set()
+                # Keep the accepted model and status snapshot while the real
+                # scanner admits its next periodic generation independently.
+                self.assertTrue(held.wait(3))
+                self.assertTrue(controller._Controller__has_current_lftp_ownership_census())
+                self.assertGreater(pending_floor[0][2], old_floor[2])
+                if mode == "conflict":
+                    self.controller_persist.stopped_file_names.add(child_id)
+                request = pool.submit(action, "queue", pair)
+                commands = controller._Controller__command_queue
+                with commands.not_empty:
+                    self.assertTrue(commands.not_empty.wait_for(
+                        lambda: any(command.filename == file_id for command in commands.queue), timeout=3,
+                    ))
+                self._process_until(lambda: request.done() or file_id in controller._Controller__deferred_queue_intents_map(),
+                                    "Selected Queue neither settled nor reserved its scan wait")
+                if mode != "conflict":
+                    self.assertFalse(request.done(), request.result().text if request.done() else "")
+                    waiting = controller._Controller__deferred_queue_intents_map()[file_id]
+                    self.assertIsNotNone(getattr(waiting, "staging_scan_wait", None))
+                    self.assertNotIn(file_id, controller._pending_queue_attempts())
+                    after = peer_stage.stat().st_size
+                    self._process_until(lambda: peer_progress(after), "Disjoint peer did not advance while Local scan was held")
+                self.assertFalse(selected_calls)
+                self.assertTrue(os.path.samestat(before, stage.stat()))
+                if saved_path.exists():
+                    self.assertNotIn(file_id, ControllerPersist.from_file(saved_path).folder_resume_intents)
+                if mode == "stop":
+                    stop = pool.submit(action, "stop", pair)
+                    self._process_until(lambda: stop.done() and request.done(), "Stop did not retire the waiting Queue")
+                    self.assertEqual(200, stop.result().status_int)
+                if mode == "source_change":
+                    replacement = Path(self.temp_dir, "new-remote-payload")
+                    replacement.write_bytes(witness)
+                    os.replace(replacement, Path(self.remote_movies, name, leaf))
+                    self._process_until(request.done, "New Remote authority did not reject the pending Queue")
+                    self.assertIn("staging_scope_changed", request.result().text)
+                if mode != "queue":
+                    self.assertEqual(409, request.result(timeout=1).status_int)
+                    self.assertFalse(selected_calls)
+                    self.assertTrue(os.path.samestat(before, stage.stat()))
+                release.set()
+                if mode == "queue":
+                    self._process_until(request.done, "Original Queue did not settle after current Local proof")
+                    self.assertEqual(200, request.result().status_int, request.result().text)
+                    self.assertEqual(1, len(selected_calls))
+                    self.assertGreaterEqual(selected_calls[0][2], pending_floor[0][2])
+                    final = Path(self.local_movies, name, complete)
+                    self._process_until(final.is_file, "Selected complete leaf did not reach Final")
+                    self.assertTrue(os.path.samestat(before, final.stat()))
+                    self.assertEqual(witness, final.read_bytes())
+            finally:
+                release.set()
+
     def test_prepared_folder_queue_write_allows_peer_progress_before_release(self):
         self._assert_prepared_folder_write_allows_peer_progress(superseded=False)
 

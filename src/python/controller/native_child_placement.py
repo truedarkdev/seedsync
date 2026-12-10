@@ -20,6 +20,7 @@ from .move_copy_ownership import MoveCopyAttempt
 from .retirement_journal import NativeRenameBinding, NativeRenameReceipt, PreparedNativeRename
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
+    safe_local_candidate,
 )
 
 
@@ -244,8 +245,13 @@ class NativeChildPlacement:
             # still owns the anchored parents.
             rename.add_done_callback(lambda _: self.close_anchors())
 
-    def verify(self, lane: MoveCopyAttempt) -> None:
-        self._verification = lane.run_native_child(self.binding.settle_pending)
+    def verify(self, lane: MoveCopyAttempt, scope: NativeChildScope, runtime: NativeChildRuntime) -> None:
+        def verify_bound_receipt() -> NativeRenameReceipt | Literal[False] | None:
+            if runtime.binding(scope) != self.binding:
+                return False
+            return self.binding.settle_pending()
+
+        self._verification = lane.run_native_child(verify_bound_receipt)
 
     def receipt_is_current(self) -> bool:
         if self._receipt is not None and self._receipt.is_current():
@@ -288,6 +294,18 @@ class NativeChildScope:
     def marker_name(self) -> str:
         return retirement_journal.native_marker_name(ModelFile.build_file_id(self.root, self.pair_id), self.file_id)
 
+    def marker_path(self, config_path: str | None, source: str) -> str:
+        parent = os.path.dirname(retirement_journal.marker_path(config_path, self.file_id, source))
+        return os.path.join(parent, self.marker_name)
+
+    def bind(self, config_path: str | None, remote: str | None,
+             paths: tuple[str, str, str, str]) -> NativeRenameBinding:
+        stage, final, source, destination = paths
+        roots = os.path.abspath(stage), os.path.abspath(final)
+        context = retirement_journal.placement_context(self.file_id, remote, source, destination, roots)
+        return NativeRenameBinding(self.marker_path(config_path, source), context,
+                                   source, destination, roots, self.directory)
+
     @classmethod
     def from_record(
             cls, path: str, record: retirement_journal.RetirementRecord,
@@ -324,6 +342,40 @@ class NativeChildScope:
                     or canonical != os.path.join(canonical_root, *parts)):
                 raise ValueError("pending native paths do not match their scope")
         return scope, NativeRenameBinding(path, context, source, destination, (stage, final), directory)
+
+
+@dataclass(frozen=True)
+class NativeChildRuntime:
+    """Configured roots captured on the controller turn for one scoped recovery."""
+
+    config_path: str | None
+    remote: str | None
+    staging: str | None
+    final: str | None
+
+    def binding(self, scope: NativeChildScope) -> NativeRenameBinding | None:
+        if not self.staging or not self.final:
+            return None
+        source = safe_local_candidate(self.staging, scope.child)
+        destination = safe_local_candidate(self.final, scope.child)
+        if source is None or destination is None:
+            return None
+        return scope.bind(self.config_path, self.remote, (self.staging, self.final, source, destination))
+
+    def matches_receipt(self, scope: NativeChildScope, binding: NativeRenameBinding) -> bool:
+        """Check configuration; the receipt's fresh proof checks the filesystem."""
+        parts = move_path_parts(scope.child)
+        if not self.staging or not self.final or parts is None:
+            return False
+        if not isinstance(self.config_path, str) or not self.config_path:
+            # Source-local marker paths depend on the resolved source.
+            return self.binding(scope) == binding
+        roots = self.staging, self.final
+        paths = tuple(os.path.normpath(os.path.join(root, *parts)) for root in roots)
+        return (binding.directory == scope.directory and binding.context[:2] == [scope.file_id, self.remote]
+                and binding.roots == tuple(map(os.path.abspath, roots))
+                and (binding.source, binding.final) == paths
+                and binding.path == scope.marker_path(self.config_path, binding.source))
 
 
 @dataclass(frozen=True)
@@ -370,6 +422,26 @@ class NativeChildAttempt(Generic[_Authority]):
         if self.placement.has_rename_to_commit():
             return self.placement.discard_uncommitted()
         return NativeChildStep.RETRY
+
+    def recovery_step(self, runtime: NativeChildRuntime, *, refreshing: bool) -> NativeChildStep:
+        move = self.placement
+        step = move.poll()
+        if step is NativeChildStep.COMPLETED and self.scope.directory:
+            if (refreshing or not runtime.matches_receipt(self.scope, move.binding)
+                    or not move.directory_final_is_current()):
+                return NativeChildStep.UNTOUCHED
+        elif step is NativeChildStep.VERIFIED:
+            if not runtime.matches_receipt(self.scope, move.binding):
+                return NativeChildStep.RETRY
+        elif step is NativeChildStep.PREPARED and self.scope.directory:
+            return move.discard_uncommitted()
+        elif step is NativeChildStep.IDLE and move.clear_rejection():
+            return NativeChildStep.WAITING
+        elif step in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
+            rejected = self.bind_current(runtime.binding(self.scope))
+            if rejected is not None:
+                return rejected
+        return step
 
 
 class NativeChildInventoryChange(Enum):

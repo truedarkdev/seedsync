@@ -62,6 +62,7 @@ def fresh_rescan_acknowledgements(
 
 
 class InitialScanWait(Enum):
+    READY = auto()
     PENDING = auto()
     GRACE = auto()
     EXPIRED = auto()
@@ -79,6 +80,7 @@ class InitialScanDeadline:
 
     at: float | None = None
     grace_consumed: bool = False
+    hard_at: float | None = None
 
     def _ensure(self, timeout: float) -> float | None:
         deadline = _finite_time(self.at)
@@ -90,11 +92,22 @@ class InitialScanDeadline:
             return self.at
         return None
 
-    def start(self, timeout: float) -> None:
-        self._ensure(timeout)
+    def start(self, timeout: float, *, hard_at: float | None = None) -> None:
+        soft_at = self._ensure(timeout)
+        cutoff = _finite_time(hard_at)
+        if cutoff is not None and (self.hard_at is None or cutoff < self.hard_at):
+            self.hard_at = cutoff
+            self.at = cutoff if soft_at is None else min(soft_at, cutoff)
         self.grace_consumed = False
 
-    def wait(self, timeout: float) -> InitialScanWait:
+    def hard_expired(self) -> bool:
+        return self.hard_at is not None and time.monotonic() >= self.hard_at
+
+    def wait(self, timeout: float, *, ready: bool = False) -> InitialScanWait:
+        if self.hard_expired():
+            return InitialScanWait.EXPIRED
+        if ready:
+            return InitialScanWait.READY
         deadline = self._ensure(timeout)
         if deadline is not None and time.monotonic() >= deadline:
             return InitialScanWait.EXPIRED if self.grace_consumed else InitialScanWait.GRACE
@@ -108,7 +121,11 @@ class InitialScanDeadline:
 
     def grant_grace(self, interval: float) -> None:
         self.grace_consumed = True
-        self.at = time.monotonic() + interval
+        grace_end = time.monotonic() + interval
+        self.at = grace_end if self.hard_at is None else min(grace_end, self.hard_at)
+
+    def clear(self) -> None:
+        self.at = self.hard_at = None
 
     def wake_delay(self, now: float, timeout: float, requested: bool) -> float | None:
         if type(self.at) not in (int, float):
@@ -165,11 +182,11 @@ class DeferredQueueState:
     def can_settle_initial_deadline(self, current: DeferredQueueState | None) -> bool:
         return current is self and not self.stop_requested and not self.failure_notified
 
-    def accept_scan_request(self, phase: str, initial_timeout: float) -> None:
+    def accept_scan_request(self, phase: str, initial_timeout: float, *, hard_at: float | None = None) -> None:
         self.phase = phase
         self.rescan_requested = True
         if phase == "initial_rescan":
-            self.initial_scan_deadline.start(initial_timeout)
+            self.initial_scan_deadline.start(initial_timeout, hard_at=hard_at)
         elif phase == "rescan":
             # Only post-collision rescans consume collision retry budget.
             self.scoped_rescan_attempts += 1
@@ -179,7 +196,7 @@ class DeferredQueueState:
         self.rescan_requested = False
         self.rescan_generations = None
         if clear_deadline:
-            self.initial_scan_deadline.at = None
+            self.initial_scan_deadline.clear()
 
     def abort_scan_request(self) -> None:
         self.joined_rescan_tokens.clear()

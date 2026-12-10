@@ -91,6 +91,31 @@ def test_unusable_monotonic_clock_does_not_authorize_a_joined_retry(monkeypatch)
     assert not deadline.can_retry_joined_failure("initial_remote_scan_failed", {"remote"}, 120.0)
 
 
+def test_current_scan_proof_wins_over_soft_deadline_but_cannot_extend_http_cutoff(monkeypatch):
+    now = 10.0
+    monkeypatch.setattr(queue_retry.time, "monotonic", lambda: now)
+    ordinary = InitialScanDeadline()
+    guarded = InitialScanDeadline()
+    ordinary.start(2.0)
+    guarded.start(2.0, hard_at=12.1)
+
+    now = 12.0
+    assert ordinary.wait(2.0, ready=True) is InitialScanWait.READY
+    assert guarded.wait(2.0, ready=True) is InitialScanWait.READY
+    assert guarded.wait(2.0) is InitialScanWait.GRACE
+    guarded.grant_grace(0.25)
+    assert guarded.at == 12.1
+
+    now = 12.1
+    guarded.start(10.0, hard_at=20.0)
+    assert guarded.wake_delay(now, 10.0, True) == 0.0
+    assert guarded.wait(10.0, ready=True) is InitialScanWait.EXPIRED
+    guarded.clear()
+    guarded.start(2.0)
+    assert guarded.at == 14.1
+    assert guarded.wait(2.0, ready=True) is InitialScanWait.READY
+
+
 def test_deferred_terminal_state_keeps_first_failure_and_reserves_one_delivery():
     original, replacement = DeferredQueueState(), DeferredQueueState()
     assert original.can_settle_initial_deadline(original)

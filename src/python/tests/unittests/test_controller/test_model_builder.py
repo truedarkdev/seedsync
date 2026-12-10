@@ -21,7 +21,6 @@ from model import ActiveProgressOverlay, ModelError, ModelFile, Model
 from controller import placement_publication
 from controller import Controller, ModelBuilder
 from controller.scan import LocalScanner, MultiPathLocalScanner
-from controller.bounded_render import _copy_local_sources
 from controller.model_builder import (
     _RecentLiveTransferSnapshot, _TransferState,
 )
@@ -487,19 +486,33 @@ class TestModelBuilder(unittest.TestCase):
         pair = "source"
         builder.set_local_root_paths({pair: "/final/source"}, {pair: "/stage/source"})
         existing = SystemFile("existing.bin", 50)
-        addition = SystemFile("new.bin", 123)
+        addition = SystemFile(
+            "new.bin", 123, time_created=datetime.fromisoformat("2026-01-02T03:04:05"),
+            time_modified=datetime.fromisoformat("2026-01-02T03:04:06+01:00"),
+            mtime_ns=1_767_320_646_000_000_000, has_staging_origin=False,
+        )
+        addition.active_stat_witness = (1, 42, 0o100644, 1, "named_ctime")
         existing.path_pair_id = addition.path_pair_id = pair
+        addition.path_pair_name = "Source"
         file_id = ModelFile.build_file_id(addition.name, pair)
         builder.set_local_files([existing])
         builder.record_local_inventory_completion({pair})
         live = builder.build_model()
 
-        renderer = builder.snapshot_new_local_file_renderer(addition, _copy_local_sources)
-        self.assertIsNotNone(renderer)
+        snapshot = builder.snapshot_new_local_file_renderer(addition)
+        self.assertIsNotNone(snapshot)
+        renderer, captured = snapshot
+        self.assertIsNot(captured, addition)
+        self.assertEqual(captured.active_stat_witness, addition.active_stat_witness)
         rendered = renderer.build_model()
-        self.assertTrue(renderer.new_local_render_matches(addition, rendered))
+        self.assertTrue(builder.new_local_render_matches(addition, captured, rendered))
         self.assertFalse(live.has_root_file(file_id))
         self.assertEqual(builder.local_source_roots_snapshot(), (existing,))
+
+        addition.path_pair_name = "Changed"
+        self.assertEqual(captured.path_pair_name, "Source")
+        self.assertFalse(builder.new_local_render_matches(addition, captured, rendered))
+        addition.path_pair_name = "Source"
 
         result = rendered.get_file(file_id)
         builder.install_new_local_file(addition)
@@ -514,8 +527,25 @@ class TestModelBuilder(unittest.TestCase):
 
         zero_bytes = SystemFile("empty.bin", 0)
         zero_bytes.path_pair_id = pair
-        self.assertIsNone(builder.snapshot_new_local_file_renderer(zero_bytes, _copy_local_sources))
-        self.assertIsNone(builder.snapshot_new_local_file_renderer(addition, _copy_local_sources))
+        self.assertIsNone(builder.snapshot_new_local_file_renderer(zero_bytes))
+        self.assertIsNone(builder.snapshot_new_local_file_renderer(addition))
+
+    def test_pending_local_file_rejects_mutable_leaf_metadata(self):
+        builder = self.model_builder
+        pair = "source"
+        builder.set_local_root_paths({pair: "/final/source"}, {pair: "/stage/source"})
+        builder.set_local_files([])
+        builder.record_local_inventory_completion({pair})
+        addition = SystemFile("new.bin", 123)
+        addition.path_pair_id = pair
+        self.assertIsNotNone(builder.snapshot_new_local_file_renderer(addition))
+
+        # A caller can construct shapes the production regular scanner never emits.
+        addition.active_stat_witness = (1, 42, 0o100644, 1, ["mutable"])
+        self.assertIsNone(builder.snapshot_new_local_file_renderer(addition))
+        addition.active_stat_witness = None
+        addition.children.append(SystemFile("unexpected.bin", 1))
+        self.assertIsNone(builder.snapshot_new_local_file_renderer(addition))
 
     def test_split_root_positive_zero_percent_does_not_reset_same_job_floor(self):
         remote = SystemFile("sample-directory", 1000, True)
