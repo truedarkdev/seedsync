@@ -943,29 +943,29 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
             assert operation.stop.waiting and operation.stop.deadline > time.monotonic()
             first.join(1)
             assert replies['first'].status_code == 504
-            controller._Controller__drain_lftp_operations()
-            assert operation in controller._Controller__lftp_owner._operations
-            assert client.get('/server/model/v1/summary').json['model_version'] == 1
-            queue = submit('queue', '/server/command/queue/other.bin')
-            threads.append(queue)
-            queue.join(1)
-            assert replies['queue'].status_code == 200
-            operation.stop.deadline = time.monotonic() - 1
-            controller._Controller__drain_lftp_operations()
-            assert operation not in controller._Controller__lftp_owner._operations
-            assert operation.stop.callbacks is None
-            assert replies['first'].status_code == 504
-            target.state = ModelFile.State.DEFAULT
-            target.is_stoppable = False
-            retry = submit('retry', '/server/command/stop/target.bin')
-            threads.append(retry)
-            retry_op = next(op for op in controller._Controller__lftp_owner._operations if op.action == 'stop')
-            retry_op.future.result(timeout=1)
-            controller._Controller__drain_lftp_operations()
-            retry.join(1)
-            assert replies['retry'].status_code == 409
-            assert target.file_id in controller._Controller__persist.stopped_file_names
-            assert backend.kill.call_count == 2
+        controller._Controller__drain_lftp_operations()
+        assert operation in controller._Controller__lftp_owner._operations
+        assert client.get('/server/model/v1/summary').json['model_version'] == 1
+        queue = submit('queue', '/server/command/queue/other.bin')
+        threads.append(queue)
+        queue.join(1)
+        assert replies['queue'].status_code == 200
+        operation.stop.deadline = time.monotonic() - 1
+        controller._Controller__drain_lftp_operations()
+        assert operation not in controller._Controller__lftp_owner._operations
+        assert operation.stop.callbacks is None
+        assert replies['first'].status_code == 504
+        target.state = ModelFile.State.DEFAULT
+        target.is_stoppable = False
+        retry = submit('retry', '/server/command/stop/target.bin')
+        threads.append(retry)
+        retry_op = next(op for op in controller._Controller__lftp_owner._operations if op.action == 'stop')
+        retry_op.future.result(timeout=1)
+        controller._Controller__drain_lftp_operations()
+        retry.join(1)
+        assert replies['retry'].status_code == 409
+        assert target.file_id in controller._Controller__persist.stopped_file_names
+        assert backend.kill.call_count == 2
     finally:
         for thread in threads: thread.join(3)
         executor = controller._Controller__lftp_owner._executor
