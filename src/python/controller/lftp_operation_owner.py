@@ -15,7 +15,6 @@ from lftp import LftpError, LftpJobStatusParserError
 from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
 
 if TYPE_CHECKING:
-    from .controller import DownloadStartLifecycleEntry
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from .stop_settlement import StopSettlement
 
@@ -30,7 +29,6 @@ class LftpCommand:
     file_id: str | None = None
     sequence: int = 0
     dispatch: PendingQueueDispatch | None = None
-    download_start: DownloadStartLifecycleEntry | None = None
     stop: StopSettlement | None = None
     can_retry: bool = False
 
@@ -206,7 +204,7 @@ class LftpOperationOwner:
         else:
             self._operations.append(LftpOperation(
                 command.action, future, file_id=command.file_id, operation_sequence=command.sequence,
-                pending_dispatch=command.dispatch, download_start_lifecycle_before=command.download_start,
+                pending_dispatch=command.dispatch,
                 executor_correlation=trace.correlation, stop=command.stop,
                 retry_staged_queue=attempt if command.can_retry else None,
             ))

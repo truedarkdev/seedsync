@@ -2053,7 +2053,6 @@ class Controller:
             file_id: Optional[str] = None,
             operation_sequence: int = 0,
             pending_dispatch: Optional[PendingQueueDispatch] = None,
-            download_start_lifecycle_before: Optional[DownloadStartLifecycleEntry] = None,
             diagnostic_recorder: Optional[Callable[[str, dict[str, object]], None]] = None,
             diagnostic_admission_attempted: bool = False,
             stop_poll_correlation: Optional[str] = None,
@@ -2157,7 +2156,7 @@ class Controller:
         accepted = owner.submit(
             LftpCommand(
                 action, submitted_operation, file_id=file_id, sequence=operation_sequence,
-                dispatch=pending_dispatch, download_start=download_start_lifecycle_before, stop=stop,
+                dispatch=pending_dispatch, stop=stop,
                 can_retry=pending_dispatch is not None and pending_dispatch.guarded_staging is not None,
             ),
             LftpExecutionTrace(
@@ -2768,19 +2767,19 @@ class Controller:
             getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file.file_id)
             self._sync_final_move_succeeded_files_to_model()
 
-    def __retire_failed_queue_dispatch(self, file_id: str, sequence: int | None, *, revoke_resume: bool) -> None:
-        dispatch = self.__pending_queues.retire_sequence(file_id, sequence)
-        if revoke_resume and dispatch is not None and dispatch.folder_resume_intent is not None:
-            self.__write_folder_resume_intent(file_id, None)
-
-    def __restore_failed_queue_lifecycle(
-            self,
-            file_id: str,
-            previous: Optional[DownloadStartLifecycleEntry],
+    def __rollback_queue_dispatch(
+            self, file_id: str, sequence: int | None, attempt: PendingQueueDispatch | None, *,
+            revoke_resume: bool, restore_start: bool = True,
     ) -> None:
-        # Queue admission arms an eligible entry after submit.  On a current
-        # worker failure, remove that newly-created eligibility so a retry can
-        # arm a fresh lifecycle.  Preserve older suppressed/notified state.
+        retired = self.__pending_queues.retire_sequence(file_id, sequence)
+        if revoke_resume and retired is not None and retired.folder_resume_intent is not None:
+            self.__write_folder_resume_intent(file_id, None)
+        if not restore_start:
+            return
+
+        # Status may already have retired the row. Preserve noneligible state
+        # from the original attempt so a failed Queue cannot rearm it.
+        previous = attempt.download_start_before if attempt is not None else None
         with self.__download_start_lock:
             if previous is not None and previous.state != "eligible":
                 self.__download_start_state[file_id] = previous
@@ -3104,9 +3103,10 @@ class Controller:
                                   predecessor_failed: bool) -> None:
         file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
         if operation.action == "queue" and file_id is not None:
-            Controller.__retire_failed_queue_dispatch(self, file_id, operation.operation_sequence,
-                                                       revoke_resume=completion.outcome == "rejected")
-            self.__restore_failed_queue_lifecycle(file_id, getattr(operation, "download_start_lifecycle_before", None))
+            Controller.__rollback_queue_dispatch(
+                self, file_id, operation.operation_sequence, Controller.__lftp_completion_dispatch(operation),
+                revoke_resume=completion.outcome == "rejected",
+            )
             if file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
                 self.__retire_startup_folder_presentation(file_id)
         elif operation.action == "stop" and file_id is not None and stop is not None:
@@ -13882,7 +13882,7 @@ class Controller:
                 transport = admission.transport
                 if transport is not None:
                     operation_sequence = None
-                    lifecycle_before_queue = None
+                    dispatch = None
                     backend_error = ""
                     stopped_marked = False
                     exclusions_present = False
@@ -13934,19 +13934,15 @@ class Controller:
                         # callbacks are delivered.
                         command.queue_trace_flow_id = queue_trace_flow_id
                         command.completion_trace_correlation = completion_trace_correlation
+                        correlations = (("queue_trace_flow_id", queue_trace_flow_id),
+                                        ("completion_trace_correlation", completion_trace_correlation))
                         for callback in command.callbacks:
-                            try:
-                                setattr(callback, "queue_trace_flow_id", queue_trace_flow_id)
-                            except Exception:
-                                # Diagnostic transport must not reject Queue
-                                # admission for callbacks with fixed slots.
-                                pass
-                            try:
-                                setattr(callback, "completion_trace_correlation", completion_trace_correlation)
-                            except Exception:
-                                # Diagnostic transport must not reject Queue
-                                # admission for callbacks with fixed slots.
-                                pass
+                            for field_name, correlation in correlations:
+                                try:
+                                    setattr(callback, field_name, correlation)
+                                except Exception:
+                                    # Fixed-slot callbacks may decline either optional correlation.
+                                    pass
                         local_root_proof = self.__current_local_root_scan_proof(file) if transport.local_root_proven else None
                         exclude_patterns = self.__transfer_exclude_patterns(
                             file.file_id,
@@ -13992,10 +13988,10 @@ class Controller:
                         queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(
                             file.file_id, operation_sequence, require_admission=True,
                         ) if asynchronous else None
-                        lifecycle_before_queue = self.__download_start_lifecycle_snapshot(file.file_id)
+                        download_start_before = self.__download_start_lifecycle_snapshot(file.file_id)
                         dispatch = PendingQueueDispatch(
                             time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, operation_sequence,
-                            source_identity if not allow_resume else None,
+                            source_identity if not allow_resume else None, download_start_before=download_start_before,
                         )
                         if asynchronous and file.is_dir and file.full_path == file.name and \
                                 file.path_pair_id is not None and isinstance(self.__lftp, Lftp):
@@ -14170,7 +14166,6 @@ class Controller:
                         submit = partial(
                             self.__submit_lftp_operation, "queue", queue_lftp, file.file_id, operation_sequence,
                             pending_dispatch=dispatch,
-                            download_start_lifecycle_before=lifecycle_before_queue,
                             diagnostic_recorder=queue_diagnostic_recorder, diagnostic_admission_attempted=True,
                         ) if asynchronous else None
                         submission = submit_queue(queue_lftp, submit)
@@ -14207,15 +14202,18 @@ class Controller:
                         backend_error = str(error)
                     if not submission.submitted:
                         if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
-                            self.__retire_failed_queue_dispatch(
-                                file.file_id, operation_sequence, revoke_resume=dispatch.guarded_staging is None,
+                            assert dispatch is not None
+                            self.__rollback_queue_dispatch(
+                                file.file_id, operation_sequence, dispatch,
+                                revoke_resume=dispatch.guarded_staging is None, restore_start=False,
                             )
                             self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
                         else:
                             self.__retire_deferred_queue_intent(file.file_id, "backend_error")
-                            self.__retire_failed_queue_dispatch(file.file_id, operation_sequence,
-                                                                revoke_resume=submission is QueueSubmission.INLINE_REJECTED)
-                            self.__restore_failed_queue_lifecycle(file.file_id, lifecycle_before_queue)
+                            self.__rollback_queue_dispatch(
+                                file.file_id, operation_sequence, dispatch,
+                                revoke_resume=submission is QueueSubmission.INLINE_REJECTED,
+                            )
                         self.__record_queue_submission(file.file_id, operation_sequence, submission,
                                                        exclusions=exclusions_present, stopped_marked=stopped_marked)
                         message, status = submission.failure_response(backend_error)

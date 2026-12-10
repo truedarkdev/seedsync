@@ -6924,9 +6924,6 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__download_start_lock = RLock()
         controller._Controller__download_start_state = {}
-        controller._Controller__restore_failed_queue_lifecycle = (
-            Controller._Controller__restore_failed_queue_lifecycle.__get__(controller, Controller)
-        )
         controller._Controller__record_lftp_executor_observation = MagicMock()
         controller._Controller__drain_lftp_operations = (
             Controller._Controller__drain_lftp_operations.__get__(controller, Controller)

@@ -2054,6 +2054,33 @@ class TestController(unittest.TestCase):
 
         self.assertNotIn(file_id, self.controller._Controller__pending_queues._pending)
 
+    def test_late_queue_failure_restores_its_start_snapshot_after_status_retires_dispatch(self):
+        file_id = ModelFile.build_file_id("same-folder", "pair-a")
+        peer_id = ModelFile.build_file_id("same-folder", "pair-b")
+        previous = DownloadStartLifecycleEntry("suppressed", "pair-a", datetime.now())
+        current = DownloadStartLifecycleEntry("eligible", "pair-a", datetime.now())
+        peer_entry = DownloadStartLifecycleEntry("eligible", "pair-b", datetime.now())
+        registry = self.controller._Controller__pending_queues
+        attempt = PendingQueueDispatch(
+            0.0, "same-folder", "pair-a", True, registry.next_sequence(file_id),
+            download_start_before=previous,
+        )
+        registry.admit(file_id, attempt)
+        self.assertTrue(registry.retire(file_id, attempt))
+        self.controller._Controller__download_start_state = {file_id: current, peer_id: peer_entry}
+
+        future = Future()
+        future.set_exception(LftpError("Queue backend failed"))
+        self.controller._Controller__lftp_owner._operations = [
+            _LftpOperation("queue", future, file_id, attempt.operation_sequence, pending_dispatch=attempt),
+        ]
+        self.controller._Controller__drain_lftp_operations()
+
+        entries = self.controller._Controller__download_start_state
+        self.assertIs(previous, entries[file_id])
+        self.assertIs(peer_entry, entries[peer_id])
+        self.assertNotIn(file_id, registry)
+
     def test_stale_stop_failure_cannot_clear_newer_stopped_intent(self):
         file_id = ModelFile.build_file_id("movie.mkv", None)
         operation_future = Future()
@@ -18245,7 +18272,6 @@ class TestController(unittest.TestCase):
             self.controller._Controller__lftp_owner._operations.append(_LftpOperation(
                 action, future, file_id, operation_sequence,
                 pending_dispatch=kwargs.get("pending_dispatch"),
-                download_start_lifecycle_before=kwargs.get("download_start_lifecycle_before"),
             ))
             self.controller._Controller__pending_queues._revisions[file_id] = operation_sequence
             return True

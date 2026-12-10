@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Callable, Literal
 from .stop_settlement import StopSettlement
 
 if TYPE_CHECKING:
-    from .controller import DownloadStartLifecycleEntry, _GuardedChildQueue, _GuardedStagingQueue
+    from .controller import _GuardedChildQueue, _GuardedStagingQueue
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 
 
@@ -40,7 +40,6 @@ class LftpOperation:
     file_id: str | None = None
     operation_sequence: int = 0
     pending_dispatch: PendingQueueDispatch | None = None
-    download_start_lifecycle_before: DownloadStartLifecycleEntry | None = None
     # Populated only when the explicit executor diagnostic category is enabled.
     executor_correlation: str | None = None
     stop: StopSettlement | None = None
