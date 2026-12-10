@@ -2711,8 +2711,8 @@ class TestController(unittest.TestCase):
 
     def test_stop_refresh_resume_completion_does_not_leave_stale_downloading_state(self):
         remote_name = "resume-refresh.bin"
-        remote_size = 256 * 1024
-        TestController.my_sparse_touch(remote_size, "remote", remote_name)
+        remote_size = 512 * 1024
+        TestController.my_touch(remote_size, "remote", remote_name)
 
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
@@ -2724,32 +2724,23 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, remote_name))
 
         partial_file = None
-        sidecar_seeded = False
+        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
+        payloads = (staging_target, staging_target + Constants.LFTP_TEMP_FILE_SUFFIX)
         for _ in range(300):
             self.controller.process()
             partial_file = self.__find_model_file(remote_name)
-            if partial_file is not None and \
-                    partial_file.state == ModelFile.State.DOWNLOADING and \
-                    partial_file.local_size is not None and \
-                    partial_file.local_size > 0:
-                if not sidecar_seeded:
-                    local_incomplete_dir = os.path.join(TestController.temp_dir, "local", "incomplete")
-                    os.makedirs(local_incomplete_dir, exist_ok=True)
-                    status_payload = "size=262144\n0.pos=131072\n0.limit=262144\n"
-                    for status_name in (
-                        "{}.lftp-pget-status".format(remote_name),
-                        "{}.lftp.lftp-pget-status".format(remote_name),
-                    ):
-                        with open(os.path.join(local_incomplete_dir, status_name), "w") as handle:
-                            handle.write(status_payload)
-                    self.controller._Controller__local_scan_process.force_scan()
-                    self.controller._Controller__active_scan_process.force_scan()
-                    sidecar_seeded = True
-                if partial_file.is_stoppable:
+            if partial_file is not None and partial_file.state == ModelFile.State.DOWNLOADING and \
+                    partial_file.is_stoppable and partial_file.local_size is not None and \
+                    0 < partial_file.local_size < remote_size:
+                if any(
+                    os.path.isfile(payload) and
+                    self.controller._Controller__lftp.is_valid_pget_status_file(payload + ".lftp-pget-status")
+                    for payload in payloads
+                ):
                     break
             time.sleep(0.05)
         else:
-            self.fail("Timed out waiting for download to become stoppable before stop")
+            self.fail("Timed out waiting for a stoppable partial with a native PGET checkpoint")
 
         stable_file_id = partial_file.file_id
         partial_size = partial_file.local_size
@@ -2785,7 +2776,6 @@ class TestController(unittest.TestCase):
         self.assertEqual(stable_file_id, resumed_file.file_id)
 
         final_target = os.path.join(TestController.temp_dir, "local", remote_name)
-        staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
         downloaded_file = self.__wait_for_model_file(
             remote_name,
             lambda file: file.state == ModelFile.State.DOWNLOADED and os.path.exists(final_target),
@@ -2810,7 +2800,8 @@ class TestController(unittest.TestCase):
         self.assertFalse(os.path.exists(staging_target))
         self.assertTrue(cmp(
             os.path.join(TestController.temp_dir, "remote", remote_name),
-            final_target
+            final_target,
+            shallow=False,
         ))
 
     def test_stop_requeue_stop_preserves_retained_progress_floor_across_repeat_cycles(self):
