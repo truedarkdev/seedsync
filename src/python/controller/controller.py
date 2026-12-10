@@ -4534,6 +4534,26 @@ class Controller:
                 owner.has_current_root(pair_id, file.file_id, binding, source) and
                 not self.__is_explicitly_stopped(file.full_path, pair_id))
 
+    def _has_current_native_child_settlement(self, file: ModelFile) -> bool:
+        pair_id = file.path_pair_id
+        owner = getattr(self, "_Controller__native_child_recovery", None)
+        scanner = self.__local_scan_process
+        scans = self.__progressive_local_scan_state
+        if pair_id is None or owner is None or not isinstance(scanner, ScannerProcess) or scans is None:
+            return False
+        session = scanner.session_token
+        if scans.session_token != session:
+            return False
+        now = time.monotonic()
+        for attempt in owner.live_child_settlements(pair_id, file.name):
+            fence, authority = attempt.fence, attempt.authority
+            if (attempt.retry_at <= now and authority is not None and fence is not None and fence.token is not None
+                    and fence.matches(scanner, session) and scans.has_pending_root_move(pair_id, file.name, fence.token)
+                    and authority.boundary._scope_epoch_current()
+                    and not self.__is_explicitly_stopped(attempt.scope.child, pair_id)):
+                return True
+        return False
+
     def _take_root_copy_ready_signal(self, pair_id: Optional[str], file_id: str) -> bool:
         owner = self.__copy_ownership
         return owner is not None and owner.take_root_ready_signal(pair_id, file_id)

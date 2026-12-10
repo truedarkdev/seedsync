@@ -1,5 +1,6 @@
 """Exercise the automatic child crash window with a fresh Linux process."""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from copy import copy
 import errno
 import hashlib
 import inspect
@@ -23,6 +24,7 @@ from common.path_pair import PathPair
 from controller import Controller, placement_publication, retirement_journal
 from controller.controller_persist import ControllerPersist
 from controller.model_updater import _PendingCompletionPublication
+from controller.model_summary import model_record_visible_state
 from controller.native_child_placement import NativeChildPlacement, NativeChildScope
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
 from model import ActiveProgressOverlay, ModelFile
@@ -817,6 +819,155 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
         release.set()
         controller.exit()
         for scanner in scans:
+            scanner.close_queues()
+
+
+@pytest.mark.parametrize("remote_reset", [False, True])
+def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remote_reset):
+    controller, scanners, roots, duplicate_stage, retained, _, _, _ = _collision_controller(tmp_path, "pair-b")
+    stage, remote, final = roots[PAIR]
+    duplicate_stage.unlink()
+    same_name_peer_pair = "pair-b"
+    peer_remote = roots[same_name_peer_pair][1] / ROOT
+    peer_remote.mkdir()
+    (peer_remote / CHILD).write_bytes(b"same-name peer")
+    peer_root_id = ModelFile.build_file_id(ROOT, same_name_peer_pair)
+    remote_child = (remote / ROOT / "remaining.bin").rename(remote / ROOT / CHILD)
+    source, destination = stage / ROOT / CHILD, final / ROOT / CHILD
+    hold, release = Event(), Event()
+    persist = controller._Controller__persist
+    builder = controller._Controller__model_builder
+    model = controller._Controller__model
+    sync = os.fsync
+    target = ROOT_ID
+
+    def hold_final_sync(fd):
+        if (os.readlink(f"/proc/self/fd/{fd}") == str(destination.parent)
+                and destination.is_file() and not source.exists() and not hold.is_set()):
+            assert _inode_hash(destination) == expected
+            assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
+            hold.set()
+            assert release.wait(7), "held native fsync expired"
+        return sync(fd)
+
+    def process_until(predicate, message):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            controller.process()
+            if predicate():
+                return
+            time.sleep(.005)
+        raise AssertionError(message)
+
+    def view():
+        row = controller.get_model_root_updates(PAIR, [target])["records"][0]
+        current = model.get_file(target)
+        return {
+            "state": row["state"], "visible": model_record_visible_state(current),
+            "active": row["final_move_active"], "pending": row["final_move_pending"],
+            "complete": row["complete_local_coverage"], "local": row["local_size"],
+            "transferred": row["transferred_size"], "explicit_stop": row["explicitly_stopped"],
+            "raw_local_complete": builder.has_complete_local_coverage(target),
+        }
+
+    try:
+        for scanner in scanners:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.process()
+        assert controller.is_path_pair_reconciled(PAIR)
+        baseline = model.get_file(target)
+        assert baseline.local_size == retained.stat().st_size
+        assert baseline.remote_size > baseline.local_size > 0
+        shutil.copy2(remote_child, source)
+        expected = _inode_hash(source)
+        with patch.object(os, "fsync", side_effect=hold_final_sync):
+            assert controller._finalize_staging_child(ROOT, CHILD, PAIR) is Controller.MoveFromStagingResult.DEFERRED
+            process_until(hold.is_set, "the ordinary native child did not reach Final sync")
+            recovery = controller._Controller__native_children
+            attempt = recovery.find(CHILD_ID)
+            assert attempt is not None and attempt.authority is not None and attempt.fence is not None
+            assert attempt.fence.token is not None
+            acc = controller._Controller__progressive_local_scan_state
+            assert acc.has_root_move_invalidation(PAIR, ROOT)
+            assert ROOT_ID not in persist.final_move_succeeded_file_names
+            assert CHILD_ID not in persist.final_move_succeeded_file_names
+            assert _inode_hash(destination) == expected and not source.exists()
+
+            # Seed the already published Moving row from the exact complete
+            # transfer and pending identity in the captured incident. The
+            # subsequent structural diff, scanner proof and native owner are real.
+            moving = copy(baseline)
+            moving.local_size = moving.transferred_size = moving.remote_size
+            moving.download_progress = 100
+            moving.state = ModelFile.State.DOWNLOADED
+            moving.final_move_pending = moving.complete_local_coverage = True
+            model.update_file(moving)
+            controller._Controller__pending_completion_file_names.add((ROOT, PAIR, baseline.path_pair_name))
+            controller._Controller__pending_completion_progress.register(
+                target, (100, moving.remote_size), identity=None, overlay_sourced=False,
+            )
+            entered = view()
+            assert entered["visible"] == "moving" and entered["pending"] and entered["complete"], entered
+
+            scanners[0].force_scan()
+            scanners[0].run_loop()
+            scanners[1].force_scan(PAIR, caller="final_move")
+            scanners[1].run_loop()
+            builder.request_rebuild()
+            controller._Controller__lftp.status.return_value = [_status(2, "pair-b", 20)]
+            controller._Controller__next_lftp_status_poll_at = None
+            process_until(lambda: view()["local"] == baseline.local_size,
+                          "no raw incomplete full-diff row was published under held settlement")
+            held = view()
+            assert not held["complete"] and not held["raw_local_complete"] and held["transferred"] == moving.remote_size
+            assert not held["explicit_stop"] and controller._Controller__native_children.find(CHILD_ID) is attempt
+            assert ROOT_ID not in persist.final_move_succeeded_file_names and CHILD_ID not in persist.final_move_succeeded_file_names
+            assert not release.is_set() and _inode_hash(destination) == expected
+            print("NATIVE_FOLDER_HELD_PHASE", json.dumps({"entry": entered, "held": held}))
+            assert held["visible"] == "moving", held
+            assert not controller._has_current_native_child_settlement(model.get_file(peer_root_id))
+            epochs = controller._Controller__transfer_lifecycle_epochs
+            with patch.dict(epochs, {target: epochs.get(target, 0) + 1}):
+                assert not controller._has_current_native_child_settlement(model.get_file(target))
+            assert controller._has_current_native_child_settlement(model.get_file(target))
+            persist.stopped_file_names.add(CHILD_ID)
+            try:
+                assert not controller._has_current_native_child_settlement(model.get_file(target))
+            finally:
+                persist.stopped_file_names.remove(CHILD_ID)
+
+            if remote_reset:
+                root_stat = remote_child.parent.stat()
+                remote_child.rename(remote_child.with_name("replacement.bin"))
+                os.utime(remote_child.parent, ns=(root_stat.st_atime_ns, root_stat.st_mtime_ns))
+                scanners[2].force_scan(PAIR, caller="queue_rescan")
+                scanners[2].run_loop()
+
+                def remote_changed():
+                    root = builder.get_remote_source_root(target)
+                    return root is not None and any(child.name == "replacement.bin" for child in root.iter_children())
+
+                process_until(remote_changed, "the real same-size Remote substitution was not admitted")
+                assert view()["visible"] != "moving" and not view()["active"]
+                assert not view()["complete"] and _inode_hash(destination) == expected
+
+            release.set()
+            controller._Controller__lftp.status.return_value = []
+            process_until(lambda: recovery.find(CHILD_ID) is None,
+                          "the native child did not complete its exact held receipt")
+        assert _inode_hash(destination) == expected and not source.exists()
+        assert not _native_marker(tmp_path).exists()
+        if not remote_reset:
+            scanners[1].force_scan(PAIR, caller="final_move")
+            scanners[1].run_loop()
+            process_until(lambda: view()["visible"] == "downloaded",
+                          "authoritative Final is not visible after native receipt completion")
+            assert view()["complete"] and not view()["active"] and not view()["pending"]
+    finally:
+        release.set()
+        controller.exit()
+        for scanner in scanners:
             scanner.close_queues()
 
 

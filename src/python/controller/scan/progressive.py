@@ -302,6 +302,10 @@ class _ProgressiveScanAccumulator:
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool:
         return bool(self.__move_invalidations_by_root.get((path_pair_id, root_name)))
 
+    def has_pending_root_move(self, pair_id: Optional[str], root_name: str, token: int) -> bool:
+        entry = self.__move_invalidations_by_root.get((pair_id, root_name), {}).get(token)
+        return entry is not None and entry[1] == "pending"
+
     def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool:
         entries = self.__move_invalidations_by_root.get((pair_id, root_name), {})
         entry = entries.get(token)

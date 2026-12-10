@@ -119,6 +119,7 @@ from .completion_retirement import (
     CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
 )
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
+from .model_summary import model_record_visible_state
 from .pending_completion_floor import (
     PendingCompletionProgress,
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -5774,7 +5775,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     published.download_progress == 100 and
                     type(published.transferred_size) is int and
                     type(published.remote_size) is int and published.remote_size > 0 and
-                    published.transferred_size >= published.remote_size
+                    # The accepted display rounds the raw ratio to a whole
+                    # percent. Keep its exact bytes while placement is pending.
+                    published.transferred_size * 200 >= published.remote_size * 199
                 )
                 if capture_diagnostic_metadata_enabled:
                     try:
@@ -7035,7 +7038,7 @@ class ModelUpdater(_ControllerCoreAccess):
         else:
             previous_scan_authority_snapshot = dict(previous_scan_authority_snapshot)
 
-        def annotate_folder_move(file: ModelFile) -> None:
+        def annotate_folder_move(file: ModelFile, previous: Optional[ModelFile] = None) -> None:
             file.final_move_active = False
             if (not file.is_dir or file.parent is not None or file.path_pair_id is None
                     or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
@@ -7047,6 +7050,22 @@ class ModelUpdater(_ControllerCoreAccess):
                     file, _move_publication_binding(controller, file.file_id, file.path_pair_id),
                     _copy_publication_source(file),
                 ) is True
+            if (file.final_move_active or previous is None or previous.file_id != file.file_id
+                    or file.state not in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING)
+                    or file.complete_local_coverage or not file.local_size
+                    or model_record_visible_state(previous) != "moving"
+                    or _copy_publication_source(previous) != _copy_publication_source(file)
+                    or (file.name, file.path_pair_id, file.path_pair_name)
+                    not in controller._Controller__pending_completion_file_names
+                    or (latest_remote_scan is not None and not progressive_mode)
+                    or (file.path_pair_id, file.name) in progressive_remote_delta_keys
+                    or controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)):
+                return
+            settling = getattr(controller, "_has_current_native_child_settlement", None)
+            if callable(settling):
+                # The child owns physical publication and its journal. This
+                # only keeps the existing Moving phase across a stale root diff.
+                file.final_move_active = settling(file) is True
 
         def local_move_scans() -> Optional[_ProgressiveScanAccumulator]:
             scans = getattr(controller, "_Controller__progressive_local_scan_state", None)
@@ -12145,7 +12164,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 new_file.final_move_pending = True
 
                     if isinstance(new_file, ModelFile):
-                        annotate_folder_move(new_file)
+                        annotate_folder_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
                     if diff.change == ModelDiff.Change.ADDED:
                         assert new_file is not None
                         apply_model_replacement(lambda: model.add_file(

@@ -20629,10 +20629,10 @@ class TestModelUpdater(unittest.TestCase):
     def _run_completion_floor_capture(
             self, model, retired_identity, trace, *, resolution="snapshot_lookup_succeeded",
             model_builder=None, identity_source="caller_provided", latest_active_scan=None,
+            file_name="private-capture.bin", path_pair_id=None,
     ):
-        file_name = "private-capture.bin"
-        file_id = ModelFile.build_file_id(file_name, None)
-        controller = self._make_lftp_completion_controller({(file_name, None, None)})
+        file_id = ModelFile.build_file_id(file_name, path_pair_id)
+        controller = self._make_lftp_completion_controller({(file_name, path_pair_id, None)})
         controller._Controller__model = model
         if model_builder is not None:
             controller._Controller__model_builder = model_builder
@@ -23641,6 +23641,8 @@ class TestModelUpdater(unittest.TestCase):
         negative_cases = (
             ("partial_mirror", identity, 40, 100, 40, False, True,
              "published_snapshot_ineligible", "transferable_remote_content"),
+            ("progress_inconsistent_with_bytes", identity, 9949, 10000, 100, False, True,
+             "published_snapshot_ineligible", "transferable_remote_content"),
             ("wrong_identity", (18, LftpJobStatus.Type.MIRROR.value), 100, 100, 100,
              False, True, "published_identity_mismatch", "identity_mismatch"),
             ("non_directory", identity, 100, 100, 100, False, False,
@@ -23665,7 +23667,7 @@ class TestModelUpdater(unittest.TestCase):
                 # rejected by Model before floor capture. The partial MIRROR
                 # retains its identity but is not terminal; a stopped root
                 # cannot receive structural provenance.
-                if label == "partial_mirror":
+                if label in {"partial_mirror", "progress_inconsistent_with_bytes"}:
                     self.assertEqual(identity, model.published_file_job_identity(file_id))
                 else:
                     self.assertNotEqual(identity, model.published_file_job_identity(file_id))
@@ -23680,6 +23682,61 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual(expected_outcome, event["details"]["outcome"])
                 self.assertEqual(expected_candidate, event["details"]["published_candidate"])
                 trace.close()
+
+    def test_completion_retirement_keeps_rounded_terminal_mirror_with_retained_identity(self):
+        pair_id, name = "selected", "fixture-folder"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        identity = (17, LftpJobStatus.Type.MIRROR.value)
+        total, previous, retained_local = 62_924_288, 62_906_020, 9_728
+        row = ModelFile(name, True)
+        row.path_pair_id = pair_id
+        row.state = ModelFile.State.DOWNLOADING
+        row.is_stoppable = True
+        row.remote_present = row.local_present = row.remote_has_transferable_content = True
+        row.remote_size, row.local_size = total, retained_local
+        row.download_progress, row.transferred_size = 100, previous
+        row.downloading_speed, row.eta = 1_572_864, 1
+        model = Model()
+        model.add_file(row, structural_job_identity=identity)
+        for _ in range(3):
+            # A cached structural replacement cannot bind a new owner. Equal
+            # committed projections carry the already accepted job forward.
+            model.update_file(copy(row))
+        published, owner = model.published_file_with_job_identity(file_id)
+        self.assertEqual(identity, owner)
+        self.assertEqual((100, previous), (published.download_progress, published.transferred_size))
+        self.assertIsNone(model.active_progress_overlay(file_id))
+
+        trace = BreadcrumbTraceCollector(
+            lambda: True, max_entries=8,
+            policy={"default": "off", "rules": {"completion.gate": "info"}},
+        )
+        self.addCleanup(trace.close)
+        controller = self._run_completion_floor_capture(model, identity, trace, file_name=name, path_pair_id=pair_id)
+        capture = next(entry["details"] for entry in trace.snapshot()["entries"]
+                       if entry["message"] == "completion_progress_floor_capture")
+        self.assertEqual("matching", capture["published_identity_relation"])
+        self.assertEqual("published_snapshot_accepted", capture["outcome"], capture)
+        record = controller._Controller__pending_completion_progress.record(file_id)
+        self.assertEqual((100, previous), record.counters)
+        self.assertEqual(identity, record.provenance().identity)
+        self.assertTrue(record.provenance().committed)
+        candidate = copy(row)
+        candidate.state = ModelFile.State.DEFAULT
+        candidate.transferred_size, candidate.download_progress = retained_local, 0
+        evidence = PendingFloorEvidence(record.counters, pending=True, presentation=True, committed=True)
+        for stopped, local_size, expected_reason in (
+            (True, retained_local, "explicit_stop"), (False, 0, "zero_local"),
+        ):
+            reset = copy(candidate)
+            reset.explicitly_stopped, reset.local_size = stopped, local_size
+            decision = ModelUpdater._apply_pending_completion_progress_floor(reset, evidence)
+            self.assertEqual(("revoke", expected_reason), (decision.action, decision.reason))
+            self.assertEqual(ModelFile.State.DEFAULT, reset.state)
+        ModelUpdater._apply_pending_completion_progress_floor(candidate, evidence)
+        self.assertEqual((ModelFile.State.DOWNLOADING, previous, 100),
+                         (candidate.state, candidate.transferred_size, candidate.download_progress))
+        self.assertFalse(candidate.complete_local_coverage)
 
     def test_completion_floor_capture_diagnostics_distinguish_rejections_and_isolate_sink(self):
         file_name = "private-capture.bin"

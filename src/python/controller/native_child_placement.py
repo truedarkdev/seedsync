@@ -11,7 +11,7 @@ import os
 import posixpath
 import stat
 from threading import Event, Lock, Thread
-from typing import TYPE_CHECKING, Callable, Generic, Iterable, Literal, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Iterable, Iterator, Literal, TypeVar
 
 from model import ModelFile
 
@@ -184,6 +184,28 @@ class NativeChildPlacement:
 
     def has_rename_permit(self) -> bool:
         return self._rename is not None
+
+    def settling_live_child(self) -> bool:
+        """Observe the current child operation without consuming a worker receipt."""
+        if (self._clear_rejected is not None or self.fallback is not None or
+                self._published_step in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.COMPLETED)):
+            return False
+        if self._rename is not None:
+            if not self._rename.done():
+                return True
+            if self._rename.cancelled() or self._rename.exception() is not None:
+                return False
+            result = self._rename.result()
+            return result.layout_proven and result.unavailable is None and result.error is None
+        if self._publication is not None:
+            return (not self._publication.done() or
+                    not self._publication.cancelled() and self._publication.exception() is None and
+                    self._publication.result() in (NativeChildStep.PUBLISHED, NativeChildStep.HANDED_OFF))
+        if self._verification is not None:
+            return (not self._verification.done() or
+                    not self._verification.cancelled() and self._verification.exception() is None and
+                    isinstance(self._verification.result(), NativeRenameReceipt))
+        return self._receipt is not None
 
     def publication_commit_harvested(self) -> bool:
         return self._published_step is not None
@@ -634,6 +656,14 @@ class NativeChildRecovery(Generic[_Authority]):
 
     def find(self, file_id: str) -> NativeChildAttempt[_Authority] | None:
         return self._attempts.get(file_id)
+
+    def live_child_settlements(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
+        if not self._closed:
+            for attempt in self._attempts.values():
+                scope = attempt.scope
+                if (scope.pair_id == pair_id and scope.root == root_name and not scope.directory
+                        and attempt.authority is not None and attempt.placement.settling_live_child()):
+                    yield attempt
 
     def remember(self, scope: NativeChildScope, binding: NativeRenameBinding) -> None:
         self._attempts.setdefault(scope.file_id, NativeChildAttempt(scope, NativeChildPlacement(binding)))
