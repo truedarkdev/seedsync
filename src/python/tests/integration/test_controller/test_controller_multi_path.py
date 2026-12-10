@@ -11,9 +11,10 @@ import shlex
 import time
 from queue import Empty
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from threading import Event
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -22,7 +23,7 @@ from webtest import TestApp as WebTestApp
 from common import Args, Config, Context, Status, overrides
 from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist
-from controller.controller import _LftpOperation
+from controller.controller import DownloadStartLifecycleEntry, _LftpOperation
 from lftp import Lftp, LftpJobStatus
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
@@ -464,6 +465,39 @@ class TestControllerMultiPath(unittest.TestCase):
             held.set_result(True)
         self.controller.process()
         self.assertNotIn(operation, self.controller._Controller__lftp_operations)
+
+    def test_authenticated_queue_refuses_unsafe_transfer_path_before_admission(self):
+        # Linux can store this literal name, but Queue interprets backslashes
+        # as transfer path separators and must reject the parent component.
+        name = r"sample\..\leaf.bin"
+        self._write_file(self.remote_movies, name, 1024)
+        self._allow_group_access(self.remote_movies)
+        self._start_controller()
+        controller = self.controller
+        pair = self.movies_pair_id
+        file_id = ModelFile.build_file_id(name, pair)
+        self._process_until(lambda: controller.is_path_pair_reconciled(pair) and any(
+            identity[0] == file_id for identity in controller.get_model_file_command_identities()
+        ), "The unsafe transfer name must be visible to the normal Queue endpoint")
+        start_state = controller._Controller__download_start_state
+        previous = DownloadStartLifecycleEntry("suppressed", pair, datetime.now())
+        start_state[file_id] = previous
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "unsafe-queue-api-keys.json"))
+        key = store.create_api_key("unsafe-queue", ["admin"])
+        app = WebTestApp(WebAppBuilder(self.context, controller, AutoQueuePersist(), store).build(),
+                         extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]})
+        encoded = quote(quote(name, safe=""), safe="")
+        url = f"/server/command/queue/{encoded}?{urlencode({'file_id': file_id})}"
+        with ThreadPoolExecutor(max_workers=1) as http:
+            request = http.submit(app.post, url, expect_errors=True)
+            self._process_until(request.done, "Queue path refusal did not return")
+        self.assertEqual(500, request.result().status_int)
+        self.assertEqual("Transfer backend error: Model file path must be a safe relative path", request.result().text)
+        self.assertEqual(0, controller._Controller__lftp_operation_sequences.get(file_id, 0))
+        self.assertNotIn(file_id, controller._Controller__queue_dispatch_pending())
+        self.assertNotIn(file_id, self.controller_persist.folder_resume_intents)
+        self.assertIs(previous, start_state.get(file_id))
 
     def test_queue_and_delete_commands_use_matching_path_pair_roots(self):
         self._start_controller()

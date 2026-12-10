@@ -24343,6 +24343,24 @@ class TestController(unittest.TestCase):
         release.set()
         self.controller._Controller__lftp_executor.shutdown(wait=True)
 
+    def test_recovery_submission_error_releases_its_pending_dispatch(self):
+        controller = self.controller
+        controller._Controller__persist.downloaded_file_names = set()
+        controller._Controller__lftp.backend_name = "lftp"
+        remote = SimpleNamespace(name="movie.bin", path_pair_id=None, is_dir=False)
+        file_id = ModelFile.build_file_id(remote.name, None)
+        with patch("controller.controller.os.listdir", return_value=["movie.bin.lftp"]), \
+                patch.object(Controller, "_Controller__safe_recovery_staging_entry",
+                             side_effect=lambda root, name, _is_dir: os.path.join(root, name)), \
+                patch.object(controller, "_Controller__submit_lftp_operation",
+                             side_effect=LftpError("startup submission failed")) as submit:
+            controller._Controller__recover_interrupted_downloads([remote])
+
+        submit.assert_called_once()
+        self.assertNotIn(file_id, controller._Controller__queue_dispatch_pending())
+        self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
+        controller._Controller__lftp.queue.assert_not_called()
+
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()
         self.controller._Controller__lftp.backend_name = "lftp"

@@ -14092,18 +14092,23 @@ class Controller:
                             **diagnostic_kwargs,
                         )
                     if self.__uses_async_lftp_owner():
-                        self.__queue_dispatch_pending()[file_id] = PendingQueueDispatch(
+                        pending = self.__queue_dispatch_pending()
+                        dispatch = PendingQueueDispatch(
                             time.monotonic(), file_name, path_pair_id, is_dir, operation_sequence,
                             source_identity if not allow_resume else None,
                         )
-                        if not self.__submit_lftp_operation(
+                        pending[file_id] = dispatch
+                        submitted = False
+                        try:
+                            submitted = self.__submit_lftp_operation(
                                 "queue", queue_lftp, file_id, operation_sequence,
                                 diagnostic_recorder=queue_diagnostic_recorder,
-                                diagnostic_admission_attempted=True):
-                            pending = self.__queue_dispatch_pending()
-                            dispatch = pending.get(file_id)
-                            if dispatch is not None and dispatch.operation_sequence == operation_sequence:
+                                diagnostic_admission_attempted=True,
+                            )
+                        finally:
+                            if not submitted and pending.get(file_id) is dispatch:
                                 pending.pop(file_id, None)
+                        if not submitted:
                             self.logger.warning(
                                 "Failed to recover interrupted download '%s' from '%s': "
                                 "transfer backend is shutting down",
@@ -16675,6 +16680,7 @@ class Controller:
                         continue
                     operation_sequence = None
                     lifecycle_before_queue = None
+                    dispatch = None
                     sync_backend_rejected = False
                     exclusions_present = False
                     try:
@@ -17110,19 +17116,11 @@ class Controller:
                         )
                     except (LftpError, RcloneTransferError) as e:
                         self.__retire_deferred_queue_intent(file.file_id, "backend_error")
-                        dispatch = pending_queue_dispatches.get(file.file_id)
-                        if (
-                            dispatch is not None
-                            and (operation_sequence is None or
-                                 dispatch.operation_sequence == operation_sequence)
-                        ):
+                        if dispatch is not None and pending_queue_dispatches.get(file.file_id) is dispatch:
                             pending_queue_dispatches.pop(file.file_id, None)
                             if sync_backend_rejected and dispatch.folder_resume_intent is not None:
                                 self.__write_folder_resume_intent(file.file_id, None)
-                        self.__restore_failed_queue_lifecycle(
-                            file.file_id,
-                            lifecycle_before_queue,
-                        )
+                            self.__restore_failed_queue_lifecycle(file.file_id, lifecycle_before_queue)
                         _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: {
                             "schema": "fractional_mtime_redownload.queue_dispatch.v2",
                             "dispatch_mode": "async_future" if self.__uses_async_lftp_owner() else "sync_backend",
