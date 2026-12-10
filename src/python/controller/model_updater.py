@@ -10874,45 +10874,55 @@ class ModelUpdater(_ControllerCoreAccess):
                 """Clear/rebase only after the replacement restore decision."""
                 nonlocal deferred_rejected_overlay_clear
                 refresh = refreshing_mirror_owners()
-                if deferred_rejected_overlay_clear or refresh:
-                    # Every changed root has already crossed its authoritative
-                    # replacement boundary.  Clearing now publishes that new
-                    # base, rather than the old raw counters that preceded it.
-                    with _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR,
-                    ):
+                clear_rejected = deferred_rejected_overlay_clear or bool(refresh)
+                with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR):
+                    if clear_rejected:
                         clear_rejected_overlays(refresh)
+                    else:
+                        apply_model_replacement(lambda: model.clear_active_progress_overlays())
+                if clear_rejected:
                     deferred_rejected_overlay_clear = False
-                    return
-                with _ModelUpdateDurationSpan(
-                        diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR,
-                ):
-                    apply_model_replacement(lambda: model.clear_active_progress_overlays())
 
             def adopt_rendered_model(pair_build: Optional[_AuthoritativePairBuild] = None) -> None:
                 nonlocal authoritative_pair_delta_applied, progressive_source_buckets_adopted
-                clear_overlays_for_replacement()
-                model.set_tree_file_count(new_model.tree_file_count)
-                if pair_build is None:
-                    model_builder.adopt_applied_model(new_model, model, applied_builder_invalidation_tokens)
-                else:
-                    pair_adopter(model, pair_build, applied_builder_invalidation_tokens)
+                try:
+                    if pair_build is None:
+                        phase, duration = "full_adoption", DURATION_MODEL_UPDATE_FINALIZATION_FULL_ADOPTION
+                        fallback = nullcontext()
+                    else:
+                        phase, duration = "pair_adoption", DURATION_MODEL_UPDATE_FINALIZATION_PAIR_ADOPTION
+                        fallback = _CandidateLifecycleFallback(
+                            model_builder, pair_build, pair_fallback_committer, record_candidate_lifecycle_fallback,
+                        )
+                    with fallback, _ModelUpdateTimedModelLock(
+                            controller._Controller__model_lock, diagnostics, controller, lftp_status_poll_correlation,
+                    ), _ModelFinalizationBreadcrumbSpan(
+                            controller, phase, lftp_status_poll_correlation,
+                    ), _ModelUpdateDurationSpan(diagnostics, duration):
+                        clear_overlays_for_replacement()
+                        model.set_tree_file_count(new_model.tree_file_count)
+                        if pair_build is None:
+                            model_builder.adopt_applied_model(new_model, model, applied_builder_invalidation_tokens)
+                        else:
+                            pair_adopter(model, pair_build, applied_builder_invalidation_tokens)
 
-                # The timestamp overlay generation is render metadata. Copy it
-                # at adoption without advancing any live publication version.
-                generation = getattr(new_model, "downloaded_timestamp_overlay_generation", None)
-                setter = getattr(model, "set_downloaded_timestamp_overlay_generation", None)
-                if type(generation) is int and generation >= 0 and callable(setter):
-                    with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_REBASE):
-                        setter(generation)
-                if pair_build is None:
-                    self.__complete_publication_retry()
-                else:
-                    authoritative_pair_delta_applied = progressive_source_buckets_adopted = True
-                refresh = getattr(controller, "_refresh_model_file_command_identities_locked", None)
-                if callable(refresh):
-                    with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH):
-                        refresh()
+                        # Render metadata is adopted without advancing the live version.
+                        generation = getattr(new_model, "downloaded_timestamp_overlay_generation", None)
+                        setter = getattr(model, "set_downloaded_timestamp_overlay_generation", None)
+                        if type(generation) is int and generation >= 0 and callable(setter):
+                            with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_REBASE):
+                                setter(generation)
+                        if pair_build is None:
+                            self.__complete_publication_retry()
+                        else:
+                            authoritative_pair_delta_applied = progressive_source_buckets_adopted = True
+                        refresh = getattr(controller, "_refresh_model_file_command_identities_locked", None)
+                        if callable(refresh):
+                            with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH):
+                                refresh()
+                except Exception:
+                    retire_deferred_rejected_overlay()
+                    raise
 
             # A small set of completion side effects is applied directly to
             # the model objects from this build.  If those setters invalidate
@@ -12909,22 +12919,7 @@ class ModelUpdater(_ControllerCoreAccess):
             # work, so an unrelated post-lifecycle failure cannot strand the
             # only authoritative final scan in a temporary candidate.
             if authoritative_pair_build is not None:
-                try:
-                    with _CandidateLifecycleFallback(
-                            model_builder, authoritative_pair_build, pair_fallback_committer,
-                            record_candidate_lifecycle_fallback,
-                    ), _ModelUpdateTimedModelLock(
-                            controller._Controller__model_lock, diagnostics,
-                            controller, lftp_status_poll_correlation,
-                    ), _ModelFinalizationBreadcrumbSpan(
-                            controller, "pair_adoption", lftp_status_poll_correlation,
-                    ), _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_PAIR_ADOPTION,
-                    ):
-                        adopt_rendered_model(authoritative_pair_build)
-                except Exception:
-                    retire_deferred_rejected_overlay()
-                    raise
+                adopt_rendered_model(authoritative_pair_build)
                 if unrelated_candidate_lifecycle_work_deferred:
                     # This is deliberately after scoped adoption: otherwise
                     # the staged-token cleanup would consume the deferred
@@ -12977,19 +12972,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if latest_local_scan is not None:
             controller._Controller__context.status.controller.latest_local_scan_time = latest_local_scan.timestamp
         if global_full_build_triggered:
-            try:
-                with _ModelUpdateTimedModelLock(
-                        controller._Controller__model_lock, diagnostics,
-                        controller, lftp_status_poll_correlation,
-                ), _ModelFinalizationBreadcrumbSpan(
-                        controller, "full_adoption", lftp_status_poll_correlation,
-                ), _ModelUpdateDurationSpan(
-                        diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_FULL_ADOPTION,
-                ):
-                    adopt_rendered_model()
-            except Exception:
-                retire_deferred_rejected_overlay()
-                raise
+            adopt_rendered_model()
         # Capture direct-overlay lineage only after the authoritative model
         # adoption/replacement boundary above. A fresh scan may retire the
         # status row and replace the base after direct publication; recording
