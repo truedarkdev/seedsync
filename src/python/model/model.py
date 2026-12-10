@@ -35,6 +35,13 @@ class ActiveProgressOverlay:
     eta: Optional[int]
 
 
+@dataclass(frozen=True)
+class _AuthoritativeRootReplacement:
+    protected: Set[str]
+    continuing_mirrors: Dict[str, tuple[int, str]]
+    physical_base_fallbacks: Dict[str, int]
+
+
 class IModelListener(ABC):
     """
     Interface to listen to model events
@@ -113,10 +120,7 @@ class Model:
         # browser-facing projection.  Bind each admitted counter to both so a
         # root replacement can retain only the exact still-live transfer.
         self.__active_progress_overlay_lifecycle_epochs: Dict[str, int] = {}
-        self.__authoritative_replacement_depth = 0
-        self.__authoritative_replacement_physical_base_fallbacks: Dict[str, int] = {}
-        self.__authoritative_replacement_protected_progress: Set[str] = set()
-        self.__authoritative_replacement_continuing_mirrors: Dict[str, tuple[int, str]] = {}
+        self.__authoritative_root_replacement: Optional[_AuthoritativeRootReplacement] = None
         self.__suppress_active_progress_clear = 0
         self.__pending_legacy_overlay_corrections: Dict[str, ModelFile] = {}
         # Transport must not combine a queued base ModelFile with whichever
@@ -673,7 +677,7 @@ class Model:
                 tuple(self.__active_progress_overlays.items()),
                 tuple(self.__active_progress_overlay_lifecycle_epochs.items()),
                 tuple(self.__active_progress_overlay_job_identities.items()),
-                self.__authoritative_replacement_depth, self.__suppress_active_progress_clear,
+                self.__authoritative_root_replacement is not None, self.__suppress_active_progress_clear,
                 bool(self.__retiring_progress_overlay_job_identities))
 
     def prepare_owner_additions(
@@ -681,7 +685,7 @@ class Model:
     ) -> Optional[_PreparedOwnerAdditions]:
         """Prepare bounded, independently covered new local roots without notification."""
         if (not selected or len(selected) > 8 or len(self.__active_progress_overlays) > 16
-                or self.__retiring_progress_overlay_job_identities or self.__authoritative_replacement_depth
+                or self.__retiring_progress_overlay_job_identities or self.__authoritative_root_replacement is not None
                 or self.__suppress_active_progress_clear or
                 self.__downloaded_timestamp_overlay_generation != expected_timestamp_generation
                 or rendered.__downloaded_timestamp_overlay_generation != expected_timestamp_generation
@@ -1081,31 +1085,16 @@ class Model:
         roots_before_replacement = {
             file_id: self.__files_by_id.get(file_id) for file_id in statuses_by_file_id
         }
-        previous_protected = self.__authoritative_replacement_protected_progress
-        self.__authoritative_replacement_protected_progress = protected
-        previous_continuing_mirrors = self.__authoritative_replacement_continuing_mirrors
-        self.__authoritative_replacement_continuing_mirrors = continuing_mirrors
-        previous_physical_base_fallbacks = self.__authoritative_replacement_physical_base_fallbacks
-        self.__authoritative_replacement_physical_base_fallbacks = {
-            file_id: previous.transferred_size
-            for file_id in retire
-            if statuses_by_file_id.get(file_id) is None
-            and (previous := self.__files_by_id.get(file_id)) is not None
-            and type(previous.transferred_size) is int
-            and previous.transferred_size >= 0
-        }
+        previous_replacement = self.__authoritative_root_replacement
+        self.__authoritative_root_replacement = _AuthoritativeRootReplacement(protected, continuing_mirrors, {
+            file_id: previous.transferred_size for file_id in retire
+            if statuses_by_file_id.get(file_id) is None and (previous := self.__files_by_id.get(file_id)) is not None
+            and type(previous.transferred_size) is int and previous.transferred_size >= 0
+        })
         try:
-            self.__authoritative_replacement_depth += 1
-            try:
-                result = self.apply_with_active_progress_retained(
-                    operation, retire, pending_completion_ids=pending_retirements,
-                )
-            finally:
-                self.__authoritative_replacement_depth -= 1
+            result = self.apply_with_active_progress_retained(operation, retire, pending_completion_ids=pending_retirements)
         finally:
-            self.__authoritative_replacement_protected_progress = previous_protected
-            self.__authoritative_replacement_continuing_mirrors = previous_continuing_mirrors
-            self.__authoritative_replacement_physical_base_fallbacks = previous_physical_base_fallbacks
+            self.__authoritative_root_replacement = previous_replacement
         # Counters are continuity state; rate metadata is an observation of
         # the current status/candidate.  Keep the former monotonic while
         # publishing the latter from this replacement atomically.
@@ -1211,21 +1200,27 @@ class Model:
             allow_zero_base_counters=continuing_mirror,
         )
 
-    def __retire_active_projection_for_candidate(self, file: ModelFile) -> None:
-        """Retire before an invalid candidate's normal mutation publishes."""
-        if not self.__authoritative_replacement_depth or file.file_id not in self.__active_progress_overlays:
+    def __prepare_root_replacement(self, file: ModelFile) -> None:
+        """Apply the current replacement's base and overlay decisions before publication."""
+        replacement = self.__authoritative_root_replacement
+        if replacement is None:
             return
-        previous = self.__files_by_id.get(file.file_id)
-        protected = file.file_id in self.__authoritative_replacement_protected_progress
-        confirmed_job = self.__authoritative_replacement_continuing_mirrors.get(file.file_id)
+        file_id = file.file_id
+        fallback = replacement.physical_base_fallbacks.get(file_id)
+        if file.transferred_size is None and fallback is not None and type(file.local_size) is int and file.local_size >= fallback:
+            file.transferred_size = fallback
+        if file_id not in self.__active_progress_overlays:
+            return
+        confirmed_job = replacement.continuing_mirrors.get(file_id)
         continuing_mirror = confirmed_job is not None and \
-            self.__active_progress_overlay_job_identities.get(file.file_id) == confirmed_job
+            self.__active_progress_overlay_job_identities.get(file_id) == confirmed_job
         if not self.__replacement_can_retain_active_projection(
-                previous, file, protected=protected, continuing_mirror=continuing_mirror,
+                self.__files_by_id.get(file_id), file, protected=file_id in replacement.protected,
+                continuing_mirror=continuing_mirror,
         ):
-            self.__active_progress_overlays.pop(file.file_id, None)
-            self.__active_progress_overlay_job_identities.pop(file.file_id, None)
-            self.__active_progress_overlay_lifecycle_epochs.pop(file.file_id, None)
+            self.__active_progress_overlays.pop(file_id, None)
+            self.__active_progress_overlay_job_identities.pop(file_id, None)
+            self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
 
     def clear_active_progress_overlays(
             self, *, publication_context: Optional[dict[str, object]] = None,
@@ -1611,11 +1606,7 @@ class Model:
         :param file:
         :return:
         """
-        fallback = self.__authoritative_replacement_physical_base_fallbacks.get(file.file_id)
-        if file.transferred_size is None and type(fallback) is int and fallback >= 0 and \
-                type(file.local_size) is int and file.local_size >= fallback:
-            file.transferred_size = fallback
-        self.__retire_active_projection_for_candidate(file)
+        self.__prepare_root_replacement(file)
         self.clear_active_progress_overlays(
             publication_context=publication_context,
             publication_file_id=file.file_id,

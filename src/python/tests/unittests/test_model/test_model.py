@@ -718,6 +718,69 @@ class TestLftpModel(unittest.TestCase):
         self.assertEqual(1, listener.model_version_changed.call_count)
         self.assertEqual(1, listener.model_version_published.call_count)
 
+    def test_nested_authoritative_replacement_restores_scope_after_mutation_and_failure(self):
+        def root(pair, transferred):
+            file = ModelFile("same-name", False)
+            file.path_pair_id = pair
+            file.local_size = 100
+            file.transferred_size = transferred
+            file.state = ModelFile.State.DOWNLOADING
+            file.is_stoppable = True
+            return file
+
+        model = self.model
+        outer, inner = root("pair-a", 32), root("pair-b", 64)
+        model.add_file(outer)
+        model.add_file(inner)
+        overlay = ActiveProgressOverlay(70, 70, 12, 6)
+        overlays = {file.file_id: overlay for file in (outer, inner)}
+        jobs = {outer.file_id: (7, "pget"), inner.file_id: (8, "pget")}
+        model.publish_active_lftp_root_counters(overlays, jobs, lambda _: True)
+        inner_status = LftpJobStatus(8, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, inner.name, "")
+        inner_status.path_pair_id = inner.path_pair_id
+        inner_status.total_transfer_state = LftpJobStatus.TransferState(70, 100, 70, 12, 6)
+
+        rendered = Model()
+        addition = ModelFile("addition", True)
+        addition.path_pair_id = outer.path_pair_id
+        addition.local_present = True
+        rendered.add_file(addition)
+        rendered.set_tree_file_count(1)
+        selected = frozenset({addition.file_id})
+        prepared = model.prepare_owner_additions(rendered, selected, 0)
+        self.assertIsNotNone(prepared)
+
+        states = []
+        listener = MagicMock()
+        listener.model_version_published.side_effect = lambda _s, _v, pair, file_id: states.append(
+            (pair, model.published_file(file_id).transferred_size),
+        )
+        model.add_listener(listener)
+
+        def fail_inner():
+            self.assertIsNone(model.prepare_owner_additions(rendered, selected, 0))
+            model.update_file(root(inner.path_pair_id, None))
+            raise RuntimeError("inner listener failed")
+
+        def fail_outer():
+            with self.assertRaisesRegex(RuntimeError, "inner listener failed"):
+                model.apply_authoritative_root_replacement(fail_inner, {}, lambda _: 0)
+            self.assertIsNone(model.prepare_owner_additions(rendered, selected, 0))
+            self.assertEqual(70, model.published_file(outer.file_id).transferred_size)
+            model.update_file(root(outer.path_pair_id, None))
+            raise RuntimeError("outer listener failed")
+
+        with self.assertRaisesRegex(RuntimeError, "outer listener failed"):
+            model.apply_authoritative_root_replacement(fail_outer, {inner.file_id: inner_status}, lambda _: 0)
+
+        self.assertEqual([("pair-b", 64), ("pair-a", 32)], states)
+        self.assertFalse(model.owner_additions_current(prepared))
+        self.assertIsNotNone(model.prepare_owner_additions(rendered, selected, 0))
+        self.assertIsNone(model.active_progress_overlay(outer.file_id))
+        self.assertIsNone(model.active_progress_overlay(inner.file_id))
+        model.update_file(root(outer.path_pair_id, None))
+        self.assertEqual(("pair-a", None), states[-1])
+
     def test_published_move_pending_survives_until_the_replacement_clears_it(self):
         root = ModelFile("folder", True)
         root.path_pair_id = "selected"
