@@ -2809,8 +2809,10 @@ for command in sys.stdin:
     def tearDown(self):
         if not hasattr(self, "lftp"):
             return
-        self.lftp.raise_pending_error()
-        self.lftp.exit()
+        try:
+            self.lftp.raise_pending_error()
+        finally:
+            self.lftp.exit()
 
     @requires_live_ssh
     def test_pty_command_echo_is_disabled(self):
@@ -3611,63 +3613,38 @@ for command in sys.stdin:
     @requires_live_ssh
     def test_queue_dir_wrong_file_type(self):
         """check that queueing a dir with PGET fails gracefully"""
-        # passing dir as a file
-        print("Queuing dir as a file")
         self.lftp.queue("a", False)
-        # wait for command to fail
-        while True:
-            statuses = self.lftp.status()
-            if len(statuses) == 0:
-                break
-        # next status should be empty
-        print("Getting empty status")
-        statuses = self.lftp.status()
-        self.assertEqual(0, len(statuses))
+        self.__assert_invalid_transfer_retires()
 
     @requires_live_ssh
     def test_queue_file_wrong_file_type(self):
         """check that queueing a file with MIRROR fails gracefully"""
-        # passing file as a dir
-        print("Queuing file as a dir")
         self.lftp.queue("c", True)
-        # wait for command to fail
-        while True:
-            statuses = self.lftp.status()
-            if len(statuses) == 0:
-                break
-        # next status should be empty
-        print("Getting empty status")
-        statuses = self.lftp.status()
-        self.assertEqual(0, len(statuses))
+        self.__assert_invalid_transfer_retires()
 
     @requires_live_ssh
     def test_queue_missing_file(self):
         """check that queueing non-existing file fails gracefully"""
         self.lftp.queue("non-existing-file", False)
-        # wait for command to fail
-        while True:
-            statuses = self.lftp.status()
-            if len(statuses) == 0:
-                break
-        # next status should be empty
-        print("Getting empty status")
-        statuses = self.lftp.status()
-        self.assertEqual(0, len(statuses))
+        self.__assert_invalid_transfer_retires()
 
     @requires_live_ssh
     def test_queue_missing_dir(self):
         """check that queueing non-existing directory fails gracefully"""
-
         self.lftp.queue("non-existing-folder", True)
-        # wait for command to fail
-        while True:
-            statuses = self.lftp.status()
-            if len(statuses) == 0:
+        self.__assert_invalid_transfer_retires()
+
+    def __assert_invalid_transfer_retires(self):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.lftp.status() == []:
                 break
-        # next status should be empty
-        print("Getting empty status")
-        statuses = self.lftp.status()
-        self.assertEqual(0, len(statuses))
+            time.sleep(0.025)
+        else:
+            self.fail("Invalid transfer did not retire")
+        self.assertEqual([], self.lftp.status())
+        with self.assertRaisesRegex(LftpError, "^Lftp status terminal reported a backend error$"):
+            self.lftp.raise_pending_error()
 
     @requires_live_ssh
     def test_password_auth(self):
@@ -3732,11 +3709,7 @@ for command in sys.stdin:
         self.assertEqual(LftpJobStatus.Type.MIRROR, statuses[0].type)
         self.assertEqual(LftpJobStatus.State.RUNNING, statuses[0].state)
 
-        # Wait for empty status
-        while True:
-            statuses = self.lftp.status()
-            if len(statuses) == 0:
-                break
+        self.__assert_invalid_transfer_retires()
 
     def test_docker_runtime_user_ssh_config_guardrail(self):
         repo_root = None
