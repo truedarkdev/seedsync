@@ -68,7 +68,9 @@ from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
 )
 from .queue_admission import (
-    ChildQueueGuard, QueueGuard, QueueRoute, QueueSubmission, StagingQueueGuard, plan_queue, submit_queue,
+    ChildQueueGuard, LftpQueueResult as _LftpQueueResult, QueueGuard, QueueRoute,
+    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue, plan_queue,
+    queue_transport_refusal, submit_queue,
 )
 from .queue_retry import (
     DeferredQueueRetirement, DeferredQueueState, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait, RescanRefusal,
@@ -113,8 +115,7 @@ from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents, lftp_executor_exception_family,
 )
 from .lftp_operation_settlement import (
-    LftpCompletion, LftpOperation as _LftpOperation, LftpQueueResult as _LftpQueueResult,
-    LftpSettlementActions, QueueStagingAuthority as _QueueStagingAuthority,
+    LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
 )
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
@@ -534,8 +535,8 @@ class _QueueLaunch:
     command: Controller.Command
     file: ModelFile
     dispatch: PendingQueueDispatch
-    run: Callable[[], object]
-    submit: Callable[[], bool] | None
+    invoke: Callable[[], object]
+    asynchronous: bool
     stopped_marked: bool
     new_lifecycle: bool
     transport: _QueueTransportAdmission
@@ -1263,11 +1264,18 @@ class Controller:
 
     def __queue_staging_dispatch_current(
             self, file_id: str, pending: PendingQueueDispatch, guard: StagingQueueGuard,
+            staging_path: str | None, relative_path: str,
     ) -> _QueueStagingAuthority:
+        deadline = guard.deadline
+        if deadline is not None and time.monotonic() >= deadline:
+            return _QueueStagingAuthority.EXPIRED
+        if staging_path is None or guard.final_path is None or not self.__queue_staging_plan_has_custody(
+                staging_path, guard.final_path, relative_path, guard.leaves,
+        ):
+            return _QueueStagingAuthority.CHANGED
         # Only the small authority snapshot needs the work lock. The storage
         # checks and backend prompt run outside it.
         lock = self.__work_state_lock
-        deadline = guard.deadline
         wait = HOLD_LIMIT_NS / 1_000_000_000
         if deadline is not None:
             wait = min(wait, deadline - time.monotonic())
@@ -13634,7 +13642,7 @@ class Controller:
             return False
         dispatch.folder_queue_authority = _FolderQueueAuthority(
             restart, partition_transfer_exclusions(launch.exclude_patterns),
-            launch.submit is not None and file.path_pair_id is not None and not launch.stopped_marked,
+            launch.asynchronous and file.path_pair_id is not None and not launch.stopped_marked,
         )
         # A persistence reservation is a scoped fence, not a transfer receipt.
         self.__pending_queues.retire(file.file_id, dispatch)
@@ -13971,13 +13979,12 @@ class Controller:
         sequence = dispatch.operation_sequence
         exclusions = bool(launch.exclude_patterns)
         origin = "auto_queue" if command.origin == "auto_queue" else "manual"
-        asynchronous = launch.submit is not None
         self.__record_queue_readiness_trace(file.file_id, "queue_dispatch_boundary", {
             "schema": "queue_readiness.v1",
             "phase": "dispatch_boundary",
             "origin": origin,
             "dispatch_attempted": True,
-            "dispatch_mode": "async" if asynchronous else "sync",
+            "dispatch_mode": "async" if launch.asynchronous else "sync",
             "operation_sequence_present": type(sequence) is int,
             "explicit_stop": launch.stopped_marked,
             "collision_observation": transport.collision_observation,
@@ -13985,7 +13992,7 @@ class Controller:
             "collision_terminalizable": transport.collision_terminalizable,
             "exclusions_present": exclusions,
         })
-        submission, error_text = submit_queue(launch.run, launch.submit)
+        submission, error_text = invoke_queue(launch.invoke, asynchronous=launch.asynchronous)
         if not submission.submitted:
             self.__reject_queue_launch(command, file, submission, error_text, fail, launch=launch)
             return
@@ -14860,39 +14867,27 @@ class Controller:
                         continue
                 else:
                     pending_queue_dispatches.admit(file.file_id, dispatch)
+                check_staged = partial(
+                    self.__queue_staging_dispatch_current, file.file_id, dispatch, staging_guard,
+                    local_base_dir_path, relative_path,
+                ) if staging_guard is not None else None
+
                 def queue_lftp(
                         file_name: str = relative_path,
-                        is_dir: bool = file.is_dir,
                         remote_base_dir_path: Optional[str] = path_pair.remote_path if path_pair else None,
                         local_base_dir_path: Optional[str] = local_base_dir_path,
                         queue_kwargs: dict[str, object] = queue_kwargs,
-                        staging_guard: StagingQueueGuard | None = staging_guard,
-                        file_id: str = file.file_id,
                         pending: PendingQueueDispatch = dispatch,
+                        check_staged: Callable[[], _QueueStagingAuthority] | None = check_staged,
                 ) -> object:
-                    if pending.folder_queue_authority is not None:
-                        authority = self.__native_folder_queue_authority(pending.folder_queue_authority)
-                        if authority is not _QueueStagingAuthority.CURRENT:
-                            return _LftpQueueResult(False, False, refusal="Folder Queue authority changed",
-                                                    staging_authority=authority)
-                    if staging_guard is not None:
-                        if staging_guard.deadline is not None and time.monotonic() >= staging_guard.deadline:
-                            authority = _QueueStagingAuthority.EXPIRED
-                        elif local_base_dir_path is not None and staging_guard.final_path is not None and \
-                                self.__queue_staging_plan_has_custody(
-                                    local_base_dir_path, staging_guard.final_path, file_name, staging_guard.leaves,
-                                ):
-                            authority = self.__queue_staging_dispatch_current(file_id, pending, staging_guard)
-                        else:
-                            authority = _QueueStagingAuthority.CHANGED
-                        if authority is not _QueueStagingAuthority.CURRENT:
-                            return _LftpQueueResult(False, False, refusal=(
-                                "staging custody or controller authority changed; retry Queue"
-                                if authority is _QueueStagingAuthority.CHANGED else "Controller is busy"
-                            ), staging_authority=authority)
+                    refusal = queue_transport_refusal(
+                        pending.folder_queue_authority, self.__native_folder_queue_authority, check_staged,
+                    )
+                    if refusal is not None:
+                        return refusal
                     return self.__lftp.queue(
                         file_name,
-                        is_dir,
+                        pending.is_dir,
                         remote_base_dir_path=remote_base_dir_path,
                         local_base_dir_path=local_base_dir_path,
                         **queue_kwargs,
@@ -14902,7 +14897,8 @@ class Controller:
                     pending_dispatch=dispatch,
                     diagnostic_recorder=queue_diagnostic_recorder, diagnostic_admission_attempted=True,
                 ) if asynchronous else None
-                launch = _QueueLaunch(command, file, dispatch, queue_lftp, submit, stopped_marked,
+                invoke = queue_lftp if submit is None else submit
+                launch = _QueueLaunch(command, file, dispatch, invoke, asynchronous, stopped_marked,
                                       is_new_transfer_lifecycle, transport, exclude_patterns)
                 if self.__prepare_folder_queue_launch(launch):
                     continue

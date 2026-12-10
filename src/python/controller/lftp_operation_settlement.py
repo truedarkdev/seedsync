@@ -4,34 +4,15 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import dataclass
-from enum import Enum
 import time
 from typing import TYPE_CHECKING, Callable, Literal
 
-from .queue_admission import QueueGuard, StagingQueueGuard
+from .queue_admission import LftpQueueResult, QueueGuard, QueueStagingAuthority, StagingQueueGuard
 from .stop_settlement import StopSettlement
 
 if TYPE_CHECKING:
     from .controller import Controller
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
-
-
-class QueueStagingAuthority(Enum):
-    CURRENT = "current"
-    CHANGED = "changed"
-    WORK_LOCK_BUSY = "work_lock_busy"
-    EXPIRED = "expired"
-
-
-@dataclass(frozen=True)
-class LftpQueueResult:
-    """Backend result paired with the prompt outcome from the same PTY command."""
-
-    result: object
-    command_prompt_timed_out: bool
-    child_pre_census_clear: bool = False
-    refusal: str | None = None
-    staging_authority: QueueStagingAuthority | None = None
 
 
 @dataclass

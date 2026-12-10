@@ -1,4 +1,4 @@
-"""Choose a Queue route from the resolved model and current admission evidence."""
+"""Choose, guard and submit a Queue attempt from admitted evidence."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from transfer import RcloneTransferError
 if TYPE_CHECKING:
     from system import SystemFile
 
-    from .controller import Controller
+    from .controller import Controller, _FolderQueueAuthority
     from .model_builder import QueueStagingLeaf
     from .placement_boundary import ChildPublicationBoundary
 
@@ -43,6 +43,40 @@ class StagingQueueGuard(_QueueGuard):
 
 
 QueueGuard = ChildQueueGuard | StagingQueueGuard
+
+
+class QueueStagingAuthority(Enum):
+    CURRENT = "current"
+    CHANGED = "changed"
+    WORK_LOCK_BUSY = "work_lock_busy"
+    EXPIRED = "expired"
+
+
+@dataclass(frozen=True)
+class LftpQueueResult:
+    """Backend result paired with the prompt outcome from the same PTY command."""
+
+    result: object
+    command_prompt_timed_out: bool
+    child_pre_census_clear: bool = False
+    refusal: str | None = None
+    staging_authority: QueueStagingAuthority | None = None
+
+
+def queue_transport_refusal(
+        parked: _FolderQueueAuthority | None,
+        check_parked: Callable[[_FolderQueueAuthority], QueueStagingAuthority],
+        check_staged: Callable[[], QueueStagingAuthority] | None,
+) -> LftpQueueResult | None:
+    """Check durable admission before the potentially slow Stage custody check."""
+    if parked is not None and (authority := check_parked(parked)) is not QueueStagingAuthority.CURRENT:
+        message = "Folder Queue authority changed"
+    elif check_staged is not None and (authority := check_staged()) is not QueueStagingAuthority.CURRENT:
+        message = ("staging custody or controller authority changed; retry Queue"
+                   if authority is QueueStagingAuthority.CHANGED else "Controller is busy")
+    else:
+        return None
+    return LftpQueueResult(False, False, refusal=message, staging_authority=authority)
 
 
 class QueueRoute(Enum):
@@ -82,16 +116,22 @@ class QueueSubmission(Enum):
         return f"Transfer backend error: {backend_error}", 500
 
 
+def invoke_queue(
+        invoke: Callable[[], object], *, asynchronous: bool,
+) -> tuple[QueueSubmission, str | None]:
+    """Classify one selected call without predicting the later transport outcome."""
+    try:
+        if asynchronous:
+            return (QueueSubmission.ASYNC_SUBMITTED if invoke() else QueueSubmission.EXECUTOR_UNAVAILABLE), None
+        return (QueueSubmission.INLINE_REJECTED if invoke() is False else QueueSubmission.INLINE_SUBMITTED), None
+    except (LftpError, RcloneTransferError) as error:
+        return QueueSubmission.error_for(asynchronous), str(error)
+
+
 def submit_queue(
         run: Callable[[], object], submit: Callable[[], bool] | None,
 ) -> tuple[QueueSubmission, str | None]:
-    """Classify one immediate submission without predicting its later transport outcome."""
-    try:
-        if submit is not None:
-            return (QueueSubmission.ASYNC_SUBMITTED if submit() else QueueSubmission.EXECUTOR_UNAVAILABLE), None
-        return (QueueSubmission.INLINE_REJECTED if run() is False else QueueSubmission.INLINE_SUBMITTED), None
-    except (LftpError, RcloneTransferError) as error:
-        return QueueSubmission.error_for(submit is not None), str(error)
+    return invoke_queue(run if submit is None else submit, asynchronous=submit is not None)
 
 
 def plan_queue(

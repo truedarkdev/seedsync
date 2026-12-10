@@ -36,6 +36,7 @@ from controller.scan import ScannerProcess
 from lftp import Lftp, LftpJobStatus
 from model import ModelError, ModelFile
 from tests.utils import TestUtils, requires_live_ssh
+from transfer import RcloneTransferBackend
 from web import WebAppBuilder
 from web.auth_store import ApiKeyStore
 
@@ -442,12 +443,12 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertNotIn(selected_id, ControllerPersist.from_file(destination).folder_resume_intents)
             return submit(verb, run, file_id, *args, **kwargs)
 
-        def observe_staging_current(file_id, dispatch, guard):
+        def observe_staging_current(file_id, dispatch, guard, stage_path, relative_path):
             if file_id == selected_id:
                 expected_dispatch, expected_guard, _ = submitted[0]
                 self.assertIs(expected_dispatch, dispatch)
                 self.assertIs(expected_guard, guard)
-            return staging_current(file_id, dispatch, guard)
+            return staging_current(file_id, dispatch, guard, stage_path, relative_path)
 
         def queue_backend(*args, **kwargs):
             result = backend_queue(*args, **kwargs)
@@ -882,6 +883,41 @@ class TestControllerMultiPath(unittest.TestCase):
             finally:
                 release_first_queue.set()
                 release_empty.set()
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")
+    def test_authenticated_inline_rclone_folder_queue_reaches_final(self):
+        if not os.environ.get("SSH_AUTH_SOCK"):
+            self.skipTest("Rclone SFTP needs the loaded fixture key in an SSH agent")
+        pair, name, leaf, size = self.movies_pair_id, "inline-folder", "payload.bin", 512 * 1024
+        root = Path(self.remote_movies, name)
+        root.mkdir()
+        self._write_file(root, leaf, size)
+        self._allow_group_access(self.remote_movies)
+        self.context.config.lftp.transfer_backend = "rclone"
+        self._start_controller()
+        controller = self.controller
+        self.assertIsInstance(controller._Controller__lftp, RcloneTransferBackend)
+        self._process_until(lambda: controller.is_path_pair_reconciled(pair), "Rclone Queue scope did not reconcile")
+        app = self._authenticated_delete_app()
+        file_id = ModelFile.build_file_id(name, pair)
+        query = urlencode({"file_id": file_id, "path_pair_id": pair})
+        submit = controller._Controller__submit_lftp_operation
+        queue = controller._Controller__lftp.queue
+        with patch.object(controller, "_Controller__submit_lftp_operation", wraps=submit) as owner_submit, \
+                patch.object(controller._Controller__lftp, "queue", wraps=queue) as backend_queue, \
+                ThreadPoolExecutor(max_workers=1) as http:
+            request = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+            self._process_until(request.done, "Rclone Queue did not acknowledge")
+            self.assertEqual(200, request.result().status_int)
+            backend_queue.assert_called_once_with(
+                name, True,
+                remote_base_dir_path=self.remote_movies,
+                local_base_dir_path=controller._Controller__get_staging_path(pair),
+            )
+            self.assertFalse(any(call.args[0] == "queue" for call in owner_submit.call_args_list))
+        final = Path(self.local_movies, name, leaf)
+        self._process_until(lambda: final.is_file() and final.stat().st_size == size, "Rclone payload did not reach Final")
+        self.assertEqual(bytes([255]) * size, final.read_bytes())
 
     def test_native_startup_resumes_selected_checkpoints_once_with_current_scans(self):
         root_name, nested_name, size = "checkpoint.bin", "release/part.bin", 768 * 1024
