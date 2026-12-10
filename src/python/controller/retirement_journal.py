@@ -541,18 +541,19 @@ def prepare_copy_recovery(
     source, destination = _bind_copy_recovery(src, dst, context, roots, record)
     if (src, dst) != (source, destination) or path_exists(record["claim"]):
         return None
-    if record["phase"] == "deleting" and not layout_is_disjoint():
+    deleting = record["phase"] == "deleting"
+    if deleting and not layout_is_disjoint():
         return None
     sync_directory(os.path.dirname(source))
-    if record["phase"] == "settled":
+    if not deleting:
         sync_directory(os.path.dirname(path))
     final = _no_link_stat(destination)
     if not stat.S_ISDIR(final.st_mode):
         raise OSError(errno.EAGAIN, "retirement destination changed", dst)
-    detached = record["phase"] == "settled" and detach_settled_confirmation and layout_is_disjoint()
+    detached = detach_settled_confirmation and (deleting or layout_is_disjoint())
     prepared = PreparedCopyRecovery(source, destination, path, roots, record, file_stamp(marker), file_stamp(final),
                                     detached_confirmation=detached)
-    if detached:
+    if detached and not deleting:
         return prepared
     entries: list[tuple[str, tuple[int, ...]]] = []
 
@@ -576,9 +577,11 @@ def prepare_copy_recovery(
         verify_final()
     except _CopyRecoveryTreeLimit:
         return None
-    if record["phase"] == "deleting":
+    if deleting:
+        # A successor belongs to this worker only after the parent sync and
+        # exact record check. Its fresh Final proof precedes the final permit.
         prepared = prepared.settle(commit, require_rename_current)
-    if not accept(prepared):
+    if not detached and not accept(prepared):
         raise OSError(errno.EAGAIN, "retirement publication authority changed", dst)
     return prepared
 

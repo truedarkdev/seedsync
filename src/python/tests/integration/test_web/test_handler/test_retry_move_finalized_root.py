@@ -528,31 +528,37 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         elif stage_digest_changed_after or stage_digest_busy:
             native_stage_digest = retirement_journal.source_tree_snapshot
 
-            def change_after_stage_digest(path, *args, **kwargs):
+            def hold_after_stage_digest(path, *args, **kwargs):
                 snapshot = native_stage_digest(path, *args, **kwargs)
                 caller = sys._getframe(1)
                 if (Path(path) == stage and caller.f_code.co_name == "stage_is_current"
                         and caller.f_back.f_code.co_name in ("prepared_source_current", "publish_and_verify")):
                     stage_digest_attempts.append(snapshot)
-                    if stage_digest_busy and not entered.is_set():
+                    if not entered.is_set():
                         locks = (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
                                  persist._ControllerPersist__lock)
                         copy_mount_locks.append(tuple(hold is not None and hold.thread_id == get_ident()
                                                       for hold in (lock._hold for lock in locks)))
                         entered.set()
                         assert release.wait(5), "native prepublish digest barrier expired"
-                    elif stage_digest_changed_after and not stage_digest_update.is_set():
-                        assert not final.exists()
-                        rewrite_staged_leaf()
                 return snapshot
 
-            digest_hook = patch.object(retirement_journal, "source_tree_snapshot", change_after_stage_digest)
-        if stage_digest_busy:
+            digest_hook = patch.object(retirement_journal, "source_tree_snapshot", hold_after_stage_digest)
+        if stage_digest_busy or stage_digest_changed_after:
             try_copy_commit = controller._Controller__try_prepared_copy_publication
 
-            def observe_busy_commit(*args, **kwargs):
-                result = try_copy_commit(*args, **kwargs)
-                if not result:
+            def observe_busy_commit(attempt, remote, token, receipt, retiring, operation):
+                def after_grant():
+                    if stage_digest_changed_after and not retiring and not stage_digest_update.is_set():
+                        # The first real permit was busy. Change Stage after
+                        # the replacement proof, inside the granted rename.
+                        assert stage_digest_busy_observed.is_set() and len(stage_digest_attempts) >= 2
+                        assert not final.exists()
+                        rewrite_staged_leaf()
+                    operation()
+
+                result = try_copy_commit(attempt, remote, token, receipt, retiring, after_grant)
+                if not result and not retiring:
                     stage_digest_busy_observed.set()
                 return result
 
@@ -1016,7 +1022,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     assert release.wait(5), "native Stage retirement barrier expired"
 
                 def held_scandir(path):
-                    if held_fallback_sync or stage_digest_busy:
+                    if held_fallback_sync or stage_digest_busy or stage_digest_changed_after:
                         return scandir(path)
                     if retirement_claim_sync:
                         return scandir(path)
@@ -1581,12 +1587,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert controller._Controller__path_pair_refresh_generation == prior_generation + 1
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert stage.is_dir() and not final.exists() and not release.is_set()
-                        if stage_digest_busy:
+                        if stage_digest_busy or stage_digest_changed_after:
                             with controller._Controller__work_state_lock:
-                                rewrite_staged_leaf()
+                                if stage_digest_busy:
+                                    rewrite_staged_leaf()
                                 release.set()
                                 assert stage_digest_busy_observed.wait(1), "the worker waited for the held permit"
                                 assert not final.exists()
+                                if stage_digest_changed_after:
+                                    assert not stage_digest_update.is_set()
                         if stage_digest_mount or stage_digest_parent:
                             digest_namespace_changed.set()
                         if (directory_final_proof or directory_intent_sync or held_fallback_sync or fallback_worker_proof) and not final_local:

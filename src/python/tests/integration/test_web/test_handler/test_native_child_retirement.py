@@ -1379,7 +1379,7 @@ def test_detached_v2_marker_keeps_the_existing_recovery_contract(tmp_path, bound
     assert not source.exists() and _inode_hash(destination / "payload") == expected
 
 
-def _exit_at_automatic_copy_recovery_commit(sandbox):
+def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase):
     controller, scanners, roots, _, _, _, _, peer_id = _collision_controller(sandbox, PAIR)
     name = "recovered"
     file_id = ModelFile.build_file_id(name, PAIR)
@@ -1398,8 +1398,9 @@ def _exit_at_automatic_copy_recovery_commit(sandbox):
         expected_root_authority=retirement_journal.roots_proof(str(source), str(destination), binding),
         expected_final_snapshot=retirement_journal.source_tree_snapshot(str(destination)),
     )
-    assert placement_publication.settle_retirement_journal(str(source), str(destination), marker, context, binding)
-    assert retirement_journal.read(marker)["phase"] == "settled"
+    if starting_phase == "settled":
+        assert placement_publication.settle_retirement_journal(str(source), str(destination), marker, context, binding)
+    assert retirement_journal.read(marker)["phase"] == starting_phase
     persist = controller._Controller__persist
     persist.stopped_file_names.add(file_id)
     persist.move_failure_counts.update({file_id: 1, peer_id: 1})
@@ -1414,31 +1415,85 @@ def _exit_at_automatic_copy_recovery_commit(sandbox):
     persist.stopped_file_names.discard(file_id)
     builder.set_stopped_files(persist.stopped_file_names)
     builder.request_rebuild()
+    persist_path = str(sandbox / "controller.persist")
+    persist.to_file(persist_path)
+    first_read, start_worker, committed = Event(), Event(), Event()
+    prepare = retirement_journal.prepare_copy_recovery
+    commit = controller._Controller__commit_automatic_copy_recovery
+    fsync = os.fsync
+    settle = retirement_journal.PreparedCopyRecovery.settle
+    starting_phases = []
+
+    def crash(expected_phase, *, completed):
+        record = retirement_journal.read(marker)
+        assert record["phase"] == expected_phase
+        assert (file_id in persist.final_move_succeeded_file_names) is completed
+        assert (file_id in persist.downloaded_file_names) is completed
+        assert persist.move_failure_counts[peer_id] == 1
+        assert not source.exists() and not Path(record["claim"]).exists()
+        assert starting_phases == [starting_phase]
+        receipt = {"inode_hash": _inode_hash(destination / "nested" / "payload"),
+                   "timestamp": persist.downloaded_timestamps.get(file_id), "marker": record}
+        (sandbox / "copy-commit.json").write_text(json.dumps(receipt), encoding="utf-8")
+        os._exit(CRASH_EXIT)
+
+    def observe_prepare(*args, **kwargs):
+        starting_phases.append(retirement_journal.read(marker)["phase"])
+        first_read.set()
+        assert start_worker.wait(4)
+        return prepare(*args, **kwargs)
+
+    def observe_commit(*args):
+        result = commit(*args)
+        if result:
+            committed.set()
+        return result
+
+    def sync_temporary(descriptor):
+        fsync(descriptor)
+        if boundary == "before-settle":
+            path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+            if path.parent == sandbox and path.name.startswith(".seedsync-retirement-write-"):
+                crash("deleting", completed=False)
+
+    def after_durable_settle(proof, *args):
+        settled = settle(proof, *args)
+        if boundary == "after-settle":
+            crash("settled", completed=False)
+        return settled
 
     def exit_before_projection(_):
         if not controller._Controller__settled_copies.projection_due:
             return
-        assert file_id in persist.final_move_succeeded_file_names and file_id in persist.downloaded_file_names
         assert not controller.has_current_process_final_publication(controller._Controller__model.get_file(file_id))
-        assert file_id not in persist.move_failure_counts and persist.move_failure_counts[peer_id] == 1
-        assert not source.exists() and not Path(retirement_journal.read(marker)["claim"]).exists()
         # Use the normal state-file writer to freeze the exact crash boundary.
-        persist.to_file(str(sandbox / "controller.persist"))
-        receipt = {"inode_hash": _inode_hash(destination / "nested" / "payload"),
-                   "timestamp": persist.downloaded_timestamps[file_id]}
-        (sandbox / "copy-commit.json").write_text(json.dumps(receipt), encoding="utf-8")
-        os._exit(CRASH_EXIT)
+        persist.to_file(persist_path)
+        crash("settled", completed=True)
 
-    with patch.object(controller, "_Controller__project_automatic_copy_recoveries", exit_before_projection):
+    with patch.object(controller, "_Controller__project_automatic_copy_recoveries", exit_before_projection), \
+            patch.object(retirement_journal, "prepare_copy_recovery", observe_prepare), \
+            patch.object(controller, "_Controller__commit_automatic_copy_recovery", observe_commit), \
+            patch.object(os, "fsync", sync_temporary), \
+            patch.object(retirement_journal.PreparedCopyRecovery, "settle", after_durable_settle):
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             controller.process()
-            time.sleep(0.005)
-    raise AssertionError("settled v2 recovery did not commit on the placement worker")
+            if first_read.wait(0.02):
+                # The worker makes its original attempt outside any later Controller turn.
+                start_worker.set()
+                assert committed.wait(4), f"v2 recovery did not reach {boundary}"
+                controller.process()
+    raise AssertionError(f"v2 recovery did not reach {boundary}")
 
 
-def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path):
-    child = multiprocessing.get_context("spawn").Process(target=_exit_at_automatic_copy_recovery_commit, args=(tmp_path,))
+@pytest.mark.parametrize(("boundary", "starting_phase"), [
+    ("after-commit", "settled"), ("before-settle", "deleting"),
+    ("after-settle", "deleting"), ("after-commit", "deleting"),
+])
+def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, starting_phase):
+    child = multiprocessing.get_context("spawn").Process(
+        target=_exit_at_automatic_copy_recovery_commit, args=(tmp_path, boundary, starting_phase),
+    )
     child.start()
     try:
         child.join(9)
@@ -1452,29 +1507,49 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path):
     file_id = ModelFile.build_file_id("recovered", PAIR)
     peer_id = ModelFile.build_file_id("peer", PAIR)
     persist = controller._Controller__persist
-    assert persist.downloaded_timestamps[file_id] == receipt["timestamp"]
-    assert file_id in persist.downloaded_file_names and file_id in persist.final_move_succeeded_file_names
-    assert file_id not in persist.resume_source_identities and file_id not in persist.extracted_file_names
-    assert file_id not in persist.move_failure_counts and peer_id in persist.move_failure_counts
+    committed = boundary == "after-commit"
+    assert persist.downloaded_timestamps.get(file_id) == receipt["timestamp"]
+    assert (file_id in persist.downloaded_file_names) is committed
+    assert (file_id in persist.final_move_succeeded_file_names) is committed
+    assert (file_id not in persist.resume_source_identities) is committed
+    assert (file_id not in persist.extracted_file_names) is committed
+    assert (file_id not in persist.move_failure_counts) is committed
+    stage_root, final_root = (tmp_path / side for side in ("stage", "final"))
+    source, final = str(stage_root / "recovered"), str(final_root / "recovered")
+    marker, _ = controller._Controller__retirement_binding("recovered", PAIR, source, final,
+                                                          (str(stage_root), str(final_root)))
+    assert retirement_journal.read(marker) == receipt["marker"]
     try:
         for scanner in scanners:
             scanner.run_init()
             scanner.run_loop()
         deadline = time.monotonic() + 3
         file = None
+        saw_scanned_final = False
         while time.monotonic() < deadline:
             controller.process()
             file = controller._Controller__model.get_file(file_id)
             if file is not None and file.state is ModelFile.State.DOWNLOADED:
-                break
+                if file_id in persist.final_move_succeeded_file_names:
+                    break
+                # The ordinary scan can recognize the already-present physical
+                # Final before replay commits its explicit placement marker.
+                saw_scanned_final = True
             time.sleep(0.005)
         assert file is not None and file.state is ModelFile.State.DOWNLOADED
-        assert persist.downloaded_timestamps[file_id] == receipt["timestamp"]
+        assert file_id in persist.downloaded_file_names and file_id in persist.final_move_succeeded_file_names
+        assert file_id not in persist.resume_source_identities and file_id not in persist.extracted_file_names
+        assert file_id not in persist.move_failure_counts
+        assert file_id in persist.downloaded_timestamps
+        if committed:
+            assert persist.downloaded_timestamps[file_id] == receipt["timestamp"]
         assert persist.move_failure_counts[peer_id] == 1
         assert not any(name == "recovered" and pair == PAIR for name, pair, _ in
                        controller._Controller__pending_completion_file_names)
         assert not (tmp_path / "stage" / "recovered").exists()
+        assert retirement_journal.read(marker) == dict(receipt["marker"], phase="settled")
         assert _inode_hash(tmp_path / "final" / "recovered" / "nested" / "payload") == receipt["inode_hash"]
+        print(f"{boundary}/{starting_phase}: restart_downloaded_from_scan_first={saw_scanned_final}", flush=True)
     finally:
         controller.exit()
         for scanner in scanners:
@@ -1490,12 +1565,17 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path):
     (PAIR, "completion-proof"), ("pair-b", "completion-proof"), (PAIR, "completion-resume"),
     (PAIR, "completion-queue"), (PAIR, "completion-late-leaf"),
     (PAIR, "completion-permit-queue"), (PAIR, "completion-permit-rewrite"), (PAIR, "completion-permit-stage"),
-    (PAIR, "completion-large"),
+    (PAIR, "completion-large"), (PAIR, "settling-large"), (PAIR, "settling-resume-owned"),
+    (PAIR, "settling-proof"), ("pair-b", "settling-proof"), (PAIR, "settling-late-leaf"),
+    (PAIR, "settling-permit-stage"), (PAIR, "settling-permit-stop"), (PAIR, "settling-permit-refresh"),
 ], ids=["same-pair", "cross-pair", "settled", "stage-arrives", "claim-arrives", "final-changes", "final-changes-after-read",
         "final-changes-during-marker-sync", "stop", "final-changes-after-accept",
         "marker-temp-sync", "marker-parent-sync", "marker-temp-late", "completion-proof", "completion-proof-cross-pair",
         "completion-resume", "completion-queue", "completion-late-leaf", "completion-permit-queue",
-        "completion-permit-rewrite", "completion-permit-stage", "completion-large"])
+        "completion-permit-rewrite", "completion-permit-stage", "completion-large", "settling-large",
+        "settling-resume-owned", "settling-proof",
+        "settling-proof-cross-pair", "settling-late-leaf", "settling-permit-stage", "settling-permit-stop",
+        "settling-permit-refresh"])
 def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, case, monkeypatch):
     controller, scans, roots, _, _, _, _, peer_id = _collision_controller(tmp_path, peer_pair)
     stage_root, remote_root, final_root = roots[PAIR]
@@ -1507,7 +1587,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         leaf = folder / "nested" / "payload"
         leaf.write_bytes(b"fixture retirement data")
         os.utime(leaf, ns=(1_700_000_000_000_000_000,) * 2)
-        if case == "completion-large":
+        if case.endswith("-large"):
             for index in range(retirement_journal.NATIVE_DIRECTORY_MANIFEST_LIMIT):
                 sibling = folder / "nested" / f"payload-{index}"
                 sibling.write_bytes(b"fixture sibling payload")
@@ -1519,6 +1599,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     )
     expected = _inode_hash(final / "nested" / "payload")
     starts_settled = case in ("settled", "final-changes-after-accept") or case.startswith("completion-")
+    completion_proof = case in ("completion-proof", "settling-proof")
     child = multiprocessing.get_context("spawn").Process(
         target=_exit_at_copy_retirement,
         args=(tmp_path, "settled" if starts_settled else "removed",
@@ -1536,6 +1617,9 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     assert interrupted["phase"] == ("settled" if starts_settled else "deleting")
     assert not stage.exists() and not Path(interrupted["claim"]).exists()
     persist = controller._Controller__persist
+    if case == "settling-resume-owned":
+        persist.folder_resume_intents[recovery_id] = ("a" * 64, "b" * 64)
+        controller._Controller__persist_controller_state = lambda: persist.to_file(str(tmp_path / "controller.persist"))
     builder = controller._Controller__model_builder
     persist.stopped_file_names.add(recovery_id)
     builder.set_stopped_files(persist.stopped_file_names)
@@ -1569,7 +1653,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         assert release.wait(7), "native v2 recovery barrier expired"
 
     def held_final_recovery_read(path):
-        if case.startswith("completion-"):
+        if case.startswith(("completion-", "settling-")):
             if (path == str(final / "nested") and not entered.is_set() and
                     any(frame.function == "confirm" for frame in inspect.stack(context=0))):
                 hold("completion_proof")
@@ -1612,7 +1696,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
 
     def change_after_read(path, *args, **kwargs):
         digest = snapshot(path, *args, **kwargs)
-        late_final_proof = case == "completion-late-leaf" and any(
+        late_final_proof = case in ("completion-late-leaf", "settling-late-leaf") and any(
             frame.function == "confirm" for frame in inspect.stack(context=0)
         )
         if (case == "final-changes-after-read" or late_final_proof) and path == destination and kwargs.get("observed"):
@@ -1636,7 +1720,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         persist.stopped_file_names.remove(recovery_id)
         builder.set_stopped_files(persist.stopped_file_names)
         builder.request_rebuild()
-        if case == "completion-large":
+        if case.endswith("-large") or case == "settling-resume-owned":
             commit = controller._Controller__commit_automatic_copy_recovery
             with patch.object(controller, "_Controller__commit_automatic_copy_recovery", wraps=commit) as detached:
                 deadline = time.monotonic() + 4
@@ -1646,8 +1730,11 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 detached.assert_not_called()
             assert recovery_id in persist.downloaded_file_names
             assert recovery_id in persist.final_move_succeeded_file_names
-            assert not stage.exists() and retirement_journal.read(marker) == interrupted
+            assert not stage.exists() and retirement_journal.read(marker) == dict(interrupted, phase="settled")
             assert retirement_journal.source_tree_snapshot(destination).hex() == interrupted["final_snapshot"]
+            if case == "settling-resume-owned":
+                assert recovery_id not in persist.folder_resume_intents
+                assert recovery_id not in ControllerPersist.from_file(str(tmp_path / "controller.persist")).folder_resume_intents
             return
         if case == "final-changes-after-accept":
             with patch.object(retirement_journal, "prepare_copy_recovery", held_after_accept), \
@@ -1668,7 +1755,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             assert retirement_journal.read(marker) == interrupted
             assert not stage.exists() and (final / "nested" / "payload").read_bytes() == b"fixture updated content"
             return
-        if case.startswith("completion-permit-"):
+        if case.startswith(("completion-permit-", "settling-permit-")):
             confirmation = retirement_journal.PreparedCopyRecovery.confirm
             permit = controller._Controller__try_placement_commit
             observed = {}
@@ -1716,13 +1803,19 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     assert work.result(timeout=0.5) is None
                     assert owners == [(False, False, False, False)]
                     assert recovery_id not in persist.final_move_succeeded_file_names
-                    if case.endswith("queue"):
-                        request = http.submit(app.post, f"/server/command/queue/{recovery_name}?" +
+                    if case.endswith(("queue", "stop")):
+                        action = case.rsplit("-", 1)[1]
+                        request = http.submit(app.post, f"/server/command/{action}/{recovery_name}?" +
                                               urlencode({"file_id": recovery_id}), expect_errors=True)
                         deadline = time.monotonic() + 1
                         while controller._Controller__command_queue.empty() and time.monotonic() < deadline:
                             time.sleep(0.005)
                         assert not controller._Controller__command_queue.empty()
+                    elif case.endswith("refresh"):
+                        prior_generation = controller._Controller__path_pair_refresh_generation
+                        controller.refresh_path_pairs()
+                        assert controller._Controller__path_pair_refresh_requested
+                        assert controller._Controller__path_pair_refresh_generation == prior_generation + 1
                     elif case.endswith("rewrite"):
                         payload = final / "nested" / "payload"
                         prior, parent = payload.stat(), final.stat()
@@ -1741,10 +1834,17 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 print(f"{case}: proof_to_permit_ms={full_gap:.3f} resumed_to_permit_ms={after_gate:.3f} "
                       f"marker_committed={observed['committed']} final_walks={len(final_walks)}", flush=True)
                 assert final_walks and all(locks == (False, False, False, False) for locks in final_walks)
-                assert retirement_journal.read(marker) == interrupted
+                assert retirement_journal.read(marker) == dict(interrupted, phase="settled")
                 if request is not None:
                     assert not observed["committed"] and _inode_hash(final / "nested" / "payload") == expected
-                    _settle_request(request, controller.process)
+                    response = _settle_request(request, controller.process)
+                    if case.endswith("stop"):
+                        assert response.status_code == 409 and "not Queued or Downloading" in response.text
+                elif case.endswith("refresh"):
+                    assert not observed["committed"] and _inode_hash(final / "nested" / "payload") == expected
+                    with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                        controller.process()
+                    assert controller._Controller__path_pair_refresh_completed_generation == prior_generation + 1
                 elif case.endswith("rewrite"):
                     assert (final / "nested" / "payload").read_bytes() == b"fixture updated content"
                 else:
@@ -1790,7 +1890,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         committed = Event()
         projected = []
         completion_commit = getattr(controller, "_Controller__commit_automatic_copy_recovery", None)
-        if case == "completion-proof" and completion_commit is not None:
+        if completion_proof and completion_commit is not None:
             def observed_completion(*args):
                 result = completion_commit(*args)
                 if result:
@@ -1859,7 +1959,8 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     assert not release.is_set()
                 assert versions[0] < versions[1] < versions[2]
                 current = retirement_journal.read(marker)
-                assert current == (dict(interrupted, phase="settled") if parent_sync else interrupted)
+                assert current == (dict(interrupted, phase="settled")
+                                   if parent_sync or case.startswith("settling-") else interrupted)
                 if parent_sync:
                     child = ModelFile.build_file_id(recovery_name + "/nested", PAIR)
                     assert controller._reserve_move_attempt(child) is None
@@ -1910,11 +2011,13 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     time.sleep(0.005)
                 assert checked_after_sync.is_set()
         if case in ("stage-arrives", "marker-temp-late", "claim-arrives", "final-changes", "final-changes-after-read",
-                    "final-changes-during-marker-sync", "completion-late-leaf"):
+                    "final-changes-during-marker-sync", "completion-late-leaf", "settling-late-leaf"):
             for _ in range(10):
                 controller.process()
             assert recovery_id not in persist.final_move_succeeded_file_names
-            expected_phase = "settled" if case in ("final-changes-during-marker-sync", "completion-late-leaf") else "deleting"
+            expected_phase = "settled" if case in (
+                "final-changes-during-marker-sync", "completion-late-leaf", "settling-late-leaf",
+            ) else "deleting"
             assert retirement_journal.read(marker)["phase"] == expected_phase
             if case in ("stage-arrives", "marker-temp-late"):
                 assert (stage / "late").read_bytes() == b"later Stage payload"
@@ -1929,7 +2032,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         while recovery_id not in persist.final_move_succeeded_file_names and time.monotonic() < deadline:
             controller.process()
             time.sleep(0.005)
-        if case == "completion-proof":
+        if completion_proof:
             assert committed.is_set()
             controller.process()
             generation, = projected
