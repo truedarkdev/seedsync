@@ -3,7 +3,7 @@
 import os
 import logging
 from datetime import datetime
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -8494,47 +8494,29 @@ class ModelBuilder:
                 seen_file_ids=root_seen_file_ids,
             ))
 
-        seen_names_by_path: Dict[str, Set[str]] = {}
+        managed_names_by_path: defaultdict[str, set[str]] = defaultdict(set)
+        local_only_root_winners: dict[tuple[str, str], _BuiltRootFile] = {}
         for built_root_file in built_root_files:
-            normalized_local_root_path = built_root_file.normalized_local_root_path
-            if normalized_local_root_path is None or built_root_file.is_local_only:
+            path = built_root_file.normalized_local_root_path
+            if path is None:
                 continue
-            if normalized_local_root_path not in seen_names_by_path:
-                seen_names_by_path[normalized_local_root_path] = set()
-            seen_names_by_path[normalized_local_root_path].add(built_root_file.model_file.name)
-
-        local_only_root_winners: Dict[Tuple[str, str], _BuiltRootFile] = {}
-        for built_root_file in built_root_files:
-            normalized_local_root_path = built_root_file.normalized_local_root_path
-            if normalized_local_root_path is None or not built_root_file.is_local_only:
+            row = built_root_file.model_file
+            if not built_root_file.is_local_only:
+                managed_names_by_path[path].add(row.name)
                 continue
-            dedupe_key = (normalized_local_root_path, built_root_file.model_file.name)
-            candidate_priority = (
-                built_root_file.model_file.state.value,
-                built_root_file.model_file.file_id,
-            )
-            current_winner = local_only_root_winners.get(dedupe_key)
-            current_priority = (
-                current_winner.model_file.state.value,
-                current_winner.model_file.file_id,
-            ) if current_winner is not None else None
-            if current_priority is None or candidate_priority > current_priority:
-                local_only_root_winners[dedupe_key] = built_root_file
+            key = (path, row.name)
+            winner = local_only_root_winners.get(key)
+            if winner is None or (row.state.value, row.file_id) > (
+                    winner.model_file.state.value, winner.model_file.file_id):
+                local_only_root_winners[key] = built_root_file
 
         visible_root_files: List[_BuiltRootFile] = []
         for built_root_file in built_root_files:
-            normalized_local_root_path = built_root_file.normalized_local_root_path
-            if normalized_local_root_path is not None and normalized_local_root_path not in seen_names_by_path:
-                seen_names_by_path[normalized_local_root_path] = set()
-            if built_root_file.is_local_only and normalized_local_root_path is not None:
-                if built_root_file.model_file.name in seen_names_by_path[normalized_local_root_path]:
-                    continue
-                dedupe_key = (normalized_local_root_path, built_root_file.model_file.name)
-                if local_only_root_winners.get(dedupe_key) is not built_root_file:
+            if built_root_file.is_local_only and (path := built_root_file.normalized_local_root_path) is not None:
+                name = built_root_file.model_file.name
+                if name in managed_names_by_path.get(path, ()) or local_only_root_winners[path, name] is not built_root_file:
                     continue
             visible_root_files.append(built_root_file)
-            if normalized_local_root_path is not None:
-                seen_names_by_path[normalized_local_root_path].add(built_root_file.model_file.name)
 
         if self.__is_model_presentation_trace_enabled():
             for built_root_file in visible_root_files:
