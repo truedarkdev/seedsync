@@ -10054,6 +10054,23 @@ class ModelUpdater(_ControllerCoreAccess):
         # for this narrow no-render finalization.
         local_noop_inventory_completion_ids: set[Optional[str]] = set()
         local_accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+
+        def keep_completed_folder(old_file: ModelFile, new_file: ModelFile) -> bool:
+            # A committed move fences its pre-move Local result. Keep the
+            # completed row through either rebuild route until Local catches up.
+            return (
+                old_file.state == ModelFile.State.DOWNLOADED and old_file.complete_local_coverage
+                and new_file.is_dir and new_file.state == ModelFile.State.DEFAULT
+                and not new_file.complete_local_coverage and not new_file.explicitly_stopped
+                and new_file.remote_present and old_file.remote_present
+                and new_file.remote_size == old_file.remote_size
+                and new_file.remote_modified_timestamp == old_file.remote_modified_timestamp
+                and new_file.file_id in controller._Controller__current_process_final_publication_file_ids
+                and new_file.file_id in persist.final_move_succeeded_file_names
+                and isinstance(local_accumulator, _ProgressiveScanAccumulator)
+                and local_accumulator.awaits_post_move_scan(new_file.path_pair_id, new_file.name)
+            )
+
         if progressive_mode and joint_reconciliation_final and \
                 not progressive_final_publication_required and \
                 latest_local_scan is not None and \
@@ -12783,6 +12800,9 @@ class ModelUpdater(_ControllerCoreAccess):
                             progressive_delta_applied = True
                         else:
                             old_file = model.get_file(file_id)
+                            if ((new_file.path_pair_id, new_file.name) not in progressive_remote_delta_keys
+                                    and keep_completed_folder(old_file, new_file)):
+                                continue
                             floor_disposition = "not_called"
                             floor = controller._Controller__pending_completion_progress_floors.get(
                                 file_id,
@@ -15452,18 +15472,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     old_file = getattr(diff, "old_file", None)
                     new_file = getattr(diff, "new_file", None)
                     if (diff.change == ModelDiff.Change.UPDATED and old_file is not None and new_file is not None
-                            and old_file.state == ModelFile.State.DOWNLOADED and old_file.complete_local_coverage
-                            and new_file.is_dir and new_file.state == ModelFile.State.DEFAULT
-                            and not new_file.complete_local_coverage and not new_file.explicitly_stopped
-                            and new_file.remote_present and old_file.remote_present
-                            and new_file.remote_size == old_file.remote_size
-                            and new_file.remote_modified_timestamp == old_file.remote_modified_timestamp
-                            and new_file.file_id in controller._Controller__current_process_final_publication_file_ids
-                            and new_file.file_id in persist.final_move_succeeded_file_names
-                            and isinstance(local_accumulator, _ProgressiveScanAccumulator)
-                            and local_accumulator.awaits_post_move_scan(new_file.path_pair_id, new_file.name)):
-                        # The completed move still fences the old Local result.
-                        # Retain the committed row until its post-move scan arrives.
+                            and keep_completed_folder(old_file, new_file)):
                         continue
                     raw_old_state = "unknown"
                     raw_candidate_state = "unknown"
