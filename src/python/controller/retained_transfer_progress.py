@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import AbstractSet, NamedTuple, TYPE_CHECKING
+from typing import AbstractSet, NamedTuple, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from lftp.job_status import LftpJobStatus
@@ -72,6 +72,43 @@ def normalize_download_progress(percent_local: int | float | None) -> int | None
 
 def snapshot_matches_job(snapshot: _RecentLiveTransferSnapshot, job_id: int | None, job_type: str | None) -> bool:
     return snapshot.lftp_job_id == job_id and snapshot.lftp_job_type == job_type
+
+
+def select_recent_snapshot_key(
+        eligible: Sequence[tuple[str, _RecentLiveTransferSnapshot]], exact_key: str,
+) -> str | None:
+    """Choose among already scoped, nonrevoked snapshots for the same job."""
+    # An explicit zero wins only if it is at least as recent as all progress.
+    reset = max(
+        ((snapshot.updated_at_ns, key == exact_key, key)
+         for key, snapshot in eligible if snapshot.size_local == 0),
+        key=lambda reset: reset[:2],
+        default=None,
+    )
+    if reset is not None and all(snapshot.size_local == 0 or snapshot.updated_at_ns <= reset[0]
+                                 for _, snapshot in eligible):
+        return reset[2]
+
+    best_key = None
+    best_rank = None
+    tied = False
+    for key, snapshot in eligible:
+        if snapshot.size_local == 0:
+            continue
+        percent = normalize_download_progress(snapshot.percent_local)
+        rank = (
+            snapshot.size_local if type(snapshot.size_local) is int else -1,
+            percent if percent is not None else -1,
+            snapshot.updated_at_ns,
+            key == exact_key,
+        )
+        if best_rank is None or rank > best_rank:
+            best_rank, best_key, tied = rank, key, False
+        elif rank == best_rank:
+            tied = True
+    # An exact key wins equal progress and time. Equally ranked aliases alone
+    # cannot identify the retained counter.
+    return None if tied else best_key
 
 
 def build_retained_transfer_state(

@@ -1887,6 +1887,34 @@ class TestModelBuilder(unittest.TestCase):
         assert snapshot is not None
         self.assertEqual(603, snapshot.speed)
 
+    def test_scoped_recent_job_alias_orders_reset_and_positive_ties(self):
+        root_id = ModelFile.build_file_id("active.bin", "pair-a")
+        for case, rows, expected in (
+                ("newer-zero", [("strong", 70, 1), ("zero", 0, 3)], "zero"),
+                ("older-zero", [("strong", 70, 1), ("zero", 0, 2), ("weak", 5, 3)], "strong"),
+                ("positive-tie", [("legacy-a", 70, 2), ("legacy-b", 70, 2)], None),
+                ("exact-tie", [("legacy-a", 70, 2), (root_id, 70, 2)], root_id),
+        ):
+            with self.subTest(case=case):
+                builder = ModelBuilder()
+                store = builder._ModelBuilder__recent_live_transfer_snapshots
+                store.update({
+                    key: _RecentLiveTransferSnapshot(root_id, size, size, 1, 1, 7, "pget", updated_at_ns=stamp)
+                    for key, size, stamp in rows
+                })
+                expected_snapshot = store.get(expected) if expected is not None else None
+                resolved, chosen = builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+                    root_id, "active.bin", 7, LftpJobStatus.Type.PGET,
+                )
+                if expected is None:
+                    self.assertIsNone(resolved)
+                    self.assertIsNone(chosen)
+                    self.assertEqual(len(rows), len(store))
+                else:
+                    self.assertEqual(root_id, resolved)
+                    self.assertIs(expected_snapshot, chosen)
+                    self.assertIs(store[root_id], chosen)
+
     def test_same_job_alias_snapshot_rejects_trailing_revoked_stop_and_queue_identity(self):
         for lifecycle in ("Stop", "Queue"):
             with self.subTest(lifecycle=lifecycle):

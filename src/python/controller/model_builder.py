@@ -73,7 +73,7 @@ from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
     LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, evict_scoped_transfer_snapshots,
     normalize_download_progress,
-    retained_progress_without_counters, snapshot_matches_job,
+    retained_progress_without_counters, select_recent_snapshot_key, snapshot_matches_job,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .split_root_progress import (
@@ -3571,8 +3571,7 @@ class ModelBuilder:
             else:
                 # A nested leaf has its own counters, not its root's subset.
                 previous = self.__recent_live_transfer_snapshots.get(file_id)
-            if previous is not None and previous.lftp_job_id == lftp_job_id and \
-                    previous.lftp_job_type == lftp_job_type and \
+            if previous is not None and snapshot_matches_job(previous, lftp_job_id, lftp_job_type) and \
                     previous.subset_size_local is not None:
                 # MIRROR's normalized root value includes verified final
                 # leaves, while the raw status carries only its discovered
@@ -3800,6 +3799,9 @@ class ModelBuilder:
         Select the matching identity before falling back to the ordinary
         resolver; a reset or replacement job therefore still fails closed.
         """
+        snapshots = self.__recent_live_transfer_snapshots
+        if not snapshots:
+            return None, None
         if type(lftp_job_id) is not int:
             return self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
         normalized_type = lftp_job_type.value if isinstance(
@@ -3824,9 +3826,9 @@ class ModelBuilder:
                 candidate_path.replace("\\", "/").startswith(root_path.replace("\\", "/").rstrip("/") + "/")
 
         def is_scoped_candidate(snapshot_key: str, snapshot: _RecentLiveTransferSnapshot) -> bool:
-            if is_nested_root_candidate(snapshot_key):
-                return False
             if snapshot_key != file_id and snapshot.root_file_id not in aliases:
+                return False
+            if is_nested_root_candidate(snapshot_key):
                 return False
             snapshot_root_pair_id = self.__file_id_path_pair_id(snapshot.root_file_id)
             snapshot_key_pair_id = self.__file_id_path_pair_id(snapshot_key)
@@ -3841,97 +3843,39 @@ class ModelBuilder:
                 return snapshot_root_pair_id is None and snapshot_key_pair_id is None
             return snapshot_root_pair_id == requested_pair_id or snapshot_key_pair_id == requested_pair_id
 
-        def is_revoked(snapshot: _RecentLiveTransferSnapshot) -> bool:
-            return any(
-                candidate_id is not None and
-                self.__is_lifecycle_revoked_status_identity(
-                    candidate_id, lftp_job_id, normalized_type,
-                )
-                for candidate_id in (file_id, root_file_id, snapshot.root_file_id)
-            )
-
-        candidates: list[tuple[str, _RecentLiveTransferSnapshot]] = []
-        for snapshot_key, snapshot in self.__recent_live_transfer_snapshots.items():
-            if not is_scoped_candidate(snapshot_key, snapshot) or \
-                    snapshot.lftp_job_id != lftp_job_id or \
-                    snapshot.lftp_job_type != normalized_type or is_revoked(snapshot):
-                continue
-            candidates.append((snapshot_key, snapshot))
-
-        selected: Optional[tuple[str, _RecentLiveTransferSnapshot]] = None
-        if candidates:
-            def progress_key(candidate: tuple[str, _RecentLiveTransferSnapshot]) -> tuple[int, int]:
-                snapshot = candidate[1]
-                size = snapshot.size_local if type(snapshot.size_local) is int else -1
-                percent = normalize_download_progress(snapshot.percent_local)
-                return size, percent if percent is not None else -1
-
-            # A newer zero is an explicit reset boundary; otherwise retain the
-            # greatest accepted progress and use the real update timestamp to
-            # break ties.  Never use dict insertion order as recency.
-            zero_candidates = [candidate for candidate in candidates if candidate[1].size_local == 0]
-            nonzero_candidates = [candidate for candidate in candidates if candidate[1].size_local != 0]
-            if zero_candidates and (
-                    not nonzero_candidates or
-                    max(candidate[1].updated_at_ns for candidate in zero_candidates) >=
-                    max(candidate[1].updated_at_ns for candidate in nonzero_candidates)
-            ):
-                selected = max(zero_candidates, key=lambda candidate: (
-                    candidate[1].updated_at_ns,
-                    candidate[0] == file_id,
-                ))
-            elif nonzero_candidates:
-                best_progress = max(progress_key(candidate) for candidate in nonzero_candidates)
-                best_candidates = [
-                    candidate for candidate in nonzero_candidates
-                    if progress_key(candidate) == best_progress
-                ]
-                best_updated_at = max(candidate[1].updated_at_ns for candidate in best_candidates)
-                best_candidates = [
-                    candidate for candidate in best_candidates
-                    if candidate[1].updated_at_ns == best_updated_at
-                ]
-                if len(best_candidates) == 1:
-                    selected = best_candidates[0]
-                else:
-                    # A scoped exact match is safe.  Tied aliases are not;
-                    # preserve the existing fail-closed ambiguity policy.
-                    exact_candidates = [candidate for candidate in best_candidates if candidate[0] == file_id]
-                    if len(exact_candidates) == 1:
-                        selected = exact_candidates[0]
-
-        if selected is not None:
-            resolved_file_id, _ = selected
-            promotion_root_file_id = file_id if requested_pair_id is not None else root_file_id
-            promoted_snapshot = self.__promote_transfer_snapshot(
-                self.__recent_live_transfer_snapshots,
-                resolved_file_id,
-                file_id,
-                promotion_root_file_id,
-            )
-            if promoted_snapshot is not None:
-                return file_id, promoted_snapshot
-
-        if requested_pair_id is not None:
-            # A scoped lookup may not fall back to the ordinary resolver:
-            # its singleton legacy-alias promotion can assign an unscoped or
-            # wrong-pair snapshot to this canonical file id.
-            return None, None
-
-        resolved_file_id, snapshot = self.__resolve_transfer_snapshot(
-            self.__recent_live_transfer_snapshots, file_id, root_file_id,
+        identity = (lftp_job_id, normalized_type)
+        revoked = self.__lifecycle_revoked_status_identities
+        request_revoked = revoked.get(file_id) == identity or (
+            root_file_id is not None and revoked.get(root_file_id) == identity
         )
-        if resolved_file_id is not None and is_nested_root_candidate(resolved_file_id):
-            return None, None
-        resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
-        if snapshot is not None and snapshot.lftp_job_id == lftp_job_id and \
-                snapshot.lftp_job_type == normalized_type and (
-                    is_revoked(snapshot) or not is_scoped_candidate(resolved_file_id or "", snapshot)
-                ):
+        selected_key = None if request_revoked else select_recent_snapshot_key([
+            (key, snapshot) for key, snapshot in snapshots.items()
+            if snapshot_matches_job(snapshot, *identity) and is_scoped_candidate(key, snapshot) and
+            revoked.get(snapshot.root_file_id) != identity
+        ], file_id)
+        legacy_fallback = selected_key is None
+        if legacy_fallback:
+            if requested_pair_id is not None:
+                # The ordinary resolver can promote a singleton alias without
+                # proving it belongs to the requested Path Pair.
+                return None, None
+            selected_key, _ = self.__resolve_transfer_snapshot(snapshots, file_id, root_file_id)
+            if selected_key is None or is_nested_root_candidate(selected_key):
+                return None, None
+
+        snapshot = self.__promote_transfer_snapshot(
+            snapshots, selected_key, file_id, file_id if requested_pair_id is not None else root_file_id,
+        )
+        if snapshot is None or (
+                legacy_fallback and snapshot_matches_job(snapshot, *identity) and (
+                    request_revoked or revoked.get(snapshot.root_file_id) == identity or
+                    not is_scoped_candidate(file_id, snapshot)
+                )
+        ):
             # Do not fall through to an exact/unique alias that has the
             # revoked identity or cannot be tied to this Path Pair.
             return None, None
-        return resolved_file_id, snapshot
+        return file_id, snapshot
 
     def __evict_retained_stopped_transfer_snapshots(self,
                                                     resolved_file_id: str,
@@ -3998,15 +3942,10 @@ class ModelBuilder:
             return None
         root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
         matching_lftp_job_id = observation.status.id if observation is not None else None
-        if observation is not None and matching_lftp_job_id is not None:
-            resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
-                file_id,
-                root_file_id,
-                matching_lftp_job_id,
-                observation.status.type,
-            )
-        else:
-            resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
+        resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
+            file_id, root_file_id, matching_lftp_job_id,
+            observation.status.type if observation is not None and matching_lftp_job_id is not None else None,
+        )
         if snapshot is None:
             return None
         current_status = self.__lftp_statuses.get(snapshot.root_file_id)
