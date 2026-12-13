@@ -1,15 +1,19 @@
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
 from common.exclude_patterns import ExactPathExclusion
+from controller import queue_admission
 from controller.queue_admission import (
-    QueueCollisionObservation, QueueRoute, QueueStagingAuthority, QueueSubmission,
-    invoke_queue, observe_queue_collision, plan_queue,
+    QueueCollisionObservation, QueueOwnership, QueueRoute, QueueStagingAuthority, QueueSubmission,
+    invoke_queue, observe_queue_collision,
 )
 from controller.queue_dispatch import QueueTransfer
+from controller.queue_dispatch_registry import PendingQueueDispatch
 from controller.startup_resume import FileResumePermission
 from lftp import LftpError
+from model import ModelFile
 from transfer import RcloneTransferError
 
 
@@ -37,20 +41,48 @@ def test_queue_collision_observation_distinguishes_authority_from_diagnostics(
 
 
 def test_plan_queue_uses_captured_authority_in_route_order():
-    facts = dict(already_active=True, already_dispatched=True, stop_boundary=True, retry_after_ambiguity=True,
-                 remote_available=False, remote_transferable=False, is_dir=True, root_directory=False,
-                 directory_ready=False)
-    assert plan_queue(**facts) is QueueRoute.ALREADY_ACCEPTED
-    facts.update(already_dispatched=False)
-    assert plan_queue(**facts) is QueueRoute.REMOTE_MISSING
+    ownership = QueueOwnership(already_active=True, already_dispatched=True, stop_boundary=True, retry_after_ambiguity=True)
+    facts = dict(remote_available=False, remote_transferable=False, is_dir=True, root_directory=False, directory_ready=False)
+    assert ownership.plan(**facts) is QueueRoute.ALREADY_ACCEPTED
+    ownership = replace(ownership, already_dispatched=False)
+    assert ownership.plan(**facts) is QueueRoute.REMOTE_MISSING
     facts.update(remote_available=True)
-    assert plan_queue(**facts) is QueueRoute.REMOTE_EMPTY
+    assert ownership.plan(**facts) is QueueRoute.REMOTE_EMPTY
     facts.update(remote_transferable=True)
-    assert plan_queue(**facts) is QueueRoute.NEEDS_SCAN
+    assert ownership.plan(**facts) is QueueRoute.NEEDS_SCAN
     facts.update(directory_ready=True)
-    assert plan_queue(**facts) is QueueRoute.NESTED_DIRECTORY
+    assert ownership.plan(**facts) is QueueRoute.NESTED_DIRECTORY
     facts.update(root_directory=True)
-    assert plan_queue(**facts) is QueueRoute.COLLISION_PREFLIGHT
+    assert ownership.plan(**facts) is QueueRoute.COLLISION_PREFLIGHT
+
+
+def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):
+    monkeypatch.setattr(queue_admission.time, "monotonic", lambda: 10.0)
+    selected = ModelFile("folder", True)
+    selected.state = ModelFile.State.DOWNLOADING
+    pending = PendingQueueDispatch(7.0, selected.full_path, selected.path_pair_id, True, 1)
+    active = QueueOwnership.capture(selected, pending, recovering=False, stop_boundary=False,
+                                    pending_completion=False, pending_timeout=3)
+    assert active == QueueOwnership(True, False, False, True)
+    assert not active.starts_lifecycle(saved_folder_resume=False)
+    assert QueueOwnership.capture(selected, pending, recovering=False, stop_boundary=False,
+                                  pending_completion=True, pending_timeout=4) == QueueOwnership(False, True, False, False)
+    assert QueueOwnership.capture(selected, pending, recovering=True, stop_boundary=False,
+                                  pending_completion=False, pending_timeout=3) == QueueOwnership(True, True, False, False)
+    assert QueueOwnership.capture(selected, None, recovering=True, stop_boundary=True,
+                                  pending_completion=False, pending_timeout=3) == QueueOwnership(True, False, True, False)
+    stopped = replace(active, stop_boundary=True)
+    assert stopped.starts_lifecycle(saved_folder_resume=False)
+    assert not stopped.starts_lifecycle(saved_folder_resume=True)
+
+
+@pytest.mark.parametrize("route,reason,status,transport_reason", [
+    (QueueRoute.REMOTE_MISSING, "remote_unavailable", 404, "remote_unavailable"),
+    (QueueRoute.REMOTE_EMPTY, "remote_content_unavailable", 409, "remote_has_no_transferable_content"),
+    (QueueRoute.NESTED_DIRECTORY, "directory_root_invalid", 409, None),
+])
+def test_queue_refusal_uses_existing_caller_status_and_transport_reason(route, reason, status, transport_reason):
+    assert (route.refusal.reason, route.refusal.status, route.refusal.transport_reason) == (reason, status, transport_reason)
 
 
 @pytest.mark.parametrize(("asynchronous", "returned", "expected"), [

@@ -18,7 +18,7 @@ from controller.lftp_operation_owner import LftpStatusPoll
 from controller.placement_commands import PlacementCommandScope
 from controller.queue_admission import StagingQueueGuard
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
-from lftp import Lftp
+from lftp import Lftp, LftpError
 from model import Model, ModelFile
 from tests.integration.test_web.test_handler import test_controller as controller_tests
 
@@ -26,7 +26,7 @@ from tests.integration.test_web.test_handler import test_controller as controlle
 @pytest.mark.skipif(os.name != "posix" or shutil.which("lftp") is None, reason="needs native Linux LFTP")
 @pytest.mark.parametrize("case", [
     "pending-poll", "pending-poll-stop",
-    "placement", "removed-stage-parent", "wait-floor", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
+    "placement", "backend-failure", "removed-stage-parent", "wait-floor", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
     "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-work-lock",
     "retry-work-lock-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
 ])
@@ -152,6 +152,9 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         native_results = []
 
         def native_queue(command, **_kwargs):
+            if case == "backend-failure":
+                native_results.append((command, None))
+                raise LftpError("fixture native Queue failure")
             result = subprocess.run(("lftp", "-c", "open file:///; set cmd:fail-exit yes; " + command + "; sleep 1; jobs; exit"),
                                     check=True, capture_output=True, timeout=12, text=True)
             native_results.append((command, result.returncode))
@@ -222,7 +225,11 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 assert status_future.result(timeout=1) == "peer work completed"
             else:
                 release_verifier.set()
-                results.append(operation.future.result(timeout=15))
+                if case == "backend-failure":
+                    with pytest.raises(LftpError, match="fixture native Queue failure"):
+                        operation.future.result(timeout=15)
+                else:
+                    results.append(operation.future.result(timeout=15))
             assert file_id not in controller._Controller__persist.folder_resume_intents
             with controller._Controller__work_state_lock:
                 controller._Controller__drain_lftp_operations()
@@ -238,7 +245,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             custody_checks.append(None)
             if retry and len(custody_checks) == 1:
                 return verify(*args)
-            if case == "retry-source-change":
+            if case in ("retry-source-change", "backend-failure"):
                 return verify(*args)
             if case in ("late-collision", "replaced-stage", "late-stop", "retry-replaced-stage", "retry-late-stop"):
                 final_leaf.parent.mkdir(parents=True, exist_ok=True)
@@ -281,6 +288,18 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             else:
                 response = app.post("/server/command/queue/Queue%20root?" + urlencode({"file_id": file_id}),
                                     expect_errors=True)
+        if case == "backend-failure":
+            assert response.status_code == 500
+            assert response.text == "Queue preflight cancelled: the transfer backend rejected the folder Queue"
+            callback.on_failure.assert_called_once_with(response.text, 500)
+            callback.on_success.assert_not_called()
+            (command, sent), = native_results
+            assert sent is None and r"complete\\.bin" in command
+            assert len(custody_checks) == 1 and stage_leaf.stat().st_ino == stage_inode and not final_leaf.exists()
+            assert file_id not in controller._Controller__pending_queues
+            assert file_id not in controller._Controller__persist.folder_resume_intents
+            persisted.assert_not_called()
+            return
         assert response.status_code != 500, response.text
         if case == "pending-poll-stop":
             assert response.status_code == 409 and not native_results

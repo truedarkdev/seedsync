@@ -7221,6 +7221,24 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({}, controller._Controller__persist.resume_source_identities)
         self.assertNotEqual(ModelFile.State.DOWNLOADED, live_model.get_file(file_id).state)
 
+    def test_filtered_native_row_cannot_turn_exact_staging_into_idle_queue_completion(self):
+        controller, model, file_id = self._make_v092_fast_get_controller(defer_scans=True)
+        status = LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, "fast-get.bin", "")
+        controller._Controller__lftp.status.return_value = [status]
+        controller._Controller__malformed_status_only_file_ids = {file_id}
+        updater = ModelUpdater(controller)
+
+        for _ in range(3):
+            controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+            updater.update()
+
+        builder = controller._Controller__model_builder
+        self.assertTrue(builder.has_complete_local_coverage(file_id))
+        self.assertTrue(builder.has_verified_complete_staging_remote_identity(file_id))
+        self.assertIn(file_id, controller._Controller__pending_queues)
+        self.assertEqual(ModelFile.State.QUEUED, model.get_file(file_id).state)
+        controller._Controller__move_from_staging.assert_not_called()
+
     def test_v092_recovered_empty_status_keeps_accepted_queue_pending(self):
         """Repeated empty recovery statuses cannot retire Queue without proof."""
         controller, live_model, file_id = self._make_v092_fast_get_controller(

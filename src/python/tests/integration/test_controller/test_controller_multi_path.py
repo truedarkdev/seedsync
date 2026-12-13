@@ -308,6 +308,8 @@ class TestControllerMultiPath(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(retained)
             os.utime(path, ns=(stage_stamp, stage_stamp))
+        if cross_device:
+            self.assertNotEqual(stage.parent.stat().st_dev, final.parent.stat().st_dev)
         if outcome == "stale-final":
             for path in (stage, source, final):
                 sibling = path.with_name("sibling.bin")
@@ -520,7 +522,6 @@ class TestControllerMultiPath(unittest.TestCase):
                              [call.args[0] for call in sent.call_args_list])
             self.assertEqual(1 if success else 0, claimed.call_count)
             if cross_device:
-                self.assertNotEqual(stage.parent.stat().st_dev, final.parent.stat().st_dev)
                 self.assertEqual([False], storage_calls)
             if outcome == "root-link":
                 sidecars.assert_not_called()
@@ -1175,6 +1176,7 @@ class TestControllerMultiPath(unittest.TestCase):
         first_queue_entered, release_first_queue = Event(), Event()
         selected_queued, selected_running = Event(), Event()
         empty_seen, release_empty = Event(), Event()
+        final_ready, poll_timed_out = Event(), Event()
         native_queue = Lftp.queue
         native_snapshot = Lftp._status_with_private_census
 
@@ -1185,6 +1187,11 @@ class TestControllerMultiPath(unittest.TestCase):
             return native_queue(backend, target, is_dir, **kwargs)
 
         def held_snapshot(backend, *args, **kwargs):
+            # Exercise a folder that finishes between polls. Once Queued was
+            # observed, let the real transfer and scans run before polling again.
+            # A RUNNING observation would transfer ownership to another path.
+            if selected_queued.is_set() and not final_ready.wait(7):
+                poll_timed_out.set()
             statuses, healthy, census = native_snapshot(backend, *args, **kwargs)
             if healthy and census:
                 for row in statuses:
@@ -1195,7 +1202,8 @@ class TestControllerMultiPath(unittest.TestCase):
                             selected_running.set()
                 if not statuses and selected_queued.is_set() and not empty_seen.is_set():
                     empty_seen.set()
-                    self.assertTrue(release_empty.wait(7))
+                    if not release_empty.wait(7):
+                        poll_timed_out.set()
             return statuses, healthy, census
 
         self._start_controller()
@@ -1218,9 +1226,12 @@ class TestControllerMultiPath(unittest.TestCase):
                                         "The exact Queue did not acknowledge")
                     self.assertEqual(200, response.result().status_int)
                 release_first_queue.set()
-                self._process_until(lambda: empty_seen.is_set() and selected_final.is_file() and
+                self._process_until(lambda: selected_queued.is_set() and selected_final.is_file() and
                                     owner._Controller__model_builder.has_verified_final_folder_identity(selected),
-                                    "The selected Final scan did not settle during the held native poll")
+                                    "The selected Final scan did not settle between polls")
+                final_ready.set()
+                self._process_until(empty_seen.is_set, "No authoritative empty poll after Queued")
+                self.assertFalse(poll_timed_out.is_set())
                 self.assertIn(selected, owner._pending_queue_attempts())
                 self.assertEqual(ModelFile.State.QUEUED, owner._Controller__model.published_file(selected).state)
                 self.assertFalse(selected_running.is_set())
@@ -1236,6 +1247,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertNotIn((name, self.tv_pair_id, "TV"), owner._Controller__pending_completion_file_names)
             finally:
                 release_first_queue.set()
+                final_ready.set()
                 release_empty.set()
 
     @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")

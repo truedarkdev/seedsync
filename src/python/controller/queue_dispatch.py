@@ -37,18 +37,10 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class QueueTransportAdmission:
     folder_resume_progress: SavedFolderProof | None
-    pending_completion: bool
-    stop_boundary: bool
+    new_lifecycle: bool
     local_root_proven: bool
     collision: QueueCollisionObservation
     deferred_intent: DeferredQueueIntent | None
-
-    def starts_lifecycle(self, file: ModelFile) -> bool:
-        return self.folder_resume_progress is None and (
-            self.pending_completion or self.stop_boundary or file.state not in (
-                file.State.QUEUED, file.State.DOWNLOADING,
-            )
-        )
 
 
 @dataclass(frozen=True)

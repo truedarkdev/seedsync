@@ -22,6 +22,10 @@ class QueueDisposition(Enum):
     IDLE_COMPLETION = ("idle_completion", "accepted", "fresh_idle_without_active_status")
     IDLE_FINAL_FOLDER = ("idle_completion", "accepted", "fresh_idle_with_verified_final_folder")
 
+    @property
+    def retires_dispatch(self) -> bool:
+        return self in (self.RUNNING, self.FUTURE_REJECTED, self.IDLE_COMPLETION, self.IDLE_FINAL_FOLDER)
+
 
 @dataclass(frozen=True)
 class QueueAcknowledgement:

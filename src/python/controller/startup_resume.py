@@ -296,6 +296,9 @@ class SavedFolderRequest:
     def matches(self, other: SavedFolderRequest) -> bool:
         return self.scans is not None and self.scans == other.scans and self.matches_binding(other)
 
+    def awaiting_scans(self, previous: SavedFolderRequest | None) -> bool:
+        return self.scans is None and (previous is None or previous.matches_binding(self))
+
     def read(self) -> SavedFolderProof | None:
         paths = self.source.paths()
         roots = self.source.root_identities() if paths is not None else None

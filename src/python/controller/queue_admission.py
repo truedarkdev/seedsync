@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
+import time
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from lftp import LftpError
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
     from .command import Command
     from .model_builder import ModelBuilder
+    from .queue_dispatch_registry import PendingQueueDispatch
     from .queue_staging import QueueStagingLeaf
     from .placement_boundary import ChildPublicationBoundary
 
@@ -72,6 +74,63 @@ class QueueRoute(Enum):
     NEEDS_SCAN = auto()
     NESTED_DIRECTORY = auto()
     COLLISION_PREFLIGHT = auto()
+
+    @property
+    def refusal(self) -> QueueRouteRefusal | None:
+        return _QUEUE_ROUTE_REFUSALS.get(self)
+
+
+class QueueRouteRefusal(NamedTuple):
+    reason: str
+    message: str
+    status: int
+    transport_reason: str | None = None
+
+
+_QUEUE_ROUTE_REFUSALS = {
+    QueueRoute.REMOTE_MISSING: QueueRouteRefusal(
+        "remote_unavailable", "File '{}' does not exist remotely", 404, "remote_unavailable",
+    ),
+    QueueRoute.REMOTE_EMPTY: QueueRouteRefusal(
+        "remote_content_unavailable", "File '{}' has no transferable remote content", 409, "remote_has_no_transferable_content",
+    ),
+    QueueRoute.NESTED_DIRECTORY: QueueRouteRefusal(
+        "directory_root_invalid", "Queue supports directory roots only; queue the containing directory", 409,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class QueueOwnership:
+    already_active: bool
+    already_dispatched: bool
+    stop_boundary: bool
+    retry_after_ambiguity: bool
+
+    @classmethod
+    def capture(cls, file: ModelFile, pending: PendingQueueDispatch | None, *, recovering: bool,
+                stop_boundary: bool, pending_completion: bool, pending_timeout: float) -> QueueOwnership:
+        active = not pending_completion and file.state in (file.State.QUEUED, file.State.DOWNLOADING)
+        retry = not recovering and pending is not None and time.monotonic() - pending.accepted_at_monotonic >= pending_timeout
+        return cls(active, (recovering and not stop_boundary) or (pending is not None and not retry), stop_boundary, retry)
+
+    def plan(self, *, remote_available: bool, remote_transferable: bool,
+             is_dir: bool, root_directory: bool, directory_ready: bool) -> QueueRoute:
+        if self.already_dispatched or (self.already_active and not self.stop_boundary and not self.retry_after_ambiguity):
+            return QueueRoute.ALREADY_ACCEPTED
+        if not remote_available:
+            return QueueRoute.REMOTE_MISSING
+        if not remote_transferable:
+            return QueueRoute.REMOTE_EMPTY
+        if is_dir:
+            if not directory_ready:
+                return QueueRoute.NEEDS_SCAN
+            if not root_directory:
+                return QueueRoute.NESTED_DIRECTORY
+        return QueueRoute.COLLISION_PREFLIGHT
+
+    def starts_lifecycle(self, *, saved_folder_resume: bool) -> bool:
+        return not saved_folder_resume and (self.stop_boundary or not self.already_active)
 
 
 class QueueCollisionObservation(NamedTuple):
@@ -151,21 +210,3 @@ def invoke_queue(
         return (QueueSubmission.INLINE_REJECTED if invoke() is False else QueueSubmission.INLINE_SUBMITTED), None
     except (LftpError, RcloneTransferError) as error:
         return QueueSubmission.error_for(asynchronous), str(error)
-
-
-def plan_queue(
-        *, already_active: bool, already_dispatched: bool, stop_boundary: bool, retry_after_ambiguity: bool,
-        remote_available: bool, remote_transferable: bool, is_dir: bool, root_directory: bool, directory_ready: bool,
-) -> QueueRoute:
-    if already_dispatched or (already_active and not stop_boundary and not retry_after_ambiguity):
-        return QueueRoute.ALREADY_ACCEPTED
-    if not remote_available:
-        return QueueRoute.REMOTE_MISSING
-    if not remote_transferable:
-        return QueueRoute.REMOTE_EMPTY
-    if is_dir:
-        if not directory_ready:
-            return QueueRoute.NEEDS_SCAN
-        if not root_directory:
-            return QueueRoute.NESTED_DIRECTORY
-    return QueueRoute.COLLISION_PREFLIGHT

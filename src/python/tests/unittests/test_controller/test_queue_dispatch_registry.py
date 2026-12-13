@@ -6,7 +6,7 @@ from controller.queue_dispatch_registry import (
 )
 from controller.queue_status_reconciliation import QueueDisposition
 from lftp import LftpJobStatus
-from model import ModelFile
+from model import Model, ModelFile
 
 
 def _admit(registry, pair, name="shared"):
@@ -46,6 +46,23 @@ def test_queue_status_is_pair_scoped_and_fast_completion_is_consumed_once():
     assert completed.acknowledgement.disposition is QueueDisposition.IDLE_COMPLETION
     assert registry.settle_status(completed) and not registry.settle_status(completed)
     assert not registry
+
+
+def test_missing_receipt_retires_only_in_its_selected_model_scope():
+    registry = QueueDispatchRegistry()
+    model = Model()
+    root = ModelFile("root", True)
+    root.path_pair_id = "pair-b"
+    leaf = ModelFile("shared", False)
+    leaf.path_pair_id = "pair-b"
+    root.add_child(leaf)
+    model.add_file(root)
+    first, absent = _admit(registry, "pair-a", "root/shared")
+    second, present = _admit(registry, "pair-b", "root/shared")
+
+    assert list(registry.retire_missing_targets(model)) == [(first, absent)]
+    assert registry[second] is present
+    assert not list(registry.retire_missing_targets(model))
 
 
 def test_late_status_or_failure_cannot_retire_a_replacement_attempt():

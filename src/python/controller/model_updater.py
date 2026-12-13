@@ -7338,7 +7338,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     has_verified_staging_identity = getattr(
                         model_builder, "has_verified_complete_staging_remote_identity", None,
                     )
-                    if callable(is_reconciled) and callable(has_complete_coverage) and \
+                    # Rows filtered for publication cannot certify an idle transport.
+                    if not raw_lftp_statuses and callable(is_reconciled) and callable(has_complete_coverage) and \
                             callable(has_verified_staging_identity):
                         for file_id, dispatch in pending_dispatches.items():
                             if not isinstance(file_id, str):

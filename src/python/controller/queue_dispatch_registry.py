@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from lftp import LftpJobStatus
+from model import ModelError, ModelFile
+from model.file import rendered_descendant_matches
 
 from .queue_admission import QueueGuard, StagingQueueGuard
 from .queue_status_reconciliation import (
@@ -14,6 +17,7 @@ from .queue_status_reconciliation import (
 )
 
 if TYPE_CHECKING:
+    from model import Model
     from system import SystemFile
 
     from .child_resume import ChildQueueSource
@@ -90,6 +94,7 @@ class QueueStatusObservation:
     file_id: str
     dispatch: PendingQueueDispatch
     acknowledgement: QueueAcknowledgement
+    status: LftpJobStatus | None
 
 
 class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
@@ -151,6 +156,22 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
         del self._pending[file_id]
         return True
 
+    def retire_missing_targets(self, model: Model) -> Iterator[tuple[str, PendingQueueDispatch]]:
+        for file_id, dispatch in tuple(self._pending.items()):
+            with suppress(ModelError):
+                model.get_file(file_id)
+                continue
+            # A nested dispatch may be rendered in its selected root without a model index entry.
+            parts = dispatch.name.split("/")
+            if len(parts) > 1 and all(part not in ("", ".", "..") for part in parts) and \
+                    "\\" not in dispatch.name and ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) == file_id:
+                with suppress(ModelError):
+                    root = model.get_file(ModelFile.build_file_id(parts[0], dispatch.path_pair_id))
+                    if rendered_descendant_matches(root, parts[1:], file_id, require_unique=True)[0]:
+                        continue
+            if self.retire(file_id, dispatch):
+                yield file_id, dispatch
+
     def restore(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         self._pending.setdefault(file_id, dispatch)
 
@@ -192,8 +213,9 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 continue
             if idle_operations is None:
                 idle_operations = latest_queue_operations(operations) if not statuses.active_ids else {}
+            status = statuses.by_id.get(file_id)
             acknowledgement = acknowledge_queue_status(
-                statuses.by_id.get(file_id),
+                status,
                 target_present=file_id in statuses.active_ids,
                 any_active_work=bool(statuses.active_ids),
                 resume_binding_required=dispatch.resume_source_identity is not None,
@@ -208,13 +230,13 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 acknowledgement = QueueAcknowledgement(
                     QueueDisposition.IDLE_FINAL_FOLDER, acknowledgement.future_outcome,
                 )
-            yield QueueStatusObservation(file_id, dispatch, acknowledgement)
+            yield QueueStatusObservation(file_id, dispatch, acknowledgement, status)
 
     def settle_status(self, observation: QueueStatusObservation) -> bool:
         file_id, dispatch = observation.file_id, observation.dispatch
-        if observation.acknowledgement.disposition is QueueDisposition.IDLE_FINAL_FOLDER:
-            return self.owns(file_id, dispatch) and self.retire(file_id, dispatch)
-        if observation.acknowledgement.disposition in (
-                QueueDisposition.RUNNING, QueueDisposition.FUTURE_REJECTED, QueueDisposition.IDLE_COMPLETION):
+        disposition = observation.acknowledgement.disposition
+        if disposition is QueueDisposition.IDLE_FINAL_FOLDER and not self.owns(file_id, dispatch):
+            return False
+        if disposition.retires_dispatch:
             return self.retire(file_id, dispatch)
         return self._pending.get(file_id) is dispatch
