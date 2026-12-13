@@ -26,6 +26,7 @@ from controller import placement_publication
 from controller import retirement_journal
 from controller.download_start_lifecycle import DownloadStartLifecycle
 from controller import Controller, ControllerPersist, ModelBuilder
+from controller.poll_trace import PollTrace
 from controller.active_progress_publication import (
     admit_direct_root_counters, direct_root_status_rejection, replacement_status_evidence,
     status_rows_by_file_id,
@@ -946,7 +947,7 @@ class TestModelUpdater(unittest.TestCase):
     def _model_finalization_trace_controller(trace):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__lftp_status_poll_correlation="lftp-poll:0123456789abcdef",
+            _poll_trace=PollTrace("lftp-poll:0123456789abcdef"),
             logger=MagicMock(),
         )
 
@@ -1446,7 +1447,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
 
         def update_once(**kwargs):
-            controller._Controller__lftp_status_poll_correlation = "lftp-poll:fedcba9876543210"
+            controller._poll_trace = PollTrace("lftp-poll:fedcba9876543210")
             return True
 
         updater._update_once = update_once
@@ -1540,7 +1541,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__work_state_lock = RLock()
         updater = ModelUpdater(controller)
         updater._update_once = lambda **kwargs: setattr(
-            controller, "_Controller__lftp_status_poll_correlation", "invalid-token",
+            controller, "_poll_trace", PollTrace("invalid-token"),
         ) or True
 
         updater.update()
@@ -2526,7 +2527,7 @@ class TestModelUpdater(unittest.TestCase):
                 ),
                 _Controller__work_state_lock=None,
                 _Controller__stop_resume_trace_cycle_id=0,
-                _Controller__lftp_status_poll_correlation=correlation,
+                _poll_trace=PollTrace(correlation),
                 logger=MagicMock(),
             )
             updater = ModelUpdater(controller)
@@ -2592,7 +2593,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__model=SimpleNamespace(set_version_publication_callback=MagicMock()),
             _Controller__work_state_lock=None,
             _Controller__stop_resume_trace_cycle_id=0,
-            _Controller__lftp_status_poll_correlation=correlation,
+            _poll_trace=PollTrace(correlation),
             logger=MagicMock(),
         )
         updater = ModelUpdater(controller)
@@ -2625,7 +2626,7 @@ class TestModelUpdater(unittest.TestCase):
             ),
             _Controller__work_state_lock=None,
             _Controller__stop_resume_trace_cycle_id=0,
-            _Controller__lftp_status_poll_correlation=correlation,
+            _poll_trace=PollTrace(correlation),
             logger=MagicMock(),
         )
         updater = ModelUpdater(controller)
@@ -7056,6 +7057,7 @@ class TestModelUpdater(unittest.TestCase):
             Controller._Controller__submit_lftp_operation.__get__(controller, Controller)
         )
         controller.wake_process = MagicMock()
+        controller._poll_trace = PollTrace()
         controller._get_lftp_status_snapshot = (
             Controller._get_lftp_status_snapshot.__get__(controller, Controller)
         )
@@ -12950,10 +12952,7 @@ class TestModelUpdater(unittest.TestCase):
         # Use the production snapshot/accessor seam with the fixture's
         # synchronous backend shape; only the PTY executor is bypassed.
         controller._Controller__uses_async_lftp_owner = MagicMock(return_value=False)
-        controller._Controller__lftp_status_lineage_enabled = MagicMock(return_value=True)
-        controller._Controller__begin_lftp_status_poll_lineage = (
-            Controller._Controller__begin_lftp_status_poll_lineage.__get__(controller, Controller)
-        )
+        controller._poll_trace = PollTrace()
         controller._get_lftp_status_snapshot = (
             Controller._get_lftp_status_snapshot.__get__(controller, Controller)
         )
@@ -16860,6 +16859,7 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 controller._Controller__settle_stops_from_snapshot = MagicMock()
                 controller._Controller__child_resumes = ChildResumeOwner()
+                controller._poll_trace = PollTrace()
                 controller._get_lftp_status_snapshot = Controller._get_lftp_status_snapshot.__get__(
                     controller, Controller,
                 )
@@ -24946,6 +24946,7 @@ class TestModelUpdater(unittest.TestCase):
             )
             controller._Controller__progress_publication_epoch = 0
             controller._Controller__uses_async_lftp_owner = MagicMock(return_value=False)
+            controller._poll_trace = PollTrace()
             controller._get_lftp_status_snapshot = (
                 Controller._get_lftp_status_snapshot.__get__(controller, Controller)
             )

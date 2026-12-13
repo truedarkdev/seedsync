@@ -95,7 +95,8 @@ from common.exclude_patterns import filter_excluded_files
 
 from .archive_trace import ArchiveTrace
 from .child_placement import ChildPlacementSource
-from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
+from .active_progress_trace import ActiveProgressTrace
+from . import poll_trace
 from .active_progress_publication import (
     ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
     selected_active_delta_roots,
@@ -1835,35 +1836,16 @@ def _record_pending_queue_overlay_publications(
 
 
 def _lftp_status_lineage_trace_enabled(controller: object) -> bool:
-    """Check all lineage consumers before reading the poll token."""
     context = getattr(controller, "_Controller__context", None)
-    trace = getattr(context, "breadcrumb_trace", None)
-    return any(
-        _breadcrumb_effectively_enabled(trace, category, level)
-        for category, level in (
-            ("model.progress", "debug"),
-            (ACTIVE_PROGRESS_TRACE_CATEGORY, "info"),
-            ("transfer.lftp.status", "debug"),
-            ("transfer.lftp.status", "warning"),
-            ("transfer.lftp", "debug"),
-            ("transfer.lftp", "warning"),
-            ("completion.gate", "info"),
-        )
-    )
+    return poll_trace.enabled(getattr(context, "breadcrumb_trace", None), _breadcrumb_effectively_enabled)
 
 
 def _record_progress_lineage(
         controller: object, correlation: object, phase: str, details: Optional[Mapping[str, object]] = None,
 ) -> None:
-    """Write bounded causal timing without changing an updater decision."""
-    safe_correlation = _safe_lftp_status_poll_correlation(correlation)
-    if safe_correlation is None:
-        return
     try:
         trace = getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None)
-        recorder = getattr(trace, "record_progress_lineage", None)
-        if callable(recorder):
-            recorder(safe_correlation, phase, details)
+        poll_trace.record(trace, correlation, phase, details)
     except Exception:
         pass
 
@@ -2953,7 +2935,7 @@ class _ModelFinalizationBreadcrumbSpan:
             return self.__correlation
         try:
             correlation = _safe_lftp_status_poll_correlation(
-                getattr(self.__controller, "_Controller__lftp_status_poll_correlation", None),
+                getattr(getattr(self.__controller, "_poll_trace", None), "correlation", None),
             )
         except BaseException:
             correlation = None
@@ -3949,7 +3931,7 @@ class _ControllerCoreAccess:
     _Controller__lftp_status_cache_expires_at: Optional[datetime]
     _Controller__lftp_status_cache_max_age_seconds: int
     _Controller__lftp_status_poll_retry_active: bool
-    _Controller__lftp_status_poll_correlation: Optional[str]
+    _poll_trace: poll_trace.PollTrace
     _Controller__startup_recovery_done: bool
     _Controller__exclude_patterns: str
     _Controller__model_lock: RLock
@@ -6287,7 +6269,7 @@ class ModelUpdater(_ControllerCoreAccess):
         lineage_cycle_enabled = _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug")
         lineage_cycle_started_ns = time.monotonic_ns() if lineage_cycle_enabled else None
         lineage_cycle_correlation = _safe_lftp_status_poll_correlation(
-            getattr(controller, "_Controller__lftp_status_poll_correlation", None)
+            getattr(getattr(controller, "_poll_trace", None), "correlation", None)
         ) if lineage_cycle_enabled else None
         update_succeeded = False
         self.__progress_lineage_correlation = None
@@ -6394,7 +6376,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     released_cpu_ns: Optional[int] = None
                     try:
                         release_correlation_snapshot = getattr(
-                            controller, "_Controller__lftp_status_poll_correlation", None,
+                            getattr(controller, "_poll_trace", None), "correlation", None,
                         )
                     except BaseException:
                         pass

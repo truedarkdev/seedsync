@@ -60,6 +60,7 @@ from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
 )
 from controller.scan.authority_trace import selected_scan_failure_origin
+from controller.poll_trace import PollTrace
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
     _FolderStop, _LftpOperation, _LftpQueueResult, _StagingQueueScanWait,
@@ -127,6 +128,7 @@ class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
         self.controller.logger = MagicMock()
+        self.controller._poll_trace = PollTrace()
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         self.controller._Controller__pending_queues = QueueDispatchRegistry()
         self.controller._Controller__child_resumes = ChildResumeOwner()
@@ -1154,12 +1156,12 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.status.side_effect = blocking_status
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
-        poll_correlation = self.controller._Controller__lftp_status_poll_correlation
+        poll_correlation = self.controller._poll_trace.correlation
         self.assertIsNotNone(poll_correlation)
         self.assertRegex(poll_correlation, r"^lftp-poll:[0-9a-f]{16}$")
         self.assertTrue(started.wait(1))
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
-        self.assertEqual(poll_correlation, self.controller._Controller__lftp_status_poll_correlation)
+        self.assertEqual(poll_correlation, self.controller._poll_trace.correlation)
         self.assertEqual(1, self.controller._Controller__lftp.status.call_count)
         observed_generation = self.controller.process_wake_generation()
         release.set()
@@ -1170,7 +1172,7 @@ class TestController(unittest.TestCase):
             if snapshot is None:
                 time.sleep(0.01)
         self.assertEqual(([status], True), snapshot)
-        self.assertEqual(poll_correlation, self.controller._Controller__lftp_status_poll_correlation)
+        self.assertEqual(poll_correlation, self.controller._poll_trace.correlation)
         self.assertEqual(poll_correlation, self.controller._take_lftp_status_poll_correlation())
         self.assertIsNone(self.controller._take_lftp_status_poll_correlation())
         self.assertTrue(self.controller.wait_for_process_wake(observed_generation, 1))
@@ -1187,7 +1189,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp = backend
 
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
-        correlation = self.controller._Controller__lftp_status_poll_correlation
+        correlation = self.controller._poll_trace.correlation
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
         self.assertEqual(([], True), self.controller._get_lftp_status_snapshot())
 
@@ -1210,11 +1212,11 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.status.side_effect = blocking_status
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
-        submitted = self.controller._Controller__lftp_status_poll_correlation
+        submitted = self.controller._poll_trace.correlation
         self.assertTrue(started.wait(1))
         # Queue/reconfigure invalidation may clear or replace the controller's
         # mutable correlation while the submitted PTY work remains running.
-        self.controller._Controller__lftp_status_poll_correlation = "lftp-poll:fedcba9876543210"
+        self.controller._poll_trace.correlation = "lftp-poll:fedcba9876543210"
         release.set()
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
         self.assertEqual(([], True), self.controller._get_lftp_status_snapshot())
@@ -1237,7 +1239,7 @@ class TestController(unittest.TestCase):
         observed = []
         for _ in range(2):
             self.assertIsNone(self.controller._get_lftp_status_snapshot())
-            correlation = self.controller._Controller__lftp_status_poll_correlation
+            correlation = self.controller._poll_trace.correlation
             deadline = time.monotonic() + 1
             snapshot = None
             while snapshot is None and time.monotonic() < deadline:

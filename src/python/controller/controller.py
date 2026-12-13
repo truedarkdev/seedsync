@@ -163,7 +163,7 @@ from .model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _private_terminal_target, _private_terminal_emit,
     _private_status_join_incomplete, _current_final_presentation_binding,
 )
-from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
+from .poll_trace import PollTrace
 from .final_leaf_inventory import FinalLeafInventory
 from .model_builder import ModelBuilder
 from . import queue_staging
@@ -1197,7 +1197,7 @@ class Controller:
         self.__lftp_status_cache_expires_at = None
         self.__lftp_status_poll_retry_active = False
         # Diagnostic-only lineage for the current PTY status poll.
-        self.__lftp_status_poll_correlation = None
+        self._poll_trace = PollTrace()
         self.__child_resumes = ChildResumeOwner()
         self.__startup_recovery_done = False
         self.__startup_recovered_path_pair_ids = set()
@@ -1591,7 +1591,7 @@ class Controller:
         # Let any old poll finish in PTY order, but use a poll submitted behind
         # this Queue to observe its lifecycle.
         self.__lftp_owner.discard_status()
-        self.__lftp_status_poll_correlation = None
+        self._poll_trace.correlation = None
         self.__next_lftp_status_poll_at = None
         self.__lftp_idle_status_authoritative = False
 
@@ -2283,65 +2283,11 @@ class Controller:
         if stop is not None and stop.callbacks is not None and not restore_pending:
             self.__settle_stop_callbacks(operation, False, *completion.stop_failure(operation.future.cancelled()))
         self.__next_lftp_status_poll_at = None
-        self.__lftp_status_poll_correlation = None
+        self._poll_trace.correlation = None
         self.__lftp_idle_status_authoritative = False
 
-    def __lftp_status_lineage_enabled(self) -> bool:
-        """Check diagnostic policy before creating a poll correlation."""
-        trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
-        return any(
-            _breadcrumb_effectively_enabled(trace, category, level)
-            for category, level in (
-                ("model.progress", "debug"),
-                (ACTIVE_PROGRESS_TRACE_CATEGORY, "info"),
-                ("transfer.lftp.status", "debug"),
-                ("transfer.lftp.status", "warning"),
-                ("transfer.lftp", "debug"),
-                ("transfer.lftp", "warning"),
-                ("completion.gate", "info"),
-            )
-        )
-
-    def __lftp_status_poll_command_trace_enabled(self) -> bool:
-        """Keep PTY phase tracing opt-in independently from model lineage."""
-        trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
-        return any(
-            _breadcrumb_effectively_enabled(trace, "transfer.lftp.status", level)
-            for level in ("debug", "warning")
-        )
-
-    def __begin_lftp_status_poll_lineage(self) -> Optional[str]:
-        """Start one bounded, opaque lineage for a submitted PTY status poll."""
-        if getattr(self.__lftp, "backend_name", "lftp") == "rclone":
-            self.__lftp_status_poll_correlation = None
-            return None
-        if not self.__lftp_status_lineage_enabled():
-            self.__lftp_status_poll_correlation = None
-            return None
-        self.__lftp_status_poll_correlation = "lftp-poll:{}".format(secrets.token_hex(8))
-        return self.__lftp_status_poll_correlation
-
-    def __record_lftp_status_poll_lineage(
-            self, correlation: object, phase: str, details: Optional[dict[str, object]] = None,
-    ) -> None:
-        """Best-effort timing marker; never participates in LFTP ownership."""
-        if not isinstance(correlation, str) or not correlation.startswith("lftp-poll:") or \
-                len(correlation) != len("lftp-poll:") + 16 or \
-                any(character not in "0123456789abcdef" for character in correlation[len("lftp-poll:"):]):
-            return
-        trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
-        recorder = getattr(trace, "record_progress_lineage", None)
-        if callable(recorder):
-            try:
-                recorder(correlation, phase, details)
-            except Exception:
-                pass
-
     def _take_lftp_status_poll_correlation(self) -> Optional[str]:
-        """Consume the current diagnostic-only status poll lineage."""
-        correlation = getattr(self, "_Controller__lftp_status_poll_correlation", None)
-        self.__lftp_status_poll_correlation = None
-        return correlation if isinstance(correlation, str) and correlation else None
+        return self._poll_trace.take()
 
     def __publish_lftp_status_snapshot(
             self, statuses: list[LftpJobStatus], healthy: bool, correlation: str | None,
@@ -2359,26 +2305,7 @@ class Controller:
                 "accepted_monotonic_ns": time.monotonic_ns(),
                 "epoch": getattr(self, "_Controller__progress_publication_epoch", None),
             }
-        try:
-            from lftp.lftp import _record_lftp_status_poll_breadcrumb, _lftp_trace_count_bucket
-            observation = getattr(self.__lftp, "_last_status_diagnostic_input", {})
-            observation = observation if isinstance(observation, dict) else {}
-            input_known = observation.get("poll_correlation") == correlation
-            input_phase = observation.get("input_phase") if input_known else "unknown"
-            parser_outcome = observation.get("parser_outcome") if input_known else "not_attempted"
-            trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
-            if not _breadcrumb_effectively_enabled(trace, "transfer.lftp.status", "info" if healthy else "warning"):
-                return statuses, healthy
-            signature = (healthy, _lftp_trace_count_bucket(len(statuses)), input_phase, parser_outcome, disposition)
-            if signature != getattr(self, "_Controller__status_snapshot_witness_signature", None):
-                _record_lftp_status_poll_breadcrumb(
-                    trace,
-                    correlation, "snapshot", process_alive=None, status_count=len(statuses), healthy=healthy,
-                    input_phase=input_phase, parser_outcome=parser_outcome, snapshot_disposition=disposition,
-                )
-                self.__status_snapshot_witness_signature = signature
-        except Exception:
-            pass
+        self._poll_trace.snapshot(self.__context, self.__lftp, correlation, statuses, healthy, disposition)
         return statuses, healthy
 
     def _get_lftp_status_snapshot(self) -> Optional[tuple[list[LftpJobStatus], bool]]:
@@ -2388,40 +2315,19 @@ class Controller:
             self.__private_status_census_snapshot = None
             if not asynchronous:
                 self.__positive_status_rows = None
-            correlation = None
-            try:
-                begin = getattr(self, "_Controller__begin_lftp_status_poll_lineage", None)
-                if callable(begin):
-                    correlation = begin()
-            except Exception:
-                self.__lftp_status_poll_correlation = None
-            observe = None
-            record = getattr(self, "_Controller__record_lftp_status_poll_lineage", None)
-            if isinstance(correlation, str) and callable(record):
-                observe = partial(record, correlation)
-                try:
-                    observe("status_submit")
-                except Exception:
-                    pass
-            command_correlation = None
-            try:
-                trace_enabled = getattr(self, "_Controller__lftp_status_poll_command_trace_enabled", None)
-                if isinstance(correlation, str) and callable(trace_enabled) and trace_enabled():
-                    command_correlation = correlation
-            except Exception:
-                pass
+            correlation, command_correlation, observe = self._poll_trace.begin(self.__context, self.__lftp)
             poll = partial(poll_lftp_status, self.__lftp, private_census=asynchronous,
                            command_correlation=command_correlation, observe=observe)
             if asynchronous:
                 with self.__model_lock:
                     epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
                 if not self.__submit_lftp_operation("status", poll, status_binding=(epoch, correlation)):
-                    self.__lftp_status_poll_correlation = None
+                    self._poll_trace.correlation = None
                 return None
             try:
                 result = poll()
             except Exception:
-                self.__lftp_status_poll_correlation = None
+                self._poll_trace.correlation = None
                 raise
             return Controller.__publish_lftp_status_snapshot(self, result.statuses, result.healthy, correlation)
 
@@ -2437,11 +2343,11 @@ class Controller:
         if disposition == "epoch_rejected":
             self.__clear_lftp_status_authority()
             Controller.__publish_lftp_status_snapshot(self, [], False, correlation, disposition)
-            self.__lftp_status_poll_correlation = None
+            self._poll_trace.correlation = None
             return None
-        if correlation != getattr(self, "_Controller__lftp_status_poll_correlation", None):
+        if correlation != self._poll_trace.correlation:
             # A retired diagnostic token must not attribute another poll's rows.
-            self.__lftp_status_poll_correlation = None
+            self._poll_trace.correlation = None
         try:
             result = completed.future.result()
             census = result.rows if result.complete else ()
@@ -2831,7 +2737,7 @@ class Controller:
                         force_scan_with_caller(self.__local_scan_process, caller="path_pair_refresh")
                         self.__remote_scan_process.force_scan()
                         self.__next_lftp_status_poll_at = None
-                        self.__lftp_status_poll_correlation = None
+                        self._poll_trace.correlation = None
                         self.__lftp_idle_status_authoritative = False
             except Exception:
                 if activating_scanners:
@@ -3305,7 +3211,7 @@ class Controller:
         self.__private_status_census_snapshot = None
         self.__positive_status_rows = None
         self.__lftp_owner.discard_status(cancel=True)
-        self.__lftp_status_poll_correlation = None
+        self._poll_trace.correlation = None
 
     def _record_path_pair_reconciliation(
             self,
@@ -3594,7 +3500,7 @@ class Controller:
             self.__retire_lftp_status_future_locked()
         with self.__lftp_reconfigure_lock:
             self.__lftp_reconfigure_requested = True
-        self.__lftp_status_poll_correlation = None
+        self._poll_trace.correlation = None
         self.__lftp_idle_status_authoritative = False
         self.__next_lftp_status_poll_at = None
         self.wake_process()
@@ -4022,7 +3928,7 @@ class Controller:
 
     def process(self):
         diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        lineage_correlation = getattr(self, "_Controller__lftp_status_poll_correlation", None)
+        lineage_correlation = self._poll_trace.correlation
         lineage_started_ns = time.monotonic_ns()
         try:
             started_at = diagnostics.begin_duration(DURATION_CONTROLLER_PROCESS) if diagnostics is not None else None
