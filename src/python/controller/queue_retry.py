@@ -7,6 +7,15 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 import math
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from system import SystemFile
+    from .collision_claim import CollisionClaim
+    from .command import Command
+    from .model_builder import QueueStagingLeaf
+    from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
+    from .stop_settlement import StopSettlement
 
 from .scan.authority import PairId, ScanSide, ScanToken, generation_order, read_scan_token, scan_baseline, token_parts
 
@@ -265,3 +274,51 @@ class DeferredQueueState:
             return True
         self.reset_for_collision(clear_deadline=not handoff.pair_fallback)
         return False
+
+
+@dataclass(frozen=True)
+class StagingQueueScanWait:
+    source: SystemFile
+    paths: tuple[str, str, str | None]
+    endpoint: tuple[object, ...]
+    leaves: tuple[QueueStagingLeaf, ...]
+    scan_floor: tuple[str, int]
+
+
+@dataclass
+class DeferredQueueIntent(DeferredQueueState):
+    """Queue intent while scan or collision work settles."""
+
+    command: Command
+    file_id: str
+    path_pair_id: str | None
+    staging_scan_wait: StagingQueueScanWait | None = None
+    # Runtime-only, root-owned comparison batch. Each entry retains the
+    # independent physical twins and source authority before any claim.
+    collision_leaf_batch: QueueCollisionBatch | None = None
+    collision_claim_fallback: bool = False
+    collision_claim_failure: CollisionLeafTrace | None = None
+    prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
+    collision_terminal_reason: str | None = None
+    stop_marker_at_defer: bool = False
+    stop_settlement: StopSettlement | None = None
+    # Diagnostic-only rate limit for retained Queue wait snapshots. It never
+    # participates in retry/admission decisions and is not persisted.
+    diagnostic_last_wait_monotonic: float | None = field(default=None, repr=False, compare=False)
+    # Diagnostic-only deduplication/throttle for scan-result intake. These
+    # values never participate in Queue authority or survive persistence.
+    diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
+
+    def join_waiter(self, command: Command) -> DeferredQueueWaiter:
+        decision = self.waiter_decision(owns_intent=command is self.command)
+        if decision is DeferredQueueWaiter.ATTACH:
+            self.command.callbacks.extend(command.callbacks)
+        return decision
+
+    def due_for_wait_trace(self) -> bool:
+        now = _finite_time(time.monotonic())
+        last = _finite_time(self.diagnostic_last_wait_monotonic)
+        if now is None or (last is not None and 0 <= now - last < 10):
+            return False
+        self.diagnostic_last_wait_monotonic = now
+        return True

@@ -14,7 +14,6 @@ from enum import Enum
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import math
 import os
 import posixpath
 import stat
@@ -82,9 +81,10 @@ from .queue_admission import (
     QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue,
     observe_queue_collision, plan_queue, queue_transport_refusal, submit_queue,
 )
+from . import queue_scan_trace
 from .queue_retry import (
-    DeferredQueueRetirement, DeferredQueueState, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait,
-    decide_scoped_rescan,
+    DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait,
+    StagingQueueScanWait as _StagingQueueScanWait, decide_scoped_rescan,
     is_recoverable_initial_local_failure, read_rescan_baselines, scoped_rescan_ack,
 )
 from .queue_dispatch_registry import (
@@ -93,7 +93,7 @@ from .queue_dispatch_registry import (
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
     QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields, queue_operation_flow_id,
-    queue_submission_fields, queue_trace_correlation,
+    queue_submission_fields,
     readiness_fields, record_queue_trace, startup_dispatch_trace, status_membership_fields,
 )
 from .queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, Signature
@@ -201,15 +201,7 @@ _QUEUE_EXECUTOR_INFO_OUTCOMES = frozenset({
 })
 
 
-_AUTHORITY_HANDOFF_TRACE_CATEGORY = "queue.authority"
 _AUTHORITY_HANDOFF_MAX_INTENTS = 16
-_AUTHORITY_HANDOFF_INTAKE_DISPOSITIONS = frozenset({
-    "aggregate_incomplete", "failed_ignored", "failed_recorded", "failed_scope_empty", "unknown_ignored",
-    "invalid_result", "out_of_scope", "pair_token_invalid", "pair_unknown",
-    "token_not_fresh", "token_recorded", "unknown_recorded",
-})
-
-
 ActiveScannerRuntime = ActiveScanner | MultiPathActiveScanner
 LocalScannerRuntime = LocalScanner | MultiPathLocalScanner
 RemoteScannerRuntime = RemoteScanner | MultiPathRemoteScanner
@@ -312,7 +304,7 @@ def _authority_handoff_trace_enabled(controller: object) -> bool:
     context = getattr(controller, "_Controller__context", None)
     return _breadcrumb_effectively_enabled(
         getattr(context, "breadcrumb_trace", None),
-        _AUTHORITY_HANDOFF_TRACE_CATEGORY,
+        queue_scan_trace.AUTHORITY,
         "info",
     )
 
@@ -550,15 +542,6 @@ class _QueueLaunch:
 
 
 @dataclass(frozen=True)
-class _StagingQueueScanWait:
-    source: SystemFile
-    paths: tuple[str, str, str | None]
-    endpoint: tuple[object, ...]
-    leaves: tuple[QueueStagingLeaf, ...]
-    scan_floor: tuple[str, int]
-
-
-@dataclass(frozen=True)
 class _FolderQueueAuthority:
     source: SavedFolderSource
     path_pair_id: str | None
@@ -631,31 +614,6 @@ def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand
     if isinstance(launch, (_FolderStop, _StopRestore)):
         return "Stop was superseded", 409
     return "Folder Queue was superseded; retry Queue", 409
-
-
-@dataclass
-class DeferredQueueIntent(DeferredQueueState):
-    """Controller-owned Queue intent while scan or collision work settles."""
-
-    command: "Controller.Command"
-    file_id: str
-    path_pair_id: Optional[str]
-    staging_scan_wait: _StagingQueueScanWait | None = None
-    # Runtime-only, root-owned comparison batch. Each entry retains the
-    # independent physical twins and source authority before any claim.
-    collision_leaf_batch: QueueCollisionBatch | None = None
-    collision_claim_fallback: bool = False
-    collision_claim_failure: CollisionLeafTrace | None = None
-    prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
-    collision_terminal_reason: str | None = None
-    stop_marker_at_defer: bool = False
-    stop_settlement: Optional[StopSettlement] = None
-    # Diagnostic-only rate limit for retained Queue wait snapshots. It never
-    # participates in retry/admission decisions and is not persisted.
-    diagnostic_last_wait_monotonic: Optional[float] = field(default=None, repr=False, compare=False)
-    # Diagnostic-only deduplication/throttle for scan-result intake. These
-    # values never participate in Queue authority or survive persistence.
-    diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -6712,68 +6670,11 @@ class Controller:
             covered: object = None,
             scan_facts: Optional[Mapping[str, object]] = None,
     ) -> bool:
-        """Record one fixed, identity-free Queue authority boundary."""
-        if not isinstance(file_id, str):
-            return False
         context = getattr(self, "_Controller__context", None)
-        breadcrumb_trace = getattr(context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(
-                breadcrumb_trace, _AUTHORITY_HANDOFF_TRACE_CATEGORY, "info",
-        ):
-            return False
-        details = {
-            "event": event,
-            "side": side,
-            "outcome": outcome,
-            "fresh": fresh if type(fresh) is bool else None,
-            "covered": covered if type(covered) is bool else None,
-        }
-        if scan_facts is not None:
-            details["schema"] = "queue_authority_scan_intake.v1"
-            details.update({
-                "scan_final": scan_facts.get("scan_final") if type(scan_facts.get("scan_final")) is bool else None,
-                "result_failed": scan_facts.get("result_failed") if type(scan_facts.get("result_failed")) is bool else None,
-                "selected_scanned": scan_facts.get("selected_scanned") if type(scan_facts.get("selected_scanned")) is bool else None,
-                "selected_completed": scan_facts.get("selected_completed") if type(scan_facts.get("selected_completed")) is bool else None,
-                "selected_unknown": scan_facts.get("selected_unknown") if type(scan_facts.get("selected_unknown")) is bool else None,
-                "selected_failed": scan_facts.get("selected_failed") if type(scan_facts.get("selected_failed")) is bool else None,
-                "failed_root_is_selected": scan_facts.get("failed_root_is_selected")
-                if type(scan_facts.get("failed_root_is_selected")) is bool else None,
-                "selected_recoverable": scan_facts.get("selected_recoverable") if type(scan_facts.get("selected_recoverable")) is bool else None,
-                "selected_terminal": scan_facts.get("selected_terminal") if type(scan_facts.get("selected_terminal")) is bool else None,
-                "pair_marker_state": scan_facts.get("pair_marker_state")
-                if scan_facts.get("pair_marker_state") in ("absent", "invalid", "valid", "unknown") else "unknown",
-                "run_match": scan_facts.get("run_match") if type(scan_facts.get("run_match")) is bool else None,
-                "generation_relation": scan_facts.get("generation_relation")
-                if scan_facts.get("generation_relation") in ("newer", "equal", "older", "unknown") else "unknown",
-                "record_disposition": scan_facts.get("record_disposition")
-                if scan_facts.get("record_disposition") in _AUTHORITY_HANDOFF_INTAKE_DISPOSITIONS else "unknown",
-            })
-        selected_final_failure = (
-            isinstance(scan_facts, Mapping) and
-            scan_facts.get("scan_final") is True and
-            scan_facts.get("result_failed") is True and
-            scan_facts.get("selected_failed") is True
+        return queue_scan_trace.record_authority(
+            getattr(context, "breadcrumb_trace", None), getattr(self, "logger", None), file_id,
+            event=event, side=side, outcome=outcome, fresh=fresh, covered=covered, scan_facts=scan_facts,
         )
-        try:
-            result = breadcrumb_trace.record(
-                "controller",
-                "queue_authority_handoff",
-                details,
-                stage="queue_authority_handoff",
-                event_type="failure" if selected_final_failure else "state_transition",
-                category=_AUTHORITY_HANDOFF_TRACE_CATEGORY,
-                level="info",
-                corr_id=queue_trace_correlation(file_id),
-                trace_scope="flow",
-            )
-            return result in {"retained", "enqueued"}
-        except Exception:
-            logger = getattr(self, "logger", None)
-            debug = getattr(logger, "debug", None)
-            if callable(debug):
-                debug("Ignoring Queue authority handoff breadcrumb failure", exc_info=True)
-            return False
 
     def __record_queue_callback_trace(
             self, command: "Controller.Command", callback_index: int,
@@ -11676,98 +11577,22 @@ class Controller:
     def __record_deferred_queue_wait(
             self, intent: DeferredQueueIntent, observation: Mapping[str, object], *, file: ModelFile | None = None,
     ) -> None:
-        """Emit a bounded snapshot of an intent that remains deferred."""
         if not self.__queue_retry_diagnostics_enabled():
             return
         try:
-            now = time.monotonic()
-            last = intent.diagnostic_last_wait_monotonic
-            if type(now) not in (int, float) or not math.isfinite(float(now)):
+            if not intent.due_for_wait_trace():
                 return
-            if type(last) in (int, float) and math.isfinite(float(last)) and \
-                    now >= last and now - last < 10.0:
-                return
-            intent.diagnostic_last_wait_monotonic = float(now)
-        except Exception:
-            # Without a trustworthy throttle clock, omit diagnostics rather
-            # than risk flooding the durable trace or changing Queue behavior.
-            return
-        try:
-            claim = getattr(self, "_Controller__collision_compare_claim", None)
-            claim_state = "unknown" if claim is not None and not isinstance(claim, tuple) else \
-                "global_present" if claim is not None else "global_absent"
-            callbacks = getattr(intent.command, "callbacks", None)
-            callback_count = len(callbacks) if isinstance(callbacks, list) and len(callbacks) <= 2**31 - 1 else None
-            failure_reason = intent.rescan_failure_reason
-            allowed_failures = {
-                "initial_local_scan_failed", "initial_local_scan_unknown",
-                "initial_local_scan_session_changed", "initial_local_scan_generation_reset",
-                "initial_remote_scan_failed", "initial_remote_scan_unknown",
-                "initial_remote_scan_session_changed", "initial_remote_scan_generation_reset",
-            }
-            if failure_reason is not None:
-                failure_reason = self.__external_initial_rescan_failure_reason(failure_reason)
-            failure_reason = failure_reason if failure_reason in allowed_failures else "none"
-            phase = intent.phase if intent.phase in {"collision", "rescan", "initial_rescan"} else "unknown"
-            reason = observation.get("reason")
-            allowed_reasons = {
-                "not_requested", "fence_unknown", "token_store_unknown", "remote_process_mismatch",
-                "local_ack_missing", "local_ack_invalid", "local_run_mismatch", "local_ack_newer",
-                "local_ack_equal", "local_ack_older", "remote_ack_missing", "remote_ack_invalid",
-                "remote_run_mismatch", "remote_ack_newer", "remote_ack_equal", "remote_ack_older",
-                "local_joined_scan_not_current", "remote_joined_scan_not_current", "joined_local_root_unproven",
-                "pair_unreconciled", "comparison_pending",
-            }
-            reason = reason if isinstance(reason, str) and reason in allowed_reasons else "unknown"
-            fence_known = all(
-                token is not None and 0 <= token[1] <= 2**63 - 1
-                for token in read_rescan_baselines(intent.rescan_generations)
-            )
-            facts = {
-                "phase": phase,
-                "reason": reason,
-                "decision": "waiting",
-                "rescan_requested": intent.rescan_requested if type(intent.rescan_requested) is bool else None,
-                "fence_known": observation.get("fence_known") if type(observation.get("fence_known")) is bool else fence_known,
-                "local_base": observation.get("local_base"),
-                "remote_base": observation.get("remote_base"),
-                "local_ack_state": observation.get("local_ack_state", "unknown"),
-                "remote_ack_state": observation.get("remote_ack_state", "unknown"),
-                "local_ack_generation": observation.get("local_ack_generation"),
-                "remote_ack_generation": observation.get("remote_ack_generation"),
-                "proof": observation.get("proof", "unknown"),
-                "pair_ready": observation.get("pair_ready"),
-                "claim_state": claim_state,
-                "callback_count": callback_count,
-                "retry_count": intent.scoped_rescan_attempts
-                if type(intent.scoped_rescan_attempts) is int and 0 <= intent.scoped_rescan_attempts <= 2**31 - 1
-                else None,
-                "failure": failure_reason,
-                "stop_requested": intent.stop_requested if type(intent.stop_requested) is bool else None,
-                "grace_consumed": intent.initial_scan_deadline.grace_consumed
-                if type(intent.initial_scan_deadline.grace_consumed) is bool else None,
-            }
-            details = {
-                "schema": "queue_readiness.v2", "phase": "retained_intent_wait",
-                "origin": "auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
-                "outcome": "pending", "reason": "deferred_intent_waiting", "ready": False,
-                "deferred_intent": facts,
-            }
-            fresh_root_proof = observation.get("fresh_root_proof")
+            details = queue_scan_trace.wait_fields(intent, observation, getattr(self, "_Controller__collision_compare_claim", None))
             if file is not None:
-                # This observation has passed the throttle. Its evidence is
-                # independent of the earlier authority decision.
+                proof: dict[str, object] = {}
                 try:
-                    proof: dict[str, object] = {}
                     self.__has_fresh_local_root_scan_proof(file, intent, proof)
-                    fresh_root_proof = proof
+                    details["fresh_root_proof"] = proof
                 except Exception:
                     pass
-            if isinstance(fresh_root_proof, dict):
-                details["fresh_root_proof"] = fresh_root_proof
             self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", details)
         except Exception:
-            # Snapshot preparation and emission are strictly diagnostic-only.
+            # Optional observations cannot change admission or retry state.
             pass
 
     @staticmethod
@@ -11781,87 +11606,6 @@ class Controller:
             return self.queue_http_wait_trace_enabled()
         except Exception:
             return False
-
-    def __trace_initial_rescan_rejection(
-            self, intent: DeferredQueueIntent, failure_reason: str, proof: dict[str, object],
-    ) -> None:
-        try:
-            allowed_failure_reasons = {
-                "initial_local_scan_failed", "initial_local_scan_recoverable_failed",
-                "initial_local_scan_unknown", "initial_local_scan_recoverable_unknown",
-                "initial_local_scan_session_changed", "initial_local_scan_generation_reset",
-                "initial_remote_scan_failed", "initial_remote_scan_unknown",
-                "initial_remote_scan_session_changed", "initial_remote_scan_generation_reset",
-            }
-            allowed_proof_reasons = {
-                "root_shape", "remote_not_ready", "builder_reader_unavailable",
-                "overlay_unknown_unavailable", "overlay_not_unknown",
-                "scan_reader_unavailable", "scan_snapshot_unknown", "source_absent",
-                "source_shape_unknown", "run_mismatch", "below_work_floor",
-                "ahead_of_process", "builder_proof_mismatch", "inspection_error",
-                "baseline_unavailable", "baseline_run_mismatch", "baseline_not_newer",
-                "accepted",
-            }
-            allowed_accumulator_gates = {
-                "invalid_root", "no_active_generation", "no_current_outcome",
-                "outcome_generation_mismatch", "root_outcome_missing",
-                "root_outcome_invalid", "root_incomplete", "confirmed_delete",
-                "source_absent", "source_shape", "accepted",
-            }
-            generations = intent.rescan_generations
-            baseline_generation = None
-            if isinstance(generations, tuple) and len(generations) == 2 and \
-                    isinstance(generations[0], tuple) and len(generations[0]) == 2:
-                candidate = generations[0][1]
-                if type(candidate) is int and 0 <= candidate <= 2**63 - 1:
-                    baseline_generation = candidate
-
-            def bounded_generation(value: object) -> object:
-                return value if type(value) is int and 0 <= value <= 2**63 - 1 else "unknown"
-
-            proof_result = proof.get("result")
-            proof_result = proof_result if proof_result in ("accepted", "rejected") else "unknown"
-            proof_reason = proof.get("reason")
-            proof_reason = proof_reason if proof_reason in allowed_proof_reasons else "unknown"
-            root_proof_gate = proof.get("root_proof_gate")
-            root_proof_gate = root_proof_gate if isinstance(root_proof_gate, dict) else {}
-            accumulator_gate = root_proof_gate.get("gate")
-            accumulator_gate = accumulator_gate if accumulator_gate in allowed_accumulator_gates else "unknown"
-            relation = proof.get("generation_vs_baseline")
-            relation = relation if relation in ("newer", "equal", "older", "unknown") else "unknown"
-            self.logger.warning(
-                "Deferred Queue final rejection corr=%s reason=%s proof=%s proof_reason=%s "
-                "accumulator_gate=%s accumulator_generation=%s outcome_generation=%s "
-                "root_final_complete=%s root_staging_complete=%s delete_fence_generation=%s "
-                "baseline_generation=%s root_generation=%s process_generation=%s "
-                "work_floor=%s generation_vs_baseline=%s remote_ready=%s "
-                "run_matches_current=%s builder_proof_matches_source=%s",
-                queue_trace_correlation(intent.file_id),
-                failure_reason if failure_reason in allowed_failure_reasons else "unknown",
-                proof_result,
-                proof_reason,
-                accumulator_gate,
-                bounded_generation(root_proof_gate.get("active_generation")),
-                bounded_generation(root_proof_gate.get("outcome_generation")),
-                root_proof_gate.get("root_final_complete")
-                if type(root_proof_gate.get("root_final_complete")) is bool else "unknown",
-                root_proof_gate.get("root_staging_complete")
-                if type(root_proof_gate.get("root_staging_complete")) is bool else "unknown",
-                bounded_generation(root_proof_gate.get("confirmed_delete_generation")),
-                baseline_generation if baseline_generation is not None else "unknown",
-                bounded_generation(proof.get("root_generation")),
-                bounded_generation(proof.get("process_generation")),
-                bounded_generation(proof.get("effective_work_floor")),
-                relation,
-                proof.get("remote_ready") if type(proof.get("remote_ready")) is bool else "unknown",
-                proof.get("run_matches_current")
-                if type(proof.get("run_matches_current")) is bool else "unknown",
-                proof.get("builder_proof_matches_source")
-                if type(proof.get("builder_proof_matches_source")) is bool else "unknown",
-            )
-        except Exception:
-            # The final rejection mirror is diagnostic-only.
-            pass
 
     def __settle_initial_rescan_deadline(self, intent: DeferredQueueIntent, wait: InitialScanWait) -> None:
         if not intent.can_settle_initial_deadline(self.__deferred_queue_intents.get(intent.file_id)):
@@ -11932,7 +11676,7 @@ class Controller:
             external_reason = self.__external_initial_rescan_failure_reason(failure_reason)
             if self.__retire_deferred_queue_intent(intent.file_id, external_reason, expected=intent):
                 if diagnostics:
-                    self.__trace_initial_rescan_rejection(intent, failure_reason, proof_diagnostic or {})
+                    queue_scan_trace.record_rejection(self.logger, intent, failure_reason, proof_diagnostic or {})
                 self.__notify_deferred_queue_failure(intent, external_reason)
             return None
 
@@ -13083,10 +12827,8 @@ class Controller:
         return False
 
     def __join_deferred_queue_waiter(self, intent: DeferredQueueIntent, command: Command) -> DeferredQueueWaiter:
-        decision = intent.waiter_decision(owns_intent=command is intent.command)
-        if decision is DeferredQueueWaiter.ATTACH:
-            intent.command.callbacks.extend(command.callbacks)
-        elif decision is DeferredQueueWaiter.ALREADY_REJECTED:
+        decision = intent.join_waiter(command)
+        if decision is DeferredQueueWaiter.ALREADY_REJECTED:
             self.__notify_queue_failure_callbacks(command, "preflight was already rejected")
         return decision
 
