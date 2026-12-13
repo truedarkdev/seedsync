@@ -474,7 +474,7 @@ def test_stop_handler_receives_shutdown_failure_while_worker_is_blocked():
             assert entered.wait(1)
             executor = controller._Controller__lftp_owner._executor
             controller._Controller__started = True
-            controller._Controller__JOIN_TIMEOUT_IN_SECS = .01
+            controller._shutdown.timeout = .01
             ct._set_exit_worker_processes_not_alive()
             controller.exit()
             thread.join(1)

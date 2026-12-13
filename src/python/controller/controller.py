@@ -177,6 +177,7 @@ from .model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _current_final_presentation_binding,
 )
 from . import stop_trace
+from .process_shutdown import ProcessShutdown
 from .process_wake import ProcessWake, busy, queue_busy
 from .poll_trace import PollTrace
 from .final_leaf_inventory import FinalLeafInventory
@@ -192,7 +193,7 @@ from .ownership_census import (
     unavailable_ownership_census,
 )
 from common import (
-    AppProcess, Args, Constants, Context,
+    Args, Constants, Context,
     Localization, MultiprocessingLogger, PathPair,
 )
 from common.performance_diagnostics import (
@@ -613,6 +614,7 @@ class Controller:
                                            if controller_persist_path is not None else persist_controller_state)
         self.__settled_copy_recovery = SettledCopyRecovery()
         self.logger = context.logger.getChild("Controller")
+        self._shutdown = ProcessShutdown(self.logger)
         self.__folder_writes = FolderWrites[_FolderWriteCommand, Controller.Command](persist, self.wake_process, self.logger)
         self._process_wake = ProcessWake()
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
@@ -810,11 +812,11 @@ class Controller:
         self.__mp_logger = MultiprocessingLogger(self.logger)
         self.__capture_path_pair_runtime().set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
         self.__extract_worker = AuxiliaryProcess(
-            "extract", self.__build_extract_process, self.__mp_logger, self.__teardown_process, self.logger,
+            "extract", self.__build_extract_process, self.__mp_logger, self._shutdown.stop, self.logger,
             self.wake_process,
         )
         self.__validate_worker = AuxiliaryProcess(
-            "validate", self.__build_validate_process, self.__mp_logger, self.__teardown_process, self.logger,
+            "validate", self.__build_validate_process, self.__mp_logger, self._shutdown.stop, self.logger,
             self.wake_process,
         )
 
@@ -1825,7 +1827,7 @@ class Controller:
             retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
             if retirement is None:
                 retirement = self.__retired_path_pair_scanners = RetiredPathPairScanners(
-                    lambda process: self.__teardown_process("retired scanner", process, terminate=False),
+                    lambda process: self._shutdown.stop("retired scanner", process, terminate=False),
                     self.wake_process, self.logger,
                 )
             if not retirement.available():
@@ -2830,52 +2832,6 @@ class Controller:
         finally:
             stage_timer.finish()
 
-    def __best_effort_teardown(self, label: str, teardown: Callable[[], object]):
-        try:
-            teardown()
-        except Exception:
-            self.logger.exception(
-                "Ignoring controller teardown failure during %s; continuing shutdown",
-                label
-            )
-
-    __JOIN_TIMEOUT_IN_SECS = 2
-
-    def __bounded_join(self, label: str, process: AppProcess) -> bool:
-        self.__best_effort_teardown(label, lambda: process.join(self.__JOIN_TIMEOUT_IN_SECS))
-        try:
-            still_alive = process.is_alive()
-        except (AssertionError, ValueError):
-            still_alive = False
-        if still_alive:
-            self.logger.warning(
-                "Worker %s did not exit within %ss; continuing teardown",
-                getattr(process, "name", "?"),
-                self.__JOIN_TIMEOUT_IN_SECS,
-            )
-        return not still_alive
-
-    def __teardown_process(self,
-                           label: str,
-                           process: AppProcess | None,
-                           *,
-                            terminate: bool = True,
-                            close_queues: bool = True) -> bool:
-        if process is None:
-            return True
-        if process.pid is None:
-            # start() never succeeded; there is no child to terminate or join,
-            # but parent-owned queues still need deterministic cleanup.
-            if close_queues:
-                self.__best_effort_teardown("{} close_queues".format(label), process.close_queues)
-            return True
-        if terminate:
-            self.__best_effort_teardown("{} terminate".format(label), process.terminate)
-        process_stopped = self.__bounded_join("{} join".format(label), process)
-        if process_stopped and close_queues:
-            self.__best_effort_teardown("{} close_queues".format(label), process.close_queues)
-        return process_stopped
-
     def exit(self):
         self.logger.debug("Exiting controller")
         if (sampler := getattr(self, "_stop_samples", None)) is not None:
@@ -2929,13 +2885,13 @@ class Controller:
             starting = self.__auxiliary_starts.take_all(self._pair_work.dispatching)
         for command in retry_commands:
             for callback in command.callbacks:
-                self.__best_effort_teardown(
+                self._shutdown.attempt(
                     "Retry Move callback",
                     lambda: callback.on_failure("Move retry outcome unavailable during shutdown", 503),
                 )
         for command in starting:
             for callback in command.callbacks:
-                self.__best_effort_teardown(
+                self._shutdown.attempt(
                     "auxiliary start callback", lambda: callback.on_failure(self.__auxiliary_unavailable(command), 503),
                 )
         self._collisions.shutdown()
@@ -2957,8 +2913,8 @@ class Controller:
                         self.__notify_queue_failure_callbacks(guarded.command, "transfer backend is shutting down", 503)
                 forced = getattr(self.__lftp, "force_close", None)
                 self.__lftp_owner.shutdown(
-                    self.__lftp.exit, partial(self.__best_effort_teardown, "lftp forced close", forced)
-                    if callable(forced) else None, self.__JOIN_TIMEOUT_IN_SECS, self.logger,
+                    self.__lftp.exit, partial(self._shutdown.attempt, "lftp forced close", forced)
+                    if callable(forced) else None, self._shutdown.timeout, self.logger,
                 )
             except LftpError as exc:
                 self.logger.warning("Ignoring lftp teardown failure: {}".format(exc))
@@ -2966,18 +2922,18 @@ class Controller:
                 self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
             finally:
                 self.__cancel_local_delete_proofs()
-                self.__command_processes.close(self.__teardown_process, self.__command_state_lock())
-                active_scan_process_stopped = self.__teardown_process("active scan process", self.__active_scan_process)
-                self.__teardown_process("local scan process", self.__local_scan_process)
-                self.__teardown_process("remote scan process", self.__remote_scan_process)
+                self.__command_processes.close(self._shutdown.stop, self.__command_state_lock())
+                active_scan_process_stopped = self._shutdown.scanners(
+                    self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process,
+                )
                 self.__extract_worker.close()
                 self.__validate_worker.close()
                 if active_scan_process_stopped:
-                    self.__best_effort_teardown("active scanner close", self.__active_scanner.close)
+                    self._shutdown.attempt("active scanner close", self.__active_scanner.close)
                 retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
                 if retirement is not None:
-                    retirement.close(self.__JOIN_TIMEOUT_IN_SECS * 3)
-                self.__best_effort_teardown("mp logger stop", self.__mp_logger.stop)
+                    retirement.close(self._shutdown.timeout * 3)
+                self._shutdown.attempt("mp logger stop", self.__mp_logger.stop)
                 self.__started = False
                 self.__startup_failed = False
                 self.logger.info("Exited controller")
@@ -8987,7 +8943,7 @@ class Controller:
                 complete_local=self.__complete_delete_local_lifecycle,
                 complete_remote=self.__complete_delete_remote_lifecycle,
                 rollback_stop=self.__rollback_delete_stop,
-                teardown=self.__teardown_process,
+                teardown=self._shutdown.stop,
             ).run(active, deliveries)
 
     _Controller__active_extracting_file_tuple = __active_extracting_file_tuple

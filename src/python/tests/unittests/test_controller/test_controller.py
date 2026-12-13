@@ -73,6 +73,7 @@ from controller.scan import (
 )
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.poll_trace import PollTrace
+from controller.process_shutdown import ProcessShutdown
 from controller.process_wake import ProcessWake
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
@@ -144,6 +145,7 @@ class TestController(unittest.TestCase):
         controller._active_demand = ActiveScanDemand()
         self.controller._Controller__model_reads = ModelReads()
         self.controller.logger = MagicMock()
+        controller._shutdown = ProcessShutdown(controller.logger)
         sampler = controller._stop_samples = stop_trace.BoundarySampler()
 
         def finish_boundary_samples():
@@ -2886,7 +2888,7 @@ class TestController(unittest.TestCase):
 
         return AuxiliaryProcess(
             name, build, self.controller._Controller__mp_logger,
-            self.controller._Controller__teardown_process, self.controller.logger, self.controller.wake_process,
+            self.controller._shutdown.stop, self.controller.logger, self.controller.wake_process,
         )
 
     def _run_command_cleanup(self, controller=None):
@@ -2922,7 +2924,7 @@ class TestController(unittest.TestCase):
             process.is_alive.return_value = False
 
     def _assert_exit_teardown(self, *, still_alive_processes=None, active_scanner_closed=True):
-        join_timeout = Controller._Controller__JOIN_TIMEOUT_IN_SECS
+        join_timeout = ProcessShutdown.timeout
         still_alive_processes = set() if still_alive_processes is None else set(still_alive_processes)
         for process in (
             self.controller._Controller__active_scan_process,
@@ -4366,6 +4368,22 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller._lftp_status.idle_authoritative)
         self.assertIsNotNone(self.controller._lftp_status.next_poll_at)
 
+    def test_exit_signals_every_scanner_before_waiting_for_the_first(self):
+        controller = self.controller
+        controller._Controller__started = True
+        self._set_exit_worker_processes_not_alive()
+        active = controller._Controller__active_scan_process
+        peers = controller._Controller__local_scan_process, controller._Controller__remote_scan_process
+        observations = []
+
+        def observe_join(timeout):
+            observations.append([(peer.terminate.call_count, peer.close_queues.call_count) for peer in peers])
+
+        active.join.side_effect = observe_join
+        controller.exit()
+        self.assertEqual(observations, [[(1, 0), (1, 0)]])
+        self._assert_exit_teardown()
+
     def test_exit_ignores_lftp_teardown_failure_and_continues_shutdown(self):
         self.controller._Controller__started = True
         self.controller._Controller__lftp.exit.side_effect = LftpError("teardown failed")
@@ -4452,7 +4470,7 @@ class TestController(unittest.TestCase):
         self.controller.logger.warning.assert_called_once_with(
             "Worker %s did not exit within %ss; continuing teardown",
             "extract process",
-            Controller._Controller__JOIN_TIMEOUT_IN_SECS
+            ProcessShutdown.timeout
         )
         self._assert_exit_teardown(still_alive_processes={stuck_process})
 
@@ -4468,7 +4486,7 @@ class TestController(unittest.TestCase):
         self.controller.logger.warning.assert_called_once_with(
             "Worker %s did not exit within %ss; continuing teardown",
             "active scan process",
-            Controller._Controller__JOIN_TIMEOUT_IN_SECS
+            ProcessShutdown.timeout
         )
         self._assert_exit_teardown(
             still_alive_processes={stuck_process},
@@ -4501,7 +4519,7 @@ class TestController(unittest.TestCase):
         self.controller.exit()
 
         command_process.terminate.assert_called_once_with()
-        command_process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        command_process.join.assert_called_once_with(ProcessShutdown.timeout)
         command_process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
 
@@ -4510,22 +4528,22 @@ class TestController(unittest.TestCase):
         process.name = "stuck worker"
         process.is_alive.return_value = True
 
-        self.controller._Controller__teardown_process("stuck worker", process)
+        self.controller._shutdown.stop("stuck worker", process)
 
         process.terminate.assert_called_once_with()
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_not_called()
         self.controller.logger.warning.assert_called_once_with(
             "Worker %s did not exit within %ss; continuing teardown",
             "stuck worker",
-            Controller._Controller__JOIN_TIMEOUT_IN_SECS
+            ProcessShutdown.timeout
         )
 
     def test_teardown_process_only_closes_queues_when_start_never_succeeded(self):
         process = MagicMock()
         process.pid = None
 
-        self.assertTrue(self.controller._Controller__teardown_process("unstarted worker", process))
+        self.assertTrue(self.controller._shutdown.stop("unstarted worker", process))
 
         process.terminate.assert_not_called()
         process.join.assert_not_called()
@@ -5676,9 +5694,9 @@ class TestController(unittest.TestCase):
         old_active_process.terminate.assert_called_once_with()
         old_local_process.terminate.assert_called_once_with()
         old_remote_process.terminate.assert_called_once_with()
-        old_active_process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
-        old_local_process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
-        old_remote_process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        old_active_process.join.assert_called_once_with(ProcessShutdown.timeout)
+        old_local_process.join.assert_called_once_with(ProcessShutdown.timeout)
+        old_remote_process.join.assert_called_once_with(ProcessShutdown.timeout)
         old_active_process.close_queues.assert_called_once_with()
         old_local_process.close_queues.assert_called_once_with()
         old_remote_process.close_queues.assert_called_once_with()
@@ -13017,7 +13035,7 @@ class TestController(unittest.TestCase):
         )
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual({file.file_id}, self.controller._Controller__persist.stopped_file_names)
         self.assertEqual({}, self.controller._Controller__persist.move_failure_counts)
@@ -13215,7 +13233,7 @@ class TestController(unittest.TestCase):
         post_callback.assert_not_called()
         callback.on_success.assert_not_called()
         callback.on_failure.assert_called_once_with("File 'dup' does not exist locally", 404)
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
         self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
@@ -13284,7 +13302,7 @@ class TestController(unittest.TestCase):
 
         post_callback.assert_called_once_with()
         callback.on_success.assert_called_once_with()
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
 
     def test_cleanup_commands_callback_failure_propagates_and_tears_down(self):
@@ -13306,7 +13324,7 @@ class TestController(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "callback failed"):
             self._run_command_cleanup()
 
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual(1, diagnostics.snapshot()["counters"]["controller_cleanup_callback_exceptions"])
 
@@ -13362,7 +13380,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(["command_failed"], [call.args[1] for call in breadcrumb_calls])
         self.assertEqual(500, breadcrumb_calls[0].args[2]["error_code"])
         self.assertNotIn("completion", breadcrumb_calls[0].args[2])
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         remote_delete_listener.assert_not_called()
@@ -13437,7 +13455,7 @@ class TestController(unittest.TestCase):
         ]
         self.assertEqual(["command_finished"], [call.args[1] for call in breadcrumb_calls])
         self.assertEqual("completed", breadcrumb_calls[0].args[2]["completion"])
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         remote_delete_listener.assert_called_once()
@@ -13538,7 +13556,7 @@ class TestController(unittest.TestCase):
         post_callback.assert_not_called()
         duplicate_callback.on_success.assert_not_called()
         process.terminate.assert_not_called()
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         callback.on_failure.assert_called_once_with("Delete command for file 'dup' timed out", 504)
         duplicate_callback.on_failure.assert_called_once_with("Delete command for file 'dup' timed out", 504)
@@ -13593,7 +13611,7 @@ class TestController(unittest.TestCase):
         process.request_termination.assert_called_once_with()
         process.terminate.assert_not_called()
         process.force_termination.assert_not_called()
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         callback.on_failure.assert_called_once_with("Delete command for file 'dup' timed out", 504)
@@ -13680,7 +13698,7 @@ class TestController(unittest.TestCase):
         queue_callback.on_success.assert_called_once_with()
         delete_callback.on_success.assert_called_once_with()
         controller._Controller__command_processes.close(
-            controller._Controller__teardown_process, controller._Controller__command_state_lock(),
+            controller._shutdown.stop, controller._Controller__command_state_lock(),
         )
 
     def test_unconfirmed_delete_disposal_retains_exact_scope_until_retry(self):
@@ -13693,7 +13711,7 @@ class TestController(unittest.TestCase):
         process.is_alive.return_value = False
         owner = Controller.CommandProcessWrapper(command, file.file_id, file.name, process, MagicMock(), True)
         self._set_command_processes([owner])
-        controller._Controller__teardown_process = MagicMock(side_effect=[False, True])
+        controller._shutdown.stop = MagicMock(side_effect=[False, True])
 
         self._run_command_cleanup(controller)
 
@@ -13716,7 +13734,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(controller._has_active_command_for_file(file.file_id))
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
-        self.assertEqual(2, controller._Controller__teardown_process.call_count)
+        self.assertEqual(2, controller._shutdown.stop.call_count)
 
     def test_shutdown_waits_for_exact_delete_receipt_without_shared_locks(self):
         controller = self.controller
@@ -14580,7 +14598,7 @@ class TestController(unittest.TestCase):
         )
         self.assertNotIn("/private/error-path", json.dumps(entries))
         callback.on_failure.assert_called_once_with("File 'dup' does not exist locally", 404)
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
 
     def test_delete_local_cleanup_timing_records_post_callback_failure(self):
@@ -14617,7 +14635,7 @@ class TestController(unittest.TestCase):
         )
         callback.on_success.assert_not_called()
         callback.on_failure.assert_not_called()
-        process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
+        process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
 
     def test_process_commands_delete_local_preserves_callbacks_for_failed_cleanup(self):
