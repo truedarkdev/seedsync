@@ -43,7 +43,8 @@ from controller.queue_admission import QueueCollisionObservation
 from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
 )
-from controller.queue_retry import DeferredQueueRetirement, InitialScanHandoff, InitialScanWait
+from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
+from controller.queue_retry import DeferredQueueRetirement, InitialScanWait
 from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -18689,21 +18690,23 @@ class TestController(unittest.TestCase):
         self.assertFalse(intent.joined_rescan_tokens)
 
         ready = controller._Controller__queue_scoped_rescan_handoff
-        with patch.object(controller, "_Controller__queue_scoped_rescan_handoff", wraps=ready) as check:
+        proof = controller._Controller__has_fresh_local_root_scan_proof
+        with patch.object(controller, "_Controller__queue_scoped_rescan_handoff", wraps=ready) as check, \
+                patch.object(controller, "_Controller__has_fresh_local_root_scan_proof", wraps=proof) as read_proof:
             controller._Controller__process_commands()
-        self.assertEqual([False], [call.kwargs.get("allow_recoverable_local_root_proof", False)
-                                  for call in check.call_args_list])
+        check.assert_called_once()
+        read_proof.assert_not_called()
         self.assertIs(intent, controller._Controller__deferred_queue_intents[file.file_id])
         controller._Controller__lftp.queue.assert_not_called()
         callback.on_success.assert_not_called()
 
         # Both outcomes come from the same observation when selected-root proof is eligible.
         with patch.object(controller, "_Controller__queue_missing_root_token", return_value=("local-test-session", 1)), \
-                patch.object(controller, "_Controller__queue_scoped_rescan_handoff", wraps=ready) as check:
+                patch.object(controller, "_Controller__queue_scoped_rescan_handoff", wraps=ready) as check, \
+                patch.object(controller, "_Controller__has_fresh_local_root_scan_proof", wraps=proof) as read_proof:
             controller._Controller__process_commands()
         check.assert_called_once()
-        self.assertTrue(check.call_args.kwargs["allow_recoverable_local_root_proof"])
-        self.assertTrue(check.call_args.kwargs["allow_pair_fallback"])
+        read_proof.assert_called_once_with(file, intent)
         self.assertIs(intent, controller._Controller__deferred_queue_intents[file.file_id])
 
         self._release_manual_directory_scan_readiness_fixture(file)
@@ -20297,6 +20300,14 @@ class TestController(unittest.TestCase):
         accepted = tokens.pop(pair_id)
         tokens[other_pair_id] = accepted
         check_ready = self.controller._Controller__queue_scoped_rescan_handoff
+        decide = ScopedQueueScan.handoff
+        decisions = []
+
+        def capture(scans, *args, **kwargs):
+            decision = decide(scans, *args, **kwargs)
+            decisions.append(decision)
+            return decision
+
         for token, state, generation in (
                 (None, "missing", None),
                 ((accepted[0], True), "invalid", None),
@@ -20307,12 +20318,13 @@ class TestController(unittest.TestCase):
             with self.subTest(state=state):
                 if token is not None:
                     tokens[pair_id] = token
-                diagnostic = {}
-                self.assertFalse(check_ready(intent, diagnostic=diagnostic))
-                self.assertEqual(diagnostic["remote_ack_state"], state)
-                self.assertEqual(diagnostic["remote_ack_generation"], generation)
+                with patch.object(ScopedQueueScan, "handoff", autospec=True, side_effect=capture):
+                    self.assertFalse(check_ready(intent))
+                decision = decisions.pop()
+                self.assertEqual(decision.refusal.ack_state, state)
+                self.assertEqual(decision.refusal.token[1] if decision.refusal.token is not None else None, generation)
                 reason = "remote_run_mismatch" if state == "run_mismatch" else "remote_ack_" + state
-                self.assertEqual(diagnostic["reason"], reason)
+                self.assertEqual(decision.reason, reason)
         tokens[pair_id] = accepted
         self.assertTrue(check_ready(intent))
 
@@ -24131,7 +24143,7 @@ class TestController(unittest.TestCase):
             with patch.object(
                     self.controller, "_Controller__has_fresh_local_root_scan_proof",
                     side_effect=proof_reader), patch.object(
-                        self.controller, "_Controller__queue_scoped_rescan_handoff", return_value=None,
+                        ScopedQueueScan, "handoff", return_value=QueueScanBlocked("local_ack_missing"),
                     ):
                 for now in (100.0, 109.0, 110.0):
                     with patch("controller.controller.time.monotonic", return_value=now):
@@ -24381,19 +24393,20 @@ class TestController(unittest.TestCase):
 
         proof_calls = []
 
-        def reject_proof(_file, _intent, diagnostic):
-            proof_calls.append(True)
-            diagnostic.update({
-                "result": "rejected",
-                "reason": "below_work_floor",
-                "remote_ready": True,
-                "process_generation": 5,
-                "effective_work_floor": 5,
-                "root_generation": 4,
-                "generation_vs_baseline": "newer",
-                "run_matches_current": True,
-                "builder_proof_matches_source": False,
-            })
+        def reject_proof(_file, _intent, diagnostic=None):
+            proof_calls.append(diagnostic is not None)
+            if diagnostic is not None:
+                diagnostic.update({
+                    "result": "rejected",
+                    "reason": "below_work_floor",
+                    "remote_ready": True,
+                    "process_generation": 5,
+                    "effective_work_floor": 5,
+                    "root_generation": 4,
+                    "generation_vs_baseline": "newer",
+                    "run_matches_current": True,
+                    "builder_proof_matches_source": False,
+                })
             return False
 
         self.controller._Controller__has_fresh_local_root_scan_proof = reject_proof
@@ -24402,7 +24415,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__prepare_deferred_queue_retries()
 
-        self.assertTrue(proof_calls)
+        self.assertEqual([False, True], proof_calls)
         self.controller.logger.warning.assert_called_once()
         warning_args = self.controller.logger.warning.call_args.args
         self.assertIn("Deferred Queue final rejection", warning_args[0])
@@ -24421,8 +24434,8 @@ class TestController(unittest.TestCase):
         # escape into ordinary collision preflight.
         intent.rescan_failure_reason = "initial_local_scan_recoverable_failed"
         self.controller._Controller__has_fresh_local_root_scan_proof = lambda *_args: True
-        self.controller._Controller__queue_scoped_rescan_handoff = lambda _intent, _file, **kwargs: \
-            InitialScanHandoff(True) if kwargs.get("allow_recoverable_local_root_proof") else None
+        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {pair_id: ("remote-session", 5)}}
+        self.controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
         self.controller._Controller__record_authority_handoff_breadcrumb = lambda *_args, **_kwargs: None
         self.controller._Controller__prepare_deferred_queue_retries()
         self.assertIs(command, self.controller._Controller__command_queue.get_nowait())

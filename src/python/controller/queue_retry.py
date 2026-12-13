@@ -18,14 +18,9 @@ if TYPE_CHECKING:
     from .stop_settlement import StopSettlement
 
 from .scan.authority import ScanToken
-from .scan.queue_rescan import read_rescan_baselines
-
-
-class InitialScanWait(Enum):
-    READY = auto()
-    PENDING = auto()
-    GRACE = auto()
-    EXPIRED = auto()
+from .scan.queue_rescan import (
+    InitialScanHandoff, InitialScanWait, is_recoverable_initial_local_failure, read_rescan_baselines,
+)
 
 
 def _finite_time(value: object) -> float | None:
@@ -92,16 +87,6 @@ class InitialScanDeadline:
             return timeout if requested else None
         deadline = _finite_time(self.at)
         return max(0.0, deadline - now) if deadline is not None else None
-
-
-def is_recoverable_initial_local_failure(reason: str | None) -> bool:
-    return reason in ("initial_local_scan_recoverable_failed", "initial_local_scan_recoverable_unknown")
-
-
-@dataclass(frozen=True)
-class InitialScanHandoff:
-    allow_local_root_proof: bool
-    pair_fallback: bool = False
 
 
 class DeferredQueueWaiter(Enum):

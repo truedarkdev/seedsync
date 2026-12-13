@@ -6,7 +6,7 @@ from logging import Logger
 from common.breadcrumb_trace import breadcrumb_effectively_enabled
 
 from .queue_retry import DeferredQueueIntent
-from .scan.queue_rescan import read_rescan_baselines
+from .scan.queue_rescan import QueueScanBlocked, read_rescan_baselines
 from .queue_trace import queue_trace_correlation
 from .scan.authority import external_scan_failure_reason
 
@@ -89,10 +89,19 @@ def record_authority(trace: object, logger: Logger | None, file_id: object, *, e
         return False
 
 
-def wait_fields(intent: DeferredQueueIntent, observation: Mapping[str, object], claim: object) -> dict[str, object]:
+def wait_fields(intent: DeferredQueueIntent, observation: QueueScanBlocked | Mapping[str, object], claim: object) -> dict[str, object]:
     callbacks = getattr(intent.command, "callbacks", None)
     failure = intent.rescan_failure_reason
-    fence = all(token is not None and 0 <= token[1] < 2**63 for token in read_rescan_baselines(intent.rescan_generations))
+    local, remote = read_rescan_baselines(intent.rescan_generations)
+    fence = all(token is not None and 0 <= token[1] < 2**63 for token in (local, remote))
+    if isinstance(observation, QueueScanBlocked):
+        fields = dict(reason=observation.reason, proof=observation.proof, pair_ready=observation.pair_ready)
+        if intent.rescan_requested and local is not None and remote is not None:
+            fields.update(fence_known=True, local_base=local[1], remote_base=remote[1])
+        if (refusal := observation.refusal) is not None:
+            fields[refusal.side + "_ack_state"] = refusal.ack_state
+            fields[refusal.side + "_ack_generation"] = refusal.token[1] if refusal.token is not None else None
+        observation = fields
     facts = dict(
         phase=_choice(intent.phase, ("collision", "rescan", "initial_rescan")),
         reason=_choice(observation.get("reason"), _WAIT_REASONS), decision="waiting",
@@ -112,8 +121,6 @@ def wait_fields(intent: DeferredQueueIntent, observation: Mapping[str, object], 
         origin="auto_queue" if getattr(intent.command, "origin", "manual") == "auto_queue" else "manual",
         reason="deferred_intent_waiting", ready=False, deferred_intent=facts,
     )
-    if isinstance(proof := observation.get("fresh_root_proof"), dict):
-        details["fresh_root_proof"] = proof
     return details
 
 
