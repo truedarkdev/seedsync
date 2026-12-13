@@ -344,6 +344,19 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
         # A superseded Stop must be delivered before its Queue rejection.
         return ((intent,) for intent in owned) if any(intent.stop_settlement is not None for intent in owned) else (owned,)
 
+    def initial_scan_delay(self, now: float, timeout: float) -> float | None:
+        """Wake for the first scan or joined caller to expire, even without scanner traffic."""
+        def waits() -> Iterable[float]:
+            for intent in self._intents.values():
+                if intent.phase == "initial_rescan":
+                    delay = intent.initial_scan_deadline.wake_delay(now, timeout, intent.rescan_requested)
+                    if delay is not None:
+                        yield delay
+                    if intent.joined_waiter_deadline is not None:
+                        yield max(0.0, intent.joined_waiter_deadline - now)
+
+        return min(waits(), default=None)
+
     def start_deadline_settlement(self, intent: DeferredQueueIntent, wait: InitialScanWait, interval: float) -> bool:
         if not self.can_resume(intent):
             return False

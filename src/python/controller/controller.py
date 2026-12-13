@@ -2467,70 +2467,28 @@ class Controller:
         """Return the nearest real runtime or bounded health deadline."""
         if active is None:
             active = self.has_active_runtime_work()
+        now, tick = datetime.now(), time.monotonic()
+        poll = self.__lftp_owner.poll_delay(
+            now, active=active, can_poll=active and not self._transfer_settings.requested and self.__uses_async_lftp_owner(),
+        )
         if active:
-            delay = self._ACTIVE_PROCESS_INTERVAL_SECONDS
-            deadline = min(
-                (deadline for owner in self.__command_processes if isinstance(owner, CommandProcess)
-                 if (deadline := owner.next_result_poll_deadline) is not None),
-                default=None,
-            )
-            if deadline is not None:
-                delay = min(delay, max(0.0, deadline - time.monotonic()))
-            next_lftp_poll = self._lftp_status.next_poll_at
-            if next_lftp_poll is not None and not self._lftp_status.idle_authoritative and \
-                    not self._lftp_status.retry_active and not self._transfer_settings.requested and \
-                    self.__lftp_owner.status_future is None and self.__uses_async_lftp_owner():
-                # Another active wake can arrive just before a healthy poll is
-                # due. Wait only for the remaining time without spinning on
-                # an overdue poll that the current turn could not service.
-                remaining = (next_lftp_poll - datetime.now()).total_seconds()
-                if 0 < remaining < delay:
-                    delay = remaining
-            return delay
-        now = datetime.now()
-        now_monotonic = time.monotonic()
-        delays = [self._IDLE_HEALTH_INTERVAL_SECONDS]
-        next_lftp_poll = self._lftp_status.next_poll_at
-        if next_lftp_poll is None:
-            if not self._lftp_status.idle_authoritative:
-                delays.append(0.0)
+            delays = (self._ACTIVE_PROCESS_INTERVAL_SECONDS, poll, self.__command_processes.result_delay(tick))
         else:
-            delays.append(max(0.0, (next_lftp_poll - now).total_seconds()))
-        retry_moves = getattr(self, "_Controller__retry_moves", None)
-        retry_poll = retry_moves.pending_poll_delay(now, now_monotonic) if retry_moves is not None else None
-        if retry_poll is not None:
-            delays.append(retry_poll)
-        next_active_scan = self._active_demand.next_check
-        if isinstance(next_active_scan, datetime):
-            delays.append(max(0.0, (next_active_scan - now).total_seconds()))
-        retry_delay = self._root_retries.next_delay(self.__persist.move_failure_counts, self.__MAX_MOVE_FAILURES, now)
-        if retry_delay is not None:
-            delays.append(retry_delay)
-        for deadline in (
-            getattr(self.__extract_worker, "idle_deadline", None),
-            getattr(self.__validate_worker, "idle_deadline", None),
-            self.__updater.next_child_reconcile_deadline() if isinstance(
-                getattr(self, "_Controller__updater", None), ModelUpdater,
-            ) else None,
-        ):
-            if isinstance(deadline, (int, float)):
-                delays.append(max(0.0, float(deadline) - now_monotonic))
-        # Deferred initial rescans are runtime-only, but their retained Queue
-        # callbacks still need a scheduler wake at the terminal deadline when
-        # neither scanner publishes a result nor another command arrives.
-        intents = getattr(self, "_Controller__deferred_queue_intents", None)
-        if isinstance(intents, Mapping):
-            for intent in intents.values():
-                if not isinstance(intent, DeferredQueueIntent) or intent.phase != "initial_rescan":
-                    continue
-                wait = intent.initial_scan_deadline.wake_delay(
-                    now_monotonic, self._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS, intent.rescan_requested,
-                )
-                if wait is not None:
-                    delays.append(wait)
-                if (deadline := intent.joined_waiter_deadline) is not None:
-                    delays.append(max(0.0, deadline - now_monotonic))
-        return min(delays)
+            scan = self._active_demand.next_check
+            updater = getattr(self, "_Controller__updater", None)
+            deadlines = (
+                self.__extract_worker.idle_deadline, self.__validate_worker.idle_deadline,
+                updater.next_child_reconcile_deadline() if isinstance(updater, ModelUpdater) else None,
+            )
+            delays = (
+                self._IDLE_HEALTH_INTERVAL_SECONDS, poll,
+                self.__retry_moves.pending_poll_delay(now, tick),
+                self._root_retries.next_delay(self.__persist.move_failure_counts, self.__MAX_MOVE_FAILURES, now),
+                self.__deferred_queue_intents.initial_scan_delay(tick, self._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS),
+                (scan - now).total_seconds() if scan is not None else None,
+                *(deadline - tick for deadline in deadlines if isinstance(deadline, (int, float))),
+            )
+        return max(0.0, min(delay for delay in delays if delay is not None))
 
     def __has_pending_folder_write_admission(self) -> bool:
         writes = getattr(self, "_Controller__folder_writes", None)

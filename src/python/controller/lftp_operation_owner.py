@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from logging import Logger
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, NamedTuple
@@ -312,6 +313,18 @@ class LftpOperationOwner:
     def status_correlation(self) -> str | None:
         poll = self._status
         return poll.correlation if poll is not None else None
+
+    def poll_delay(self, now: datetime, *, active: bool, can_poll: bool) -> float | None:
+        deadline = self.status.next_poll_at
+        if not active:
+            if deadline is None:
+                return None if self.status.idle_authoritative else 0.0
+            return max(0.0, (deadline - now).total_seconds())
+        if (deadline is None or self.status.idle_authoritative or self.status.retry_active
+                or not can_poll or self.status_future is not None):
+            return None
+        # A missed poll that could not run this turn must not cause a busy loop.
+        return (deadline - now).total_seconds() if deadline > now else None
 
     def has_pending_work(self) -> bool:
         return self.status_state() == "pending" or any(not item.future.done() for item in self._operations)

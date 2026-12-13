@@ -170,6 +170,11 @@ class CommandProcesses:
     def __iter__(self) -> Iterator[CommandProcess]:
         return iter(self.admissions.native())
 
+    def result_delay(self, now: float) -> float | None:
+        deadline = min((due for owner in self if isinstance(owner, CommandProcess)
+                        if (due := owner.next_result_poll_deadline) is not None), default=None)
+        return None if deadline is None else max(0.0, deadline - now)
+
     def add_remote_success_listener(self, listener: Callable[[FileEvent], None]) -> None:
         with self._listener_lock:
             if listener not in self._remote_success_listeners:

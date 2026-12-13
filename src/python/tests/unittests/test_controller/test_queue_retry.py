@@ -18,6 +18,21 @@ def _intent(**state):
     return DeferredQueueIntent(Command(Command.Action.QUEUE, "selected"), "selected", None, **state)
 
 
+def test_scheduler_uses_earliest_live_initial_scan_or_joined_waiter():
+    later = _intent(phase="initial_rescan", initial_scan_deadline=InitialScanDeadline(at=30))
+    earlier = DeferredQueueIntent(Command(Command.Action.QUEUE, "peer"), "peer", None, phase="initial_rescan")
+    earlier.initial_scan_deadline.at = 20
+    owner = DeferredQueueOwner((later, earlier))
+    assert owner.initial_scan_delay(10, 90) == 10
+    later.joined_waiter_deadline = 14
+    assert owner.initial_scan_delay(10, 90) == 4
+    assert owner.initial_scan_delay(15, 90) == 0
+    later.phase = "collision"
+    assert owner.initial_scan_delay(15, 90) == 5
+    earlier.phase = "rescan"
+    assert owner.initial_scan_delay(15, 90) is None
+
+
 def test_callers_attached_before_scan_join_keep_their_own_deadlines():
     original = Command(Command.Action.QUEUE, "folder")
     original.queue_deadline_monotonic = 10.0
