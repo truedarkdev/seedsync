@@ -29,7 +29,7 @@ from .delete_ingress import DeleteAdmissions, LocalDeletePreparation
 
 if TYPE_CHECKING:
     from common import MultiprocessingLogger
-    from .controller import Controller
+    from .command import Command
     from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
 
 
@@ -51,7 +51,7 @@ class _DeleteStartReceipt:
 
 @dataclass(eq=False)
 class CommandProcess:
-    command: Controller.Command
+    command: Command
     file_id: str
     file_name: str
     process: AppOneShotProcess
@@ -93,7 +93,7 @@ class CommandProcess:
             except OSError:
                 pass
 
-    def reserve_callbacks(self, final: bool) -> tuple[Controller.Command.ICallback, ...]:
+    def reserve_callbacks(self, final: bool) -> tuple[Command.ICallback, ...]:
         if final:
             self.accepts_callback_waiters = False
         callbacks = tuple(self.command.callbacks[self.callbacks_signaled:])
@@ -101,7 +101,7 @@ class CommandProcess:
         return callbacks
 
     @staticmethod
-    def notify_unstarted(callbacks: tuple[Controller.Command.ICallback, ...]) -> None:
+    def notify_unstarted(callbacks: tuple[Command.ICallback, ...]) -> None:
         for callback in callbacks:
             try:
                 callback.on_failure("Controller is busy", 503)
@@ -164,7 +164,7 @@ class CommandProcesses:
         self.admissions.bind_process(owner)
 
     def defer_delete_worker(
-            self, command: Controller.Command, deferred_commands: list[Controller.Command], *,
+            self, command: Command, deferred_commands: list[Command], *,
             preparing: bool = False, physical_file_id: str | None = None,
     ) -> tuple[bool, int | None]:
         """Park a blocked attempt under the command lock and return any capacity count for logging."""
@@ -180,7 +180,7 @@ class CommandProcesses:
         return True, active if at_capacity else None
 
     def prepare_local_delete(
-            self, command: Controller.Command, file_id: str, scope: LocalDeleteScope, lifecycle: int,
+            self, command: Command, file_id: str, scope: LocalDeleteScope, lifecycle: int,
             command_lock: ContextManager[object],
     ) -> LocalDeletePlan | None:
         prepare = scope.prepare if command.auto_purge is None else lambda: scope.prepare(auto_purge=True)
@@ -194,7 +194,7 @@ class CommandProcesses:
         return None
 
     def launch(
-            self, command: Controller.Command, file: ModelFile,
+            self, command: Command, file: ModelFile,
             target: LocalDeleteProof | Callable[[], AppOneShotProcess],
             post_callback: Callable[[], None], logger: MultiprocessingLogger, command_lock: ContextManager[object],
             *, provisional_stop_epoch: int | None = None,

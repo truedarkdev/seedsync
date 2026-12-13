@@ -13,14 +13,15 @@ if TYPE_CHECKING:
     from model import ModelFile
     from system import SystemFile
 
-    from .controller import Controller, _FolderQueueAuthority
+    from .command import Command
+    from .controller import _FolderQueueAuthority
     from .model_builder import ModelBuilder, QueueStagingLeaf
     from .placement_boundary import ChildPublicationBoundary
 
 
 @dataclass(frozen=True)
 class _QueueGuard:
-    command: Controller.Command
+    command: Command
     file: ModelFile
     stopped_marked: bool
     new_lifecycle: bool

@@ -16,7 +16,7 @@ from .placement_commands import retry_paths_overlap
 
 if TYPE_CHECKING:
     from model import ModelFile
-    from .controller import Controller
+    from .command import Command
 
 _Process = TypeVar("_Process", bound=AppProcess)
 
@@ -50,9 +50,9 @@ class PendingAuxiliaryStarts:
     """Own parked commands under the controller work lock until their start settles."""
 
     def __init__(self) -> None:
-        self._pending: dict[Controller.Command, _PendingAuxiliaryStart] = {}
+        self._pending: dict[Command, _PendingAuxiliaryStart] = {}
 
-    def park(self, command: Controller.Command, file: ModelFile, deadline: float, receipt: AuxiliaryStartReceipt,
+    def park(self, command: Command, file: ModelFile, deadline: float, receipt: AuxiliaryStartReceipt,
              started: Callable[[AuxiliaryStartReceipt], bool | None]) -> None:
         self._pending[command] = _PendingAuxiliaryStart(
             file.file_id, file.full_path, file.path_pair_id, deadline, partial(started, receipt),
@@ -61,7 +61,7 @@ class PendingAuxiliaryStarts:
     def file_ids(self) -> set[str]:
         return {start.file_id for start in self._pending.values()}
 
-    def take_ready(self, now: float, drain_ids: set[str]) -> Iterator[tuple[Controller.Command, str | None]]:
+    def take_ready(self, now: float, drain_ids: set[str]) -> Iterator[tuple[Command, str | None]]:
         """Return the expected canonical ID on success and None on retirement."""
         for command, start in tuple(self._pending.items()):
             ready = False if now >= start.deadline else start.ready()
@@ -70,20 +70,20 @@ class PendingAuxiliaryStarts:
                 drain_ids.add(start.file_id)
                 yield command, start.file_id if ready else None
 
-    def _overlapping(self, file: ModelFile) -> Iterator[tuple[Controller.Command, _PendingAuxiliaryStart]]:
+    def _overlapping(self, file: ModelFile) -> Iterator[tuple[Command, _PendingAuxiliaryStart]]:
         return ((command, start) for command, start in self._pending.items()
                 if start.path_pair_id == file.path_pair_id and retry_paths_overlap(start.full_path, file.full_path))
 
     def blocks(self, file: ModelFile) -> bool:
         return next(self._overlapping(file), None) is not None
 
-    def cancel_scope(self, file: ModelFile, drain_ids: set[str]) -> Iterator[Controller.Command]:
+    def cancel_scope(self, file: ModelFile, drain_ids: set[str]) -> Iterator[Command]:
         for command, start in tuple(self._overlapping(file)):
             del self._pending[command]
             drain_ids.add(start.file_id)
             yield command
 
-    def take_all(self, dispatch_ids: set[str]) -> tuple[Controller.Command, ...]:
+    def take_all(self, dispatch_ids: set[str]) -> tuple[Command, ...]:
         dispatch_ids.difference_update(self.file_ids())
         commands = tuple(self._pending)
         self._pending.clear()

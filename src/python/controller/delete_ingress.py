@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from .command_cleanup import CommandProcess
-    from .controller import Controller
+    from .command import Command
     from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
 
 
@@ -73,7 +73,7 @@ class _Phase(Enum):
 
 @dataclass
 class _Waiting:
-    command: Controller.Command
+    command: Command
     phase: _Phase = _Phase.QUEUED
 
 
@@ -81,12 +81,12 @@ class DeleteAdmissions:
     """Keep waiting and physical leases under the caller's command-state lock."""
 
     def __init__(self) -> None:
-        self._waiting: dict[tuple[str, Controller.Command.Action], _Waiting] = {}
-        self._native: dict[tuple[str, Controller.Command.Action], list[CommandProcess]] = {}
+        self._waiting: dict[tuple[str, Command.Action], _Waiting] = {}
+        self._native: dict[tuple[str, Command.Action], list[CommandProcess]] = {}
         self._retiring_proofs: set[Future[LocalDeletePlan]] = set()
 
     def admit(
-            self, command: Controller.Command, file_id: str, *, remote: bool,
+            self, command: Command, file_id: str, *, remote: bool,
             waiter_limit: int, backlog_limit: int,
     ) -> DeleteAdmission:
         command.delete_identity = file_id
@@ -119,17 +119,17 @@ class DeleteAdmissions:
         return decision
 
     @staticmethod
-    def _key(command: Controller.Command) -> tuple[str, Controller.Command.Action]:
+    def _key(command: Command) -> tuple[str, Command.Action]:
         return command.delete_identity, command.action
 
-    def claim(self, command: Controller.Command) -> bool:
+    def claim(self, command: Command) -> bool:
         lease = self._waiting.get(self._key(command))
         if lease is None or lease.command is not command or lease.phase is not _Phase.QUEUED:
             return False
         lease.phase = _Phase.DISPATCH
         return True
 
-    def bind_file(self, command: Controller.Command, file_id: str) -> bool:
+    def bind_file(self, command: Command, file_id: str) -> bool:
         old_key = self._key(command)
         lease = self._waiting.get(old_key)
         if lease is None or lease.command is not command or lease.phase is not _Phase.DISPATCH:
@@ -144,11 +144,11 @@ class DeleteAdmissions:
         self._waiting[key] = lease
         return True
 
-    def owns(self, command: Controller.Command) -> bool:
+    def owns(self, command: Command) -> bool:
         lease = self._waiting.get(self._key(command))
         return lease is not None and lease.command is command
 
-    def park(self, command: Controller.Command) -> bool:
+    def park(self, command: Command) -> bool:
         key = self._key(command)
         lease = self._waiting.get(key)
         if lease is None or lease.command is not command:
@@ -159,7 +159,7 @@ class DeleteAdmissions:
         self._waiting[key] = lease
         return True
 
-    def cancel_auto_purge(self, file_id: str, action: Controller.Command.Action) -> None:
+    def cancel_auto_purge(self, file_id: str, action: Command.Action) -> None:
         key = file_id, action
         lease = self._waiting.get(key)
         if lease is not None and lease.command.auto_purge is not None:
@@ -177,26 +177,26 @@ class DeleteAdmissions:
         )
         return len(self.parked_proofs()) + len(self._retiring_proofs)
 
-    def requeue(self, command: Controller.Command) -> None:
+    def requeue(self, command: Command) -> None:
         lease = self._waiting.get(self._key(command))
         if lease is not None and lease.command is command and lease.phase is _Phase.PARKED:
             lease.phase = _Phase.QUEUED
 
-    def parked_commands(self) -> tuple[Controller.Command, ...]:
+    def parked_commands(self) -> tuple[Command, ...]:
         return tuple(lease.command for lease in self._waiting.values() if lease.phase is _Phase.PARKED)
 
-    def parked_proofs(self) -> tuple[tuple[Controller.Command, LocalDeletePreparation], ...]:
+    def parked_proofs(self) -> tuple[tuple[Command, LocalDeletePreparation], ...]:
         return tuple((command, proof) for command in self.parked_commands()
                      if (proof := command.local_delete_preparation) is not None)
 
-    def take_proofs(self, *, resume: bool) -> tuple[tuple[Controller.Command, LocalDeletePreparation], ...]:
+    def take_proofs(self, *, resume: bool) -> tuple[tuple[Command, LocalDeletePreparation], ...]:
         proofs = tuple((command, proof) for command, proof in self.parked_proofs() if not resume or proof.future.done())
         transition = self.requeue if resume else self.release
         for command, _ in proofs:
             transition(command)
         return proofs
 
-    def release(self, command: Controller.Command) -> None:
+    def release(self, command: Command) -> None:
         key = self._key(command)
         lease = self._waiting.get(key)
         if lease is not None and lease.command is command:
@@ -207,7 +207,7 @@ class DeleteAdmissions:
             if lease.phase is _Phase.DISPATCH:
                 del self._waiting[key]
 
-    def pending(self, file_id: str, action: Controller.Command.Action) -> bool:
+    def pending(self, file_id: str, action: Command.Action) -> bool:
         key = file_id, action
         return key in self._waiting or key in self._native
 
@@ -219,7 +219,7 @@ class DeleteAdmissions:
         owner.command.delete_identity = owner.file_id
         self._native.setdefault(self._key(owner.command), []).append(owner)
 
-    def native_for(self, file_id: str, action: Controller.Command.Action | None = None) -> tuple[CommandProcess, ...]:
+    def native_for(self, file_id: str, action: Command.Action | None = None) -> tuple[CommandProcess, ...]:
         if action is not None:
             return tuple(self._native.get((file_id, action), ()))
         return tuple(owner for (identity, _), owners in self._native.items() if identity == file_id for owner in owners)

@@ -14,7 +14,7 @@ from common.breadcrumb_trace import (
 )
 from common.performance_diagnostics import DURATION_AUTO_QUEUE_PROCESS
 from model import IModelListener, ModelFile
-from .controller import Controller
+from .command import Command
 
 
 CandidateMatch = tuple[ModelFile, Optional["AutoQueuePattern"]]
@@ -26,7 +26,7 @@ class _AutoQueueController(Protocol):
     def is_file_stopped(self, filename: str) -> bool: ...
     def is_owned_incomplete_transfer(self, file: ModelFile) -> bool: ...
     def clear_extracted_marker(self, file: ModelFile) -> None: ...
-    def queue_command(self, command: Controller.Command) -> None: ...
+    def queue_command(self, command: Command) -> None: ...
     def is_path_pair_reconciled(self, path_pair_id: Optional[str]) -> bool: ...
     def remote_delete_lifecycle_token(self, file: ModelFile) -> tuple[int, int]: ...
     def is_remote_delete_eligible(self, file: ModelFile) -> bool: ...
@@ -617,54 +617,22 @@ class AutoQueue:
             for file, _pattern in files_to_extract:
                 self.__record_candidate_decision("extract", file, "selected", "eligible")
 
-            ###
-            # Send commands
-            ###
-
-            # Send the queue commands
-            for file, pattern in files_to_queue:
-                self.logger.info(
-                    "Auto queueing '{}'".format(file.name) +
-                    (" for pattern '{}'".format(pattern.pattern) if pattern else "")
-                )
-                command = Controller.Command(
-                    Controller.Command.Action.QUEUE,
-                    file.file_id,
-                    flow_id="autoq:{}:QUEUE:{}".format(self.__cycle_sequence, file.file_id),
-                    origin="auto_queue",
-                )
-                self.__controller.queue_command(command)
-
-            # Send the extract commands
-            for file, pattern in files_to_extract:
-                self.logger.info(
-                    "Auto extracting '{}'".format(file.name) +
-                    (" for pattern '{}'".format(pattern.pattern) if pattern else "")
-                )
-                command = Controller.Command(
-                    Controller.Command.Action.EXTRACT,
-                    file.file_id,
-                    flow_id="autoq:{}:EXTRACT:{}".format(self.__cycle_sequence, file.file_id),
-                    origin="auto_queue",
-                )
-                self.__controller.queue_command(command)
-
-            # Send the delete remote commands (after extract so extraction happens first)
-            for file, pattern in files_to_delete_remote:
-                self.logger.info(
-                    "Auto deleting remote '{}'".format(file.name) +
-                    (" for pattern '{}'".format(pattern.pattern) if pattern else "")
-                )
-                command = Controller.Command(
-                    Controller.Command.Action.DELETE_REMOTE,
-                    file.file_id,
-                    flow_id="autoq:{}:DELETE_REMOTE:{}".format(self.__cycle_sequence, file.file_id),
-                    origin="auto_queue",
-                )
-                token_factory = getattr(self.__controller, "remote_delete_lifecycle_token", None)
-                if callable(token_factory):
-                    command.lifecycle_token = token_factory(file)
-                self.__controller.queue_command(command)
+            # Extraction must be admitted before remote deletion.
+            for action, operation, candidates in (
+                (Command.Action.QUEUE, "queueing", files_to_queue),
+                (Command.Action.EXTRACT, "extracting", files_to_extract),
+                (Command.Action.DELETE_REMOTE, "deleting remote", files_to_delete_remote),
+            ):
+                for file, pattern in candidates:
+                    suffix = f" for pattern '{pattern.pattern}'" if pattern else ""
+                    self.logger.info(f"Auto {operation} '{file.name}'{suffix}")
+                    command = Command(action, file.file_id, origin="auto_queue",
+                                      flow_id=f"autoq:{self.__cycle_sequence}:{action.name}:{file.file_id}")
+                    if action is Command.Action.DELETE_REMOTE:
+                        token_factory = getattr(self.__controller, "remote_delete_lifecycle_token", None)
+                        if callable(token_factory):
+                            command.lifecycle_token = token_factory(file)
+                    self.__controller.queue_command(command)
 
             # A remote result can precede the local result after startup or a
             # path-pair refresh. Keep that candidate until both roots have

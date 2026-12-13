@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from types import MappingProxyType
@@ -49,7 +48,7 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, PendingAuxiliaryStarts
-from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind, LocalDeletePreparation
+from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind
 from .download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartListener, DownloadStartMetadata,
     DownloadStartMetadataListener,
@@ -119,13 +118,14 @@ from .storage_geometry import (
 from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
-    FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderReadResult, SavedFolderRequest,
+    FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderRequest,
     SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
     VerifiedSavedFolderProgress,
     eligible_saved_folder, file_resume_permission, file_resume_queue_options, index_startup_sources,
     plan_startup_checkpoints, safe_recovery_staging_entry, startup_recovery_paths,
 )
 from . import command_trace
+from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
@@ -853,7 +853,6 @@ class Controller:
     __MOVE_RETRY_DELAYS = (2, 10, 30)
     # The HTTP caller may stop waiting at 30 seconds. Bound renewal from the
     # time the command is created, including time spent waiting for dispatch.
-    _RETRY_MOVE_CENSUS_TIMEOUT_SECONDS = 20.0
     _FINALIZED_RETRY_MAX_ENTRIES = 4096
     _FINALIZED_RETRY_MAX_DEPTH = 64
     _FINALIZED_RETRY_INSPECTION_SECONDS = 1.0
@@ -999,88 +998,7 @@ class Controller:
     _Controller__MAX_MOVE_FAILURES: int
     _Controller__MOVE_RETRY_DELAYS: tuple[int, ...]
 
-    class Command:
-        """
-        Class by which clients of Controller can request Actions to be executed
-        Supports callbacks by which clients can be notified of action success/failure
-        Note: callbacks will be executed in Controller thread, so any heavy computation
-              should be moved out of the callback
-        """
-        class Action(Enum):
-            QUEUE = 0
-            STOP = 1
-            EXTRACT = 2
-            DELETE_LOCAL = 3
-            DELETE_REMOTE = 4
-            VALIDATE = 5
-            RETRY_MOVE = 6
-
-        class ICallback(ABC):
-            """Command callback interface"""
-            @abstractmethod
-            def on_success(self) -> None:
-                """Called on successful completion of action"""
-                pass
-
-            @abstractmethod
-            def on_failure(self, error: str, error_code: int = 400) -> None:
-                """Called on action failure"""
-                pass
-
-        def __init__(self,
-                     action: Action,
-                     filename: str,
-                     flow_id: Optional[str] = None,
-                     origin: str = "manual"):
-            self.action = action
-            self.filename = filename
-            self.flow_id = flow_id
-            # Diagnostic-only identity for the admitted Queue operation.  It
-            # is assigned once an operation sequence exists so callbacks can
-            # still join the same opaque flow after pending dispatch state is
-            # retired; it never participates in Queue decisions.
-            self.queue_trace_flow_id: Optional[str] = None
-            self.queue_deadline_monotonic: Optional[float] = None
-            # Diagnostic-only completion correlation for the admitted Queue
-            # operation.  This uses the same process-local opaque file identity
-            # as ModelUpdater's completion emitter and is never persisted.
-            self.completion_trace_correlation: Optional[str] = None
-            # Optional fixed-shape source timing for existing command INFO
-            # breadcrumbs. It never participates in command decisions.
-            self.diagnostic_timing: Optional[dict[str, object]] = None
-            self.origin = origin
-            self.saved_folder_result: SavedFolderReadResult | None = None
-            self.callbacks: List[Controller.Command.ICallback] = []
-            self.duplicate_waiter_count = 0
-            self.delete_identity = filename
-            self._placement_command: Optional[PlacementCommand] = None
-            self.auto_purge: AutoPurgeRequest | None = None
-            self.local_delete_preparation: LocalDeletePreparation | None = None
-            self.lifecycle_token: Optional[tuple[int, int]] = None
-            self.retry_move_guard: Optional[str] = None
-            self.retry_collision_result: RetryCollisionDecision | None = None
-            self.retry_collision_fallback = False
-            self.retry_move_census_deadline = (
-                time.monotonic() + Controller._RETRY_MOVE_CENSUS_TIMEOUT_SECONDS
-                if action == Controller.Command.Action.RETRY_MOVE else 0.0
-            )
-            self.retry_move_census: Optional[RetryMoveCensus] = None
-            self.retry_root_result: Optional[tuple[RootProofAuthority, Optional[RootProof]]] = None
-            self.retry_move_copy: Optional[_ManualRetryMove[Controller.Command]] = None
-
-        def add_callback(self, callback: ICallback) -> None:
-            self.callbacks.append(callback)
-
-        @property
-        def placement_command(self) -> PlacementCommand:
-            captured = self._placement_command
-            action = getattr(self.action, "name", None)
-            if (captured is None or captured.action != action or captured.filename != self.filename
-                    or captured.delete_identity != self.delete_identity):
-                captured = PlacementCommand.capture(action, self.filename, self.delete_identity)
-                self._placement_command = captured
-            return captured
-
+    Command = ControllerCommand
     CommandProcessWrapper = CommandProcess
 
     _MAX_CONCURRENT_COMMAND_PROCESSES = 8

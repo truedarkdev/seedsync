@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 if TYPE_CHECKING:
     from model import ModelFile
-    from .controller import Controller
+    from .command import Command
 
 
 class CommandRecorder(Protocol):
-    def __call__(self, command: Controller.Command, message: str, details: dict[str, object],
+    def __call__(self, command: Command, message: str, details: dict[str, object],
                  event_type: str = "state_transition", file: ModelFile | None = None) -> None: ...
 
 
@@ -20,8 +20,8 @@ class CommandReply:
     error: str | None = None
     status: int = 0
 
-    def notify(self, command: Controller.Command,
-               trace: Callable[[Controller.Command, int, str, int], None] | None = None, *,
+    def notify(self, command: Command,
+               trace: Callable[[Command, int, str, int], None] | None = None, *,
                callback_failed: Callable[[], None] | None = None) -> None:
         """Deliver in order, isolating the captured waiters when requested by their owner."""
         outcome = "success" if self.error is None else "failure"
@@ -47,8 +47,8 @@ class CommandReply:
                     pass
 
     def publish_dispatch(
-            self, command: Controller.Command, file: ModelFile | None,
-            record: CommandRecorder, trace: Callable[[Controller.Command, int, str, int], None], *,
+            self, command: Command, file: ModelFile | None,
+            record: CommandRecorder, trace: Callable[[Command, int, str, int], None], *,
             retry_move_reason: str | None = None,
             callback_failed: Callable[[], None] | None = None,
     ) -> None:
@@ -72,7 +72,7 @@ class CommandReply:
 
 
 def command_dequeued_details(
-        command: Controller.Command, file: ModelFile | None, queue_size: int | None,
+        command: Command, file: ModelFile | None, queue_size: int | None,
 ) -> dict[str, object]:
     details: dict[str, object] = {
         "command": getattr(command.action, "name", str(command.action)),

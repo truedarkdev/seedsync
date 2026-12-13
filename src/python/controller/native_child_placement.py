@@ -28,7 +28,7 @@ from .storage_geometry import (
 
 
 if TYPE_CHECKING:
-    from .controller import Controller
+    from .command import Command
 
 
 class NativeChildStep(Enum):
@@ -485,7 +485,7 @@ class NativeChildAttempt(Generic[_Authority]):
     reservation: object | None = None
     fence: NativeChildScanFence | None = None
     retry_at: float = 0.0
-    directory_command: Controller.Command | None = None
+    directory_command: Command | None = None
     resume_retirement_handled: bool = False
     publication_effects: Callable[[], None] | None = None
     publication_projection_due: bool = False
@@ -495,7 +495,7 @@ class NativeChildAttempt(Generic[_Authority]):
     publication_commit_current: Callable[[], bool] | None = None
     _directory_command_lock: Lock = field(default_factory=Lock, repr=False)
 
-    def take_directory_command(self) -> Controller.Command | None:
+    def take_directory_command(self) -> Command | None:
         with self._directory_command_lock:
             command, self.directory_command = self.directory_command, None
             self.directory_admission_current = None

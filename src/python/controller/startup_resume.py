@@ -26,7 +26,7 @@ from .scan.authority import PairId, ScanToken
 from .storage_geometry import safe_local_candidate
 
 if TYPE_CHECKING:
-    from .controller import Controller
+    from .command import Command
 
 
 class FileResumePermission(Enum):
@@ -446,7 +446,7 @@ class _StageRead:
 
 @dataclass
 class _FolderRead:
-    command: Controller.Command
+    command: Command
     requested: SavedFolderRequest
     reading: tuple[SavedFolderRequest, Future[SavedFolderProof | None]] | None = None
 
@@ -472,7 +472,7 @@ class StartupStageReads:
         else:
             self._work[pair_id] = _StageRead(binding)
 
-    def request_folder(self, command: Controller.Command, request: SavedFolderRequest) -> None:
+    def request_folder(self, command: Command, request: SavedFolderRequest) -> None:
         if self._closed:
             return
         existing = self._folders.get(request.source.file_id)
@@ -494,7 +494,7 @@ class StartupStageReads:
 
     def advance_folders(
             self, wake: Callable[[], None],
-    ) -> list[tuple[Controller.Command, SavedFolderReadResult]]:
+    ) -> list[tuple[Command, SavedFolderReadResult]]:
         active = sum(work.reading is not None and not work.reading[1].done() for work in self._work.values())
         active += self._active_folder_reads()
         ready = []

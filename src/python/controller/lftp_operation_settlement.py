@@ -11,7 +11,7 @@ from .queue_admission import LftpQueueResult, QueueGuard, QueueStagingAuthority,
 from .stop_settlement import StopSettlement
 
 if TYPE_CHECKING:
-    from .controller import Controller
+    from .command import Command
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 
 
@@ -114,7 +114,7 @@ class LftpSettlementActions:
     invalidate_queue_status: Callable[[], None]
     report: Callable[[LftpOperation, LftpCompletion, QueueStagingAuthority | None], None]
     publish_guarded: Callable[[LftpOperation, PendingQueueDispatch, QueueGuard], None]
-    notify_queue_failure: Callable[[Controller.Command, str, int], None]
+    notify_queue_failure: Callable[[Command, str, int], None]
     accept_child: Callable[[str, PendingQueueDispatch], None]
     schedule_stop_poll: Callable[[StopSettlement], None]
     begin_stop_poll: Callable[[StopSettlement], None]
