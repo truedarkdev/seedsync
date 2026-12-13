@@ -8612,13 +8612,13 @@ class TestModelUpdater(unittest.TestCase):
                 full_snapshot_path_pair_ids=ids if final else set(), is_targeted_scan=len(ids) == 1,
             )
 
-        for remote_size, prior_partial, active, stopped in (
-                (7, False, False, False), (9, False, False, False), (7, True, False, False),
-                (30, False, True, False), (9, False, False, True)):
-            with self.subTest(remote_size=remote_size, prior_partial=prior_partial, active=active, stopped=stopped):
-                self._check_disjoint_scan_progress(result, remote_size, prior_partial, active, stopped)
+        for remote_size, prior_partial, active, interruption in (
+                (7, False, False, None), (9, False, False, None), (7, True, False, None),
+                (30, False, True, None), (9, False, False, "stop"), (9, False, False, "move")):
+            with self.subTest(remote_size=remote_size, prior_partial=prior_partial, active=active, interruption=interruption):
+                self._check_disjoint_scan_progress(result, remote_size, prior_partial, active, interruption)
 
-    def _check_disjoint_scan_progress(self, result, remote_size, prior_partial, active, stopped):
+    def _check_disjoint_scan_progress(self, result, remote_size, prior_partial, active, interruption):
         builder, model = ModelBuilder(), Model()
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, authoritative=False, model_builder=builder, model=model,
@@ -8652,17 +8652,21 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(11, model.get_file(peer).local_size)
         adopt = builder.adopt_applied_model
 
-        def adopt_then_stop(*args, **kwargs):
+        def adopt_then_interrupt(*args, **kwargs):
             adopt(*args, **kwargs)
-            if stopped:
+            if interruption == "move":
+                token = updater.begin_final_move_local_root_invalidation("file.bin", "peer", 2)
+                self.assertIsNotNone(token)
+                updater.finish_final_move_local_root_invalidation("file.bin", "peer", token, True, datetime.now())
+            elif interruption == "stop":
                 controller._Controller__is_explicitly_stopped = lambda _, pair: pair == "peer"
 
-        with patch.object(builder, "adopt_applied_model", side_effect=adopt_then_stop):
+        with patch.object(builder, "adopt_applied_model", side_effect=adopt_then_interrupt):
             updater.update()
         for tick in range(2):
             if tick:
                 updater.update()
-            self.assertEqual(11 if stopped else 19, model.get_file(peer).local_size)
+            self.assertEqual(11 if interruption else 19, model.get_file(peer).local_size)
             self.assertEqual(30, model.get_file(peer).remote_size)
             self.assertEqual(7, model.get_file(selected).local_size)
             if active:
@@ -8672,6 +8676,11 @@ class TestModelUpdater(unittest.TestCase):
             expected_unknown = {"peer", "selected"} if prior_partial else {"peer"}
             self.assertEqual(expected_unknown, builder.unknown_local_path_pair_ids_snapshot())
 
+        if interruption == "move":
+            # The next pre-move Local final cannot clear this invalidation.
+            updater.update()
+            self.assertNotEqual(21, model.get_file(peer).local_size)
+            return
         updater.update()
         self.assertEqual(21, model.get_file(peer).local_size)
         self.assertEqual(set(), builder.unknown_local_path_pair_ids_snapshot())

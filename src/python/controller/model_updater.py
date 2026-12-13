@@ -5118,7 +5118,7 @@ class _ProgressiveScanAccumulator:
 
     def still_present(self, source: Optional[SystemFile]) -> bool:
         """Check the exact observation again after a model rebuild."""
-        return (source is not None
+        return (source is not None and not self.has_root_move_invalidation(source.path_pair_id, source.name)
                 and self.__authoritative_by_pair.get(source.path_pair_id, {}).get(source.name) is source)
 
     def authority_for_pairs(
