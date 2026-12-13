@@ -14,7 +14,7 @@ from model.model import ActiveProgressOverlay
 from system import SystemFile
 from system.scanner import SystemScanner
 from tests.private_capture_fixture import private_capture_paths, reset_private_capture
-from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _Fixture
+from tests.unittests.test_controller import test_model_updater as model_updater_cases
 from tests.pending_completion_fixture import completion_progress_field, seed_completion_progress
 
 
@@ -27,7 +27,7 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
         os.utime(path, ns=(1, 1))
     pair = 'pair-b'
     file_id = ModelFile.build_file_id('pending.bin', pair)
-    controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+    controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     builder = controller._Controller__model_builder
     remote = []
     for name in ('aa-earlier.bin', 'pending.bin', 'zz-slow.bin'):
@@ -102,7 +102,7 @@ def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
 
     for case in ('current', 'old_session', 'old_generation', 'before_retirement', 'same_time',
                  'sidecar', 'failed_root', 'changed_identity', 'stop', 'active', 'pending_fence'):
-        controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id='pair-b')
+        controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id='pair-b')
         pair, name, session, generation = 'pair-b', 'pending.bin', 'scan-session', 4
         file_id = ModelFile.build_file_id(name, pair)
         retired_at = datetime.now() - timedelta(seconds=4)
@@ -241,7 +241,7 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
     os.utime(target, ns=(1, 1))
     pair, name = 'pair-b', 'pending.bin'
     file_id = ModelFile.build_file_id(name, pair)
-    controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+    controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller._Controller__path_pairs_by_id = {pair: PathPair('/remote', str(final), name=pair, id=pair)}
     controller._Controller__path_pair_staging_paths = {pair: str(staging)}
     controller._Controller__reconciled_local_path_pair_ids = set()
@@ -370,7 +370,7 @@ def test_regular_lineage_reports_sidecar_and_protected_intake(tmp_path):
         env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
                'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': file_id,
                'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture)}
-        controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+        controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
         controller._Controller__path_pairs_by_id = {pair: PathPair('/remote', str(final), name=pair, id=pair)}
         controller._Controller__path_pair_staging_paths = {pair: str(staging)}
         from controller.scan import MultiPathLocalScanner
@@ -454,7 +454,7 @@ def test_selected_post_start_scanner_errors_finish_lineage_without_changing_fail
             env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'off' else '1',
                    'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target_id,
                    'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture)}
-            controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+            controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
             controller._Controller__path_pairs_by_id = {pair: PathPair('/remote', str(final), name=pair, id=pair)}
             scanner = LocalScanner(str(final), use_temp_file=False, staging_path=str(staging), path_pair_id=pair)
             process = ScannerProcess(scanner, interval_in_ms=1, verbose=False)
@@ -512,7 +512,7 @@ def test_regular_admission_distinguishes_incomplete_witness_from_absent(tmp_path
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': ModelFile.build_file_id(name, pair),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(tmp_path)}
-    controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+    controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     scanner = LocalScanner(str(tmp_path), use_temp_file=False, path_pair_id=pair)
     process = ScannerProcess(scanner, interval_in_ms=1, verbose=False)
     controller._Controller__local_scan_process = process
@@ -561,7 +561,7 @@ def test_selected_failure_lineage_does_not_survive_new_requests(tmp_path):
             scanners.append(LocalScanner(str(final), use_temp_file=False, staging_path=str(staging), path_pair_id=pair))
         scanner = MultiPathLocalScanner(scanners)
         process = ScannerProcess(scanner, interval_in_ms=1, verbose=False)
-        controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id='pair-a')
+        controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id='pair-a')
         controller._Controller__local_scan_process = process
         controller._Controller__path_pairs_by_id = {'pair-a': object(), 'pair-b': object()}
         env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'off' else '1',
@@ -617,7 +617,7 @@ def test_admission_does_not_attribute_unjoined_failure_lineage(tmp_path):
     from controller.model_updater import _pop_scan_updates
     from controller.scan.scanner_process import ScannerResult
     pair = 'pair-a'
-    controller = _Fixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+    controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller._Controller__path_pairs_by_id = {'pair-a': object(), 'pair-b': object()}
     process = ScannerProcess(LocalScanner(str(tmp_path), use_temp_file=False, path_pair_id=pair),
                              interval_in_ms=1, verbose=False)

@@ -15,8 +15,8 @@ from system.scanner import SystemScanner
 from tests.private_capture_fixture import (
     private_capture_line_count, private_capture_paths, private_capture_session, reset_private_capture,
 )
-from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
-from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _UpdaterFixture
+from tests.unittests.test_controller import test_controller as controller_cases
+from tests.unittests.test_controller import test_model_updater as model_updater_cases
 from web.serialize.serialize_model import SerializeModel
 
 
@@ -53,7 +53,7 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
             builder.set_unknown_local_path_pair_ids(set())
             model = builder.build_model()
             assert model.published_file(file_id).state == ModelFile.State.DOWNLOADED
-            controller, _ = _UpdaterFixture()._make_progressive_update_controller(
+            controller, _ = model_updater_cases.TestModelUpdater()._make_progressive_update_controller(
                 None, local_scan=None, model_builder=builder, model=model)
             item_pair = SimpleNamespace(id=pair, name="Pair", local_path=str(final), remote_path=str(remote))
             controller._Controller__path_pairs_by_id = {pair: item_pair}
@@ -189,7 +189,7 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
         builder = ModelBuilder()
         builder.set_remote_files([remote])
         model = builder.build_model()
-        controller, _ = _UpdaterFixture()._make_progressive_update_controller(
+        controller, _ = model_updater_cases.TestModelUpdater()._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder, model=model)
         path_pair = SimpleNamespace(id=pair, name="Pair", local_path=str(final), remote_path=str(final))
         controller._Controller__path_pairs_by_id = {pair: path_pair}
@@ -225,7 +225,7 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
         controller._lftp_status.next_poll_at = datetime.min
         updater.update()
 
-        move_fixture = _ControllerFixture()
+        move_fixture = controller_cases.TestController()
         move_fixture.setUp()
         move_stage, move_final = tmp_path / "move-stage", tmp_path / "move-final"
         move_stage.mkdir(); move_final.mkdir()
@@ -305,7 +305,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": selected,
                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(directory / "missing" if mode == "failing" else directory)}
         reset_private_capture()
-        controller = _UpdaterFixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+        controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
         controller._Controller__reconciled_remote_path_pair_ids.clear()
         builder = controller._Controller__model_builder
         builder.has_verified_complete_staging_remote_identity = MagicMock(
@@ -351,7 +351,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
 def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
     pair, name = "pair-a", "pending-root"
     target = ModelFile.build_file_id(name, pair)
-    controller, _ = _UpdaterFixture()._make_progressive_update_controller(None, local_scan=None)
+    controller, _ = model_updater_cases.TestModelUpdater()._make_progressive_update_controller(None, local_scan=None)
     controller._Controller__pending_completion_file_names = {(name, pair, None)}
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
@@ -374,7 +374,7 @@ def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
 
 def test_pending_join_deduplicates_and_reports_capture_limit(tmp_path):
     target = ModelFile.build_file_id("pending", "pair")
-    controller, _ = _UpdaterFixture()._make_progressive_update_controller(None, local_scan=None)
+    controller, _ = model_updater_cases.TestModelUpdater()._make_progressive_update_controller(None, local_scan=None)
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
     reset_private_capture()
@@ -397,7 +397,7 @@ def test_selected_pending_join_records_diff_prepublication_deferral(tmp_path):
     from system.scanner import SystemFile
     pair, name = "pair-b", "pending.bin"
     target = ModelFile.build_file_id(name, pair)
-    controller = _UpdaterFixture()._make_v092_pending_completion_controller(complete=False, path_pair_id=pair)
+    controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(complete=False, path_pair_id=pair)
     controller._Controller__reconciled_remote_path_pair_ids.clear()
     local = SystemFile(name, 10, False, is_staging=True, mtime_ns=1)
     local.path_pair_id = pair

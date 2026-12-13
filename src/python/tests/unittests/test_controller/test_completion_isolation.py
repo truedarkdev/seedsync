@@ -24,8 +24,8 @@ from model.diff import ModelDiffUtil
 from system import SystemFile
 from system.scanner import SystemScanner
 from tests.private_capture_fixture import private_capture_paths, private_capture_session
-from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _UpdaterFixture
-from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
+from tests.unittests.test_controller import test_model_updater as model_updater_cases
+from tests.unittests.test_controller import test_controller as controller_cases
 from tests.pending_completion_fixture import completion_progress_field
 
 
@@ -129,7 +129,7 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
     payload = staged / "payload" if folder else staged
     payload.write_bytes(b"finished")
     staged_stat = staged.stat()
-    fixture = _ControllerFixture()
+    fixture = controller_cases.TestController()
     fixture.setUp()
     controller = fixture.controller
     controller._Controller__legacy_local_path = str(final)
@@ -202,8 +202,8 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     for name in ('aa-earlier.bin','pending.bin','zz-slow.bin'):
         path=stage/name; path.write_bytes(b'123' if name=='aa-earlier.bin' else b'0123456789'); os.utime(path,ns=(1,1))
     pair='pair-b'; name='pending.bin'; file_id=ModelFile.build_file_id(name,pair)
-    harness=_ControllerFixture(); harness.setUp(); controller=harness.controller
-    fixture=_UpdaterFixture()._make_v092_pending_completion_controller(path_pair_id=pair)
+    harness=controller_cases.TestController(); harness.setUp(); controller=harness.controller
+    fixture=model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller.__dict__.update(fixture.__dict__)
     retained = controller._final_presentation_sources
     controller._Controller__updater = ModelUpdater(controller)
