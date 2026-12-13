@@ -14,9 +14,12 @@ class TestControllerMemoryMonitor(unittest.TestCase):
             time_fn=lambda: next(now_values)
         )
 
-        self.assertFalse(monitor.log_if_due(1, 2, 3, 4, 5, 6, 7))
-        self.assertFalse(monitor.log_if_due(1, 2, 3, 4, 5, 6, 7))
-        self.assertTrue(monitor.log_if_due(1, 2, 3, 4, 5, 6, 7))
+        read = MagicMock(return_value=(1, 2, 3, 4, 5, 6, 7))
+        self.assertFalse(monitor.log_if_due(read))
+        self.assertFalse(monitor.log_if_due(read))
+        read.assert_not_called()
+        self.assertTrue(monitor.log_if_due(read))
+        read.assert_called_once_with()
 
         logger.info.assert_called_once_with(
             "Memory monitor: model_files=%s downloaded_files=%s extracted_files=%s "
@@ -39,9 +42,10 @@ class TestControllerMemoryMonitor(unittest.TestCase):
             time_fn=lambda: next(now_values)
         )
 
-        monitor.log_if_due(1, 1, 1, 1, 1, 1, 1)
-        self.assertTrue(monitor.log_if_due(1, 1, 1, 1, 1, 1, 1))
-        self.assertFalse(monitor.log_if_due(1, 1, 1, 1, 1, 1, 1))
-        self.assertTrue(monitor.log_if_due(1, 1, 1, 1, 1, 1, 1))
+        read = MagicMock(return_value=(1,) * 7)
+        monitor.log_if_due(read)
+        self.assertTrue(monitor.log_if_due(read))
+        self.assertFalse(monitor.log_if_due(read))
+        self.assertTrue(monitor.log_if_due(read))
 
         self.assertEqual(2, logger.info.call_count)

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from threading import Event, Lock, RLock, Thread
 from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Protocol, cast
 
+from .diagnostic_observation import ObservationLock, diagnostic_section, try_observe, utc_sample_time
 from .redaction import redact_sensitive_text
 
 
@@ -331,6 +332,25 @@ class _DurableQuarantineFailure(OSError):
 
 class _DurableShortWrite(OSError):
     """The file object accepted fewer bytes than one JSONL record."""
+
+
+_TRACE_INGRESS_DEFAULTS = {"pending_known": False, **dict.fromkeys((
+    "critical_pending", "normal_pending", "critical_rejected", "normal_rejected", "unresolved",
+))}
+_TRACE_DURABLE_DEFAULTS = dict.fromkeys(("accepted", "written", "lost", "critical_lost", "normal_lost", "unknown"))
+
+
+def unavailable_trace_health(reason: str) -> dict[str, object]:
+    return {
+        "ingress": diagnostic_section(_TRACE_INGRESS_DEFAULTS, reason=reason),
+        "durable": diagnostic_section(_TRACE_DURABLE_DEFAULTS, reason=reason),
+    }
+
+
+def _durable_performance_values(source: object) -> dict[str, int] | None:
+    if isinstance(source, dict) and all(type(source.get(key)) is int and source[key] >= 0 for key in _TRACE_DURABLE_DEFAULTS):
+        return {key: source[key] for key in _TRACE_DURABLE_DEFAULTS}
+    return None
 
 
 class BreadcrumbDurableSpool:
@@ -1405,6 +1425,14 @@ class BreadcrumbDurableSpool:
                 )
                 self.__shutdown_incomplete = True
             return False
+
+    def performance_health_values(self) -> dict[str, int] | str:
+        if not self.__lock.acquire(False):
+            return "durable_spool_busy"
+        try:
+            return _durable_performance_values(self.__health) or "durable_health_incomplete"
+        finally:
+            self.__lock.release()
 
     def snapshot(self) -> Dict[str, Any]:
         with self.__lock:
@@ -3062,122 +3090,54 @@ class BreadcrumbTraceCollector:
 
     def performance_diagnostic_health_snapshot(self) -> Dict[str, Any]:
         """Return fixed trace counters without waiting for collector locks."""
-        def timestamp() -> str:
-            return datetime.now(timezone.utc).isoformat()
-
-        def unavailable(fields: tuple[str, ...], reason: str) -> Dict[str, Any]:
-            result = {"known": False, "sample_started_at_utc": None}
-            result.update({field: False if field == "pending_known" else None for field in fields})
-            result.update({"sampled_at_utc": timestamp(), "reason": reason})
-            return result
-
-        ingress_fields = (
-            "pending_known", "critical_pending", "normal_pending", "critical_rejected",
-            "normal_rejected", "unresolved",
-        )
-        durable_fields = (
-            "accepted", "written", "lost", "critical_lost", "normal_lost", "unknown",
-        )
-
-        def durable_values(source: object) -> Optional[Dict[str, int]]:
-            if not isinstance(source, dict) or any(
-                    type(source.get(field)) is not int or source[field] < 0
-                    for field in durable_fields):
-                return None
-            return {field: source[field] for field in durable_fields}
-
-        ingress_started = timestamp()
-        try:
-            collector_acquired = self.__lock.acquire(False)
-        except Exception:
-            collector_acquired = False
-        if not collector_acquired:
-            ingress = unavailable(ingress_fields, "collector_busy")
-        else:
+        def ingress_values() -> dict[str, object] | str:
             try:
-                rejected_values = []
+                rejected = []
                 for counter in (self.__critical_ingress_rejected_count, self.__normal_ingress_rejected_count):
-                    counter_lock = counter.get_lock()
-                    if not counter_lock.acquire(False):
-                        raise BlockingIOError("rejection counter busy")
+                    lock = counter.get_lock()
+                    if not lock.acquire(False):
+                        return "shared_counter_busy"
                     try:
-                        rejected_values.append(max(0, int(counter.value)))
+                        rejected.append(max(0, int(counter.value)))
                     finally:
-                        counter_lock.release()
-                ingress = {
-                    "known": True,
-                    "pending_known": False,
-                    "critical_pending": None,
-                    "normal_pending": None,
-                    "critical_rejected": rejected_values[0],
-                    "normal_rejected": rejected_values[1],
-                    "unresolved": max(0, int(self.__ingress_unresolved)),
-                    "sample_started_at_utc": ingress_started,
-                    "sampled_at_utc": timestamp(),
-                    "reason": "pending_counters_not_sampled",
-                }
+                        lock.release()
+                return dict(critical_rejected=rejected[0], normal_rejected=rejected[1],
+                            unresolved=max(0, int(self.__ingress_unresolved)))
             except BlockingIOError:
-                ingress = unavailable(ingress_fields, "shared_counter_busy")
-                ingress["sample_started_at_utc"] = ingress_started
+                return "shared_counter_busy"
             except Exception:
-                ingress = unavailable(ingress_fields, "counter_read_failed")
-                ingress["sample_started_at_utc"] = ingress_started
-            finally:
-                self.__lock.release()
+                return "counter_read_failed"
 
-        durable_started = timestamp()
-        try:
-            lifecycle_lock = self.__durable_lifecycle_lock
-            lifecycle_acquired = lifecycle_lock.acquire(False)
-        except Exception:
-            lifecycle_acquired = False
-        if not lifecycle_acquired:
-            durable = unavailable(durable_fields, "durable_lifecycle_busy")
-        else:
+        def durable_values() -> dict[str, int] | str:
             try:
-                spool = self.__durable_spool
-                if spool is None:
-                    collector_acquired = self.__lock.acquire(False)
-                    if not collector_acquired:
-                        durable = unavailable(durable_fields, "collector_busy")
-                    else:
-                        try:
-                            cached = self.__durable_last_snapshot
-                            values = durable_values(cached)
-                            if values is None:
-                                durable = unavailable(durable_fields, "durable_cache_incomplete")
-                            else:
-                                durable = {"known": True, **values}
-                                durable.update({
-                                    "sample_started_at_utc": durable_started,
-                                    "sampled_at_utc": timestamp(), "reason": None,
-                                })
-                        finally:
-                            self.__lock.release()
-                else:
-                    spool_lock = getattr(spool, "_BreadcrumbDurableSpool__lock", None)
-                    if spool_lock is None or not spool_lock.acquire(False):
-                        durable = unavailable(durable_fields, "durable_spool_busy")
-                    else:
-                        try:
-                            health = getattr(spool, "_BreadcrumbDurableSpool__health", None)
-                            values = durable_values(health)
-                            if values is None:
-                                durable = unavailable(durable_fields, "durable_health_incomplete")
-                            else:
-                                durable = {"known": True, **values}
-                                durable.update({
-                                    "sample_started_at_utc": durable_started,
-                                    "sampled_at_utc": timestamp(), "reason": None,
-                                })
-                        finally:
-                            spool_lock.release()
+                if self.__durable_spool is not None:
+                    return self.__durable_spool.performance_health_values()
+                return try_observe(self.__lock, lambda: (
+                    _durable_performance_values(self.__durable_last_snapshot) or "durable_cache_incomplete"
+                )) or "collector_busy"
             except Exception:
-                durable = unavailable(durable_fields, "durable_read_failed")
-            finally:
-                lifecycle_lock.release()
+                return "durable_read_failed"
 
-        return {"ingress": ingress, "durable": durable}
+        def sampled(
+                lock: ObservationLock, read: Callable[[], Mapping[str, object] | str],
+                defaults: Mapping[str, object], busy: str, partial_reason: str | None = None,
+        ) -> dict[str, object]:
+            started = utc_sample_time()
+            values = try_observe(lock, read)
+            known = isinstance(values, dict)
+            if not known and (partial_reason is None or values is None):
+                started = None
+            return diagnostic_section(
+                dict(defaults, **values) if known else defaults, known=known, started=started, sampled=utc_sample_time(),
+                reason=partial_reason if known else values or busy,
+            )
+
+        return {
+            "ingress": sampled(self.__lock, ingress_values, _TRACE_INGRESS_DEFAULTS,
+                               "collector_busy", "pending_counters_not_sampled"),
+            "durable": sampled(self.__durable_lifecycle_lock, durable_values, _TRACE_DURABLE_DEFAULTS,
+                               "durable_lifecycle_busy"),
+        }
 
     def wait_for_ingress(self, timeout: float = 1.0) -> bool:
         """Wait for the parent drainer to observe currently queued records."""

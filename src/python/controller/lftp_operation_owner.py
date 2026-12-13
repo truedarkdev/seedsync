@@ -57,6 +57,22 @@ class LftpStatusResult(NamedTuple):
     positive: bool = False
 
 
+def complete_membership_states(
+        statuses: list[LftpJobStatus] | None, census: object, origin: object, epoch: int,
+) -> Iterator[LftpJobStatus.State | None] | None:
+    """Bind the same native census and exact rows used by transfer authority."""
+    if (not isinstance(census, tuple) or len(census) != 5 or census[1] is not True or census[2] is not True
+            or census[3] != epoch or not isinstance(origin, dict) or origin.get("epoch") != epoch
+            or origin.get("poll") != census[4] or origin.get("statuses") is not statuses
+            or origin.get("membership_census") is not census):
+        return None
+    rows = census[0]
+    if not isinstance(rows, tuple) or not isinstance(statuses, list) or len(rows) != len(statuses):
+        return None
+    return (row[5] if isinstance(row, tuple) and len(row) == 7
+            and row[0] == status.file_id and row[5] is status.state else None for row, status in zip(rows, statuses))
+
+
 def poll_lftp_status(backend, *, private_census: bool, command_correlation: str | None,
                      observe: Callable[..., None] | None) -> LftpStatusResult:
     """Capture status and positive/membership evidence in the same transport turn."""

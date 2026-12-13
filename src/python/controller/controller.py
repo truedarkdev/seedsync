@@ -152,7 +152,7 @@ from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProce
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents,
-    lftp_executor_exception_family, poll_lftp_status,
+    complete_membership_states, lftp_executor_exception_family, poll_lftp_status,
 )
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
@@ -170,6 +170,7 @@ from . import queue_staging
 from .queue_staging import QueueStagingLeaf
 from .pending_completion_floor import PendingCompletionProgress
 from .memory_monitor import ControllerMemoryMonitor
+from .runtime_diagnostics import runtime_counts, sample_memory_and_performance, status_counts
 from .ownership_census import (
     OwnershipRoot, build_ownership_census, disabled_ownership_census,
     ownership_failure_kind, release_ownership_census_working_memory, snapshot_container,
@@ -571,7 +572,6 @@ def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand
 
 
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
-_PERFORMANCE_DIAGNOSTIC_STATUS_SCAN_LIMIT = 10000
 
 _LFTP_EXECUTOR_TRACE_CATEGORY = "transfer.lftp.executor"
 _LFTP_EXECUTOR_TRACE_SCHEMA = "lftp.executor.v1"
@@ -12223,42 +12223,12 @@ class Controller:
 
         self.__requeue_deferred_commands(deferred_commands)
 
-    def __log_memory_usage(self):
-        with self.__model_lock:
-            model_file_count = self.__model.file_count
-
-        self.__memory_monitor.log_if_due(
-            model_file_count=model_file_count,
-            downloaded_file_count=len(self.__persist.downloaded_file_names),
-            extracted_file_count=len(self.__persist.extracted_file_names),
-            stopped_file_count=len(self.__persist.stopped_file_names),
-            active_download_count=len(self.__active_downloading_file_names),
-            active_extract_count=len(self.__active_extracting_file_names),
-            active_command_count=len(self.__command_processes)
+    def __log_memory_usage(self) -> None:
+        sample_memory_and_performance(
+            self.__memory_monitor, getattr(self.__context, "performance_diagnostics", None),
+            self.__model_lock, lambda: self.__model, self.__persist, self.__path_pairs_by_id,
+            self.__active_downloading_file_names, self.__active_extracting_file_names, self.__command_processes,
         )
-        # This is deliberately independent of the legacy memory log interval.
-        # The collector's own bounded interval keeps procfs reads cheap and any
-        # diagnostic failure is isolated from the controller loop.
-        try:
-            self.__context.performance_diagnostics.sample_if_due(self.__performance_diagnostics_gauges)
-        except Exception:
-            pass
-
-    def __performance_diagnostics_gauges(self) -> dict[str, int]:
-        """Read existing ownership counts only when a diagnostics sample is due."""
-        with self.__model_lock:
-            model_root_count = self.__model.file_count
-            model_listener_count = self.__model.listener_count
-            model_tree_file_count = self.__model.tree_file_count
-        return {
-            "model_root_count": model_root_count,
-            "model_tree_file_count": model_tree_file_count,
-            "model_listener_count": model_listener_count,
-            "path_pair_count": len(self.__path_pairs_by_id),
-            "active_download_count": len(self.__active_downloading_file_names),
-            "active_extract_count": len(self.__active_extracting_file_names),
-            "active_command_count": len(self.__command_processes),
-        }
 
     def __retry_move_authority_details(
             self, file: ModelFile, evidence: RetryMoveCollisionEvidence, renewal: Optional[RetryMoveCensus],
@@ -12334,153 +12304,53 @@ class Controller:
             getattr(self, "_Controller__work_state_lock", None), self.__held_retry_move_claim,
         )
 
+    def __complete_lftp_membership_states(
+            self, statuses: list[LftpJobStatus] | None,
+    ) -> Iterator[LftpJobStatus.State | None] | None:
+        return complete_membership_states(
+            statuses, getattr(self, "_Controller__private_status_census_snapshot", None),
+            getattr(self, "_Controller__status_diagnostic_snapshot", None),
+            getattr(self, "_Controller__progress_publication_epoch", 0),
+        )
+
     def _has_current_complete_lftp_membership(self, statuses: Optional[list[LftpJobStatus]]) -> bool:
-        """Require the real adapter's same-epoch census for a native membership claim."""
-        census = getattr(self, "_Controller__private_status_census_snapshot", None)
-        origin = getattr(self, "_Controller__status_diagnostic_snapshot", None)
-        epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
-        if not isinstance(census, tuple) or len(census) != 5 or census[1] is not True or census[2] is not True or \
-                census[3] != epoch or not isinstance(origin, dict) or origin.get("epoch") != epoch or \
-                origin.get("poll") != census[4] or origin.get("statuses") is not statuses or \
-                origin.get("membership_census") is not census:
-            return False
-        rows = census[0]
-        if not isinstance(rows, tuple) or not isinstance(statuses, list) or len(rows) != len(statuses):
-            return False
-        return all(isinstance(row, tuple) and len(row) == 7 and row[0] == status.file_id and row[5] is status.state
-                   for row, status in zip(rows, statuses))
+        states = Controller.__complete_lftp_membership_states(self, statuses)
+        return states is not None and all(state is not None for state in states)
 
     def get_performance_diagnostic_runtime_counts(self) -> dict[str, object]:
-        """Return independently sampled, nonblocking controller counts."""
-        def timestamp() -> str:
-            return datetime.now(timezone.utc).isoformat()
-
-        def unknown(fields: tuple[str, ...], reason: str, started: Optional[str] = None) -> dict[str, object]:
-            return {
-                "known": False, **{field: None for field in fields},
-                "sample_started_at_utc": started, "sampled_at_utc": timestamp(),
-                "reason": reason,
-            }
-
-        def sample(lock: object, fields: tuple[str, ...], reader: Callable[[], object],
-                   busy_reason: str) -> dict[str, object]:
-            started = timestamp()
-            try:
-                acquired = lock is not None and lock.acquire(False)
-            except Exception:
-                acquired = False
-            if not acquired:
-                return unknown(fields, busy_reason)
-            try:
-                values = reader()
-                if isinstance(values, str):
-                    return unknown(fields, values, started)
-                if not isinstance(values, dict):
-                    return unknown(fields, "read_failed", started)
-                return {
-                    "known": True, **values, "sample_started_at_utc": started,
-                    "sampled_at_utc": timestamp(), "reason": None,
-                }
-            except Exception:
-                return unknown(fields, "read_failed", started)
-            finally:
-                lock.release()
-
-        queue = self.__command_queue
-        command_queue = sample(
-            getattr(queue, "mutex", None), ("queued",),
-            lambda: {"queued": max(0, len(queue.queue))}, "queue_busy",
-        )
-
-        work_state_lock = getattr(self, "_Controller__work_state_lock", None)
-
-        def read_dispatch() -> object:
-            deferred = getattr(self, "_Controller__deferred_queue_intents", None)
-            command_dispatches = getattr(self, "_Controller__pending_command_dispatch_file_ids", None)
-            if not isinstance(deferred, dict) or not isinstance(command_dispatches, set):
+        def dispatch() -> tuple[int, ...] | str:
+            intents = getattr(self, "_Controller__deferred_queue_intents", None)
+            commands = getattr(self, "_Controller__pending_command_dispatch_file_ids", None)
+            if not isinstance(intents, dict) or not isinstance(commands, set):
                 return "dispatch_state_unavailable"
-            return {
-                "pending_queue_dispatches": len(self.__pending_queues),
-                "deferred_queue_intents": len(deferred),
-                "pending_command_dispatches": len(command_dispatches),
-            }
+            return len(self.__pending_queues), len(intents), len(commands)
 
-        dispatch = sample(
-            work_state_lock,
-            ("pending_queue_dispatches", "deferred_queue_intents", "pending_command_dispatches"),
-            read_dispatch, "work_state_busy",
-        )
+        def status() -> tuple[int, ...] | str:
+            lftp = getattr(self, "_Controller__lftp", None)
+            return status_counts(
+                getattr(self, "_Controller__last_lftp_statuses", None), getattr(self, "_Controller__lftp_status_cache_expires_at", None),
+                getattr(lftp, "last_status_poll_healthy", False) is True and
+                getattr(self, "_Controller__lftp_status_poll_retry_active", None) is False,
+                getattr(self, "_Controller__lftp_idle_status_authoritative", None) is True,
+                self.__lftp_owner.status_future is not None, self.__complete_lftp_membership_states,
+            )
 
-        def read_active_commands() -> object:
-            active = getattr(self, "_Controller__command_processes", None)
-            return {"count": len(active)} if isinstance(active, CommandProcesses) else "active_commands_unavailable"
+        def commands() -> tuple[int, ...] | str:
+            processes = getattr(self, "_Controller__command_processes", None)
+            return (len(processes),) if isinstance(processes, CommandProcesses) else "active_commands_unavailable"
 
-        active_commands = sample(
-            getattr(self, "_Controller__command_flow_lock", None), ("count",),
-            read_active_commands, "command_state_busy",
-        )
-
-        def read_lftp_status() -> object:
-            statuses = getattr(self, "_Controller__last_lftp_statuses", None)
-            expires_at = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
-            if getattr(getattr(self, "_Controller__lftp", None), "last_status_poll_healthy", False) is not True:
-                return "status_unhealthy"
-            if getattr(self, "_Controller__lftp_status_poll_retry_active", None) is not False:
-                return "status_unhealthy"
-            # The controller stops polling an idle owner until work or a
-            # lifecycle change invalidates its complete empty census.
-            idle_empty = getattr(self, "_Controller__lftp_idle_status_authoritative", None) is True and statuses == []
-            if not idle_empty and (not isinstance(expires_at, datetime) or expires_at <= datetime.now()):
-                return "status_cache_expired_or_missing"
-            if self.__lftp_owner.status_future is not None:
-                return "status_poll_inflight_or_unharvested"
-            if not isinstance(statuses, list):
-                return "status_cache_unavailable"
-            if len(statuses) > _PERFORMANCE_DIAGNOSTIC_STATUS_SCAN_LIMIT:
-                return "status_count_scan_limit_exceeded"
-            if not self._has_current_complete_lftp_membership(statuses):
-                return "status_membership_incomplete"
-            return {
-                "queued": sum(status.state == LftpJobStatus.State.QUEUED for status in statuses),
-                "running": sum(status.state == LftpJobStatus.State.RUNNING for status in statuses),
-            }
-
-        lftp_status = sample(
-            work_state_lock, ("queued", "running"), read_lftp_status, "work_state_busy",
-        )
-
-        def read_lftp_operations() -> object:
-            if getattr(self, "_Controller__started", None) is not True or \
-                    self.__lftp_owner.closing is not False:
+        def operations() -> tuple[int, ...] | str:
+            if getattr(self, "_Controller__started", None) is not True or self.__lftp_owner.closing is not False:
                 return "lftp_owner_unavailable"
-            reconfigure = getattr(self, "_Controller__lftp_reconfigure_requested", None)
-            if type(reconfigure) is not bool:
-                return "lftp_registry_unavailable"
-            # The registry retains completed futures until the controller
-            # harvests them. Stop can stay registered until its callback settles.
-            return {"count": self.__lftp_owner.operation_count() + int(reconfigure)}
+            requested = getattr(self, "_Controller__lftp_reconfigure_requested", None)
+            return ((self.__lftp_owner.operation_count() + int(requested),) if type(requested) is bool
+                    else "lftp_registry_unavailable")
 
-        operation_fields = ("count",)
-        persist = getattr(self, "_Controller__persist", None)
-        if isinstance(persist, ControllerPersist):
-            # Match the controller tick's lock order. Hold its transaction
-            # through the reconfigure flag read so consuming a request and
-            # registering its submitted operation cannot look like idle.
-            with persist.try_state_transaction() as acquired:
-                lftp_operations = sample(
-                    getattr(self, "_Controller__lftp_reconfigure_lock", None),
-                    operation_fields, read_lftp_operations, "lftp_reconfigure_busy",
-                ) if acquired else unknown(operation_fields, "lftp_registry_busy")
-        else:
-            lftp_operations = unknown(operation_fields, "lftp_registry_unavailable")
-
-        return {
-            "command_queue": command_queue,
-            "dispatch": dispatch,
-            "active_commands": active_commands,
-            "lftp_status": lftp_status,
-            "lftp_operations": lftp_operations,
-        }
+        return runtime_counts(
+            self.__command_queue, getattr(self, "_Controller__work_state_lock", None),
+            getattr(self, "_Controller__command_flow_lock", None), dispatch, status, commands,
+            getattr(self, "_Controller__persist", None), getattr(self, "_Controller__lftp_reconfigure_lock", None), operations,
+        )
 
     def get_memory_ownership_census(self) -> dict[str, object]:
         """Return an on-demand, bounded, privacy-safe ownership census."""

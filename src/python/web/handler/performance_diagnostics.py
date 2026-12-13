@@ -7,6 +7,7 @@ import bottle
 from bottle import HTTPResponse
 
 from common import Context, overrides
+from common.breadcrumb_trace import unavailable_trace_health
 from controller import Controller
 from ..web_app import IHandler, WebApp
 
@@ -57,9 +58,9 @@ class PerformanceDiagnosticsHandler(IHandler):
             try:
                 payload["trace_health"] = health_snapshot()
             except Exception:
-                payload["trace_health"] = self.__unknown_trace_health("snapshot_failed")
+                payload["trace_health"] = unavailable_trace_health("snapshot_failed")
         else:
-            payload["trace_health"] = self.__unknown_trace_health("collector_unavailable")
+            payload["trace_health"] = unavailable_trace_health("collector_unavailable")
         subject = bottle.request.query.get("retry_move_subject")
         if subject is not None and payload.get("enabled") is True:
             if re.fullmatch(r"[a-f0-9]{64}", subject) is None:
@@ -72,22 +73,6 @@ class PerformanceDiagnosticsHandler(IHandler):
                                                "incarnation": None, "claim_token": None,
                                                "sampled_at_utc": None}
         return self.__json_response(payload)
-
-    @staticmethod
-    def __unknown_trace_health(reason: str) -> dict[str, object]:
-        fields = {
-            "ingress": ("pending_known", "critical_pending", "normal_pending", "critical_rejected",
-                        "normal_rejected", "unresolved"),
-            "durable": ("accepted", "written", "lost", "critical_lost", "normal_lost", "unknown"),
-        }
-        return {
-            section: {
-                "known": False,
-                **{field: False if field == "pending_known" else None for field in section_fields},
-                "sample_started_at_utc": None, "sampled_at_utc": None, "reason": reason,
-            }
-            for section, section_fields in fields.items()
-        }
 
     def __reset(self) -> HTTPResponse:
         self.__context.performance_diagnostics.reset()

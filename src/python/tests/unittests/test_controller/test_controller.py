@@ -14907,15 +14907,45 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__log_memory_usage()
 
-        self.controller._Controller__memory_monitor.log_if_due.assert_called_once_with(
-            model_file_count=3,
-            downloaded_file_count=2,
-            extracted_file_count=1,
-            stopped_file_count=3,
-            active_download_count=1,
-            active_extract_count=2,
-            active_command_count=2
-        )
+        log = self.controller._Controller__memory_monitor.log_if_due
+        log.assert_called_once()
+        self.assertEqual((3, 2, 1, 3, 1, 2, 2), log.call_args.args[0]())
+
+    def test_due_memory_log_and_performance_share_one_model_count_read(self):
+        from controller.memory_monitor import ControllerMemoryMonitor
+
+        controller = self.controller
+        now = [0]
+        enabled = [False]
+        logger, sampler = MagicMock(), MagicMock()
+        sampler.sample.return_value = {}
+        monitor = ControllerMemoryMonitor(logger, time_fn=lambda: now[0])
+        diagnostics = PerformanceDiagnosticsCollector(lambda: enabled[0], sampler=sampler, monotonic_fn=lambda: now[0])
+        controller._Controller__memory_monitor = monitor
+        controller._Controller__context.performance_diagnostics = diagnostics
+        model = controller._Controller__model
+        model.tree_file_count, model.listener_count = 11, 2
+        with patch.object(type(model), "file_count", new_callable=PropertyMock, create=True, return_value=7) as root_count:
+            controller._Controller__log_memory_usage()
+            root_count.assert_not_called()
+            sampler.sample.assert_not_called()
+            enabled[0], now[0] = True, 400
+            controller._Controller__log_memory_usage()
+            now[0] += 1
+            controller._Controller__log_memory_usage()
+        root_count.assert_called_once_with()
+        logger.info.assert_called_once()
+        self.assertEqual(7, logger.info.call_args.args[1])
+        self.assertEqual(7, diagnostics.snapshot()["samples"][0]["gauges"]["model_root_count"])
+        self.assertEqual(11, diagnostics.snapshot()["samples"][0]["gauges"]["model_tree_file_count"])
+        registry = controller._Controller__pending_queues
+        before = tuple(registry), set(controller._Controller__persist.downloaded_file_names)
+        now[0] = 900
+        with patch.object(type(model), "file_count", new_callable=PropertyMock, create=True, side_effect=OSError):
+            controller._Controller__log_memory_usage()
+        self.assertEqual(before, (tuple(registry), controller._Controller__persist.downloaded_file_names))
+        self.assertIsNone(diagnostics.snapshot()["samples"][-1]["gauges"]["model_root_count"])
+        self.assertEqual(0, diagnostics.snapshot()["samples"][-1]["gauges"]["active_download_count"])
 
     def test_snapshot_counter_only_advances_for_actual_full_snapshot_registration(self):
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)

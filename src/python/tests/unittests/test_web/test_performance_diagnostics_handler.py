@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from queue import Queue
 from threading import Condition, Event, Lock, RLock, Thread
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsCollector
 from common.breadcrumb_trace import BreadcrumbDurableSpool
@@ -121,6 +121,20 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertFalse(counts["dispatch"]["known"])
         self.assertFalse(counts["active_commands"]["known"])
 
+    def test_dispatch_and_status_share_the_work_state_read_with_independent_failures(self):
+        controller = _controller()
+        work_lock = MagicMock(wraps=controller._Controller__work_state_lock)
+        controller._Controller__work_state_lock = work_lock
+        controller._Controller__lftp = MagicMock()
+        with patch.object(type(controller._Controller__lftp), "last_status_poll_healthy", new_callable=PropertyMock,
+                          create=True, side_effect=OSError("health unavailable")):
+            counts = controller.get_performance_diagnostic_runtime_counts()
+        work_lock.acquire.assert_called_once_with(False)
+        work_lock.release.assert_called_once_with()
+        self.assertTrue(counts["dispatch"]["known"])
+        self.assertEqual("read_failed", counts["lftp_status"]["reason"])
+        self.assertIsNone(counts["lftp_status"]["running"])
+
     def test_lftp_operations_do_not_report_idle_during_owner_contention_or_teardown(self):
         controller = _controller()
         for lock, reason in (
@@ -226,6 +240,38 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller.request_lftp_reconfigure()
         self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
         self.assertEqual("status_cache_expired_or_missing", status()["reason"])
+
+    def test_status_count_budget_does_not_limit_transfer_membership_authority(self):
+        controller = _controller()
+        controller._Controller__lftp = SimpleNamespace(last_status_poll_healthy=True)
+        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        statuses = [
+            LftpJobStatus(index, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, f"peer-{index}", "")
+            for index in range(10_001)
+        ]
+        rows = tuple((status.file_id, None, None, None, status.type, status.state, None) for status in statuses)
+        controller._Controller__last_lftp_statuses = statuses
+        controller._Controller__progress_publication_epoch = 4
+        census = (rows, True, True, 4, "large-poll")
+        controller._Controller__private_status_census_snapshot = census
+        controller._Controller__status_diagnostic_snapshot = {
+            "statuses": statuses, "poll": "large-poll", "epoch": 4, "membership_census": census,
+        }
+        counts = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        self.assertEqual("status_count_scan_limit_exceeded", counts["reason"])
+        self.assertIsNone(counts["queued"])
+        self.assertIsNone(counts["running"])
+        self.assertTrue(controller._has_current_complete_lftp_membership(statuses))
+        origin = controller._Controller__status_diagnostic_snapshot
+        origin["statuses"] = list(statuses)
+        self.assertFalse(controller._has_current_complete_lftp_membership(statuses))
+        origin["statuses"] = statuses
+        origin.pop("membership_census")
+        self.assertFalse(controller._has_current_complete_lftp_membership(statuses))
+        invalid = ((rows[0][:-1], *rows[1:]), True, True, 4, "large-poll")
+        origin["membership_census"] = invalid
+        controller._Controller__private_status_census_snapshot = invalid
+        self.assertFalse(controller._has_current_complete_lftp_membership(statuses))
 
 
 class TestPerformanceDiagnosticsHandler(unittest.TestCase):
