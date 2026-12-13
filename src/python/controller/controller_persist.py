@@ -113,6 +113,12 @@ class ControllerPersist(Persist):
         self.__write_file(file_path, folder)
         return folder
 
+    def write_current_folder_intent(
+            self, file_path: str, folder: FolderIntentWrite, current: Callable[[], bool],
+    ) -> FolderIntentWrite | None:
+        """Publish only while the caller's causal revision still owns the edit."""
+        return folder if self.__write_file(file_path, folder, current=current) else None
+
     def try_folder_intent_write(
             self, file_path: str, folder: FolderIntentWrite,
             permit: Callable[[Callable[[], bool]], bool],
@@ -149,10 +155,13 @@ class ControllerPersist(Persist):
     def __write_file(
             self, file_path: str, folder: FolderIntentWrite | None = None,
             permit: Callable[[Callable[[], bool]], bool] | None = None,
+            *, current: Callable[[], bool] | None = None,
     ) -> bool:
         file_path = os.path.abspath(file_path)
         destination = os.path.normcase(file_path)
         while True:
+            if current is not None and not current():
+                return False
             with self.state_transaction():
                 order = next(self.__write_order)
                 published = self.__replacements.get(destination, _NO_REPLACEMENT).unjoined_folders
@@ -171,12 +180,19 @@ class ControllerPersist(Persist):
                         if order <= previous.order or published != previous.unjoined_folders:
                             break
                     self._backup_before_replace(file_path)
+                    superseded = False
 
                     def replace_current() -> bool:
+                        nonlocal superseded
                         if not self.__replace_lock.acquire(blocking=permit is None):
                             return False
                         try:
                             if previous is not self.__replacements.get(destination, _NO_REPLACEMENT):
+                                return False
+                            # A newer revision that starts after this decision can only
+                            # publish after this replacement releases the persistence lock.
+                            if current is not None and not current():
+                                superseded = True
                                 return False
                             os.replace(prepared, file_path)
                             self.__replacements[destination] = _PersistReplacement(order, pending)
@@ -188,6 +204,8 @@ class ControllerPersist(Persist):
                         return permit(replace_current)
                     if replace_current():
                         return True
+                    if superseded:
+                        return False
 
     @staticmethod
     def _read_string_set(value: object, field_name: str) -> set[str]:

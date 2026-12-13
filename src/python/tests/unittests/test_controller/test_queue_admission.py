@@ -4,9 +4,10 @@ import pytest
 
 from common.exclude_patterns import ExactPathExclusion
 from controller.queue_admission import (
-    QueueCollisionObservation, QueueRoute, QueueStagingAuthority, QueueSubmission, bind_queue_transport,
+    QueueCollisionObservation, QueueRoute, QueueStagingAuthority, QueueSubmission,
     invoke_queue, observe_queue_collision, plan_queue,
 )
+from controller.queue_dispatch import QueueTransfer
 from controller.startup_resume import FileResumePermission
 from lftp import LftpError
 from transfer import RcloneTransferError
@@ -91,9 +92,9 @@ def test_transport_refusal_keeps_parked_proof_before_stage(parked_status, stage_
     calls = Mock()
     calls.parked.return_value = parked_status
     calls.staged.return_value = stage_status
-    send = bind_queue_transport(
-        calls.backend, "selected", True, "/remote", "/staging", "",
-        asynchronous=True, source_identity=None, permission=FileResumePermission.NONE,
+    transfer = QueueTransfer("selected", True, "/remote", "/staging", None, FileResumePermission.NONE, True)
+    send = transfer.bind(
+        calls.backend, "",
         check_parked=calls.parked if parked_status else None,
         check_staged=calls.staged if stage_status else None,
     )
@@ -124,11 +125,8 @@ def test_transport_refusal_keeps_parked_proof_before_stage(parked_status, stage_
 @pytest.mark.parametrize("exclusions", (None, "", []))
 def test_transport_emits_only_applicable_backend_options(asynchronous, is_dir, permission, identity, options, exclusions):
     backend, recorder = Mock(), Mock()
-    send = bind_queue_transport(
-        backend, "selected", is_dir, None, "/staging", exclusions,
-        asynchronous=asynchronous, source_identity=identity, permission=permission,
-        trace_flow_id="flow", diagnostic_recorder=recorder,
-    )
+    transfer = QueueTransfer("selected", is_dir, None, "/staging", identity, permission, asynchronous)
+    send = transfer.bind(backend, exclusions, trace_flow_id="flow", diagnostic_recorder=recorder)
 
     assert send() is backend.queue.return_value
     if asynchronous:
@@ -142,10 +140,8 @@ def test_transport_binds_exact_exclusions_but_checks_authority_at_send():
     exclusions = ["*.tmp", ExactPathExclusion("nested/retained.bin")]
     expected = exclusions.copy()
     parked = Mock(return_value=QueueStagingAuthority.CURRENT)
-    send = bind_queue_transport(
-        backend, "selected", True, "/remote", "/staging", exclusions,
-        asynchronous=True, source_identity=None, permission=FileResumePermission.NONE, check_parked=parked,
-    )
+    transfer = QueueTransfer("selected", True, "/remote", "/staging", None, FileResumePermission.NONE, True)
+    send = transfer.bind(backend, exclusions, check_parked=parked)
     exclusions.clear()
     parked.return_value = QueueStagingAuthority.CHANGED
 

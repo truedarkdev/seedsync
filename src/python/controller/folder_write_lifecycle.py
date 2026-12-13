@@ -102,13 +102,14 @@ class FolderWrites(Generic[Launch, Waiter]):
 
     def schedule(self, launch: Launch, target: str, edit: FolderIntentWrite, *,
                  kind: FolderWriteKind = FolderWriteKind.QUEUE, command: Waiter | None = None,
-                 custody: Callable[[], bool] | None = None) -> bool:
+                 custody: Callable[[], bool] | None = None,
+                 can_publish: Callable[[], bool] | None = None) -> bool:
         if self._closing or edit.file_id in self._pending:
             return False
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="seedsync-folder-persist")
         try:
-            future = self._executor.submit(self._write_folder_record, target, edit, custody)
+            future = self._executor.submit(self._write_folder_record, target, edit, custody, can_publish)
         except RuntimeError:
             self._warn("Could not schedule folder restart intent")
             return False
@@ -117,7 +118,8 @@ class FolderWrites(Generic[Launch, Waiter]):
         future.add_done_callback(lambda _: self._wake())
         return True
 
-    def _write_folder_record(self, target: str, edit: FolderIntentWrite, custody: Callable[[], bool] | None
+    def _write_folder_record(self, target: str, edit: FolderIntentWrite, custody: Callable[[], bool] | None,
+                             can_publish: Callable[[], bool] | None,
                              ) -> tuple[FolderIntentWrite | None, bool]:
         def current() -> bool:
             try:
@@ -127,9 +129,10 @@ class FolderWrites(Generic[Launch, Waiter]):
 
         if not current():
             return None, False
-        receipt = self._persist.write_folder_intent(target, edit)
+        receipt = self._persist.write_folder_intent(target, edit) if can_publish is None else \
+            self._persist.write_current_folder_intent(target, edit, can_publish)
         # A failed second check must still settle the exact on-disk edit.
-        return receipt, current()
+        return receipt, receipt is not None and current()
 
     def _save_correction(self, target: str) -> Future[None]:
         assert self._executor is not None

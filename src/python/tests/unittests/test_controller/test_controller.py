@@ -8943,6 +8943,33 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.queue.assert_called_once()
 
+    def test_queue_replies_once_if_preflight_loses_its_dispatch_revision(self):
+        controller = self.controller
+        file = ModelFile("superseded", False)
+        file.remote_size = 10
+        controller._Controller__model.get_file.return_value = file
+        registry = controller._Controller__pending_queues
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        original_exclusions = controller._Controller__transfer_exclude_patterns
+        replacements = []
+
+        def reenter_queue_evidence(*args, **kwargs):
+            replacement = PendingQueueDispatch(time.monotonic(), operation_sequence=registry.next_sequence(file.file_id))
+            registry.admit(file.file_id, replacement)
+            replacements.append(replacement)
+            return original_exclusions(*args, **kwargs)
+
+        with patch.object(controller, "_Controller__transfer_exclude_patterns", side_effect=reenter_queue_evidence):
+            controller.queue_command(command)
+            controller._Controller__process_commands()
+            controller._Controller__process_commands()
+        callback.on_failure.assert_called_once_with("Transfer is still pending or active; Queue was rejected", 409)
+        callback.on_success.assert_not_called()
+        self.assertIs(registry[file.file_id], replacements[0])
+        controller._Controller__lftp.queue.assert_not_called()
+
     def test_process_commands_queue_failed_dispatch_does_not_fence_retry(self):
         file = ModelFile("retry", False)
         file.remote_size = 10
@@ -20017,6 +20044,9 @@ class TestController(unittest.TestCase):
     def test_initial_manual_queue_rechecks_joined_scan_at_dispatch_reservation(self):
         self._exercise_initial_queue_scan_join("newer_local_scan_during_preflight")
 
+    def test_joined_queue_replies_once_when_its_revision_is_superseded_inside_the_scan_fence(self):
+        self._exercise_initial_queue_scan_join("superseded_dispatch")
+
     def test_expired_joined_queue_waiter_preserves_fresh_duplicate(self):
         self._exercise_initial_queue_scan_join("expired_joined_waiter_with_fresh_duplicate")
 
@@ -20291,6 +20321,33 @@ class TestController(unittest.TestCase):
             source = controller._Controller__current_local_root_scan_proof(accepted, allow_reconciled=True)
             self.assertIsNotNone(source)
             self.assertEqual((local.session_token, expected_local_generation), source[1:])
+            if interrupt == "superseded_dispatch":
+                native_reserve = controller._Controller__reserve_joined_queue_launch
+                registry = controller._Controller__pending_queues
+                replacements = []
+
+                def reenter_reservation(file, joined, reserve):
+                    def replace_then_reserve():
+                        self.assertTrue(local.root_scan_admission_lock._is_owned())
+                        self.assertTrue(remote.root_scan_admission_lock._is_owned())
+                        replacement = PendingQueueDispatch(
+                            time.monotonic(), operation_sequence=registry.next_sequence(file.file_id),
+                        )
+                        registry.admit(file.file_id, replacement)
+                        replacements.append(replacement)
+                        return reserve()
+
+                    return native_reserve(file, joined, replace_then_reserve)
+
+                with patch.object(controller, "_Controller__reserve_joined_queue_launch", side_effect=reenter_reservation):
+                    controller._Controller__process_commands()
+                    controller._Controller__process_commands()
+                callback.on_failure.assert_called_once_with("Transfer is still pending or active; Queue was rejected", 409)
+                callback.on_success.assert_not_called()
+                self.assertIs(registry[file.file_id], replacements[0])
+                self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                controller._Controller__lftp.queue.assert_not_called()
+                return
             if interrupt == "stop_on_reentrant_expiry":
                 stop = Controller.Command(Controller.Command.Action.STOP, file.file_id)
                 stop_callback = MagicMock()

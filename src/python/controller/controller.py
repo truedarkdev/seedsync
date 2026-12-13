@@ -33,7 +33,7 @@ from .scan.authority import (
 )
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
 from .scan.intake import scan_session_token
-from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan
+from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan, reserve_local_queue
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, directory_merge, retirement_journal
@@ -85,7 +85,7 @@ from .placement_observation import (
 )
 from .queue_admission import (
     ChildQueueGuard, LftpQueueResult as _LftpQueueResult, QueueCollisionObservation, QueueGuard, QueueRoute,
-    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, bind_queue_transport,
+    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard,
     invoke_queue, observe_queue_collision, plan_queue,
 )
 from . import queue_scan_trace
@@ -99,6 +99,11 @@ from .child_resume import (
 )
 from .queue_dispatch_registry import (
     PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows,
+)
+from .queue_dispatch import (
+    FolderQueueAuthority as _FolderQueueAuthority, QueueLaunch as _QueueLaunch,
+    QueueReservation, QueueTransfer, QueueTransportAdmission as _QueueTransportAdmission,
+    exclude_staging_leaves, recheck_staging_plan, source_identity as queue_source_identity,
 )
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
@@ -132,7 +137,7 @@ from .startup_config import (
     runtime_int_or_default, runtime_str_or_default, startup_passwords,
 )
 from .startup_resume import (
-    FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderRequest,
+    FileResumePermission, SavedFolderProof, SavedFolderRequest,
     SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
     VerifiedSavedFolderProgress,
     eligible_saved_folder, file_resume_permission, index_startup_sources,
@@ -495,30 +500,6 @@ class _ControllerProcessStageTimer:
 
 
 @dataclass(frozen=True)
-class _QueueLaunch:
-    command: Controller.Command
-    file: ModelFile
-    dispatch: PendingQueueDispatch
-    invoke: Callable[[], object]
-    asynchronous: bool
-    stopped_marked: bool
-    new_lifecycle: bool
-    folder_resume_progress: SavedFolderProof | None
-    collision: QueueCollisionObservation
-    exclude_patterns: str | Iterable[str | ExactPathExclusion]
-    startup_final: FinalLeafInventory | None = None
-
-
-@dataclass(frozen=True)
-class _FolderQueueAuthority:
-    source: SavedFolderSource
-    path_pair_id: str | None
-    source_digest: str
-    exclusions: tuple[list[str], list[ExactPathExclusion]]
-    check_staging: bool
-
-
-@dataclass(frozen=True)
 class _AcceptedGuardedFolderQueue:
     command: Controller.Command
     file: ModelFile
@@ -584,14 +565,6 @@ def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand
     return "Folder Queue was superseded; retry Queue", 409
 
 
-@dataclass(frozen=True)
-class _QueueTransportAdmission:
-    folder_resume_progress: SavedFolderProof | None
-    pending_completion: bool
-    stop_boundary: bool
-    local_root_proven: bool
-    collision: QueueCollisionObservation
-    deferred_intent: DeferredQueueIntent | None
 
 
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
@@ -948,18 +921,29 @@ class Controller:
             return None
         if not isinstance(candidates, tuple) or not candidates:
             return ()
-        if check.proof is None and (not wait_for_local_scan or check.wait_floor is None):
+        floor = check.wait_floor
+        if check.proof is None and (not wait_for_local_scan or floor is None):
             return None
-        if not self.__has_current_lftp_ownership_census() or not self.__queue_staging_scope_clear(
-                file.full_path, file.path_pair_id, file.file_id, candidates):
+        current = self.__has_current_lftp_ownership_census()
+        if not current:
+            # Submitting a normal poll retires the last census. Preserve the
+            # request under its original deadline, never dispatch on stale rows.
+            if (not wait_for_local_scan or self.__lftp_owner.status_future is None
+                    or self.__lftp_status_poll_retry_active or self.__lftp.last_status_poll_healthy is not True
+                    or not isinstance(self.__last_lftp_statuses, list)):
+                return None
+            if check.proof is not None:
+                floor = check.proof[1:]
+        if not self.__queue_staging_scope_clear(file.full_path, file.path_pair_id, file.file_id, candidates):
             return None
-        if check.proof is not None:
+        if current and check.proof is not None:
             return candidates
+        assert floor is not None
         source = self.__model_builder.get_remote_source_root(file.file_id)
         paths = self.__folder_queue_paths(file.path_pair_id)
         if paths is None or source is None:
             return None
-        return _StagingQueueScanWait(source, paths, self.__folder_queue_endpoint(), candidates, check.wait_floor)
+        return _StagingQueueScanWait(source, paths, self.__folder_queue_endpoint(), candidates, floor)
 
     def __queue_staging_scope_clear(
             self, name: str, pair_id: Optional[str], file_id: str, leaves: tuple[QueueStagingLeaf, ...],
@@ -9484,9 +9468,8 @@ class Controller:
                     raise LftpError("Interrupted recovery staging artifact is unsafe")
                 return _QueueStagingAuthority.CURRENT
 
-            queue_lftp = bind_queue_transport(
-                self.__lftp, name, is_dir, remote_path, staging_path, exclusions,
-                asynchronous=asynchronous, source_identity=identity, permission=permission, check_staged=check_staged,
+            queue_lftp = QueueTransfer(name, is_dir, remote_path, staging_path, identity, permission, asynchronous).bind(
+                self.__lftp, exclusions, check_staged=check_staged,
             )
             invoke = queue_lftp
             if asynchronous:
@@ -10054,7 +10037,7 @@ class Controller:
     def __queue_scoped_rescan_handoff(
             self, intent: DeferredQueueIntent, file: ModelFile | None = None, *,
             allow_recoverable_local_root_proof: bool = False, advance: bool = False,
-            dispatch_reservation: PendingQueueDispatch | None = None,
+            dispatch_reservation: Callable[[], bool] | None = None,
     ) -> InitialScanHandoff | None:
         initial = advance and intent.phase == "initial_rescan"
         if intent.command.origin == "manual" and (initial or allow_recoverable_local_root_proof) and file is None:
@@ -10074,13 +10057,12 @@ class Controller:
             partial(self.__has_fresh_local_root_scan_proof, file, intent) if prove else None,
             (lambda: self.__queue_missing_root_token(file, probe=False) is not None) if initial and prove else None,
         )
-        reserve = partial(self.__pending_queues.admit, intent.file_id, dispatch_reservation) \
-            if dispatch_reservation is not None else None
         result = self.__queue_scanners(intent.path_pair_id).handoff(
-            intent, evidence, initial_timeout=self._initial_rescan_timeout_seconds() if initial else None, reserve=reserve,
+            intent, evidence, initial_timeout=self._initial_rescan_timeout_seconds() if initial else None,
+            reserve=dispatch_reservation,
         )
         now = time.monotonic()
-        live, expired = (True, None) if reserve is not None and isinstance(result, InitialScanHandoff) \
+        live, expired = (True, None) if dispatch_reservation is not None and isinstance(result, InitialScanHandoff) \
             else intent.expire_joined_waiters(now)
         if not live:
             self.__settle_initial_rescan_deadline(intent, InitialScanWait.EXPIRED, expired_waiter_cutoff=now)
@@ -11303,6 +11285,8 @@ class Controller:
                 return False
         except (OSError, ValueError, TypeError):
             return False
+        if not self.__pending_queues.owns(file.file_id, dispatch):
+            return False
         target = getattr(self, "_Controller__persist_controller_path", None)
         if guarded or self.__persist.folder_resume_intents.get(file.file_id) == identity:
             dispatch.folder_resume_intent = identity
@@ -11317,23 +11301,64 @@ class Controller:
             binding, file.path_pair_id, identity[0], partition_transfer_exclusions(launch.exclude_patterns),
             launch.asynchronous and file.path_pair_id is not None and not launch.stopped_marked,
         )
-        if not self.__schedule_folder_write(launch, target, FolderIntentWrite(file.file_id, identity)):
+        if not self.__schedule_folder_write(
+                launch, target, FolderIntentWrite(file.file_id, identity),
+                can_publish=partial(self.__pending_queues.can_reserve, file.file_id, dispatch),
+        ):
             dispatch.folder_queue_authority = None
             return False
         # A persistence reservation is a scoped fence, not a transfer receipt.
         self.__pending_queues.retire(file.file_id, dispatch)
         return True
 
+    def __reserve_joined_queue_launch(
+            self, file: ModelFile, joined: tuple[DeferredQueueIntent, bool], reserve: Callable[[], bool],
+    ) -> bool:
+        intent, allow_local_root_proof = joined
+        intents, file_id = self.__deferred_queue_intents, file.file_id
+        if intents.setdefault(file_id, intent) is not intent or self.__queue_scoped_rescan_handoff(
+                intent, file, allow_recoverable_local_root_proof=allow_local_root_proof, dispatch_reservation=reserve,
+        ) is None:
+            return False
+        del intents[file_id]
+        return True
+
+    def __reserve_queue_launch(
+            self, launch: _QueueLaunch, joined: tuple[DeferredQueueIntent, bool] | None,
+    ) -> QueueReservation:
+        command, file = launch.command, launch.file
+        if joined is not None:
+            fence = partial(self.__reserve_joined_queue_launch, file, joined)
+            reason = "joined_scan_authority_changed_before_dispatch"
+        elif file.is_dir and command.origin != "auto_queue" and not self.is_path_pair_reconciled(file.path_pair_id):
+            fence = partial(
+                reserve_local_queue, getattr(self, "_Controller__local_scan_process", None),
+                partial(self.__has_current_local_root_scan_proof, file), partial(self.__queue_missing_root_token, file),
+            )
+            reason = "local_scan_authority_changed_before_dispatch"
+        else:
+            return launch.reserve(self.__pending_queues)
+        result = launch.reserve(self.__pending_queues, fence)
+        if result is QueueReservation.WAIT:
+            if joined is None:
+                self.__command_queue.put(command)
+                self.wake_process()
+            elif self.__deferred_queue_intents.get(file.file_id) is not joined[0]:
+                return QueueReservation.SUPERSEDED
+            self.__trace_queue_admission(file, "manual", "deferred", reason)
+        return result
+
     def __schedule_folder_write(
             self, launch: _FolderWriteCommand, target: str, edit: FolderIntentWrite, *,
             custody: Callable[[], bool] | None = None,
+            can_publish: Callable[[], bool] | None = None,
     ) -> bool:
         kind = {
             _FolderStop: FolderWriteKind.STOP, _StopRestore: FolderWriteKind.RESTORE,
             _NativeFolderRetirement: FolderWriteKind.RETIRE,
         }.get(type(launch), FolderWriteKind.QUEUE)
         if not self.__folder_writes.schedule(
-                launch, target, edit, kind=kind, command=getattr(launch, "command", None), custody=custody,
+                launch, target, edit, kind=kind, command=getattr(launch, "command", None), custody=custody, can_publish=can_publish,
         ):
             return False
         self.__pending_command_dispatch_file_ids.add(edit.file_id)
@@ -11459,7 +11484,8 @@ class Controller:
             return file is not None and file.state != ModelFile.State.DOWNLOADED
         authority = launch.dispatch.folder_queue_authority
         assert authority is not None
-        return self.__folder_queue_plan_current(authority)
+        return (self.__pending_queues.can_reserve(launch.file.file_id, launch.dispatch)
+                and self.__folder_queue_plan_current(authority))
 
     def __discard_joined_folder_queue_write(self, dispatch: PendingQueueDispatch) -> None:
         if dispatch.folder_queue_receipt is not None:
@@ -11507,12 +11533,14 @@ class Controller:
                         self.__finish_stop_launch(joined, self.__pending_queues, stopped_queue_ids, fail)
                 elif isinstance(launch, _AcceptedGuardedFolderQueue):
                     self.__reply_to_accepted_guarded_queue(launch.command, launch.file)
-                elif failure is not None:
-                    self.__retire_deferred_queue_intent(file_id, "folder_queue_superseded")
-                    fail(launch.command, *failure, launch.file)
+                elif failure is not None or not self.__pending_queues.reserve(
+                        file_id, launch.dispatch, resumed_at=time.monotonic(),
+                ):
+                    intent = self.__deferred_queue_intents.get(file_id)
+                    if intent is not None and intent.command is launch.command:
+                        self.__retire_deferred_queue_intent(file_id, "folder_queue_superseded", expected=intent)
+                    fail(launch.command, *(failure or ("Folder Queue was superseded; retry Queue", 409)), launch.file)
                 else:
-                    launch.dispatch.accepted_at_monotonic = time.monotonic()
-                    self.__pending_queues.admit(file_id, launch.dispatch)
                     self.__finish_queue_launch(launch, stopped_queue_ids, fail)
         finally:
             if waiters:
@@ -11544,22 +11572,19 @@ class Controller:
             self, command: Command, file: ModelFile, submission: QueueSubmission, backend_error: str | None,
             fail: Callable[[Command, str, int, ModelFile | None], None], *, launch: _QueueLaunch | None = None,
     ) -> None:
-        if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
+        executor_closed = submission is QueueSubmission.EXECUTOR_UNAVAILABLE
+        if executor_closed:
             assert launch is not None
             self.__rollback_queue_dispatch(file.file_id, launch.dispatch,
-                                           revoke_resume=not isinstance(launch.dispatch.queue_guard, StagingQueueGuard),
+                                           revoke_resume=submission.revokes_resume(launch.dispatch.queue_guard),
                                            restore_start=False)
-            self.__retire_deferred_queue_intent(file.file_id, "backend_shutting_down")
-        else:
-            self.__retire_deferred_queue_intent(file.file_id, "backend_error")
-            if launch is not None:
-                self.__rollback_queue_dispatch(file.file_id, launch.dispatch,
-                                               revoke_resume=submission is QueueSubmission.INLINE_REJECTED)
+        self.__retire_deferred_queue_intent(file.file_id, submission.retirement_reason)
+        if launch is not None and not executor_closed:
+            self.__rollback_queue_dispatch(file.file_id, launch.dispatch, revoke_resume=submission.revokes_resume(launch.dispatch.queue_guard))
         self.__record_queue_submission(file.file_id, launch.dispatch.operation_sequence if launch else None, submission,
                                        exclusions=bool(launch and launch.exclude_patterns),
                                        stopped_marked=bool(launch and launch.stopped_marked))
-        message, status = submission.failure_response(backend_error)
-        fail(command, message, status, file)
+        fail(command, *submission.failure_response(backend_error), file)
 
     def __finish_queue_launch(
             self, launch: _QueueLaunch, stopped_queue_ids: set[str],
@@ -11582,19 +11607,11 @@ class Controller:
             "collision_terminalizable": launch.collision.terminalizable,
             "exclusions_present": exclusions,
         })
-        if (resume := launch.folder_resume_progress) is not None:
-            dispatch.startup_folder_recovery = True
-            glob_exclusions, exact_exclusions = partition_transfer_exclusions(launch.exclude_patterns)
-            if not glob_exclusions:
-                excluded = {entry.relative_path for entry in exact_exclusions}
-                stage_bytes = sum(size for path, size in resume.stage.bytes_by_path if path not in excluded)
-                final = launch.startup_final
-                final_bytes = final.byte_count if final is not None and excluded == set(final.paths) else 0
-                dispatch.startup_folder_progress = FolderResumeProgress(
-                    resume.request.source.source, resume.request.saved_identity[0], stage_bytes,
-                    self.__model_builder.get_local_source_root(file.file_id), final_bytes,
-                )
-        submission, error_text = invoke_queue(launch.invoke, asynchronous=launch.asynchronous)
+        outcome = launch.submit(self.__pending_queues, partial(self.__model_builder.get_local_source_root, file.file_id))
+        if outcome is None:
+            fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+            return
+        submission, error_text = outcome
         if not submission.submitted:
             self.__reject_queue_launch(command, file, submission, error_text, fail, launch=launch)
             return
@@ -12070,6 +12087,156 @@ class Controller:
             deferred_intent=staging_owner or deferred_queue_intent,
         )
 
+    def __dispatch_queue_command(
+            self, command: Command, file: ModelFile, joined_handoff: tuple[DeferredQueueIntent, bool] | None,
+            stopped_queue_lifecycle_ids: set[str], fail: Callable[[Command, str, int, ModelFile | None], None],
+    ) -> None:
+        """Gather Queue authority and hand one prepared launch to the dispatch owner."""
+        transport = self.__admit_queue_command(
+            command, file, joined_handoff, self.__pending_queues, stopped_queue_lifecycle_ids, fail,
+        )
+        if transport is None:
+            return
+        asynchronous = self.__uses_async_lftp_owner()
+        path_pair = self.__get_path_pair(file.path_pair_id)
+        local_base_dir_path = self.__get_staging_path(file.path_pair_id if path_pair else None)
+        try:
+            relative_path = self.__canonical_relative_transfer_path(file)
+        except LftpError as error:
+            self.__reject_queue_launch(command, file, QueueSubmission.error_for(asynchronous), str(error), fail)
+            return
+
+        # Recheck Stop immediately before exclusion and LFTP admission.
+        stopped_marked = self.__queue_stop_state(
+            command, file, transport.deferred_intent, fail, final=True,
+        )
+        if stopped_marked is None:
+            return
+        self.__log_stop_resume_trace(
+            "queue_after_stop" if stopped_marked else "queue_fresh",
+            file.file_id,
+            file.name,
+            file.path_pair_id,
+            file.is_dir,
+            getattr(file.state, "name", file.state),
+            path_pair.remote_path if path_pair else None,
+            local_base_dir_path,
+            stopped_marked
+        )
+        # Allocate the operation identity before exclusion
+        # serialization so its causal evidence joins the
+        # eventual manual Queue dispatch/future/status flow.
+        operation_sequence = self.__pending_queues.next_sequence(file.file_id)
+        queue_trace_flow_id = _fractional_queue_flow_id(
+            self, file.file_id, operation_sequence,
+        )
+        command_trace.bind_queue_callbacks(command, file.file_id, queue_trace_flow_id)
+        local_root_proof = self.__current_local_root_scan_proof(file) if transport.local_root_proven else None
+        startup_final = self.__model_builder.get_trusted_final_leaf_inventory(file.file_id) \
+            if transport.folder_resume_progress is not None else None
+        exclude_patterns = self.__transfer_exclude_patterns(
+            file.file_id,
+            file.is_dir,
+            queue_trace_flow_id,
+            path_pair_id=file.path_pair_id,
+            local_root_proof=local_root_proof,
+            startup_final=startup_final,
+        )
+        is_new_transfer_lifecycle = transport.starts_lifecycle(file)
+        staging_guard = None
+        prior_wait = transport.deferred_intent.staging_scan_wait \
+            if transport.deferred_intent is not None else None
+        staging_eligible = file.is_dir and command.origin == "manual" and not stopped_marked and \
+            path_pair is not None and isinstance(self.__lftp, Lftp) and asynchronous
+        if prior_wait is not None and not staging_eligible:
+            fail(command, "Current staging custody is unavailable; Queue was rejected", 409, file)
+            return
+        if staging_eligible:
+            assert path_pair is not None
+            staging_plan = recheck_staging_plan(self.__queue_staging_plan(
+                file, wait_for_local_scan=transport.deferred_intent is None or prior_wait is not None,
+            ), prior_wait)
+            if isinstance(staging_plan, _StagingQueueScanWait):
+                if prior_wait is None:
+                    self.__defer_staging_queue_scan(command, file, staging_plan)
+                return
+            if staging_plan is None:
+                self.__retire_deferred_queue_intent(file.file_id, "staging_plan_unavailable")
+                fail(command, "Current staging custody is unavailable; Queue was rejected", 409, file)
+                return
+            if staging_plan:
+                staging_guard = StagingQueueGuard(
+                    command, file, stopped_marked, is_new_transfer_lifecycle,
+                    staging_plan, self.__model_builder.get_remote_source_root(file.file_id),
+                    self.__path_pair_refresh_generation, command.queue_deadline_monotonic,
+                    path_pair.local_path,
+                )
+                exclude_patterns = exclude_staging_leaves(exclude_patterns, staging_plan)
+        source_identity = queue_source_identity(self.__model_builder.get_remote_resume_source_identity(
+            file.full_path, file.path_pair_id,
+        ))
+        permission = self.__file_resume_permission(file.file_id, file.is_dir, source_identity)
+        transfer = QueueTransfer(relative_path, file.is_dir, path_pair.remote_path if path_pair else None, local_base_dir_path,
+                                 source_identity, permission, asynchronous)
+        transport_flow_id = queue_diagnostic_recorder = None
+        if asynchronous:
+            with suppress(Exception):
+                if queue_trace_flow_id is not None and self.__lftp_queue_flow_trace_is_enabled():
+                    transport_flow_id = queue_trace_flow_id
+            with suppress(Exception):
+                queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(file.file_id, operation_sequence)
+        dispatch = transfer.pending(file, operation_sequence, self._download_starts.snapshot(file.file_id), staging_guard)
+        if asynchronous and file.is_dir and file.full_path == file.name and \
+                file.path_pair_id is not None and isinstance(self.__lftp, Lftp):
+            folder_source = staging_guard.remote_root if staging_guard is not None else \
+                self.__model_builder.get_remote_source_root(file.file_id)
+            if isinstance(folder_source, SystemFile):
+                accepted = self.__progressive_remote_scan_state.accepted_root_source(file.path_pair_id, file.name)
+                dispatch.final_folder = PendingFinalFolderQueue(
+                    folder_source, accepted[1] if accepted is not None and accepted[0] is folder_source else None,
+                    self.__path_pair_refresh_generation,
+                )
+        # Optional child authority must never change Queue admission.
+        with suppress(Exception):
+            dispatch.child_source = ChildQueueSource.capture(
+                file, command.origin, source_identity, self.__is_explicitly_stopped,
+                self.__transfer_lifecycle_epochs, self.__path_pair_refresh_generation,
+            )
+        if (isinstance(self.__lftp, Lftp) and asynchronous and permission is FileResumePermission.SOURCE_BOUND
+                and dispatch.child_source is not None):
+            dispatch.queue_guard = ChildQueueGuard(
+                command, file, stopped_marked, is_new_transfer_lifecycle,
+                _ChildPublicationBoundary(self._placement_fence(dispatch.child_source.scope),
+                                          lambda: True, expected_child_stop=stopped_marked),
+            )
+        check_staged = partial(
+            self.__queue_staging_dispatch_current, file.file_id, dispatch, staging_guard,
+            local_base_dir_path, relative_path,
+        ) if staging_guard is not None else None
+        if asynchronous and (saved_proof := transport.folder_resume_progress) is not None:
+            check_staged = partial(self.__native_saved_folder_authority, file, dispatch, saved_proof)
+
+        queue_lftp = transfer.bind(
+            self.__lftp, exclude_patterns, transport_flow_id, queue_diagnostic_recorder,
+            partial(self.__native_folder_queue_authority, dispatch), check_staged,
+        )
+        invoke = partial(
+            self.__submit_lftp_operation, "queue", queue_lftp, file.file_id, operation_sequence,
+            pending_dispatch=dispatch,
+            diagnostic_recorder=queue_diagnostic_recorder, diagnostic_admission_attempted=True,
+        ) if asynchronous else queue_lftp
+        launch = _QueueLaunch(command, file, dispatch, invoke, asynchronous, stopped_marked,
+                              is_new_transfer_lifecycle, transport.folder_resume_progress,
+                              transport.collision, exclude_patterns, startup_final)
+        reservation = self.__reserve_queue_launch(launch, joined_handoff)
+        if reservation is not QueueReservation.RESERVED:
+            if reservation is QueueReservation.SUPERSEDED and (joined_handoff is None or not joined_handoff[0].failure_notified):
+                fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+            return
+        if self.__prepare_folder_queue_launch(launch):
+            return
+        self.__finish_queue_launch(launch, stopped_queue_lifecycle_ids, fail)
+
     def __process_commands_impl(
             self, drain_file_ids: set[str], work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
@@ -12299,218 +12466,9 @@ class Controller:
                         _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                         continue
                     file = current
-                transport = self.__admit_queue_command(
-                    command, file, joined_handoff, pending_queue_dispatches, stopped_queue_lifecycle_ids,
-                    _notify_failure,
+                self.__dispatch_queue_command(
+                    command, file, joined_handoff, stopped_queue_lifecycle_ids, _notify_failure,
                 )
-                if transport is None:
-                    continue
-                asynchronous = self.__uses_async_lftp_owner()
-                path_pair = self.__get_path_pair(file.path_pair_id)
-                local_base_dir_path = self.__get_staging_path(file.path_pair_id if path_pair else None)
-                try:
-                    relative_path = self.__canonical_relative_transfer_path(file)
-                except LftpError as error:
-                    self.__reject_queue_launch(command, file, QueueSubmission.error_for(asynchronous),
-                                               str(error), _notify_failure)
-                    continue
-
-                # Recheck Stop immediately before exclusion and LFTP admission.
-                stopped_marked = self.__queue_stop_state(
-                    command, file, transport.deferred_intent, _notify_failure, final=True,
-                )
-                if stopped_marked is None:
-                    continue
-                self.__log_stop_resume_trace(
-                    "queue_after_stop" if stopped_marked else "queue_fresh",
-                    file.file_id,
-                    file.name,
-                    file.path_pair_id,
-                    file.is_dir,
-                    getattr(file.state, "name", file.state),
-                    path_pair.remote_path if path_pair else None,
-                    local_base_dir_path,
-                    stopped_marked
-                )
-                # Allocate the operation identity before exclusion
-                # serialization so its causal evidence joins the
-                # eventual manual Queue dispatch/future/status flow.
-                operation_sequence = self.__pending_queues.next_sequence(file.file_id)
-                queue_trace_flow_id = _fractional_queue_flow_id(
-                    self, file.file_id, operation_sequence,
-                )
-                command_trace.bind_queue_callbacks(command, file.file_id, queue_trace_flow_id)
-                local_root_proof = self.__current_local_root_scan_proof(file) if transport.local_root_proven else None
-                startup_final = self.__model_builder.get_trusted_final_leaf_inventory(file.file_id) \
-                    if transport.folder_resume_progress is not None else None
-                exclude_patterns = self.__transfer_exclude_patterns(
-                    file.file_id,
-                    file.is_dir,
-                    queue_trace_flow_id,
-                    path_pair_id=file.path_pair_id,
-                    local_root_proof=local_root_proof,
-                    startup_final=startup_final,
-                )
-                is_new_transfer_lifecycle = transport.folder_resume_progress is None and (
-                    transport.pending_completion or transport.stop_boundary or file.state not in (
-                        ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING,
-                    )
-                )
-                staging_guard = None
-                prior_wait = transport.deferred_intent.staging_scan_wait \
-                    if transport.deferred_intent is not None else None
-                staging_eligible = file.is_dir and command.origin == "manual" and not stopped_marked and \
-                    path_pair is not None and isinstance(self.__lftp, Lftp) and asynchronous
-                if prior_wait is not None and not staging_eligible:
-                    _notify_failure(command, "Current staging custody is unavailable; Queue was rejected", 409, file)
-                    continue
-                if staging_eligible:
-                    assert path_pair is not None
-                    staging_plan = self.__queue_staging_plan(
-                        file, wait_for_local_scan=transport.deferred_intent is None or prior_wait is not None,
-                    )
-                    if isinstance(staging_plan, _StagingQueueScanWait):
-                        if prior_wait is None:
-                            self.__defer_staging_queue_scan(command, file, staging_plan)
-                            continue
-                        if staging_plan.leaves == prior_wait.leaves and staging_plan.source is prior_wait.source:
-                            continue  # The same bounded intent already owns the callback.
-                        staging_plan = None
-                    if staging_plan is None or (prior_wait is not None and staging_plan != prior_wait.leaves):
-                        self.__retire_deferred_queue_intent(file.file_id, "staging_plan_unavailable")
-                        _notify_failure(command, "Current staging custody is unavailable; Queue was rejected", 409, file)
-                        continue
-                    if staging_plan:
-                        staging_guard = StagingQueueGuard(
-                            command, file, stopped_marked, is_new_transfer_lifecycle,
-                            staging_plan, self.__model_builder.get_remote_source_root(file.file_id),
-                            self.__path_pair_refresh_generation, command.queue_deadline_monotonic,
-                            path_pair.local_path,
-                        )
-                        configured = parse_exclude_patterns(exclude_patterns) if isinstance(exclude_patterns, str) \
-                            else exclude_patterns
-                        exclude_patterns = [*configured, *(ExactPathExclusion(leaf.relative_path)
-                                                           for leaf in staging_plan)]
-                source_identity = self.__model_builder.get_remote_resume_source_identity(
-                    file.full_path, file.path_pair_id,
-                )
-                if not isinstance(source_identity, tuple) or len(source_identity) != 2 or \
-                        type(source_identity[0]) is not int or type(source_identity[1]) is not int:
-                    source_identity = None
-                permission = self.__file_resume_permission(file.file_id, file.is_dir, source_identity)
-                allow_resume = permission is FileResumePermission.SOURCE_BOUND
-                transport_flow_id = queue_diagnostic_recorder = None
-                if asynchronous:
-                    with suppress(Exception):
-                        if queue_trace_flow_id is not None and self.__lftp_queue_flow_trace_is_enabled():
-                            transport_flow_id = queue_trace_flow_id
-                    with suppress(Exception):
-                        queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(file.file_id, operation_sequence)
-                download_start_before = self._download_starts.snapshot(file.file_id)
-                dispatch = PendingQueueDispatch(
-                    time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, operation_sequence,
-                    source_identity if not allow_resume else None, download_start_before=download_start_before,
-                )
-                if asynchronous and file.is_dir and file.full_path == file.name and \
-                        file.path_pair_id is not None and isinstance(self.__lftp, Lftp):
-                    folder_source = staging_guard.remote_root if staging_guard is not None else \
-                        self.__model_builder.get_remote_source_root(file.file_id)
-                    if isinstance(folder_source, SystemFile):
-                        accepted = self.__progressive_remote_scan_state.accepted_root_source(
-                            file.path_pair_id, file.name,
-                        )
-                        dispatch.final_folder = PendingFinalFolderQueue(
-                            folder_source, accepted[1] if accepted is not None and accepted[0] is folder_source else None,
-                            self.__path_pair_refresh_generation,
-                        )
-                # Optional child authority must never change Queue admission.
-                with suppress(Exception):
-                    dispatch.child_source = ChildQueueSource.capture(
-                        file, command.origin, source_identity, self.__is_explicitly_stopped,
-                        self.__transfer_lifecycle_epochs, self.__path_pair_refresh_generation,
-                    )
-                dispatch.queue_guard = staging_guard
-                if isinstance(self.__lftp, Lftp) and asynchronous and allow_resume and dispatch.child_source is not None:
-                    dispatch.queue_guard = ChildQueueGuard(
-                        command, file, stopped_marked, is_new_transfer_lifecycle,
-                        _ChildPublicationBoundary(self._placement_fence(dispatch.child_source.scope),
-                                                  lambda: True, expected_child_stop=stopped_marked),
-                    )
-                # Install the visible intent before submitting. This
-                # is deliberately local: Queue HTTP acknowledgement
-                # must not wait for the LFTP prompt.
-                root_proof_needed = file.is_dir and command.origin != "auto_queue" and \
-                    not self.is_path_pair_reconciled(file.path_pair_id)
-                if joined_handoff is not None:
-                    # Queue preflight can outlive a scanner generation.
-                    # Reserve only while the same selected authority is
-                    # current, then release before persistence or LFTP.
-                    self.__deferred_queue_intents[file.file_id] = joined_intent
-                    if self.__queue_scoped_rescan_handoff(
-                            joined_intent, file,
-                            allow_recoverable_local_root_proof=allow_local_root_proof,
-                            dispatch_reservation=dispatch,
-                    ) is None:
-                        self.__trace_queue_admission(
-                            file, "manual", "deferred", "joined_scan_authority_changed_before_dispatch",
-                        )
-                        continue
-                    del self.__deferred_queue_intents[file.file_id]
-                elif root_proof_needed:
-                    process = getattr(self, "_Controller__local_scan_process", None)
-                    admission_lock = getattr(process, "root_scan_admission_lock", None)
-                    proof_current = False
-                    if callable(getattr(admission_lock, "__enter__", None)):
-                        absence_token = self.__queue_missing_root_token(file, probe=True)
-                        # Recheck only the O(1) proof immediately at
-                        # in-memory dispatch admission; do not hold the
-                        # scanner lock across collision work or LFTP.
-                        with admission_lock:
-                            proof_current = self.__has_current_local_root_scan_proof(file) or (
-                                absence_token is not None and
-                                absence_token == self.__queue_missing_root_token(file, probe=False)
-                            )
-                            if proof_current:
-                                pending_queue_dispatches.admit(file.file_id, dispatch)
-                    # If work was admitted before this check, retain
-                    # the command for the normal deferred-rescan path.
-                    # Queue insertion happens after releasing the
-                    # scanner lock to preserve the established lock
-                    # order.
-                    if not proof_current:
-                        self.__command_queue.put(command)
-                        self.__trace_queue_admission(
-                            file, "manual", "deferred", "local_scan_authority_changed_before_dispatch",
-                        )
-                        self.wake_process()
-                        continue
-                else:
-                    pending_queue_dispatches.admit(file.file_id, dispatch)
-                check_staged = partial(
-                    self.__queue_staging_dispatch_current, file.file_id, dispatch, staging_guard,
-                    local_base_dir_path, relative_path,
-                ) if staging_guard is not None else None
-                if asynchronous and (saved_proof := transport.folder_resume_progress) is not None:
-                    check_staged = partial(self.__native_saved_folder_authority, file, dispatch, saved_proof)
-
-                queue_lftp = bind_queue_transport(
-                    self.__lftp, relative_path, file.is_dir, path_pair.remote_path if path_pair else None,
-                    local_base_dir_path, exclude_patterns,
-                    asynchronous=asynchronous, source_identity=source_identity, permission=permission,
-                    trace_flow_id=transport_flow_id, diagnostic_recorder=queue_diagnostic_recorder,
-                    check_parked=partial(self.__native_folder_queue_authority, dispatch), check_staged=check_staged,
-                )
-                invoke = partial(
-                    self.__submit_lftp_operation, "queue", queue_lftp, file.file_id, operation_sequence,
-                    pending_dispatch=dispatch,
-                    diagnostic_recorder=queue_diagnostic_recorder, diagnostic_admission_attempted=True,
-                ) if asynchronous else queue_lftp
-                launch = _QueueLaunch(command, file, dispatch, invoke, asynchronous, stopped_marked,
-                                      is_new_transfer_lifecycle, transport.folder_resume_progress,
-                                      transport.collision, exclude_patterns, startup_final)
-                if self.__prepare_folder_queue_launch(launch):
-                    continue
-                self.__finish_queue_launch(launch, stopped_queue_lifecycle_ids, _notify_failure)
                 continue
 
             elif command.action == Controller.Command.Action.STOP:

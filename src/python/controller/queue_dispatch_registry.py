@@ -17,10 +17,10 @@ if TYPE_CHECKING:
     from system import SystemFile
 
     from .child_resume import ChildQueueSource
-    from .controller import _FolderQueueAuthority
     from .controller_persist import FolderIntentWrite
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .lftp_operation_settlement import LftpOperation
+    from .queue_dispatch import FolderQueueAuthority
     from .startup_resume import FolderResumeProgress, SavedFolderSource, VerifiedSavedFolderProgress
 
 
@@ -47,7 +47,7 @@ class PendingQueueDispatch:
     status_lifecycle_recorded: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None
     folder_restart_source: SavedFolderSource | None = None
-    folder_queue_authority: _FolderQueueAuthority | None = None
+    folder_queue_authority: FolderQueueAuthority | None = None
     folder_queue_receipt: FolderIntentWrite | None = None
     folder_resume_before_write: tuple[str, str] | None = None
     final_folder: PendingFinalFolderQueue | None = None
@@ -57,6 +57,7 @@ class PendingQueueDispatch:
     startup_folder_progress: FolderResumeProgress | None = None
     startup_folder_verified_progress: VerifiedSavedFolderProgress | None = None
     startup_folder_ack_pending: bool = False
+    submission_started: bool = field(default=False, compare=False)
 
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
@@ -121,6 +122,25 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
 
     def admit(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         self._pending[file_id] = dispatch
+
+    def can_reserve(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
+        current = self._pending.get(file_id)
+        return (self.sequence(file_id) == dispatch.operation_sequence and
+                (current is None or current is dispatch or current.operation_sequence != dispatch.operation_sequence))
+
+    def reserve(self, file_id: str, dispatch: PendingQueueDispatch, *, resumed_at: float | None = None) -> bool:
+        if not self.can_reserve(file_id, dispatch):
+            return False
+        if resumed_at is not None:
+            dispatch.accepted_at_monotonic = resumed_at
+        self.admit(file_id, dispatch)
+        return True
+
+    def begin_submission(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
+        if dispatch.submission_started or not self.owns(file_id, dispatch):
+            return False
+        dispatch.submission_started = True
+        return True
 
     def detach(self, file_id: str) -> PendingQueueDispatch | None:
         return self._pending.pop(file_id, None)

@@ -111,6 +111,21 @@ if TYPE_CHECKING:
     from ..queue_retry import DeferredQueueIntent
 
 
+def reserve_local_queue(
+        process: ScannerProcess | None, current_root: Callable[[], bool],
+        absent_root: Callable[..., ScanToken | None], reserve: Callable[[], bool],
+) -> bool:
+    """Revalidate selected-root evidence and reserve in a single scanner turn."""
+    lock = getattr(process, "root_scan_admission_lock", None)
+    if not callable(getattr(lock, "__enter__", None)):
+        return False
+    absence = absent_root(probe=True)
+    with lock:
+        if not current_root() and (absence is None or absence != absent_root(probe=False)):
+            return False
+        return reserve()
+
+
 @dataclass(frozen=True)
 class QueueScanEvidence:
     file: ModelFile | None
@@ -180,7 +195,7 @@ class ScopedQueueScan:
 
     def handoff(
         self, intent: DeferredQueueIntent, evidence: QueueScanEvidence, *,
-        initial_timeout: float | None = None, reserve: Callable[[], None] | None = None,
+        initial_timeout: float | None = None, reserve: Callable[[], bool] | None = None,
     ) -> InitialScanHandoff | QueueScanBlocked | QueueScanFailed:
         """Decide readiness and initial retry progression before returning effects to the caller."""
         file, joined = evidence.file, intent.joined_rescan_tokens
@@ -213,7 +228,7 @@ class ScopedQueueScan:
 
     def _handoff(
         self, intent: DeferredQueueIntent, evidence: QueueScanEvidence, fresh_root: Callable[[], bool] | None,
-        selected: bool, fallback: bool, reserve: Callable[[], None] | None,
+        selected: bool, fallback: bool, reserve: Callable[[], bool] | None,
     ) -> InitialScanHandoff | QueueScanBlocked:
         if not intent.rescan_requested:
             return QueueScanBlocked("not_requested")
@@ -269,5 +284,6 @@ class ScopedQueueScan:
                     deadline = intent.joined_waiter_deadline
                     if deadline is not None and time.monotonic() >= deadline:
                         return QueueScanBlocked("initial_scan_waiter_elapsed")
-                    reserve()
+                    if not reserve():
+                        return QueueScanBlocked("queue_dispatch_owner_changed")
         return InitialScanHandoff(fresh_root is not None, selected_root=selected)

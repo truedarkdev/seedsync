@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
-from common.exclude_patterns import ExactPathExclusion
-from lftp import Lftp, LftpError
-from transfer import RcloneTransferBackend, RcloneTransferError
-
-from .startup_resume import FileResumePermission
+from lftp import LftpError
+from transfer import RcloneTransferError
 
 if TYPE_CHECKING:
     from model import ModelFile
@@ -66,52 +63,6 @@ class LftpQueueResult:
     child_pre_census_clear: bool = False
     refusal: str | None = None
     staging_authority: QueueStagingAuthority | None = None
-
-
-class _QueueOptions(TypedDict, total=False):
-    exclude_patterns: str | list[str | ExactPathExclusion]
-    allow_resume: bool
-    expected_size: int
-    allow_legacy_get_resume: bool
-    trace_flow_id: str
-    diagnostic_recorder: Callable[[str, dict[str, object]], None]
-
-
-def bind_queue_transport(
-        backend: Lftp | RcloneTransferBackend, name: str, is_dir: bool,
-        remote_path: str | None, staging_path: str | None, exclusions: str | list[str | ExactPathExclusion] | None, *,
-        asynchronous: bool, source_identity: tuple[int, int] | None, permission: FileResumePermission,
-        trace_flow_id: str | None = None, diagnostic_recorder: Callable[[str, dict[str, object]], None] | None = None,
-        check_parked: Callable[[], QueueStagingAuthority] | None = None,
-        check_staged: Callable[[], QueueStagingAuthority] | None = None,
-) -> Callable[[], object]:
-    """Bind one selected transfer. Check current custody only when its send runs."""
-    patterns = tuple(exclusions) if isinstance(exclusions, list) else exclusions
-
-    def send() -> object:
-        if check_parked is not None and (authority := check_parked()) is not QueueStagingAuthority.CURRENT:
-            return LftpQueueResult(False, False, refusal="Folder Queue authority changed", staging_authority=authority)
-        if check_staged is not None and (authority := check_staged()) is not QueueStagingAuthority.CURRENT:
-            message = ("staging custody or controller authority changed; retry Queue"
-                       if authority is QueueStagingAuthority.CHANGED else "Controller is busy")
-            return LftpQueueResult(False, False, refusal=message, staging_authority=authority)
-        options: _QueueOptions = {}
-        if patterns:
-            options["exclude_patterns"] = patterns if isinstance(patterns, str) else list(patterns)
-        if asynchronous:
-            if not is_dir:
-                options["allow_resume"] = permission is FileResumePermission.SOURCE_BOUND
-                if source_identity is not None:
-                    options["expected_size"] = source_identity[0]
-                if permission is FileResumePermission.LEGACY_GET:
-                    options["allow_legacy_get_resume"] = True
-            if trace_flow_id is not None:
-                options["trace_flow_id"] = trace_flow_id
-            if diagnostic_recorder is not None:
-                options["diagnostic_recorder"] = diagnostic_recorder
-        return backend.queue(name, is_dir, remote_base_dir_path=remote_path, local_base_dir_path=staging_path, **options)
-
-    return send
 
 
 class QueueRoute(Enum):
@@ -172,6 +123,15 @@ class QueueSubmission(Enum):
         if self is self.INLINE_REJECTED:
             backend_error = "Transfer backend rejected queue request"
         return f"Transfer backend error: {backend_error}", 500
+
+    @property
+    def retirement_reason(self) -> str:
+        return "backend_shutting_down" if self is self.EXECUTOR_UNAVAILABLE else "backend_error"
+
+    def revokes_resume(self, guard: QueueGuard | None) -> bool:
+        return self is self.INLINE_REJECTED or (
+            self is self.EXECUTOR_UNAVAILABLE and not isinstance(guard, StagingQueueGuard)
+        )
 
 
 def invoke_queue(

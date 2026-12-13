@@ -25,6 +25,7 @@ from tests.integration.test_web.test_handler import test_controller as controlle
 
 @pytest.mark.skipif(os.name != "posix" or shutil.which("lftp") is None, reason="needs native Linux LFTP")
 @pytest.mark.parametrize("case", [
+    "pending-poll", "pending-poll-stop",
     "placement", "removed-stage-parent", "wait-floor", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
     "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-work-lock",
     "retry-work-lock-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
@@ -166,8 +167,31 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
 
         def drain(command):
             command.add_callback(callback)
+            if case.startswith("pending-poll"):
+                # The previous healthy snapshot loses authority at poll submission.
+                assert controller._get_lftp_status_snapshot() is None
+                poll = controller._Controller__lftp_owner.status_future
+                assert poll is not None
             enqueue(command)
             controller._Controller__process_commands()
+            if case.startswith("pending-poll"):
+                intent = controller._Controller__deferred_queue_intents[file_id]
+                assert intent.staging_scan_wait.scan_floor == proof[1:]
+                controller._Controller__process_commands()
+                assert not native_results and file_id not in controller._Controller__pending_queues
+                callback.on_failure.assert_not_called()
+                callback.on_success.assert_not_called()
+                if case == "pending-poll-stop":
+                    controller._Controller__persist.stopped_file_names.add(child_id)
+                poll.result(timeout=3)
+                # Consume the real poll without also running the fixture's placement pass.
+                snapshot = controller._get_lftp_status_snapshot()
+                assert snapshot is not None and snapshot[1]
+                controller._Controller__last_lftp_statuses = snapshot[0]
+                assert controller._Controller__has_current_lftp_ownership_census()
+                controller._Controller__process_commands()
+                if case == "pending-poll-stop":
+                    return
             operation, = (op for op in controller._Controller__lftp_owner._operations if op.action == "queue")
             guard = operation.pending_dispatch.queue_guard
             assert isinstance(guard, StagingQueueGuard)
@@ -257,6 +281,14 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             else:
                 response = app.post("/server/command/queue/Queue%20root?" + urlencode({"file_id": file_id}),
                                     expect_errors=True)
+        assert response.status_code != 500, response.text
+        if case == "pending-poll-stop":
+            assert response.status_code == 409 and not native_results
+            assert file_id not in controller._Controller__deferred_queue_intents
+            assert stage_leaf.stat().st_ino == stage_inode and not final_leaf.exists()
+            callback.on_failure.assert_called_once()
+            callback.on_success.assert_not_called()
+            return
         assert len(results) == len(custody_checks) == (2 if retry and case != "retry-expired" else 1)
         result = results[-1]
         if case in ("late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-late-stop",
