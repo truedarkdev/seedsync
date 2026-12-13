@@ -50,7 +50,7 @@ from .scan import (
 from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, PendingAuxiliaryStarts
 from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind
 from .download_start_lifecycle import (
-    DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartListener, DownloadStartMetadata,
+    DownloadStartLifecycle, DownloadStartListener, DownloadStartMetadata,
     DownloadStartMetadataListener,
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
@@ -120,7 +120,7 @@ from .storage_geometry import (
     linux_mountinfo_roots, local_path_pairs_overlap, path_contains, path_is_within,
     move_path_parts, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
-from .stop_command import StopDispatch, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
+from .stop_command import StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_resume import (
     FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderRequest,
@@ -11707,24 +11707,6 @@ class Controller:
 
     __update_model = _update_model_compat
 
-    def __admit_stop(
-            self, launch: _FolderStop, stopped_queue_ids: set[str],
-            pending_dispatches: QueueDispatchRegistry,
-            download_start: Optional[DownloadStartLifecycleEntry] = None,
-    ) -> Optional[StopAdmission]:
-        file_id, folder = launch.file.file_id, launch.folder_resume
-        if not launch.durable and folder is not None and not self.__write_folder_resume_intent(folder[0], None, stopped_id=file_id):
-            return None
-        self.__persist.stopped_file_names.add(file_id)
-        dispatch = None if launch.route is StopRoute.DEFERRED_QUEUE else pending_dispatches.detach(file_id)
-        stopped_queue_ids.add(file_id)
-        self._download_starts.suppress(file_id)
-        return StopAdmission(
-            launch.marker_before, folder, dispatch, download_start,
-            predecessor_sequence=launch.predecessor_sequence if launch.durable else None,
-            durable_folder_stop=launch.durable,
-        )
-
     def __stop_idle_is_proven(self) -> bool:
         return idle_stop_confirmed(
             getattr(self, "_Controller__private_status_census_snapshot", None),
@@ -11732,17 +11714,24 @@ class Controller:
             getattr(self, "_Controller__lftp_idle_status_authoritative", False),
         )
 
-    def __has_pending_saved_folder(self, file_id: str, saved: tuple[str, str]) -> bool:
+    def __has_pending_saved_folder_stop(self, file_id: str, folder: tuple[str, tuple[str, str]] | None) -> bool:
+        if folder is None or folder[0] != file_id:
+            return False
+        saved = folder[1]
         updater = getattr(self, "_Controller__updater", None)
         request = updater.startup_stage_reads.pending_folder(file_id) if isinstance(updater, ModelUpdater) else None
-        if request is not None and request.saved_identity == saved:
-            return True
-        with self.__command_queue.mutex:
-            return any(command.filename == file_id and command.origin == "startup_recovery"
-                       and command.action is Controller.Command.Action.QUEUE
-                       and (command.saved_folder_result is None or
-                            command.saved_folder_result.request.saved_identity == saved)
-                       for command in self.__command_queue.queue)
+        pending = request is not None and request.saved_identity == saved
+        if not pending:
+            with self.__command_queue.mutex:
+                pending = any(command.filename == file_id and command.origin == "startup_recovery"
+                              and command.action is Controller.Command.Action.QUEUE
+                              and (command.saved_folder_result is None or
+                                   command.saved_folder_result.request.saved_identity == saved)
+                              for command in self.__command_queue.queue)
+        return pending and not any(
+            status.file_id == file_id and status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+            for status in self.__last_lftp_statuses or ()
+        )
 
     def __process_stop_command(
             self, command: Command, file: ModelFile, pending_dispatches: QueueDispatchRegistry,
@@ -11755,70 +11744,91 @@ class Controller:
             if operation.file_id == file_id and getattr(operation, "stop", None) is not None
             and operation.stop.callbacks is not None and self.__lftp_operation_is_current(operation)
         ), None)
-        if existing is None and deferred is not None and deferred.stop_settlement is not None:
-            if deferred.stop_settlement.callbacks is not None:
-                existing = deferred.stop_settlement
+        if existing is None and deferred is not None and deferred.stop_settlement is not None and \
+                deferred.stop_settlement.callbacks is not None:
+            existing = deferred.stop_settlement
         accepted, rejected = StopSettlement.admit_callbacks(command.callbacks, existing)
         self.__notify_stop_callbacks(rejected, False, "Stop is already pending; retry later", 503)
         if existing is not None or (command.callbacks and not accepted):
             return
         command.callbacks = accepted
 
-        retry_stopped = self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
         completion = self.__has_pending_completion_transaction(file_id)
         predecessor = pending_dispatches.get(file_id)
+        folder = self.__folder_resume_for(file)
         route = plan_stop(
             file,
             pending_dispatch=predecessor is not None,
             deferred_queue=deferred is not None,
             pending_completion=completion,
-            retry_stopped=retry_stopped,
+            retry_stopped=self.__is_explicitly_stopped(file.full_path, file.path_pair_id),
             active_scan_ready=file_id in getattr(self, "_Controller__active_scan_ready_file_ids", set()),
             deletion_pending=lambda: self.__has_pending_delete_local_command(file_id),
             idle_proven=self.__stop_idle_is_proven,
+            saved_startup=partial(self.__has_pending_saved_folder_stop, file_id, folder),
         )
-        folder = self.__folder_resume_for(file)
-        if (route in (StopRoute.NOT_ACTIVE, StopRoute.NOT_STOPPABLE, StopRoute.TRANSFER)
-                and predecessor is None and not completion and file.is_dir and folder is not None
-                and folder[0] == file_id and file.state != ModelFile.State.DOWNLOADING
-                and self.__has_pending_saved_folder(file_id, folder[1])
-                and not any(status.file_id == file_id and status.state in (
-                    LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
-                ) for status in self.__last_lftp_statuses or ())):
-            route = (StopRoute.DELETE_PENDING if self.__has_pending_delete_local_command(file_id)
-                     else StopRoute.SAVED_STARTUP)
-        if route not in (StopRoute.TRANSFER, StopRoute.DEFERRED_QUEUE, StopRoute.PENDING_COMPLETION,
-                         StopRoute.SAVED_STARTUP):
+        if isinstance(route, StopRefusal):
             fail(command, route.value.format(command.filename), 409, file)
             return
-        launch = _FolderStop(command, file, route, deferred, completion, folder,
-                             file_id in self.__persist.stopped_file_names,
-                             predecessor.operation_sequence if predecessor is not None else None)
-        if route is StopRoute.TRANSFER or not self.__park_stop_folder_write(launch, fail):
-            self.__finish_stop_launch(launch, pending_dispatches, stopped_queue_ids, fail)
-
-    def __park_stop_folder_write(
-            self, launch: _FolderStop, fail: Callable[[Command, str, int, ModelFile], None],
-    ) -> bool:
-        folder, target = launch.folder_resume, getattr(self, "_Controller__persist_controller_path", None)
-        if folder is None or target is None:
-            return False
-        if not self.__schedule_folder_write(launch, target, FolderIntentWrite(folder[0], None, (launch.file.file_id, True))):
-            fail(launch.command, *_FOLDER_WRITE_FAILED, launch.file)
-        return True
+        paths = None
+        if route is StopRoute.TRANSFER:
+            pair_id = file.path_pair_id
+            pair = self.__get_path_pair(pair_id)
+            local_base = self.__get_staging_path(pair_id if pair else None)
+            paths = None, None, None, local_base
+            if pair is not None:
+                assert pair_id is not None
+                remote_base = pair.remote_path
+                try:
+                    remote, local = paired_stop_paths(
+                        self.__canonical_relative_transfer_path(file), remote_base,
+                        self.__path_pair_staging_paths.get(pair_id, pair.local_path),
+                    )
+                except LftpError as error:
+                    fail(command, f"Transfer backend error: {error}", 500, file)
+                    return
+                paths = remote, local, remote_base, local_base
+        launch = _FolderStop(
+            command, file, route, deferred, completion, folder, file_id in self.__persist.stopped_file_names,
+            predecessor.operation_sequence if predecessor is not None else None, transfer_paths=paths,
+        )
+        target = getattr(self, "_Controller__persist_controller_path", None)
+        if folder is not None and target is not None:
+            if not self.__schedule_folder_write(launch, target, FolderIntentWrite(folder[0], None, (file_id, True))):
+                fail(command, *_FOLDER_WRITE_FAILED, file)
+            return
+        self.__finish_stop_launch(launch, pending_dispatches, stopped_queue_ids, fail)
 
     def __finish_stop_launch(
             self, launch: _FolderStop, pending_dispatches: QueueDispatchRegistry,
             stopped_queue_ids: set[str], fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
         command, file, route = launch.command, launch.file, launch.route
-        file_id = file.file_id
-        if route is StopRoute.TRANSFER:
-            self.__dispatch_transfer_stop(launch, pending_dispatches, stopped_queue_ids, fail)
-            return
-        admission = self.__admit_stop(launch, stopped_queue_ids, pending_dispatches)
-        if admission is None:
+        file_id, folder = file.file_id, launch.folder_resume
+        lifecycle_before = None
+        if launch.transfer_paths is not None:
+            _, _, remote_base, local_base = launch.transfer_paths
+            lifecycle_before = self._download_starts.snapshot(file_id)
+            with suppress(Exception):
+                self.__log_stop_resume_trace(
+                    "stop", file_id, file.name, file.path_pair_id, file.is_dir, getattr(file.state, "name", file.state),
+                    remote_base, local_base, launch.marker_before,
+                )
+        if not launch.durable and folder is not None and \
+                not self.__write_folder_resume_intent(folder[0], None, stopped_id=file_id):
             fail(command, *_FOLDER_WRITE_FAILED, file)
+            return
+        self.__persist.stopped_file_names.add(file_id)
+        dispatch = None if route is StopRoute.DEFERRED_QUEUE else pending_dispatches.detach(file_id)
+        stopped_queue_ids.add(file_id)
+        self._download_starts.suppress(file_id)
+        admission = StopAdmission(
+            launch.marker_before, folder, dispatch, lifecycle_before,
+            predecessor_sequence=launch.predecessor_sequence if launch.durable else None,
+            durable_folder_stop=launch.durable,
+        )
+        if route is StopRoute.TRANSFER:
+            self.__dispatch_transfer_stop(launch, admission, fail)
             return
         if route is StopRoute.DEFERRED_QUEUE:
             deferred = launch.deferred
@@ -11848,55 +11858,26 @@ class Controller:
         if route is StopRoute.SAVED_STARTUP:
             self.__advance_transfer_lifecycle(file_id, explicit_stop=True)
             self.__retire_startup_folder_presentation(file_id)
-            self.__finish_stop_success(file_id, command.callbacks, (command, file), route.value)
-            return
-
-        self.__consume_pending_completion_transaction(file_id)
-        self.__advance_transfer_lifecycle(file_id)
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
-        self.__record_transfer_stop_breadcrumb(
-            file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
-            backend_outcome="success", marker_observed=True, rejection_reason="none",
-            message="transfer_stop_pending_completion",
-        )
+        else:
+            self.__consume_pending_completion_transaction(file_id)
+            self.__advance_transfer_lifecycle(file_id)
+            self.__next_lftp_status_poll_at = None
+            self.__lftp_idle_status_authoritative = False
+            self.__record_transfer_stop_breadcrumb(
+                file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
+                backend_outcome="success", marker_observed=True, rejection_reason="none",
+                message="transfer_stop_pending_completion",
+            )
         self.__finish_stop_success(file_id, command.callbacks, (command, file), route.value)
 
     def __dispatch_transfer_stop(
-            self, launch: _FolderStop, pending_dispatches: QueueDispatchRegistry,
-            stopped_queue_ids: set[str], fail: Callable[[Command, str, int, ModelFile], None],
+            self, launch: _FolderStop, admission: StopAdmission, fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
         command, file, completion = launch.command, launch.file, launch.completion
         file_id, pair_id = file.file_id, file.path_pair_id
+        assert launch.transfer_paths is not None
+        remote_path, local_path, _, _ = launch.transfer_paths
         try:
-            paths = launch.transfer_paths
-            if paths is None:
-                pair = self.__get_path_pair(pair_id)
-                remote_path = local_path = remote_base = None
-                local_base = self.__get_staging_path(pair_id if pair else None)
-                if pair is not None:
-                    assert pair_id is not None
-                    remote_base = pair.remote_path
-                    remote_path, local_path = paired_stop_paths(
-                        self.__canonical_relative_transfer_path(file), remote_base,
-                        self.__path_pair_staging_paths.get(pair_id, pair.local_path),
-                    )
-                if launch.folder_resume is not None and self.__park_stop_folder_write(
-                        replace(launch, transfer_paths=(remote_path, local_path, remote_base, local_base)), fail):
-                    return
-            else:
-                remote_path, local_path, remote_base, local_base = paths
-            marker_before = launch.marker_before
-            lifecycle_before = self._download_starts.snapshot(file_id)
-            self.__log_stop_resume_trace(
-                "stop", file_id, file.name, pair_id, file.is_dir, getattr(file.state, "name", file.state),
-                remote_base, local_base, marker_before,
-            )
-            admission = self.__admit_stop(launch, stopped_queue_ids, pending_dispatches, lifecycle_before)
-            if admission is None:
-                fail(command, *_FOLDER_WRITE_FAILED, file)
-                return
-
             sequence = self.__pending_queues.next_sequence(file_id)
             poll_correlation = None
             try:
@@ -11915,9 +11896,11 @@ class Controller:
                     full_path, path_pair_id=pair_id, remote_path=remote_path, local_path=local_path, **trace,
                 )
 
-            def submit(backend_stop: Callable[[], object]) -> bool:
-                return self.__submit_lftp_operation(
-                    "stop", backend_stop, file_id, sequence,
+            asynchronous = self.__uses_async_lftp_owner()
+            invoke = kill
+            if asynchronous:
+                invoke = partial(
+                    self.__submit_lftp_operation, "stop", kill, file_id, sequence,
                     stop_poll_correlation=poll_correlation,
                     stop=StopSettlement(
                         list(command.callbacks) or None, admission=admission, remote_path=remote_path,
@@ -11925,25 +11908,18 @@ class Controller:
                     ),
                 )
 
-            failure_detail: str | Exception = command.filename
-            try:
-                outcome = dispatch_stop(kill, submit if self.__uses_async_lftp_owner() else None)
-            except (LftpError, LftpJobStatusParserError, RcloneTransferError) as dispatch_error:
-                outcome = StopDispatch.BACKEND_ERROR
-                failure_detail = dispatch_error
-            backend, reason, error, status = outcome.value
-            if error is not None:
+            dispatch = dispatch_stop(invoke, asynchronous=asynchronous, filename=command.filename)
+            if dispatch.error is not None:
                 self.__rollback_stop_admission(
-                    file_id, admission, backend_outcome=backend, rejection_reason=reason,
+                    file_id, admission, backend_outcome=dispatch.outcome, rejection_reason=dispatch.reason,
                     sequence=sequence, poll_correlation=poll_correlation,
                 )
-                assert status is not None
-                fail(command, error.format(str(failure_detail)), status, file)
+                fail(command, dispatch.error, dispatch.status, file)
                 return
 
             self.__record_transfer_stop_breadcrumb(
-                file_id, source="stop", marker_before=marker_before, marker_after=True, backend_outcome=backend,
-                marker_observed=True, operation_sequence=sequence, rejection_reason=reason,
+                file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
+                backend_outcome=dispatch.outcome, marker_observed=True, operation_sequence=sequence,
                 message="transfer_stop_marker_transition", stop_poll_correlation=poll_correlation,
             )
             # Require the next status publication to observe this exact Stop.
@@ -11957,7 +11933,7 @@ class Controller:
         except (LftpError, LftpJobStatusParserError, RcloneTransferError) as error:
             fail(command, "Transfer backend error: {}".format(str(error)), 500, file)
             return
-        if outcome is StopDispatch.PENDING:
+        if dispatch.outcome == "pending":
             self.__validate_worker.control_process.clear(file_id)
         else:
             self.__finish_stop_success(file_id, command.callbacks, (command, file))
