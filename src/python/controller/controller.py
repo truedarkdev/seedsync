@@ -12323,21 +12323,15 @@ class Controller:
         retry_moves = getattr(self, "_Controller__retry_moves", None)
         if retry_moves is None or not retry_moves.has_guarded_poll():
             return False
-        cancelled = self._collisions.cancelled
         return retry_moves.take_guarded_poll(
-            now, self._collisions.claim, self._collisions.comparison, self.__retry_move_incarnation,
-            cancelled is not None and cancelled.is_set(), self._ACTIVE_PROCESS_INTERVAL_SECONDS,
-            lambda subject: self.get_retry_move_claim_observation(subject, distinguish_busy=True)["state"],
+            now, self._collisions, self.__retry_move_incarnation, self._ACTIVE_PROCESS_INTERVAL_SECONDS,
         )
 
-    def get_retry_move_claim_observation(
-            self, subject_sha256: str, *, distinguish_busy: bool = False,
-    ) -> dict[str, object]:
+    def get_retry_move_claim_observation(self, subject_sha256: str) -> dict[str, object]:
         """Observe an exact manual comparison without settling or waking it."""
         return observe_retry_claim(
             subject_sha256, self.__retry_move_incarnation, self._collisions,
             getattr(self, "_Controller__work_state_lock", None), self.__held_retry_move_claim,
-            distinguish_busy=distinguish_busy,
         )
 
     def _has_current_complete_lftp_membership(self, statuses: Optional[list[LftpJobStatus]]) -> bool:

@@ -1,5 +1,6 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Event
 from unittest.mock import patch
@@ -118,3 +119,38 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
         owner.shutdown()
         claim.restore_cancelled()
     assert source.read_bytes() == target.read_bytes() == b"payload"
+
+
+@pytest.mark.parametrize("outcome", ["pending", "equal", "mismatch", "cancelled", "failed", "busy"])
+def test_guarded_refresh_is_a_one_shot_poll_without_a_disk_read(tmp_path, outcome):
+    from concurrent.futures import Future
+    from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
+
+    controller = _fixture_controller(tmp_path)
+    controller._Controller__retry_move_incarnation = "a" * 32
+    owner = controller._collisions
+    retries = controller._Controller__retry_moves
+    owner.claim = retries.collision_claim = collision_claim.CollisionClaim(
+        "file", "private", "target", (), "sidecar", "pair", "selected",
+    )
+    owner.cancelled = Event()
+    future = owner.comparison = Future()
+    if outcome == "failed":
+        future.set_exception(OSError())
+    elif outcome == "cancelled":
+        owner.cancelled.set()
+    elif outcome != "pending":
+        future.set_result(("mismatch" if outcome == "mismatch" else "equal", (), ()))
+    now = datetime.now()
+    retries.arm_guarded_poll(owner.claim, future, "a" * 32, now + timedelta(seconds=3), 5)
+    with controller._Controller__work_state_lock, patch.object(collision_claim, "read_sidecar") as read:
+        if outcome == "busy":
+            with owner.lock:
+                assert not controller.take_manual_retry_status_refresh(now)
+            assert retries.has_guarded_poll()
+            now += timedelta(seconds=1)
+        refresh = controller.take_manual_retry_status_refresh(now)
+        read.assert_not_called()
+        assert refresh is (outcome in ("pending", "equal", "busy"))
+        assert not controller.take_manual_retry_status_refresh(now)
+        assert not retries.has_guarded_poll()

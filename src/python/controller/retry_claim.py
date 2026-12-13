@@ -42,14 +42,14 @@ class _ClaimRead(NamedTuple):
 
 def observe_retry_claim(
         subject: str, incarnation: str, owner: CollisionWork, work_lock: ObservedLock | None,
-        held: Callable[[], CollisionClaim | None], *, distinguish_busy: bool,
+        held: Callable[[], CollisionClaim | None],
 ) -> dict[str, object]:
     def snapshot() -> _ClaimRead | str:
         if work_lock is None or not work_lock.acquire(False):
             return "unknown"
         try:
             if not owner.lock.acquire(False):
-                return "busy" if distinguish_busy else "unknown"
+                return "unknown"
             try:
                 claim, future = owner.claim, owner.comparison
                 if claim is None and future is None:
@@ -79,8 +79,6 @@ def observe_retry_claim(
                         and current.epoch == read.epoch and observed != "unknown"):
                     state = observed
                     token = sha256(os.fsencode(os.path.basename(read.claim.private))).hexdigest()
-            elif current == "busy":
-                state = current
         except Exception:
             state = "unknown"
     return {

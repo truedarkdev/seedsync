@@ -22,6 +22,7 @@ from .storage_geometry import MountRoots, retry_root_layout_is_disjoint
 if TYPE_CHECKING:
     from logging import Logger
     from .collision_claim import CollisionClaim, CollisionSettlement
+    from .collision_work import CollisionWork
     from .command import Command
     from .placement_boundary import ManualRetryMove
     from .placement_publication import EmptyDirectoryMerge, MergedDirectorySync
@@ -250,26 +251,33 @@ class RetryMoveCoordinator:
         return self._guarded_poll is not None
 
     def take_guarded_poll(
-            self, now: datetime, claim: CollisionClaim | None, comparison: Future | None, incarnation: str,
-            cancelled: bool, retry_seconds: float, observe_state: Callable[[str], object],
+            self, now: datetime, owner: CollisionWork, incarnation: str, retry_seconds: float,
     ) -> bool:
+        """Wake a status refresh only. Retry admission still requires physical evidence."""
         poll = self._guarded_poll
         if poll is None:
             return False
-        if (time.monotonic() >= poll.deadline or incarnation != poll.incarnation or
-                poll.claim is not self.collision_claim or poll.claim is not claim or
-                poll.comparison is not comparison or poll.comparison.cancelled() or cancelled):
+        if time.monotonic() >= poll.deadline or incarnation != poll.incarnation:
             self._guarded_poll = None
             return False
         if now < poll.due:
             return False
-        subject = hashlib.sha256(poll.claim.file_id.encode("utf-8")).hexdigest()
-        state = observe_state(subject)
-        if state == "busy":
+        if not owner.lock.acquire(False):
             self._guarded_poll = replace(poll, due=now + timedelta(seconds=retry_seconds))
             return False
-        self._guarded_poll = None
-        return state in ("pending", "equal")
+        try:
+            self._guarded_poll = None
+            if (poll.claim is not self.collision_claim or poll.claim is not owner.claim
+                    or poll.comparison is not owner.comparison or owner.settlement is not None
+                    or (owner.cancelled is not None and owner.cancelled.is_set())):
+                return False
+            # This runs inside the model update. Never inspect a sidecar or wait
+            # for a worker just to decide whether to refresh the backend census.
+            return not poll.comparison.done() or poll.comparison.result()[0] == "equal"
+        except Exception:
+            return False
+        finally:
+            owner.lock.release()
 
     def continuations(
             self, attempts: Iterable[ManualRetryMove[Command]], census_current: Callable[[str], bool],
