@@ -1,16 +1,25 @@
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from unittest.mock import Mock
+
+import pytest
 
 from common.exclude_patterns import ExactPathExclusion
 from controller.command import Command
+from controller.controller import Controller
 from controller.final_leaf_inventory import FinalLeafInventory
-from controller.queue_admission import QueueCollisionObservation, QueueSubmission, StagingQueueGuard
-from controller.queue_dispatch import QueueLaunch, QueueReservation, QueueStageRoute, QueueStagingPlan, QueueTransportAdmission
+from controller.queue_admission import QueueCollisionObservation, QueueSubmission, StagingQueueGuard, invoke_queue
+from controller.queue_dispatch import (
+    QueueLaunch, QueueStageRoute, QueueStagingPlan, QueueTransportAdmission,
+    plan_queue_staging,
+)
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from controller.queue_retry import DeferredQueueIntent, StagingQueueScanWait
 from controller.queue_staging import QueueStagingLeaf
-from controller.startup_resume import FolderStageProof, SavedFolderProof, SavedFolderRequest, SavedFolderSource
+from controller.startup_resume import (
+    FolderStageProof, SavedFolderProof, SavedFolderRequest, SavedFolderSource,
+)
 from model import ModelFile
 from system import SystemFile
 
@@ -20,7 +29,9 @@ def _launch(registry, *, invoke, asynchronous=False):
     file.path_pair_id = "pair-a"
     command = Command(Command.Action.QUEUE, file.file_id)
     dispatch = PendingQueueDispatch(0.0, operation_sequence=registry.next_sequence(file.file_id))
-    return QueueLaunch(command, file, dispatch, invoke, asynchronous, False, True, None, QueueCollisionObservation(), [])
+    admission = QueueTransportAdmission(None, True, False, QueueCollisionObservation())
+    return QueueLaunch(command, file, dispatch, partial(invoke_queue, invoke, asynchronous=asynchronous),
+                       asynchronous, False, admission, [])
 
 
 def test_staging_wait_requires_the_same_admitted_inventory_and_retains_its_original_deadline():
@@ -30,22 +41,21 @@ def test_staging_wait_requires_the_same_admitted_inventory_and_retains_its_origi
     previous = StagingQueueScanWait(ready, ("/remote", "/final", "/stage"), (), ("scan", 1))
     command = Command(Command.Action.QUEUE, "folder")
     intent = DeferredQueueIntent(command, "folder", "pair", previous)
-    admission = QueueTransportAdmission(None, True, True, QueueCollisionObservation(), intent)
     read = Mock(return_value=replace(previous, scan_floor=("scan", 2)))
-    assert admission.staging_plan(eligible=True, read=read) is QueueStageRoute.WAITING
+    assert plan_queue_staging(intent, eligible=True, read=read) is None
     read.assert_called_once_with(True)
     assert intent.staging_scan_wait is previous
 
     replacement = SystemFile("folder", 8, True)
     equivalent = ready._replace(source=replacement)
     for candidate in (ready, equivalent):
-        assert admission.staging_plan(eligible=True, read=Mock(return_value=candidate)) is candidate
+        assert plan_queue_staging(intent, eligible=True, read=Mock(return_value=candidate)) is candidate
     for candidate in (equivalent._replace(fingerprint=None), equivalent._replace(fingerprint="changed"),
                       ready._replace(leaves=()), QueueStageRoute.UNGUARDED):
-        assert admission.staging_plan(eligible=True, read=Mock(return_value=candidate)) is QueueStageRoute.REFUSED
+        assert plan_queue_staging(intent, eligible=True, read=Mock(return_value=candidate)) is QueueStageRoute.REFUSED
     read.reset_mock()
-    assert admission.staging_plan(eligible=False, read=read) is QueueStageRoute.REFUSED
-    assert replace(admission, deferred_intent=None).staging_plan(eligible=False, read=read) is QueueStageRoute.UNGUARDED
+    assert plan_queue_staging(intent, eligible=False, read=read) is QueueStageRoute.REFUSED
+    assert plan_queue_staging(None, eligible=False, read=read) is QueueStageRoute.UNGUARDED
     read.assert_not_called()
 
 
@@ -63,8 +73,8 @@ def test_queue_reservation_stays_inside_fence_and_a_stale_parked_launch_cannot_s
         assert pending.owns(file_id, launch.dispatch)
         return True
 
-    assert launch.reserve(pending, lambda _: False) is QueueReservation.WAIT
-    assert launch.reserve(pending, reserve_under_fence) is QueueReservation.RESERVED
+    assert not pending.reserve(file_id, launch.dispatch, fence=lambda _: False)
+    assert pending.reserve(file_id, launch.dispatch, fence=reserve_under_fence)
     assert pending.retire(file_id, launch.dispatch)
     assert file_id not in pending
     assert pending.reserve(file_id, launch.dispatch, resumed_at=10.0)
@@ -73,7 +83,7 @@ def test_queue_reservation_stays_inside_fence_and_a_stale_parked_launch_cannot_s
     assert launch.submit(pending, local_source) is None
 
     replacement = _launch(pending, invoke=Mock())
-    assert replacement.reserve(pending) is QueueReservation.RESERVED
+    assert pending.reserve(file_id, replacement.dispatch)
     assert not pending.reserve(file_id, launch.dispatch, resumed_at=20.0)
     assert launch.dispatch.accepted_at_monotonic == 10.0
     assert launch.submit(pending, local_source) is None
@@ -85,17 +95,117 @@ def test_queue_reservation_stays_inside_fence_and_a_stale_parked_launch_cannot_s
 def test_queue_reservation_rechecks_revision_inside_the_fence():
     pending = QueueDispatchRegistry()
     launch = _launch(pending, invoke=Mock())
+    file_id = launch.file.file_id
     replacement = None
 
     def reserve_after_replacement(reserve):
         nonlocal replacement
         replacement = _launch(pending, invoke=Mock())
-        assert replacement.reserve(pending) is QueueReservation.RESERVED
+        assert pending.reserve(file_id, replacement.dispatch)
         assert not reserve()
         return True
 
-    assert launch.reserve(pending, reserve_after_replacement) is QueueReservation.SUPERSEDED
-    assert pending[launch.file.file_id] is replacement.dispatch
+    assert not pending.reserve(file_id, launch.dispatch, fence=reserve_after_replacement)
+    assert pending[file_id] is replacement.dispatch
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_declined_queue_fence_releases_only_its_provisional_dispatch(raises):
+    pending = QueueDispatchRegistry()
+    send = Mock()
+    launch = _launch(pending, invoke=send)
+    file_id = launch.file.file_id
+
+    def decline(reserve):
+        assert reserve()
+        assert pending.owns(file_id, launch.dispatch)
+        if raises:
+            raise RuntimeError("queue authority unavailable")
+        return False
+
+    if raises:
+        with pytest.raises(RuntimeError, match="queue authority unavailable"):
+            pending.reserve(file_id, launch.dispatch, fence=decline)
+    else:
+        assert not pending.reserve(file_id, launch.dispatch, fence=decline)
+    assert file_id not in pending
+    assert launch.submit(pending, Mock()) is None
+    send.assert_not_called()
+
+
+def test_declined_queue_fence_preserves_a_replacement_dispatch():
+    pending = QueueDispatchRegistry()
+    send = Mock()
+    launch = _launch(pending, invoke=send)
+    file_id = launch.file.file_id
+
+    def replace_before_refusal(reserve):
+        assert reserve()
+        replacement = _launch(pending, invoke=Mock())
+        assert pending.reserve(file_id, replacement.dispatch)
+        return False
+
+    assert not pending.reserve(file_id, launch.dispatch, fence=replace_before_refusal)
+    assert pending[file_id] is not launch.dispatch
+    send.assert_not_called()
+
+
+def test_declined_queue_fence_restores_the_displaced_predecessor():
+    pending = QueueDispatchRegistry()
+    predecessor = _launch(pending, invoke=Mock())
+    file_id = predecessor.file.file_id
+    assert pending.reserve(file_id, predecessor.dispatch)
+    launch = _launch(pending, invoke=Mock())
+
+    def decline(reserve):
+        assert reserve()
+        assert pending[file_id] is launch.dispatch
+        return False
+
+    assert not pending.reserve(file_id, launch.dispatch, fence=decline)
+    assert pending[file_id] is predecessor.dispatch
+    assert pending.can_reserve(file_id, launch.dispatch)
+
+
+@pytest.mark.parametrize("outcome", [True, False, "error"])
+def test_queue_fence_cannot_leave_or_restore_a_provisional_row_after_sequence_advance(outcome):
+    pending = QueueDispatchRegistry()
+    file_id = "folder"
+    predecessor = PendingQueueDispatch(0.0, operation_sequence=pending.next_sequence(file_id))
+    assert pending.reserve(file_id, predecessor)
+    dispatch = PendingQueueDispatch(0.0, operation_sequence=pending.next_sequence(file_id))
+
+    def fence(install):
+        assert install()
+        newer_sequence = pending.next_sequence(file_id)
+        assert newer_sequence != dispatch.operation_sequence
+        assert not install()
+        if outcome == "error":
+            raise RuntimeError("queue authority expired")
+        return outcome
+
+    if outcome == "error":
+        with pytest.raises(RuntimeError, match="queue authority expired"):
+            pending.reserve(file_id, dispatch, fence=fence)
+    else:
+        assert not pending.reserve(file_id, dispatch, fence=fence)
+    assert file_id not in pending
+    assert not pending.begin_submission(file_id, dispatch)
+
+
+def test_queue_fence_does_not_remove_an_already_installed_dispatch():
+    pending = QueueDispatchRegistry()
+    file_id = "folder"
+    dispatch = PendingQueueDispatch(0.0, operation_sequence=pending.next_sequence(file_id))
+    assert pending.reserve(file_id, dispatch)
+
+    def decline(install):
+        assert install()
+        return False
+
+    assert not pending.reserve(file_id, dispatch, fence=decline)
+    assert not pending.reserve(file_id, dispatch, fence=lambda _: True)
+    assert pending.owns(file_id, dispatch)
 
 
 def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitted_leaves():
@@ -106,7 +216,8 @@ def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitt
     binding = SavedFolderSource(launch.file.file_id, "folder", remote, "/remote", "/stage", "/final", (), "", False)
     request = SavedFolderRequest(binding, "pair-a", ("source-digest", "binding"), ("local",), 1, 0)
     proof = SavedFolderProof(request, (), FolderStageProof((), (("arrived", 7), ("placed", 4))))
-    launch = replace(launch, folder_resume_progress=proof, exclude_patterns=[ExactPathExclusion("placed")],
+    launch = replace(launch, admission=replace(launch.admission, folder_resume_progress=proof),
+                     exclude_patterns=[ExactPathExclusion("placed")],
                      startup_final=FinalLeafInventory(("placed",), 8))
 
     def sent():
@@ -116,7 +227,7 @@ def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitt
         return True
 
     send.side_effect = sent
-    assert launch.reserve(pending) is QueueReservation.RESERVED
+    assert pending.reserve(launch.file.file_id, launch.dispatch)
     assert launch.submit(pending, lambda: local) == (QueueSubmission.INLINE_SUBMITTED, None)
     send.assert_called_once_with()
 
@@ -126,9 +237,29 @@ def test_executor_refusal_distinguishes_guarded_stage_from_an_unwritten_launch()
     launch = _launch(pending, invoke=Mock(return_value=False), asynchronous=True)
     plan = QueueStagingPlan(SystemFile("folder", 0, True), (), None)
     launch.dispatch.queue_guard = StagingQueueGuard(launch.command, launch.file, False, True, plan, 1, None, "/final")
-    assert launch.reserve(pending) is QueueReservation.RESERVED
+    assert pending.reserve(launch.file.file_id, launch.dispatch)
     submission, error = launch.submit(pending, Mock())
     assert submission is QueueSubmission.EXECUTOR_UNAVAILABLE and error is None
     assert submission.failure_response(error)[1] == 503
     assert not submission.revokes_resume(launch.dispatch.queue_guard)
     assert submission.revokes_resume(None)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_prepared_transfer_selects_exactly_one_submission_route(asynchronous):
+    file_id = '["pair","folder"]'
+    dispatch = PendingQueueDispatch(0.0, name="folder", path_pair_id="pair", operation_sequence=9)
+    send, enqueue, recorder = Mock(return_value=True), Mock(return_value=False), Mock()
+    controller = Mock(_Controller__submit_lftp_operation=enqueue)
+    submission = Controller._Controller__queue_submission(
+        controller, send, file_id, dispatch if asynchronous else None, recorder,
+    )
+    if asynchronous:
+        assert submission == (QueueSubmission.EXECUTOR_UNAVAILABLE, None)
+        send.assert_not_called()
+        enqueue.assert_called_once_with("queue", send, file_id, 9, pending_dispatch=dispatch,
+                                        diagnostic_admission_attempted=True, diagnostic_recorder=recorder)
+    else:
+        assert submission == (QueueSubmission.INLINE_SUBMITTED, None)
+        send.assert_called_once_with()
+        enqueue.assert_not_called()

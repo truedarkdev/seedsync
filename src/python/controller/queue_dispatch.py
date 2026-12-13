@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import partial
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, Literal, NamedTuple, TypedDict
 
@@ -13,9 +12,10 @@ from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, 
 from lftp import Lftp
 
 from .child_resume import CensusRoots, child_census_matches
-from .queue_admission import ChildQueueGuard, LftpQueueResult, QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue
+from .queue_admission import ChildQueueGuard, LftpQueueResult, QueueStagingAuthority, StagingQueueGuard
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_retry import StagingQueueScanWait
+from .queue_trace import readiness_fields
 from .startup_resume import FileResumePermission, FolderResumeProgress
 
 if TYPE_CHECKING:
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
-    from .queue_admission import QueueCollisionObservation
+    from .queue_admission import QueueCollisionObservation, QueueSubmission
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueIntent
     from .queue_staging import QueueStagingLeaf
@@ -40,21 +40,22 @@ class QueueTransportAdmission:
     new_lifecycle: bool
     local_root_proven: bool
     collision: QueueCollisionObservation
-    deferred_intent: DeferredQueueIntent | None
 
-    def staging_plan(self, *, eligible: bool, read: Callable[[bool], StagingPlan]) -> StagingPlan:
-        intent = self.deferred_intent
-        previous = intent.staging_scan_wait if intent is not None else None
-        if not eligible:
-            return QueueStageRoute.REFUSED if previous is not None else QueueStageRoute.UNGUARDED
-        result = read(intent is None or previous is not None)
-        if previous is None:
-            return result
-        plan = result.plan if isinstance(result, StagingQueueScanWait) else result
-        if not isinstance(plan, QueueStagingPlan) or plan.leaves != previous.plan.leaves or \
-                not previous.plan.covers_source(plan.source, plan.fingerprint):
-            return QueueStageRoute.REFUSED
-        return QueueStageRoute.WAITING if isinstance(result, StagingQueueScanWait) else result
+
+def plan_queue_staging(intent: DeferredQueueIntent | None, *, eligible: bool,
+                       read: Callable[[bool], StagingPlan]) -> StagingPlan | None:
+    """Keep waiting if renewed authority still describes the same owned Stage wait."""
+    previous = intent.staging_scan_wait if intent is not None else None
+    if not eligible:
+        return QueueStageRoute.REFUSED if previous is not None else QueueStageRoute.UNGUARDED
+    result = read(intent is None or previous is not None)
+    if previous is None:
+        return result
+    plan = result.plan if isinstance(result, StagingQueueScanWait) else result
+    if not isinstance(plan, QueueStagingPlan) or plan.leaves != previous.plan.leaves or \
+            not previous.plan.covers_source(plan.source, plan.fingerprint):
+        return QueueStageRoute.REFUSED
+    return None if isinstance(result, StagingQueueScanWait) else result
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,6 @@ class QueueStagingPlan(NamedTuple):
 class QueueStageRoute(Enum):
     UNGUARDED = auto()
     REFUSED = auto()
-    WAITING = auto()
 
 
 StagingPlan = QueueStagingPlan | StagingQueueScanWait | QueueStageRoute
@@ -128,11 +128,11 @@ class QueueTransfer:
     asynchronous: bool
 
     def pending(
-            self, file: ModelFile, sequence: int, download_start: DownloadStartLifecycleEntry | None,
-            staging_guard: StagingQueueGuard | None,
+            self, pair_id: str | None, sequence: int, *, name: str | None = None,
+            download_start: DownloadStartLifecycleEntry | None = None, staging_guard: StagingQueueGuard | None = None,
     ) -> PendingQueueDispatch:
         return PendingQueueDispatch(
-            time.monotonic(), file.full_path, file.path_pair_id, self.is_dir, sequence,
+            time.monotonic(), self.name if name is None else name, pair_id, self.is_dir, sequence,
             None if self.permission is FileResumePermission.SOURCE_BOUND else self.identity,
             queue_guard=staging_guard, download_start_before=download_start,
         )
@@ -170,7 +170,6 @@ class QueueTransfer:
                                  local_base_dir_path=self.staging_path, **options)
 
         return send
-
 
 def bind_queue_worker(
         backend: Lftp | RcloneTransferBackend, operation: Callable[[], object],
@@ -225,23 +224,15 @@ def bind_queue_worker(
     return queue_operation
 
 
-class QueueReservation(Enum):
-    RESERVED = auto()
-    WAIT = auto()
-    SUPERSEDED = auto()
-
-
 @dataclass(frozen=True)
 class QueueLaunch:
     command: Command
     file: ModelFile
     dispatch: PendingQueueDispatch
-    invoke: Callable[[], object]
+    submit_to_backend: Callable[[], tuple[QueueSubmission, str | None]]
     asynchronous: bool
     stopped_marked: bool
-    new_lifecycle: bool
-    folder_resume_progress: SavedFolderProof | None
-    collision: QueueCollisionObservation
+    admission: QueueTransportAdmission
     exclude_patterns: str | Iterable[str | ExactPathExclusion]
     startup_final: FinalLeafInventory | None = None
 
@@ -250,32 +241,13 @@ class QueueLaunch:
         return "auto_queue" if self.command.origin == "auto_queue" else "manual"
 
     def dispatch_trace(self) -> dict[str, object]:
-        return {
-            "schema": "queue_readiness.v1",
-            "phase": "dispatch_boundary",
-            "origin": self.trace_origin,
-            "dispatch_attempted": True,
-            "dispatch_mode": "async" if self.asynchronous else "sync",
-            "operation_sequence_present": type(self.dispatch.operation_sequence) is int,
-            "explicit_stop": self.stopped_marked,
-            **self.collision.trace_fields(),
-            "exclusions_present": bool(self.exclude_patterns),
-        }
-
-    def reserve(
-            self, dispatches: QueueDispatchRegistry,
-            fence: Callable[[Callable[[], bool]], bool] | None = None,
-    ) -> QueueReservation:
-        """Install this launch at its exact revision, inside the supplied scan fence."""
-        file_id, dispatch = self.file.file_id, self.dispatch
-        if fence is None:
-            return (QueueReservation.RESERVED if dispatches.reserve(file_id, dispatch)
-                    else QueueReservation.SUPERSEDED)
-        if not dispatches.can_reserve(file_id, dispatch):
-            return QueueReservation.SUPERSEDED
-        if fence(partial(dispatches.reserve, file_id, dispatch)) and dispatches.owns(file_id, dispatch):
-            return QueueReservation.RESERVED
-        return QueueReservation.WAIT if dispatches.can_reserve(file_id, dispatch) else QueueReservation.SUPERSEDED
+        return readiness_fields(
+            "dispatch_boundary", origin=self.trace_origin, dispatch_attempted=True,
+            dispatch_mode="async" if self.asynchronous else "sync",
+            operation_sequence_present=type(self.dispatch.operation_sequence) is int,
+            explicit_stop=self.stopped_marked, exclusions_present=bool(self.exclude_patterns),
+            **self.admission.collision.trace_fields(),
+        )
 
     def submit(
             self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None],
@@ -283,7 +255,7 @@ class QueueLaunch:
         """Bind saved progress before the backend can observe the pending dispatch."""
         if not dispatches.begin_submission(self.file.file_id, self.dispatch):
             return None
-        if (resume := self.folder_resume_progress) is not None:
+        if (resume := self.admission.folder_resume_progress) is not None:
             dispatch = self.dispatch
             dispatch.startup_folder_recovery = True
             globs, exact = partition_transfer_exclusions(self.exclude_patterns)
@@ -295,4 +267,4 @@ class QueueLaunch:
                     resume.request.source.source, resume.request.saved_identity[0], stage_bytes, local_source(),
                     final.byte_count if final is not None and excluded == set(final.paths) else 0,
                 )
-        return invoke_queue(self.invoke, asynchronous=self.asynchronous)
+        return self.submit_to_backend()

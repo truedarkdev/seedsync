@@ -91,11 +91,6 @@ class QueueRoute(Enum):
         "directory_root_invalid", "Queue supports directory roots only; queue the containing directory", 409,
     )
 
-    def with_directory_readiness(self, ready: bool, *, root: bool) -> QueueRoute:
-        if self is not self.NEEDS_SCAN or not ready:
-            return self
-        return self.COLLISION_PREFLIGHT if root else self.NESTED_DIRECTORY
-
     @property
     def refusal(self) -> QueueRouteRefusal | None:
         return self.value if isinstance(self.value, QueueRouteRefusal) else None
@@ -115,14 +110,20 @@ class QueueOwnership:
         retry = not recovering and pending is not None and time.monotonic() - pending.accepted_at_monotonic >= pending_timeout
         return cls(active, (recovering and not stop_boundary) or (pending is not None and not retry), stop_boundary, retry)
 
-    def plan(self, *, remote_available: bool, remote_transferable: bool, is_dir: bool) -> QueueRoute:
+    def plan(self, file: ModelFile, read_directory: Callable[[], tuple[bool, bool]]) -> tuple[QueueRoute, bool]:
         if self.already_dispatched or (self.already_active and not self.stop_boundary and not self.retry_after_ambiguity):
-            return QueueRoute.ALREADY_ACCEPTED
-        if not remote_available:
-            return QueueRoute.REMOTE_MISSING
-        if not remote_transferable:
-            return QueueRoute.REMOTE_EMPTY
-        return QueueRoute.NEEDS_SCAN if is_dir else QueueRoute.COLLISION_PREFLIGHT
+            return QueueRoute.ALREADY_ACCEPTED, False
+        if file.remote_size is None:
+            return QueueRoute.REMOTE_MISSING, False
+        if not file.remote_has_transferable_content:
+            return QueueRoute.REMOTE_EMPTY, False
+        if not file.is_dir:
+            return QueueRoute.COLLISION_PREFLIGHT, False
+        ready, local_proven = read_directory()
+        if not ready:
+            return QueueRoute.NEEDS_SCAN, local_proven
+        return (QueueRoute.COLLISION_PREFLIGHT if file.full_path == file.name else QueueRoute.NESTED_DIRECTORY,
+                local_proven)
 
     def allows_staging_wait(self, route: QueueRoute, collision: QueueCollisionObservation) -> bool:
         return route is QueueRoute.COLLISION_PREFLIGHT and not self.stop_boundary and collision.state == "absent"

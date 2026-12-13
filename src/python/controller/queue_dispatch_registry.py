@@ -133,13 +133,43 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
         return (self.sequence(file_id) == dispatch.operation_sequence and
                 (current is None or current is dispatch or current.operation_sequence != dispatch.operation_sequence))
 
-    def reserve(self, file_id: str, dispatch: PendingQueueDispatch, *, resumed_at: float | None = None) -> bool:
+    def reserve(
+            self, file_id: str, dispatch: PendingQueueDispatch, *, resumed_at: float | None = None,
+            fence: Callable[[Callable[[], bool]], bool] | None = None,
+    ) -> bool:
         if not self.can_reserve(file_id, dispatch):
             return False
+        if fence is not None:
+            return self._reserve_under_fence(file_id, dispatch, fence, resumed_at)
         if resumed_at is not None:
             dispatch.accepted_at_monotonic = resumed_at
         self.admit(file_id, dispatch)
         return True
+
+    def _reserve_under_fence(
+            self, file_id: str, dispatch: PendingQueueDispatch, fence: Callable[[Callable[[], bool]], bool],
+            resumed_at: float | None,
+    ) -> bool:
+        """A fence may decline after installing a dispatch, or its revision may expire."""
+        predecessor = None
+        installed = accepted = False
+
+        def install() -> bool:
+            nonlocal predecessor, installed
+            if installed:
+                return self.owns(file_id, dispatch)
+            predecessor = self._pending.get(file_id)
+            installed = self.reserve(file_id, dispatch, resumed_at=resumed_at)
+            return installed
+
+        try:
+            accepted = fence(install) and installed and self.owns(file_id, dispatch)
+            return accepted
+        finally:
+            if (installed and not accepted and predecessor is not dispatch and not dispatch.submission_started
+                    and self.retire(file_id, dispatch) and predecessor is not None
+                    and self.sequence(file_id) == dispatch.operation_sequence):
+                self.restore(file_id, predecessor)
 
     def begin_submission(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
         if dispatch.submission_started or not self.owns(file_id, dispatch):

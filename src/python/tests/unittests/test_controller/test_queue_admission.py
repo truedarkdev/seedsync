@@ -42,19 +42,26 @@ def test_queue_collision_observation_distinguishes_authority_from_diagnostics(
 
 def test_plan_queue_uses_captured_authority_in_route_order():
     ownership = QueueOwnership(already_active=True, already_dispatched=True, stop_boundary=True, retry_after_ambiguity=True)
-    facts = dict(remote_available=False, remote_transferable=False, is_dir=True)
-    assert ownership.plan(**facts) is QueueRoute.ALREADY_ACCEPTED
+    folder = ModelFile("folder", True)
+    evidence = Mock(return_value=(False, False))
+    assert ownership.plan(folder, evidence) == (QueueRoute.ALREADY_ACCEPTED, False)
     ownership = replace(ownership, already_dispatched=False)
-    assert ownership.plan(**facts) is QueueRoute.REMOTE_MISSING
-    facts.update(remote_available=True)
-    assert ownership.plan(**facts) is QueueRoute.REMOTE_EMPTY
-    facts.update(remote_transferable=True)
-    route = ownership.plan(**facts)
-    assert route is QueueRoute.NEEDS_SCAN
-    assert route.with_directory_readiness(False, root=False) is QueueRoute.NEEDS_SCAN
-    assert route.with_directory_readiness(True, root=False) is QueueRoute.NESTED_DIRECTORY
-    assert route.with_directory_readiness(True, root=True) is QueueRoute.COLLISION_PREFLIGHT
-    assert QueueRoute.ALREADY_ACCEPTED.with_directory_readiness(True, root=True) is QueueRoute.ALREADY_ACCEPTED
+    assert ownership.plan(folder, evidence) == (QueueRoute.REMOTE_MISSING, False)
+    folder.remote_size = 0
+    folder.remote_has_transferable_content = False
+    assert ownership.plan(folder, evidence) == (QueueRoute.REMOTE_EMPTY, False)
+    leaf = ModelFile("leaf", False)
+    leaf.remote_size = 0
+    leaf.remote_has_transferable_content = True
+    assert ownership.plan(leaf, evidence) == (QueueRoute.COLLISION_PREFLIGHT, False)
+    evidence.assert_not_called()
+
+    folder.remote_has_transferable_content = True
+    assert ownership.plan(folder, evidence) == (QueueRoute.NEEDS_SCAN, False)
+    evidence.return_value = (True, True)
+    assert ownership.plan(folder, evidence) == (QueueRoute.COLLISION_PREFLIGHT, True)
+    ModelFile("container", True).add_child(folder)
+    assert ownership.plan(folder, evidence) == (QueueRoute.NESTED_DIRECTORY, True)
 
 
 def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):

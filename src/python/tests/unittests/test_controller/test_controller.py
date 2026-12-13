@@ -10568,10 +10568,11 @@ class TestController(unittest.TestCase):
             file_id: (100, 1700000000),
         }
 
-        self.assertTrue(self.controller._Controller__allow_file_resume(file_id, False, (100, 1700000000)))
-        self.assertFalse(self.controller._Controller__allow_file_resume(file_id, False, (101, 1700000000)))
-        self.assertFalse(self.controller._Controller__allow_file_resume(file_id, False, (100, 1700000001)))
-        self.assertFalse(self.controller._Controller__allow_file_resume(file_id, False, None))
+        permission = self.controller._Controller__file_resume_permission
+        self.assertIs(permission(file_id, False, (100, 1700000000)), FileResumePermission.SOURCE_BOUND)
+        self.assertIs(permission(file_id, False, (101, 1700000000)), FileResumePermission.NONE)
+        self.assertIs(permission(file_id, False, (100, 1700000001)), FileResumePermission.NONE)
+        self.assertIs(permission(file_id, False, None), FileResumePermission.NONE)
 
     def test_resume_source_cleanup_retains_staging_artifacts_and_clears_after_removal(self):
         file_id = ModelFile.build_file_id("resume.bin", None)
@@ -20527,6 +20528,9 @@ class TestController(unittest.TestCase):
     def test_joined_queue_replies_once_when_its_revision_is_superseded_inside_the_scan_fence(self):
         self._exercise_initial_queue_scan_join("superseded_dispatch")
 
+    def test_joined_queue_releases_its_provisional_dispatch_when_its_revision_advances(self):
+        self._exercise_initial_queue_scan_join("superseded_after_install")
+
     def test_joined_queue_rechecks_exact_intent_before_reserving_under_scan_locks(self):
         self._exercise_initial_queue_scan_join("superseded_intent")
 
@@ -20804,31 +20808,37 @@ class TestController(unittest.TestCase):
             source = controller._Controller__current_local_root_scan_proof(accepted, allow_reconciled=True)
             self.assertIsNotNone(source)
             self.assertEqual((local.session_token, expected_local_generation), source[1:])
-            if interrupt == "superseded_dispatch":
-                native_reserve = controller._Controller__reserve_joined_queue_launch
+            if interrupt in ("superseded_dispatch", "superseded_after_install"):
+                intents = controller._Controller__deferred_queue_intents
+                reserve_joined = intents.reserve_joined
                 registry = controller._Controller__pending_queues
                 replacements = []
 
-                def reenter_reservation(file, joined, reserve):
-                    def replace_then_reserve():
-                        self.assertTrue(local.root_scan_admission_lock._is_owned())
-                        self.assertTrue(remote.root_scan_admission_lock._is_owned())
-                        replacement = PendingQueueDispatch(
-                            time.monotonic(), operation_sequence=registry.next_sequence(file.file_id),
-                        )
-                        registry.admit(file.file_id, replacement)
-                        replacements.append(replacement)
-                        return reserve()
+                def reenter_reservation(intent, reserve):
+                    self.assertTrue(local.root_scan_admission_lock._is_owned())
+                    self.assertTrue(remote.root_scan_admission_lock._is_owned())
+                    if interrupt == "superseded_after_install":
+                        self.assertTrue(reserve_joined(intent, reserve))
+                        self.assertIn(file.file_id, registry)
+                        registry.next_sequence(file.file_id)
+                        return True
+                    replacement = PendingQueueDispatch(
+                        time.monotonic(), operation_sequence=registry.next_sequence(file.file_id),
+                    )
+                    registry.admit(file.file_id, replacement)
+                    replacements.append(replacement)
+                    return reserve_joined(intent, reserve)
 
-                    return native_reserve(file, joined, replace_then_reserve)
-
-                with patch.object(controller, "_Controller__reserve_joined_queue_launch", side_effect=reenter_reservation):
+                with patch.object(intents, "reserve_joined", side_effect=reenter_reservation):
                     controller._Controller__process_commands()
                     controller._Controller__process_commands()
                 callback.on_failure.assert_called_once_with("Transfer is still pending or active; Queue was rejected", 409)
                 callback.on_success.assert_not_called()
-                self.assertIs(registry[file.file_id], replacements[0])
-                self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                if replacements:
+                    self.assertIs(registry[file.file_id], replacements[0])
+                else:
+                    self.assertNotIn(file.file_id, registry)
+                self.assertNotIn(file.file_id, intents)
                 controller._Controller__lftp.queue.assert_not_called()
                 return
             if interrupt == "superseded_intent":
