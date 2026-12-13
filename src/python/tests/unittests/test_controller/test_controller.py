@@ -39,7 +39,9 @@ from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, 
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_admission import QueueCollisionObservation
-from controller.queue_dispatch_registry import PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows
+from controller.queue_dispatch_registry import (
+    PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows, revoke_child_resume_receipts,
+)
 from controller.queue_retry import DeferredQueueRetirement, InitialScanHandoff, InitialScanWait
 from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
 from controller.stop_settlement import StopAdmission, StopSettlement
@@ -26450,6 +26452,52 @@ class TestController(unittest.TestCase):
         self.assertEqual((Controller.Command.Action.QUEUE, file_id, "startup_recovery"),
                          (command.action, command.filename, command.origin))
 
+    def test_dequeued_control_revokes_ingress_children_on_failed_target_handoff(self):
+        controller = self.controller
+        file = ModelFile("canonical", True)
+        file.path_pair_id = "pair-a"
+        alias = ModelFile.build_file_id("alias", file.path_pair_id)
+        for case in ("missing", "resolve_error", "bind_refused", "bind_error", "log_error"):
+            with self.subTest(case=case), ExitStack() as stack:
+                lexical = PendingQueueDispatch(0, "alias/child", "pair-a", child_resume_parent="alias")
+                canonical = PendingQueueDispatch(0, "canonical/child", "pair-a", child_resume_parent="canonical")
+                peer = PendingQueueDispatch(0, "alias/child", "pair-b", child_resume_parent="alias")
+                receipts = controller._Controller__accepted_child_resumes = {
+                    "lexical": lexical, "canonical": canonical, "peer": peer,
+                }
+                is_delete = case.startswith("bind")
+                action = Controller.Command.Action.DELETE_LOCAL if is_delete else Controller.Command.Action.STOP
+                command = Controller.Command(action, alias)
+                callback = MagicMock()
+                command.add_callback(callback)
+                stack.enter_context(patch.object(controller, "_Controller__canonical_delete_command_identity",
+                                                 return_value=alias))
+                controller.queue_command(command)
+
+                error = RuntimeError("target handoff failed")
+                find = stack.enter_context(patch.object(controller, "_Controller__find_command_model_file",
+                                                       return_value=None if case == "missing" else file))
+                if case == "resolve_error":
+                    find.side_effect = error
+                if is_delete:
+                    bind = stack.enter_context(patch.object(controller._Controller__command_processes.admissions,
+                                                           "bind_file", return_value=False))
+                    if case == "bind_error":
+                        bind.side_effect = error
+                if case == "log_error":
+                    stack.enter_context(patch.object(controller.logger, "info", side_effect=error))
+                with self.assertRaisesRegex(RuntimeError, str(error)) if case.endswith("_error") else nullcontext():
+                    controller._Controller__process_commands()
+
+                self.assertEqual({"canonical": canonical, "peer": peer}, receipts)
+                self.assertIsNone(lexical.child_resume_parent)
+                self.assertEqual("canonical", canonical.child_resume_parent)
+                self.assertEqual("alias", peer.child_resume_parent)
+                if case == "missing":
+                    callback.on_failure.assert_called_once_with(f"File '{alias}' not found", 404)
+                if case == "bind_refused":
+                    callback.on_failure.assert_called_once_with("Controller is busy", 503)
+
     def test_startup_folder_restart_preserves_late_child_resume_owner(self):
         file = ModelFile("folder", True)
         file.path_pair_id = "pair-a"
@@ -26466,10 +26514,11 @@ class TestController(unittest.TestCase):
             Controller.Command.Action.QUEUE, file.file_id, origin="startup_recovery",
         ))
 
-        with patch.object(self.controller, "_Controller__invalidate_child_resumes_for") as invalidate:
+        with patch("controller.controller.revoke_child_resume_receipts", wraps=revoke_child_resume_receipts) as revoke:
             self.controller._Controller__process_commands()
 
-        invalidate.assert_not_called()
+        revoke.assert_called_once()
+        self.assertIsNone(revoke.call_args.args[3])
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertIn(child_id, self.controller._Controller__accepted_child_resumes)
         self.assertIn(file.file_id, persist.folder_resume_intents)

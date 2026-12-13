@@ -88,7 +88,9 @@ from .queue_retry import (
     decide_scoped_rescan,
     is_recoverable_initial_local_failure, read_rescan_baselines, scoped_rescan_ack,
 )
-from .queue_dispatch_registry import PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
+from .queue_dispatch_registry import (
+    PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows, revoke_child_resume_receipts,
+)
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
     QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields, queue_operation_flow_id,
@@ -2273,26 +2275,6 @@ class Controller:
             intents.pop(min(intents, key=lambda key: intents[key].accepted_at_monotonic), None)
         intents[file_id] = dispatch
 
-    def __invalidate_child_resumes_for(self, file: ModelFile) -> None:
-        """A later control supersedes matching accepted and pending child intent."""
-        path = file.full_path
-        pair_id = file.path_pair_id
-        if not isinstance(path, str):
-            return
-        accepted = getattr(self, "_Controller__accepted_child_resumes", {})
-        pending = self.__pending_queues
-        for mapping in (accepted, pending):
-            if not isinstance(mapping, Mapping):
-                continue
-            for child_id, dispatch in tuple(mapping.items()):
-                if (not isinstance(dispatch, PendingQueueDispatch) or dispatch.path_pair_id != pair_id or
-                        not isinstance(dispatch.name, str)):
-                    continue
-                if dispatch.name == path or dispatch.name.startswith(path.rstrip("/") + "/"):
-                    dispatch.child_resume_parent = None
-                    if mapping is accepted:
-                        accepted.pop(child_id, None)
-
     def _observe_automatic_placement(
             self, file: ModelFile, regular_proof: dict[str, object] | None,
     ) -> AutomaticPlacementAuthority:
@@ -2353,27 +2335,6 @@ class Controller:
             processes = self.__command_processes
             yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
                                      self.__is_explicitly_stopped)
-
-    def __invalidate_child_resumes_for_command(self, command: "Controller.Command") -> None:
-        """A dequeued control supersedes even if model resolution later fails."""
-        if not command_affects_transfer_paths(command):
-            return
-        accepted = getattr(self, "_Controller__accepted_child_resumes", {})
-        pending = self.__pending_queues
-        placement = None
-        for mapping in (accepted, pending):
-            if not isinstance(mapping, Mapping):
-                continue
-            for child_id, dispatch in tuple(mapping.items()):
-                if not isinstance(dispatch, PendingQueueDispatch) or not isinstance(dispatch.child_resume_parent, str):
-                    continue
-                if placement is None:
-                    placement = PlacementCommand.observe(command)
-                scope = PlacementCommandScope(dispatch.child_resume_parent, dispatch.name, dispatch.path_pair_id)
-                if scope.overlaps(placement):
-                    dispatch.child_resume_parent = None
-                    if mapping is accepted:
-                        accepted.pop(child_id, None)
 
     def __child_resume_root_proof(
             self, root: str, pair_id: Optional[str], dispatch: PendingQueueDispatch,
@@ -14525,32 +14486,39 @@ class Controller:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
                 except BaseException:
                     pass
-            self.__invalidate_child_resumes_for_command(command)
-            timing = self.__command_timing_context(command)
-            if timing is not None:
-                try:
-                    timing["work_lock_attempt_ns"] = work_lock_attempt_ns
-                    timing["work_lock_acquired_ns"] = work_lock_acquired_ns
-                    timing["queue_get_ns"] = self.__command_monotonic_ns()
-                except Exception:
-                    pass
-            self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
-            if not checked_overlap or target_generation != self.__model.structure_generation:
-                target_generation = self.__model.structure_generation
-                file = self.__find_command_model_file(command.filename)
-            if (file is not None and self.__is_delete_command_action(command.action)
-                    and command.delete_identity != file.file_id):
-                with self.__command_state_lock():
-                    bound = self.__command_processes.admissions.bind_file(command, file.file_id)
-                if not bound:
-                    _notify_failure(command, "Controller is busy", 503, file)
-                    continue
-            self.__command_timing_stamp(timing, "model_resolved_ns")
-            if file is not None and command.origin != "startup_recovery" and command.action in (
-                    Controller.Command.Action.QUEUE, Controller.Command.Action.STOP,
-                    Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE,
-            ):
-                self.__invalidate_child_resumes_for(file)
+            ingress = (command.action.name, command.filename, command.delete_identity) \
+                if command_affects_transfer_paths(command) else None
+            resolved = None
+            bound = True
+            try:
+                timing = self.__command_timing_context(command)
+                if timing is not None:
+                    try:
+                        timing["work_lock_attempt_ns"] = work_lock_attempt_ns
+                        timing["work_lock_acquired_ns"] = work_lock_acquired_ns
+                        timing["queue_get_ns"] = self.__command_monotonic_ns()
+                    except Exception:
+                        pass
+                self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
+                if not checked_overlap or target_generation != self.__model.structure_generation:
+                    target_generation = self.__model.structure_generation
+                    file = self.__find_command_model_file(command.filename)
+                if (file is not None and self.__is_delete_command_action(command.action)
+                        and command.delete_identity != file.file_id):
+                    with self.__command_state_lock():
+                        bound = self.__command_processes.admissions.bind_file(command, file.file_id)
+                if bound:
+                    self.__command_timing_stamp(timing, "model_resolved_ns")
+                    if ingress is not None and file is not None and command.origin != "startup_recovery":
+                        resolved = file.full_path, file.path_pair_id
+            finally:
+                # The captured ingress aliases still revoke when resolution or Delete binding fails.
+                if ingress is not None:
+                    revoke_child_resume_receipts(getattr(self, "_Controller__accepted_child_resumes", {}),
+                                                 pending_queue_dispatches, ingress, resolved)
+            if not bound:
+                _notify_failure(command, "Controller is busy", 503, file)
+                continue
             self.__record_command_breadcrumb(
                 command=command,
                 message="command_dequeued",

@@ -1,7 +1,9 @@
 from concurrent.futures import Future
 
 from controller.lftp_operation_settlement import LftpOperation
-from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows
+from controller.queue_dispatch_registry import (
+    PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows, revoke_child_resume_receipts,
+)
 from controller.queue_status_reconciliation import QueueDisposition
 from lftp import LftpJobStatus
 from model import ModelFile
@@ -18,6 +20,30 @@ def _status(dispatch, state):
     row = LftpJobStatus(1, LftpJobStatus.Type.PGET, state, dispatch.name, "")
     row.path_pair_id = dispatch.path_pair_id
     return row
+
+
+def test_control_revokes_ingress_and_resolved_children_in_one_receipt_walk():
+    class Receipts(dict):
+        walks = 0
+
+        def items(self):
+            self.walks += 1
+            return super().items()
+
+    lexical = PendingQueueDispatch(0, "alias/child", "pair-a", child_resume_parent="alias")
+    resolved = PendingQueueDispatch(0, "canonical/child", "pair-a", child_resume_parent="canonical")
+    peer = PendingQueueDispatch(0, "canonical/child", "pair-b", child_resume_parent="canonical")
+    pending = Receipts(resolved=resolved, peer=peer)
+    accepted = Receipts(lexical=lexical, resolved=resolved, peer=peer)
+    alias = ModelFile.build_file_id("alias", "pair-a")
+
+    revoke_child_resume_receipts(accepted, pending, ("STOP", alias, alias), ("canonical", "pair-a"))
+
+    assert accepted == {"peer": peer}
+    assert pending == {"resolved": resolved, "peer": peer}
+    assert lexical.child_resume_parent is None and resolved.child_resume_parent is None
+    assert peer.child_resume_parent == "canonical"
+    assert accepted.walks == pending.walks == 1
 
 
 def test_queue_status_is_pair_scoped_and_fast_completion_is_consumed_once():

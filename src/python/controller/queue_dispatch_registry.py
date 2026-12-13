@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from lftp import LftpJobStatus
 
+from .placement_commands import PlacementCommand, PlacementCommandScope
 from .queue_admission import QueueGuard, StagingQueueGuard
 from .queue_status_reconciliation import (
     QueueAcknowledgement, QueueDisposition, acknowledge_queue_status, latest_queue_operations,
@@ -69,6 +70,33 @@ class PendingQueueDispatch:
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
         return guard
+
+
+def revoke_child_resume_receipts(
+        accepted: dict[str, PendingQueueDispatch], pending: Mapping[str, PendingQueueDispatch],
+        ingress: tuple[str, object, object], resolved: tuple[str, str | None] | None,
+) -> None:
+    """Apply ingress and admitted model scopes together before a control dispatch."""
+    path, pair_id = resolved if resolved is not None else (None, None)
+    descendant_prefix = path.rstrip("/") + "/" if isinstance(path, str) else None
+    command = None
+    for receipts in (accepted, pending):
+        if not isinstance(receipts, Mapping):
+            continue
+        for child_id, dispatch in tuple(receipts.items()):
+            if not isinstance(dispatch, PendingQueueDispatch):
+                continue
+            child, pair, parent = dispatch.name, dispatch.path_pair_id, dispatch.child_resume_parent
+            ingress_matches = False
+            if isinstance(parent, str):
+                if command is None:
+                    command = PlacementCommand.capture(*ingress)
+                ingress_matches = PlacementCommandScope(parent, child, pair).overlaps(command)
+            if ingress_matches or (descendant_prefix is not None and pair == pair_id and isinstance(child, str)
+                                   and (child == path or child.startswith(descendant_prefix))):
+                dispatch.child_resume_parent = None
+                if receipts is accepted:
+                    accepted.pop(child_id, None)
 
 
 @dataclass(frozen=True)
