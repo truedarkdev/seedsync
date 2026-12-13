@@ -267,8 +267,10 @@ class TestControllerMultiPath(unittest.TestCase):
         joining, release_join = Event(), Event()
         stale_outcomes = []
         seen_rejoins = []
+        successors = []
         mounts = placement_publication.reject_nested_mounts_or_reparse_points
         select = QueueCollisionBatch.select
+        prove_successor = QueueCollisionBatch.prove_successor
         claim = collision_claim.begin_comparison
         sidecar = collision_claim.write_sidecar
         ingress, native = owner.queue_command, owner._Controller__lftp.queue
@@ -287,7 +289,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertTrue(release.wait(9), "selected mount walk expired")
             return mounts(path, **kwargs)
 
-        def hold_rejoin(batch, readers, token, identity, active_claim, trace):
+        def hold_rejoin(batch, readers, token, identity, active_claim, trace, *, fingerprint=None):
             if identity[0] == selected_id:
                 seen_rejoins.append((tuple(leaf.relative for leaf in batch.leaves), token, active_claim is None))
             if outcome == "stale-final" and identity[0] == selected_id and not joining.is_set():
@@ -302,7 +304,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertNotEqual(original.st_ino, sibling.stat().st_ino)
                 joining.set()
                 try:
-                    return select(batch, readers, token, identity, active_claim, trace)
+                    return select(batch, readers, token, identity, active_claim, trace, fingerprint=fingerprint)
                 except CollisionRefusal as refusal:
                     stale_outcomes.append(str(refusal))
                     raise
@@ -311,10 +313,16 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertTrue(list(stage.parent.glob(".seedsync-retire-*.json")))
                 joining.set()
                 self.assertTrue(release_join.wait(3), "selected rename authority rejoin expired")
-            return select(batch, readers, token, identity, active_claim, trace)
+            return select(batch, readers, token, identity, active_claim, trace, fingerprint=fingerprint)
+
+        def observe_successor(batch, readers, token=None, fingerprint=None):
+            prove_successor(batch, readers, token, fingerprint)
+            if readers.staging == str(stage.parent):
+                successors.append((token, fingerprint, stage.exists()))
 
         with patch.object(placement_publication, "reject_nested_mounts_or_reparse_points", hold_mount), \
                 patch.object(QueueCollisionBatch, "select", hold_rejoin), \
+                patch.object(QueueCollisionBatch, "prove_successor", observe_successor), \
                 patch.object(collision_claim, "begin_comparison", wraps=claim) as claimed, \
                 patch.object(collision_claim, "write_sidecar", wraps=sidecar) as sidecars, \
                 patch.object(owner, "queue_command", side_effect=observe_ingress), \
@@ -345,6 +353,20 @@ class TestControllerMultiPath(unittest.TestCase):
                     self._process_until(peer_progress, "Peer native progress did not advance under the held walk")
                 self.assertFalse(release.is_set())
                 stop = None
+                if outcome in ("complete", "stale-final", "stop"):
+                    authority = owner._Controller__progressive_remote_scan_state
+                    accepted = authority.accepted_root_source(pair, name)
+                    self.assertIsNotNone(accepted)
+                    owner._Controller__remote_scan_process.force_scan(pair, caller="collision_mount_test")
+                    self._process_until(
+                        lambda: owner._Controller__scan_authority_tokens["remote"].get(pair) != preparation.scan_token
+                        and owner.is_path_pair_reconciled(pair),
+                        "Unchanged successor did not reach the Controller while the mount walk was held",
+                    )
+                    renewed = authority.accepted_root_source(pair, name)
+                    self.assertEqual(accepted[1], renewed[1])
+                    self.assertIs(renewed[0], builder.get_remote_source_root(selected_id))
+                    renewed_token = owner._Controller__scan_authority_tokens["remote"][pair]
                 if outcome == "stop":
                     release.set()
                     rejoin_turn = processing.submit(self._process_until, joining.is_set, "Selected Queue missed its rejoin")
@@ -375,6 +397,11 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertFalse(any(call.args[0] is preparation.intent.command for call in enqueue.call_args_list),
                              "Queue restarted preflight while its preparation was still running")
             self.assertEqual(200 if outcome == "complete" else 409, target.result().status_int, target.result().text)
+            if outcome == "complete":
+                self.assertTrue(successors)
+                self.assertTrue(all(token[0] == renewed_token[0] and token[1] > renewed_token[1] and
+                                    fingerprint == renewed[1] and not staged
+                                    for token, fingerprint, staged in successors))
             if outcome == "stale-final":
                 self.assertEqual(["collision_authority_stale"], stale_outcomes, seen_rejoins)
             self.assertEqual([peer_name] if outcome != "complete" else [peer_name, name],

@@ -49,6 +49,7 @@ class CollisionLeaf:
 class QueueCollisionBatch:
     leaves: tuple[CollisionLeaf, ...]
     token: ScanToken
+    fingerprint: str | None = None
     _deferred_mount_roots: tuple[str, str] | None = None
     _index: int = field(default=0, init=False)
     _rescan_requested: bool = field(default=False, init=False)
@@ -65,9 +66,16 @@ class QueueCollisionBatch:
     def mounts_before_first_claim(self) -> tuple[str, str] | None:
         return self._deferred_mount_roots if self._index == 0 else None
 
-    def candidate_for_mount_check(self, readers: CollisionLeafReaders, token: ScanToken) -> CollisionLeaf:
+    def accepts_remote(self, token: ScanToken | None, fingerprint: str | None = None) -> bool:
+        return token is not None and token[0] == self.token[0] and token[1] >= self.token[1] and (
+            token == self.token if self.fingerprint is None else fingerprint == self.fingerprint
+        )
+
+    def candidate_for_mount_check(
+            self, readers: CollisionLeafReaders, token: ScanToken, fingerprint: str | None = None,
+    ) -> CollisionLeaf:
         """Only for preparing the first claim. Selection still requires a fresh proof."""
-        if self.mounts_before_first_claim != (readers.staging, readers.final) or token != self.token:
+        if self.mounts_before_first_claim != (readers.staging, readers.final) or not self.accepts_remote(token, fingerprint):
             raise CollisionRefusal("collision_authority_stale")
         return self.leaves[0]
 
@@ -75,6 +83,7 @@ class QueueCollisionBatch:
     def capture(
             cls, readers: CollisionLeafReaders, paths: object, token: ScanToken,
             limit: int, max_bytes: int, trace: CollisionLeafTrace, *, defer_mounts: bool = False,
+            fingerprint: str | None = None,
     ) -> QueueCollisionBatch:
         if not isinstance(paths, tuple):
             trace.snapshot = "not_tuple"
@@ -122,13 +131,13 @@ class QueueCollisionBatch:
                 raise CollisionRefusal("collision_not_terminalizable")
             leaves.append(CollisionLeaf(relative, candidates, source_signature, destination_signature, identity))
             trace.checked += 1
-        return cls(tuple(leaves), token, roots if defer_mounts else None)
+        return cls(tuple(leaves), token, fingerprint, roots if defer_mounts else None)
 
     def select(
             self, readers: CollisionLeafReaders, token: ScanToken, owner: tuple[str, str],
-            claim: CollisionClaim | None, trace: CollisionLeafTrace,
+            claim: CollisionClaim | None, trace: CollisionLeafTrace, *, fingerprint: str | None = None,
     ) -> CollisionLeaf | None:
-        if self._rescan_requested or token != self.token:
+        if self._rescan_requested or not self.accepts_remote(token, fingerprint):
             trace.gate = "retained_batch" if self._rescan_requested else "remote_token"
             raise CollisionRefusal("collision_authority_stale")
         trace.gate = "revalidation"
@@ -161,8 +170,11 @@ class QueueCollisionBatch:
             raise CollisionRefusal("scoped_rescan_request_failed")
         self._rescan_requested = True
 
-    def prove_successor(self, readers: CollisionLeafReaders) -> None:
-        if not self._rescan_requested:
+    def prove_successor(
+            self, readers: CollisionLeafReaders, token: ScanToken | None, fingerprint: str | None = None,
+    ) -> None:
+        if (not self._rescan_requested or token is None or token[0] != self.token[0] or token[1] <= self.token[1]
+                or (self.fingerprint is not None and fingerprint != self.fingerprint)):
             raise CollisionRefusal("collision_authority_stale")
         self._revalidate(readers)
 

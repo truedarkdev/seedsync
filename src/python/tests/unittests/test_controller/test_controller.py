@@ -128,10 +128,19 @@ from tests.unittests.test_controller.test_child_resume_owner import accept_child
 
 
 class TestController(unittest.TestCase):
+    def _finish_boundary_samples(self):
+        # A previous test's asynchronous stat must not run inside another test's filesystem patch.
+        sampler = self.controller._stop_samples
+        sampler.close()
+        if (worker := sampler.worker) is not None and worker.ident is not None:
+            worker.join(2)
+            self.assertFalse(worker.is_alive(), "boundary sampler outlived its test")
+
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
         self.controller.logger = MagicMock()
         self.controller._stop_samples = stop_trace.BoundarySampler()
+        self.addCleanup(self._finish_boundary_samples)
         self.controller._poll_trace = PollTrace()
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         self.controller._Controller__pending_queues = QueueDispatchRegistry()

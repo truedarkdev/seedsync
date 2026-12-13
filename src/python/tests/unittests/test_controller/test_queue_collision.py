@@ -116,7 +116,7 @@ def test_cursor_and_successor_only_advance_after_the_exact_receipt(twins, monkey
         batch.request_successor(lambda: False)
     assert not batch.awaiting_successor
     batch.request_successor(lambda: True)
-    batch.prove_successor(readers)
+    batch.prove_successor(readers, ("test-scan", 2))
     with pytest.raises(CollisionRefusal, match="collision_authority_stale"):
         batch.request_successor(lambda: pytest.fail("stale receipt must not request a second scan"))
 
@@ -131,6 +131,33 @@ def test_collision_budget_refuses_before_claim(twins, monkeypatch, limit, max_by
         QueueCollisionBatch.capture(readers, NAMES, TOKEN, limit, max_bytes, trace)
     assert trace.gate == gate
     assert mounts == ([readers.staging, readers.final] if gate == "byte_budget" else [])
+
+
+@pytest.mark.parametrize(("token", "fingerprint", "allowed"), [
+    (("test-scan", 2), "accepted-root", True),
+    (("test-scan", 2), "changed-root", False),
+    (("different-session", 2), "accepted-root", False),
+    (("test-scan", 0), "accepted-root", False),
+    (("test-scan", 2), None, False),
+])
+def test_newer_scan_must_prove_the_same_full_remote_root(twins, token, fingerprint, allowed):
+    staging, _, _, readers = twins
+    trace = CollisionLeafTrace()
+    batch = QueueCollisionBatch.capture(readers, NAMES, TOKEN, 2, 32, trace, fingerprint="accepted-root")
+    if allowed:
+        assert batch.select(readers, token, OWNER, None, trace, fingerprint=fingerprint).relative == NAMES[0]
+    else:
+        with pytest.raises(CollisionRefusal, match="collision_authority_stale"):
+            batch.select(readers, token, OWNER, None, trace, fingerprint=fingerprint)
+    for index, name in enumerate(NAMES):
+        (staging / name).unlink()
+        batch.settle("equal", index)
+    batch.request_successor(lambda: True)
+    if allowed:
+        batch.prove_successor(readers, token, fingerprint)
+    else:
+        with pytest.raises(CollisionRefusal, match="collision_authority_stale"):
+            batch.prove_successor(readers, token, fingerprint)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires native claim custody")

@@ -6748,9 +6748,10 @@ class Controller:
         if retry:
             stale = stale or not self.__retry_first_claim_current(intent, before_rename=not owner.rename_admitted)
         else:
-            token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
+            token, fingerprint = self.__queue_collision_remote(file_id, owner.root, pair_id)
             lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
-            stale = stale or owner.lifecycle != lifecycle or read_scan_token(token, nonempty=False) != owner.scan_token or \
+            batch = intent.collision_leaf_batch
+            stale = stale or owner.lifecycle != lifecycle or batch is None or not batch.accepts_remote(token, fingerprint) or \
                 self.__deferred_queue_intents.get(file_id) is not intent
         result = None
         failed = False
@@ -6862,12 +6863,13 @@ class Controller:
             assert isinstance(owner.intent, DeferredQueueIntent)
             batch = owner.intent.collision_leaf_batch
             try:
+                token, fingerprint = self.__queue_collision_remote(file_id, owner.root, pair_id)
                 resolved = self.__resolve_safe_final_move_paths(owner.root, pair_id)
-                if batch is None or pair_id is None or resolved is None or resolved[2:] != owner.queue_mount_roots:
+                if batch is None or token is None or pair_id is None or resolved is None or resolved[2:] != owner.queue_mount_roots:
                     return False
                 leaf = batch.select(self.__queue_collision_readers(
                     file_id, resolved, self.__reconciled_remote_path_pair_ids,
-                ), owner.scan_token, (file_id, pair_id), None, owner.trace)
+                ), token, (file_id, pair_id), None, owner.trace, fingerprint=fingerprint)
                 if leaf is None or leaf.paths != (owner.source, owner.destination):
                     return False
             except Exception as error:
@@ -7187,11 +7189,10 @@ class Controller:
     def __queue_collision_terminal_current(self, settlement: PendingSettlement, scope: QueueCollisionTerminal) -> bool:
         intent = scope.intent
         lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(intent.file_id, 0)
-        token = self.__scan_authority_tokens.get("remote", {}).get(intent.path_pair_id)
+        token, fingerprint = self.__queue_collision_remote(intent.file_id, scope.root, intent.path_pair_id)
         return not settlement.cancelled.is_set() and not intent.stop_requested and not self.__path_pair_refresh_requested and \
             self.__local_scan_process is scope.scanner and scope.lifecycle == lifecycle and \
-            read_scan_token(token, nonempty=False) == scope.batch.token and \
-            intent.path_pair_id in self.__reconciled_remote_path_pair_ids and \
+            scope.batch.accepts_remote(token, fingerprint) and \
             self.__deferred_queue_intents.get(intent.file_id) is intent and \
             intent.collision_leaf_batch is scope.batch and \
             self._collisions.current(settlement)
@@ -9503,6 +9504,21 @@ class Controller:
             lambda path: self.__source_has_lftp_temp_artifact(staging_root, path, file_id),
         )
 
+    def __queue_collision_remote(
+            self, file_id: str, root: str, pair_id: str | None,
+    ) -> tuple[ScanToken | None, str | None]:
+        if pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ()):
+            return None, None
+        tokens = getattr(self, "_Controller__scan_authority_tokens", {})
+        token = read_scan_token(tokens.get("remote", {}).get(pair_id), nonempty=False)
+        scanner = getattr(self, "_Controller__remote_scan_process", None)
+        if token is None or (isinstance(scanner, ScannerProcess) and scanner.session_token != token[0]):
+            return None, None
+        progress = getattr(self, "_Controller__progressive_remote_scan_state", None)
+        accepted = progress.accepted_root_source(pair_id, root) if progress is not None else None
+        fingerprint = accepted[1] if accepted is not None and accepted[0] is self.__model_builder.get_remote_source_root(file_id) else None
+        return token, fingerprint
+
     def __queue_collision_leaf_batch(
             self, file: ModelFile, intent: DeferredQueueIntent,
     ) -> tuple[str, str, Optional[DeferredQueueIntent]]:
@@ -9541,9 +9557,8 @@ class Controller:
                 return outcome("reject", "collision_not_terminalizable")
             trace.gate = "authority"
             authority = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None)
-            tokens = getattr(self, "_Controller__scan_authority_tokens", {})
-            token = read_scan_token(tokens.get("remote", {}).get(file.path_pair_id), nonempty=False)
-            if not isinstance(authority, set) or file.path_pair_id not in authority or token is None:
+            token, fingerprint = self.__queue_collision_remote(file.file_id, file.name, file.path_pair_id)
+            if not isinstance(authority, set) or token is None:
                 return outcome("reject", "collision_authority_unknown")
             readers = self.__queue_collision_readers(file.file_id, resolved, authority)
             updater = getattr(self, "_Controller__updater", None)
@@ -9560,14 +9575,16 @@ class Controller:
                 batch = QueueCollisionBatch.capture(
                     readers, self.__model_builder.get_staging_collision_relative_paths(file.file_id), token,
                     _COLLISION_CLAIM_SCAN_LIMIT, collision_claim.COMPARE_MAX_BYTES, trace, defer_mounts=prepare_async,
+                    fingerprint=fingerprint,
                 )
                 intent.collision_leaf_batch = batch
                 # Cleanup gets a successor fence after the earlier classification scan.
                 intent.reset_for_collision()
             claim = self._collisions.claim
             queue_mounts = batch.mounts_before_first_claim
-            leaf = (batch.candidate_for_mount_check(readers, token) if claim is None and prepare_async and queue_mounts is not None
-                    else batch.select(readers, token, (file.file_id, file.path_pair_id), claim, trace))
+            leaf = (batch.candidate_for_mount_check(readers, token, fingerprint)
+                    if claim is None and prepare_async and queue_mounts is not None
+                    else batch.select(readers, token, (file.file_id, file.path_pair_id), claim, trace, fingerprint=fingerprint))
             if leaf is None:
                 trace.gate = "scoped_rescan"
                 batch.request_successor(lambda: self.__queue_scoped_rescan(intent))
@@ -9708,9 +9725,10 @@ class Controller:
                                 if batch.awaiting_successor else None)
                     if resolved is None:
                         return "reject", "collision_authority_stale", intent, collision
+                    token, fingerprint = self.__queue_collision_remote(file.file_id, file.name, file.path_pair_id)
                     batch.prove_successor(self.__queue_collision_readers(
                         file.file_id, resolved, self.__reconciled_remote_path_pair_ids,
-                    ))
+                    ), token, fingerprint)
                 except Exception:
                     return "reject", "collision_authority_stale", intent, collision
             if intent is not None and intent.phase == "collision":
