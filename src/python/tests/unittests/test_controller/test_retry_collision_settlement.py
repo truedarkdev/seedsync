@@ -1,11 +1,15 @@
+from concurrent.futures import Future
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from controller import Controller
-from controller.collision_claim import CollisionSettlement
+from controller.collision_claim import CollisionSettlement, path_signature
+from controller.collision_work import CollisionPreparation, RetryFirstClaim
+from controller.placement_observation import _MoveMutationTracker
 from controller.placement_publication import MergedDirectorySync
+from controller.queue_collision import CollisionLeafTrace
 from controller.retry_move import RetainCollisionClaim, RetiredRetryCollision, RetryCollisionSettlement
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller
 
@@ -61,13 +65,26 @@ def test_merge_confirmation_forwards_only_the_original_bound_sync_receipt():
     assert owner.after_verification(superseded=False, confirmed=True, now=0) is owner.RETRY_LATER
 
 
-def test_shutdown_resolves_a_queued_collision_fallback_once(tmp_path):
-    controller, scans, _, _, _, _, target, _ = _collision_controller(tmp_path, "pair-a")
+@pytest.mark.parametrize("stop_queued", [False, True])
+def test_shutdown_resolves_a_queued_preparation_handoff_once(tmp_path, stop_queued):
+    controller, scans, _, source, final, _, target, _ = _collision_controller(tmp_path, "pair-a")
     command = Controller.Command(Controller.Command.Action.RETRY_MOVE, target)
     callback = Mock()
     command.add_callback(callback)
-    owner = SimpleNamespace(command=command)
-    controller._Controller__complete_retry_first_claim(owner, None, fallback=True, failed=False, stale=False)
+    owner = RetryFirstClaim(command, SimpleNamespace(file_id=target, pair_id="pair-a"), scans[1], None, 0)
+    collisions = controller._collisions
+    ready = Future()
+    ready.set_result(None)
+    collisions.preparation = CollisionPreparation(
+        owner, "collision", str(source), str(final), path_signature(source), path_signature(final),
+        collisions.epoch, 0, ("scan", 1), None, _MoveMutationTracker(target), CollisionLeafTrace(), future=ready,
+    )
+    if stop_queued:
+        controller._Controller__command_queue.put(Controller.Command(Controller.Command.Action.STOP, target))
+    with patch.object(controller, "_Controller__retry_first_claim_current", return_value=True):
+        controller._Controller__settle_collision_preparation()
+    expected = RetryCollisionSettlement.SUPERSEDED if stop_queued else RetainCollisionClaim.FALLBACK
+    assert command.retry_collision_result is expected
     try:
         controller.exit()
         callback.on_failure.assert_called_once_with("Move retry outcome unavailable during shutdown", 503)

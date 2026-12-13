@@ -315,6 +315,13 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
         del self._intents[intent.file_id]
         return True
 
+    def resume_collision(self, intent: DeferredQueueIntent) -> DeferredQueueIntent | None:
+        if intent.collision_leaf_batch is None:
+            self.discard(intent)
+            return None
+        intent.reset_for_collision()
+        return intent
+
     def record_direct_failure(self, file_id: str, command: Command, *,
                               target_resolved: bool) -> DeferredQueueIntent | None:
         """Prevent later restoration from replying again. Stage waits also need immediate retirement."""

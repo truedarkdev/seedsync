@@ -1,15 +1,21 @@
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from controller import collision_claim
-from controller.collision_work import CollisionWork, PendingSettlement, QueueCollisionTerminal
+from controller.collision_work import CollisionPreparation, CollisionReadError, CollisionWork, PendingSettlement, QueueCollisionTerminal
+from controller.command import Command
+from controller.placement_observation import _MoveMutationTracker
+from controller.queue_collision import CollisionLeafTrace
+from controller.queue_retry import DeferredQueueIntent
+
 
 
 def test_only_the_parked_queue_waits_for_its_preparation_and_settlement():
@@ -183,3 +189,91 @@ def test_guarded_refresh_is_a_one_shot_poll_without_a_disk_read(tmp_path, outcom
         assert refresh is (outcome in ("pending", "equal", "busy"))
         assert not controller.take_manual_retry_status_refresh(now)
         assert not retries.has_guarded_poll()
+
+
+@pytest.mark.parametrize("completion", ["restore", "refused-executor", "shutdown-after-refusal"])
+def test_preparation_keeps_sidecar_until_worker_restores_after_stop(tmp_path, completion):
+    source, final = tmp_path / "source", tmp_path / "final"
+    source.write_bytes(b"selected work")
+    final.write_bytes(b"existing final")
+    source_before, final_before = source.stat(), final.stat()
+    owner = CollisionWork(lambda: None, logging.getLogger("test"))
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, "source"), "source", None)
+    prep = CollisionPreparation(
+        intent, "source", str(source), str(final), collision_claim.path_signature(str(source)),
+        collision_claim.path_signature(str(final)), owner.epoch, 0, ("scan", 1), 7,
+        _MoveMutationTracker(intent.file_id), CollisionLeafTrace(),
+    )
+    finish, rename = Mock(), Mock(return_value=None)
+    try:
+        assert owner.start_preparation(prep, lambda: collision_claim.prepare_sidecar(str(source), None, prep.tracker))
+        sidecar = prep.future.result(timeout=3)
+        assert owner.settle_preparation(prep, stale=False, rename=rename, finish_invalidation=finish) is None
+        rename.assert_called_once_with(prep, sidecar)
+        assert owner.preparation is prep and prep.sidecar is sidecar
+        finish.assert_not_called()
+        intent.stop_requested = True
+        if completion != "restore":
+            # Use a real executor rejecting submission, with the exact
+            # prepared sidecar already installed on disk.
+            owner.executor().shutdown(wait=True)
+            assert owner.settle_preparation(prep, stale=True, rename=rename, finish_invalidation=finish) is None
+            assert owner.preparation is prep and prep.restore is None and prep.retry_restore_at > 0
+            assert list(tmp_path.glob(".seedsync-retire-*")) == [Path(sidecar.path)]
+            finish.assert_not_called()
+            if completion == "shutdown-after-refusal":
+                owner.shutdown()
+                prep.restore.result(timeout=3)
+                assert owner.idle() and rename.call_count == 1
+                assert source.stat().st_ino == source_before.st_ino and final.stat().st_ino == final_before.st_ino
+                assert not list(tmp_path.glob(".seedsync-retire-*"))
+                return
+            prep.retry_restore_at = 0
+        assert owner.settle_preparation(prep, stale=True, rename=rename, finish_invalidation=finish) is None
+        prep.restore.result(timeout=3)
+        assert owner.settle_preparation(prep, stale=True, rename=rename, finish_invalidation=finish) is None
+        assert owner.idle() and rename.call_count == 1
+        assert finish.call_args.args[:4] == ("source", None, 7, False)
+        assert source.stat().st_ino == source_before.st_ino and final.stat().st_ino == final_before.st_ino
+        assert not list(tmp_path.glob(".seedsync-retire-*"))
+    finally:
+        owner.shutdown()
+
+
+def test_failed_terminal_attempt_notifies_once_and_restores_the_owned_leaf(tmp_path):
+    source, final = tmp_path / "source", tmp_path / "final"
+    source.write_bytes(b"payload")
+    final.write_bytes(b"payload")
+    source_before, final_before = source.stat(), final.stat()
+    owner = CollisionWork(lambda: None, logging.getLogger("test"))
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, "source"), "source", None)
+    scope = QueueCollisionTerminal(
+        root="source", pair_id="pair-a", scanner=Mock(), invalidation=4, tracker=_MoveMutationTracker(intent.file_id),
+        intent=intent, lifecycle=0, batch=Mock(), index=0,
+    )
+    claim = collision_claim.begin_comparison(
+        str(source), str(final), "pair-a", "source", scope.tracker, None, None, owner.logger,
+    )
+    try:
+        owner.claim = intent.prepared_collision_claim = claim
+        owner.settlement = settling = PendingSettlement(claim, owner.epoch, scope=scope)
+        settling.attempt = attempt = Future()
+        attempt.set_exception(OSError("fixture refuses terminal durability"))
+        refresh_requested = Mock(return_value=False)
+        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is CollisionReadError.NOTIFY
+        assert settling.cancelled.is_set() and settling.attempt is None and not settling.settled.done()
+        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is None
+        assert not source.exists() and owner.claim is claim
+        settling.retry_at = 0
+        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is None
+        settling.attempt.result(timeout=3)
+        completed = owner.harvest_terminal(settling, refresh_requested=refresh_requested)
+        assert completed.comparison.disposition == "cancelled"
+        intent.stop_requested = True
+        owner.finish_queue(settling, scope, completed.comparison, authorized=False)
+        assert settling.settled.done() and owner.idle() and intent.prepared_collision_claim is None
+        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is None
+        assert source.stat().st_ino == source_before.st_ino and final.stat().st_ino == final_before.st_ino
+        assert not list(tmp_path.glob(".seedsync-retire-*"))
+    finally:
+        owner.shutdown()

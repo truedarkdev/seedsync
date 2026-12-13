@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from enum import Enum, auto
 import os
 import time
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Callable, Literal, Optional
 
 from . import collision_claim, directory_merge
-from .collision_claim import CollisionClaim
+from .collision_claim import CollisionClaim, CollisionSettlement, PreparedCollisionSidecar
 from .model_query import model_scope_id, scoped_file_path
+from .placement_artifacts import StagingArtifactBlocked
 from .placement_observation import _MoveMutationOutcome, _MoveMutationTracker
-from .retry_move import RetryCollisionSettlement
+from .placement_publication import EmptyMergeDisposition, MergedDirectorySync
+from .queue_collision import CollisionRefusal
+from .retry_move import RetainCollisionClaim, RetryCollisionSettlement
 from .storage_geometry import local_path_pairs_overlap, path_is_within
 
 if TYPE_CHECKING:
@@ -21,12 +27,15 @@ if TYPE_CHECKING:
 
     from lftp import LftpJobStatus
     from .command import Command
-    from .placement_publication import MergedDirectorySync
     from .collision_claim import Signature
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
     from .queue_retry import DeferredQueueIntent
+    from .retry_move import RetryCollisionDecision
     from .retry_root_proof import RootProofTarget
     from .scan import ScannerProcess
+
+
+_COLLISION_RETRY_SECONDS = 0.25
 
 
 @dataclass(slots=True)
@@ -72,6 +81,11 @@ class CollisionPreparation:
     queue_mount_roots: tuple[str, str] | None = None
     queue_name: str | None = None
 
+    @property
+    def mutated(self) -> bool:
+        return any(tracker is not None and tracker.outcome != _MoveMutationOutcome.NO_MUTATION
+                   for tracker in (self.tracker, self.prefix_tracker))
+
 
 @dataclass(slots=True, kw_only=True)
 class QueueCollisionTerminal(collision_claim.CollisionTerminalFence):
@@ -86,11 +100,43 @@ class PendingSettlement:
     claim: CollisionClaim
     epoch: int
     settled: Future[None] = field(default_factory=Future)
-    attempt: Future[collision_claim.CollisionSettlement | bool | None] | None = None
+    attempt: Future[CollisionSettlement | MergedDirectorySync | EmptyMergeDisposition | bool | None] | None = None
     retry_at: float = 0.0
     scope: collision_claim.CollisionTerminalFence | None = None
     cancelled: Event = field(default_factory=Event)
     synchronous: bool = False
+
+    @property
+    def merging(self) -> bool:
+        return isinstance(self.scope, RetryCollisionSettlement) and self.scope.merge_sync is not None
+
+
+class CollisionReadError(Enum):
+    NOTIFY = auto()
+
+
+@dataclass(frozen=True)
+class CollisionCompletion:
+    result: CollisionSettlement | MergedDirectorySync | EmptyMergeDisposition | bool | None
+    superseded: bool
+
+    @property
+    def comparison(self) -> CollisionSettlement | None:
+        return self.result if isinstance(self.result, CollisionSettlement) else None
+
+    def retry_decision(self, scope: RetryCollisionSettlement) -> RetryCollisionDecision | None:
+        if scope.merge_sync is None:
+            result = self.comparison
+            assert result is not None
+            return scope.after_comparison(result, self.superseded)
+        if scope.empty_merge is not None and not self.superseded:
+            if self.result is EmptyMergeDisposition.FALLBACK:
+                return replace(scope.retired, merge_fallback=True)
+            if self.result is EmptyMergeDisposition.STAGING_ARTIFACT:
+                return scope.RETRY_LATER
+            if isinstance(self.result, MergedDirectorySync):
+                scope.merge_sync = self.result
+        return scope.after_verification(superseded=self.superseded, confirmed=self.result is not False, now=time.monotonic())
 
 
 class CollisionWork:
@@ -148,9 +194,9 @@ class CollisionWork:
         return path_is_within(claim.original, resolved[2]) and path_is_within(claim.destination, resolved[3])
 
     def idle(self) -> bool:
-        scope = getattr(self.settlement, "scope", None)
+        settlement = self.settlement
         return (self._opening is None and self.claim is None and self.comparison is None and self.preparation is None
-                and not (isinstance(scope, RetryCollisionSettlement) and scope.merge_sync is not None))
+                and (settlement is None or not settlement.merging))
 
     def cached_outcome(self, source: str, destination: str) -> Optional[str]:
         try:
@@ -217,6 +263,104 @@ class CollisionWork:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedsync-collision")
         return self._executor
 
+    def _watch(self, future: Future) -> None:
+        future.add_done_callback(lambda _: self.wake())
+
+    def start_preparation(self, owner: CollisionPreparation,
+                          prepare: Callable[[], PreparedCollisionSidecar | None]) -> bool:
+        with self.lock:
+            if self._closing or not self.idle():
+                return False
+            self.preparation = owner
+            try:
+                owner.future = future = self.executor().submit(prepare)
+            except Exception:
+                self.preparation = None
+                raise
+        self._watch(future)
+        return True
+
+    def settle_preparation(
+            self, owner: CollisionPreparation, *, stale: bool,
+            rename: Callable[[CollisionPreparation, PreparedCollisionSidecar], bool | None],
+            finish_invalidation: Callable[[str, str | None, int, bool, datetime], None],
+    ) -> tuple[Command, CollisionClaim | None] | None:
+        """Join completed worker evidence, preserving custody until restore or comparison owns it."""
+        intent = owner.intent
+        retry = isinstance(intent, RetryFirstClaim)
+        restoring = owner.restore is not None
+        future = owner.restore if restoring else owner.future
+        if future is None or not future.done():
+            return None
+        stale = stale or restoring or owner.cancelled.is_set() or owner.epoch != self.epoch
+        failed = False
+        try:
+            result = future.result()
+        except Exception as error:
+            if restoring:
+                if not isinstance(error, OSError):
+                    raise
+                owner.restore = None
+                owner.retry_restore_at = time.monotonic() + _COLLISION_RETRY_SECONDS
+                return None
+            result, failed = None, True
+            blocked = isinstance(error, StagingArtifactBlocked)
+            decision = RetryCollisionSettlement.RETRY_LATER if blocked else RetryCollisionSettlement.IO_FAILURE
+            if not stale and not blocked:
+                owner.trace.record_failure(error)
+                if not retry:
+                    intent.collision_claim_failure = owner.trace
+        else:
+            decision = RetainCollisionClaim.FALLBACK if result is None and owner.sidecar is None else \
+                RetryCollisionSettlement.RETRY_LATER
+        if isinstance(result, PreparedCollisionSidecar):
+            owner.sidecar = result
+            if not stale and rename(owner, result) is not False:
+                return None
+            stale = True
+        claim = result if isinstance(result, CollisionClaim) else None
+        if stale:
+            decision = RetryCollisionSettlement.SUPERSEDED
+        if not restoring and (stale or failed) and (claim is not None or owner.sidecar is not None):
+            owner.cancelled.set()
+            with self.lock:
+                if self._closing or self.preparation is not owner or time.monotonic() < owner.retry_restore_at:
+                    return None
+                executor = self.executor()
+                try:
+                    owner.restore = executor.submit(self.restore_preparation, owner)
+                except RuntimeError:
+                    # The preparation worker has returned. Keep its exact receipt
+                    # while the next restore attempt opens a new worker lane.
+                    self._executor = None
+                    owner.retry_restore_at = time.monotonic() + _COLLISION_RETRY_SECONDS
+            if owner.restore is None:
+                executor.shutdown(wait=False)
+            else:
+                self._watch(owner.restore)
+            return None
+        if not retry and not intent.stop_requested and decision in (
+                RetryCollisionSettlement.SUPERSEDED, RetainCollisionClaim.FALLBACK):
+            intent.collision_claim_failure = owner.trace
+        register = None
+        with self.lock:
+            if self.preparation is not owner:
+                return None
+            if owner.invalidation is not None:
+                finish_invalidation(owner.root, intent.path_pair_id, owner.invalidation, owner.mutated, datetime.now())
+            self.preparation = None
+            if claim is not None:
+                if not retry:
+                    intent.prepared_collision_claim = claim
+                register = self.start_comparison(claim, owner.cancelled, owner.trace.record_claim)
+        if register is not None:
+            register()
+        if retry and intent.command is not None:
+            command, intent.command = intent.command, None
+            command.retry_collision_result = decision
+            return command, claim
+        return None
+
     def start_comparison(
             self, claim: CollisionClaim, cancelled: Event, mark: Callable[[str], None],
     ) -> Callable[[], None]:
@@ -230,17 +374,25 @@ class CollisionWork:
         self.comparison = future = executor.submit(claim.compare, cancelled)
         mark("executor_callbacks")
 
-        return lambda: future.add_done_callback(lambda _: self.wake())
+        return lambda: self._watch(future)
 
-    @staticmethod
-    def restore_preparation(owner: CollisionPreparation, claim: CollisionClaim | None) -> None:
-        if claim is not None:
-            claim.restore_cancelled()
-        elif owner.sidecar is not None:
-            owner.sidecar.recover_cancelled(
-                owner.intent.path_pair_id, owner.source_signature,
-                may_have_moved=owner.invalidation is not None and owner.tracker.outcome != _MoveMutationOutcome.NO_MUTATION,
-            )
+    def restore_preparation(self, owner: CollisionPreparation) -> None:
+        result = None
+        with suppress(Exception):
+            result = owner.future.result()
+        try:
+            if isinstance(result, CollisionClaim):
+                result.restore_cancelled()
+            else:
+                sidecar = result if isinstance(result, PreparedCollisionSidecar) else owner.sidecar
+                if sidecar is not None:
+                    sidecar.recover_cancelled(
+                        owner.intent.path_pair_id, owner.source_signature,
+                        may_have_moved=owner.invalidation is not None and owner.tracker.outcome != _MoveMutationOutcome.NO_MUTATION,
+                    )
+        except OSError as error:
+            self.logger.error("Retained cancelled collision claim for '%s': %s", owner.source, error)
+            raise
 
     def clear(self, result: collision_claim.CollisionSettlement | None = None) -> None:
         self.comparison = None
@@ -262,8 +414,8 @@ class CollisionWork:
                     cancelled=self.cancelled or Event(),
                 )
             cancellation.cancelled.set()
-            if cancellation.synchronous or (cancellation.scope is not None and cancellation.attempt is not None) or \
-                    (cancellation.attempt is not None and not cancellation.attempt.done()) or \
+            attempt = cancellation.attempt
+            if cancellation.synchronous or (attempt is not None and (cancellation.scope is not None or not attempt.done())) or \
                     time.monotonic() < cancellation.retry_at:
                 return cancellation.settled
             # The existing single worker keeps restoration after comparison.
@@ -277,7 +429,7 @@ class CollisionWork:
                 )
             except RuntimeError:
                 return cancellation.settled
-        attempt.add_done_callback(lambda _: self.wake())
+        self._watch(attempt)
         return cancellation.settled
 
     def restore_cancelled(self, cancellation: PendingSettlement) -> collision_claim.CollisionSettlement | None:
@@ -295,24 +447,92 @@ class CollisionWork:
             self.logger.error("Retained cancelled collision claim '%s' for '%s' versus '%s': %s",
                               claim.private, claim.original, claim.destination, error)
             with self.lock:
-                cancellation.retry_at = time.monotonic() + 0.25
+                cancellation.retry_at = time.monotonic() + _COLLISION_RETRY_SECONDS
             return
         if cancellation.scope is not None:
             cancellation.scope.tracker.mutated()
             return collision_claim.CollisionSettlement("cancelled")
-        with self.lock:
-            if self.current(cancellation):
-                self.clear()
-            else:
-                return
-        cancellation.settled.set_result(None)
+        if self.release(cancellation):
+            cancellation.settled.set_result(None)
 
     def current(self, cancellation: PendingSettlement) -> bool:
-        scope = cancellation.scope
-        retired = isinstance(scope, RetryCollisionSettlement) and scope.merge_sync is not None
         return self.settlement is cancellation and \
-            self.claim is (None if retired else cancellation.claim) and \
+            self.claim is (None if cancellation.merging else cancellation.claim) and \
             self.epoch == cancellation.epoch
+
+    def harvest_terminal(self, settlement: PendingSettlement, *,
+                         refresh_requested: Callable[[], bool]) -> CollisionCompletion | CollisionReadError | None:
+        scope, attempt = settlement.scope, settlement.attempt
+        if not self.current(settlement) or settlement.synchronous:
+            return None
+        if scope is None or attempt is None:
+            if settlement.cancelled.is_set():
+                self.request_restore(settlement.claim)
+            return None
+        if not attempt.done():
+            return None
+        merging = settlement.merging
+        superseded = settlement.cancelled.is_set() or refresh_requested()
+        try:
+            result = None if merging and superseded else attempt.result()
+        except OSError as error:
+            if merging:
+                self.logger.warning("Could not sync Retry Move merge for '%s': %s", scope.root, error)
+                return CollisionCompletion(False, superseded)
+            scope.tracker.uncertain()
+            scope.retirement_pending |= isinstance(error, collision_claim.CollisionRetirementPending)
+            notify = not settlement.cancelled.is_set()
+            settlement.cancelled.set()
+            settlement.retry_at = time.monotonic() + _COLLISION_RETRY_SECONDS
+            settlement.attempt = None
+            self.logger.error("Retained collision claim '%s' after settlement failed: %s", settlement.claim.private, error)
+            return CollisionReadError.NOTIFY if notify else None
+        if not merging:
+            if not isinstance(result, CollisionSettlement):
+                return None
+            superseded = settlement.cancelled.is_set() or refresh_requested()
+            if superseded and result.disposition in ("fallback", "proof_refused"):
+                settlement.attempt = None
+                self.request_restore(settlement.claim)
+                return None
+        if merging and scope.empty_merge is None:
+            result = None
+        return CollisionCompletion(result, superseded or (merging and result is False))
+
+    def release(self, settlement: PendingSettlement, result: CollisionSettlement | None = None,
+                *, retain_claim: bool = False) -> bool:
+        with self.lock:
+            if not self.current(settlement):
+                return False
+            if retain_claim:
+                self.settlement = None
+            else:
+                self.clear(result)
+        return True
+
+    def finish_queue(self, settlement: PendingSettlement, scope: QueueCollisionTerminal,
+                     result: CollisionSettlement, *, authorized: bool) -> None:
+        with self.lock:
+            if not self.current(settlement):
+                return
+            intent = scope.intent
+            try:
+                scope.batch.settle(result.disposition, scope.index, stopped=intent.stop_requested,
+                                   authorized=authorized and not settlement.cancelled.is_set())
+            except CollisionRefusal as refusal:
+                intent.collision_terminal_reason = str(refusal)
+            intent.prepared_collision_claim = None
+            self.clear(result)
+        settlement.settled.set_result(None)
+
+    @staticmethod
+    def _settle_claim(claim: CollisionClaim, compared: Future | None, tracker: _MoveMutationTracker | None,
+                      cancelled: Event | None = None) -> CollisionSettlement:
+        comparison = None
+        if compared is not None:
+            with suppress(Exception):
+                comparison = compared.result()
+        return collision_claim.settle_comparison(claim, comparison, tracker, cancelled=cancelled)
 
     def settle_for_tree(
             self, source_root: str, destination_root: str,
@@ -334,11 +554,7 @@ class CollisionWork:
         result = None
         failed = False
         try:
-            try:
-                compared = future.result() if future is not None else None
-            except Exception:
-                compared = None
-            result = collision_claim.settle_comparison(claim, compared, mutation_tracker)
+            result = self._settle_claim(claim, future, mutation_tracker)
         except OSError as error:
             self.logger.error("Retained collision claim '%s' for '%s' versus '%s': %s",
                               claim.private, claim.original, claim.destination, error)
@@ -357,7 +573,9 @@ class CollisionWork:
 
     def start_terminal(
             self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence,
-            terminal: Callable, empty_merge_job: Callable,
+            proof_refusal: Callable[[PendingSettlement, RetryCollisionSettlement], CollisionSettlement | None],
+            empty_merge_job: Callable[[PendingSettlement, RetryCollisionSettlement],
+                                      EmptyMergeDisposition | MergedDirectorySync | bool],
     ) -> bool:
         merge_sync = scope.merge_sync if isinstance(scope, RetryCollisionSettlement) else None
         with self.lock:
@@ -377,7 +595,7 @@ class CollisionWork:
             self.settlement = settlement
             if merge_sync is None:
                 try:
-                    attempt = self.executor().submit(terminal, settlement, future)
+                    attempt = self.executor().submit(self._perform_terminal, settlement, future, proof_refusal)
                     settlement.attempt = attempt
                 except RuntimeError:
                     self.settlement = None
@@ -385,8 +603,26 @@ class CollisionWork:
         if merge_sync is not None:
             self.submit_merge_sync(settlement, merge_sync, empty_merge_job)
         else:
-            attempt.add_done_callback(lambda _: self.wake())
+            self._watch(attempt)
         return True
+
+    def _perform_terminal(
+            self, settlement: PendingSettlement, compared: Future,
+            proof_refusal: Callable[[PendingSettlement, RetryCollisionSettlement], CollisionSettlement | None],
+    ) -> CollisionSettlement | None:
+        with self.lock:
+            if not self.current(settlement):
+                return None
+        scope, cancelled = settlement.scope, settlement.cancelled
+        refusal = proof_refusal(settlement, scope) if isinstance(scope, RetryCollisionSettlement) and not cancelled.is_set() else None
+        if cancelled.is_set():
+            return self.restore_cancelled(settlement)
+        if refusal is not None:
+            return refusal
+        assert scope is not None
+        result = self._settle_claim(settlement.claim, compared, scope.tracker, cancelled)
+        return (CollisionSettlement("retry") if result.disposition == "equal" and
+                not collision_claim.retired_collision_is_current(settlement.claim) else result)
 
     def submit_merge_sync(
             self, settlement: PendingSettlement, merge_sync: MergedDirectorySync, empty_merge_job: Callable,
@@ -408,7 +644,7 @@ class CollisionWork:
                 if not settlement.retry_at:
                     self.logger.warning("Retaining Retry Move merge durability after executor refusal: %s", error)
                 self._executor = None
-                settlement.retry_at = time.monotonic() + 0.25
+                settlement.retry_at = time.monotonic() + _COLLISION_RETRY_SECONDS
                 attempt = None
                 if empty_merge is not None:
                     settlement.cancelled.set()
@@ -424,58 +660,46 @@ class CollisionWork:
         if claim is not None:
             self.request_restore(claim)
         with self.lock:
-            executor = self._executor
             preparation = self.preparation
             if preparation is not None:
                 preparation.cancelled.set()
                 self.preparation = None
+            cleanup = preparation is not None and preparation.future is not None and preparation.restore is None
+            executor = self.executor() if cleanup else self._executor
             self._executor = None
         if executor is not None:
-            if preparation is not None and preparation.future is not None and preparation.restore is None:
-                def restore_preparation() -> None:
-                    try:
-                        prepared = preparation.future.result()
-                    except Exception:
-                        prepared = None
-                    if isinstance(prepared, collision_claim.PreparedCollisionSidecar):
-                        preparation.sidecar = prepared
-                    try:
-                        self.restore_preparation(
-                            preparation, prepared if isinstance(prepared, CollisionClaim) else None,
-                        )
-                    except OSError as error:
-                        self.logger.error("Retained cancelled Queue collision claim for '%s': %s", preparation.source, error)
-
-                executor.submit(restore_preparation)
+            if cleanup:
+                try:
+                    preparation.restore = executor.submit(self.restore_preparation, preparation)
+                except RuntimeError as error:
+                    self.logger.error("Retained cancelled collision claim for '%s': %s", preparation.source, error)
             executor.shutdown(wait=False)
 
     def io_overlaps(self, source: str, final: str) -> bool:
+        paths = source, final
         opening = self._opening
         if opening is not None:
-            return local_path_pairs_overlap(opening, (source, final))
+            return local_path_pairs_overlap(opening, paths)
         current = self.preparation
         if current is not None:
-            if isinstance(current.intent, RetryFirstClaim):
-                target = current.intent.target
-                return self.overlaps(
-                    os.path.join(target.staging_root, target.name), os.path.join(target.final_root, target.name),
-                    source, final,
-                )
-            return self.overlaps(current.source, current.destination, source, final)
-        settlement = self.settlement
-        if settlement is not None and isinstance(settlement.scope, RetryCollisionSettlement):
+            if not isinstance(current.intent, RetryFirstClaim):
+                return local_path_pairs_overlap((current.source, current.destination), paths)
+            target = current.intent.target
+        else:
+            settlement = self.settlement
+            if settlement is None or settlement.scope is None:
+                return False
+            if not isinstance(settlement.scope, RetryCollisionSettlement):
+                return local_path_pairs_overlap((settlement.claim.original, settlement.claim.destination), paths)
             target = settlement.scope.retired.authority.target
-            return self.overlaps(
-                os.path.join(target.staging_root, target.name), os.path.join(target.final_root, target.name),
-                source, final,
-            )
-        return settlement is not None and settlement.scope is not None and self.overlaps(
-            settlement.claim.original, settlement.claim.destination, source, final,
-        )
+        roots = os.path.join(target.staging_root, target.name), os.path.join(target.final_root, target.name)
+        return local_path_pairs_overlap(roots, paths)
 
-    @staticmethod
-    def overlaps(claimed_source: str, claimed_final: str, source: str, final: str) -> bool:
-        return local_path_pairs_overlap((claimed_source, claimed_final), (source, final))
+    def overlaps(self, source: str, final: str) -> bool:
+        claim = self.claim
+        return self.io_overlaps(source, final) or (
+            claim is not None and local_path_pairs_overlap((claim.original, claim.destination), (source, final))
+        )
 
     def cancel_for_refresh(self) -> bool:
         """Request restoration and acknowledge only settled claim custody."""

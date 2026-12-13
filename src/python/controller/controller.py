@@ -37,7 +37,7 @@ from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, directory_merge, retirement_journal
 from .collision_work import (
-    CollisionWork, CollisionPreparation, PendingSettlement, QueueCollisionTerminal, RetryFirstClaim,
+    CollisionReadError, CollisionWork, CollisionPreparation, PendingSettlement, QueueCollisionTerminal, RetryFirstClaim,
 )
 from .collision_claim import CollisionClaim
 from .retry_claim import observe_retry_claim
@@ -5146,17 +5146,7 @@ class Controller:
             )
             return replace(sidecar, merge_tree=merge_tree) if merge_tree is not None else sidecar
 
-        with self._collisions.lock:
-            if not self._collisions.idle():
-                return False
-            self._collisions.preparation = owner
-            try:
-                owner.future = self._collisions.executor().submit(prepare)
-            except Exception:
-                self._collisions.preparation = None
-                raise
-        owner.future.add_done_callback(lambda _: self.wake_process())
-        return True
+        return self._collisions.start_preparation(owner, prepare)
 
     def __retry_first_claim_current(self, intent: RetryFirstClaim, *, before_rename: bool) -> bool:
         command = intent.command
@@ -5246,111 +5236,27 @@ class Controller:
         owner = self._collisions.preparation
         if owner is None or owner.future is None or not owner.future.done():
             return
-        intent = owner.intent
-        pair_id, file_id = intent.path_pair_id, intent.file_id
-        retry = isinstance(intent, RetryFirstClaim)
-        with self.__command_queue.mutex:
-            stop_queued = any(command.action == Controller.Command.Action.STOP and command.filename == file_id
-                              for command in self.__command_queue.queue)
-        stale = (owner.cancelled.is_set() or stop_queued or getattr(self, "_Controller__path_pair_refresh_requested", False) or
-                 owner.epoch != self._collisions.epoch)
-        if retry:
-            stale = stale or not self.__retry_first_claim_current(intent, before_rename=not owner.rename_admitted)
-        else:
-            token, fingerprint = self.__queue_collision_remote(owner.root, pair_id)
-            lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
-            batch = intent.collision_leaf_batch
-            stale = stale or owner.lifecycle != lifecycle or batch is None or not batch.accepts_remote(token, fingerprint) or \
-                self.__deferred_queue_intents.get(file_id) is not intent
-        result = None
-        failed = False
-        artifact_blocked = False
-        try:
-            result = owner.future.result()
-        except StagingArtifactBlocked:
-            artifact_blocked = True
-        except Exception as error:
-            failed = True
-            if not stale:
-                owner.trace.record_failure(error)
-                if not retry:
-                    intent.collision_claim_failure = owner.trace
-
-        if isinstance(result, collision_claim.PreparedCollisionSidecar):
-            owner.sidecar = result
-            if retry and not stale:
-                membership = self.__retry_first_claim_membership(intent)
-                if membership is None:
-                    return
-                stale = not membership
-            if not stale and self.__start_prepared_collision_rename(owner, result):
-                return
-            stale = True
-
-        claim = result if isinstance(result, CollisionClaim) else None
-        if (stale or failed or artifact_blocked) and (claim is not None or owner.sidecar is not None):
-            owner.cancelled.set()
-            if owner.restore is None:
-                if time.monotonic() >= owner.retry_restore_at:
-                    with self._collisions.lock:
-                        if self._collisions.preparation is owner:
-                            owner.restore = self._collisions.executor().submit(
-                                self._collisions.restore_preparation, owner, claim,
-                            )
-                            owner.restore.add_done_callback(lambda _: self.wake_process())
-                return
-            if not owner.restore.done():
-                return
-            try:
-                owner.restore.result()
-            except OSError as error:
-                self.logger.error("Retained cancelled collision claim for '%s': %s", owner.source, error)
-                owner.restore = None
-                owner.retry_restore_at = time.monotonic() + 0.25
-                return
-            claim = None
-        fallback = not (stale or failed or artifact_blocked) and claim is None and owner.sidecar is None
-        if not retry and (stale or fallback) and not intent.stop_requested:
-            intent.collision_claim_failure = owner.trace
-
-        register_completion = None
-        with self._collisions.lock:
-            if self._collisions.preparation is not owner:
-                return
-            if owner.invalidation is not None:
-                self.__updater.finish_final_move_local_root_invalidation(
-                    owner.root, intent.path_pair_id, owner.invalidation,
-                    owner.tracker.outcome != _MoveMutationOutcome.NO_MUTATION or (
-                        owner.prefix_tracker is not None and owner.prefix_tracker.outcome != _MoveMutationOutcome.NO_MUTATION
-                    ), datetime.now(),
-                )
-            self._collisions.preparation = None
+        intent, stale = owner.intent, False
+        if owner.restore is None:
+            file_id = intent.file_id
+            with self.__command_queue.mutex:
+                stop_queued = any(command.action == Controller.Command.Action.STOP and command.filename == file_id
+                                  for command in self.__command_queue.queue)
+            stale = (owner.cancelled.is_set() or stop_queued or self.__path_pair_refresh_requested or
+                     owner.epoch != self._collisions.epoch)
+            if not stale and isinstance(intent, RetryFirstClaim):
+                stale = not self.__retry_first_claim_current(intent, before_rename=not owner.rename_admitted)
+            elif not stale:
+                stale = not self.__queue_collision_scope_current(intent, owner.root, owner.lifecycle, intent.collision_leaf_batch)
+        completed = self._collisions.settle_preparation(
+            owner, stale=stale, rename=self.__start_prepared_collision_rename,
+            finish_invalidation=self.__updater.finish_final_move_local_root_invalidation,
+        )
+        if completed is not None:
+            command, claim = completed
             if claim is not None:
-                if not retry:
-                    intent.prepared_collision_claim = claim
-                register_completion = self._collisions.start_comparison(claim, owner.cancelled, owner.trace.record_claim)
-        if register_completion is not None:
-            register_completion()
-        if retry:
-            self.__complete_retry_first_claim(intent, claim, fallback=fallback, failed=failed, stale=stale)
-
-    def __complete_retry_first_claim(
-            self, intent: RetryFirstClaim, claim: CollisionClaim | None,
-            *, fallback: bool, failed: bool, stale: bool,
-    ) -> None:
-        command, intent.command = intent.command, None
-        if command is None:
-            return
-        if claim is not None:
-            self.__adopt_retry_collision_claim(command, claim)
-        if fallback:
-            outcome = RetainCollisionClaim.FALLBACK
-        elif stale:
-            outcome = RetryCollisionSettlement.SUPERSEDED
-        else:
-            outcome = RetryCollisionSettlement.IO_FAILURE if failed else RetryCollisionSettlement.RETRY_LATER
-        command.retry_collision_result = outcome
-        self.__command_queue.put(command)
+                self.__adopt_retry_collision_claim(command, claim)
+            self.__command_queue.put(command)
 
     def __begin_prepared_collision_invalidation(self, owner: CollisionPreparation) -> bool:
         if owner.invalidation is None:
@@ -5363,7 +5269,11 @@ class Controller:
         return owner.invalidation is not None
 
     def __start_prepared_collision_rename(self, owner: CollisionPreparation,
-                                   receipt: collision_claim.PreparedCollisionSidecar) -> bool:
+                                   receipt: collision_claim.PreparedCollisionSidecar) -> bool | None:
+        if isinstance(owner.intent, RetryFirstClaim):
+            membership = self.__retry_first_claim_membership(owner.intent)
+            if membership is not True:
+                return membership
         pair_id, file_id = owner.intent.path_pair_id, owner.intent.file_id
         if owner.queue_mount_roots is not None:
             assert isinstance(owner.intent, DeferredQueueIntent)
@@ -5417,7 +5327,7 @@ class Controller:
 
     def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
         return self._collisions.start_terminal(
-            claim, scope, self.__perform_collision_terminal, self.__perform_empty_retry_merge,
+            claim, scope, self.__retry_collision_proof_refusal, self.__perform_empty_retry_merge,
         )
 
     def __perform_empty_retry_merge(
@@ -5439,44 +5349,25 @@ class Controller:
         except StagingArtifactBlocked:
             return placement_publication.EmptyMergeDisposition.STAGING_ARTIFACT
 
-    def __perform_collision_terminal(
-            self, settlement: PendingSettlement, compared: Future,
+    def __retry_collision_proof_refusal(
+            self, settlement: PendingSettlement, scope: RetryCollisionSettlement,
     ) -> collision_claim.CollisionSettlement | None:
-        with self._collisions.lock:
-            if not self._collisions.current(settlement):
-                return None
-        if settlement.cancelled.is_set():
-            return self._collisions.restore_cancelled(settlement)
-        scope = settlement.scope
-        if isinstance(scope, RetryCollisionSettlement):
-            target = scope.retired.authority.target
-            try:
-                disjoint = retry_root_layout_is_disjoint(
-                    target.name, target.staging_root, target.final_root, target.peer_roots, self.__linux_mountinfo_roots(),
-                )
-            except (OSError, ValueError):
-                disjoint = False
-            admission = scope.admission
-            permitted = disjoint
-            if permitted and admission is not None:
-                witness = admission.inspect_retry_collision_admission(settlement.claim)
-                permitted = witness is not None and self.__retry_collision_commit_allowed(settlement, scope) and \
-                    witness.is_current(admission.paths)
-            if settlement.cancelled.is_set():
-                return self._collisions.restore_cancelled(settlement)
-            if not permitted:
-                return collision_claim.CollisionSettlement("proof_refused" if disjoint else "fallback")
+        target = scope.retired.authority.target
         try:
-            comparison = compared.result()
-        except Exception:
-            comparison = None
-        assert scope is not None
-        result = collision_claim.settle_comparison(
-            settlement.claim, comparison, scope.tracker, cancelled=settlement.cancelled,
-        )
-        if result.disposition == "equal" and not collision_claim.retired_collision_is_current(settlement.claim):
-            return collision_claim.CollisionSettlement("retry")
-        return result
+            disjoint = retry_root_layout_is_disjoint(
+                target.name, target.staging_root, target.final_root, target.peer_roots, self.__linux_mountinfo_roots(),
+            )
+        except (OSError, ValueError):
+            disjoint = False
+        if not disjoint:
+            return collision_claim.CollisionSettlement("fallback")
+        admission = scope.admission
+        if admission is not None:
+            witness = admission.inspect_retry_collision_admission(settlement.claim)
+            if witness is None or not self.__retry_collision_commit_allowed(settlement, scope) or \
+                    not witness.is_current(admission.paths):
+                return collision_claim.CollisionSettlement("proof_refused")
+        return None
 
     def __retry_collision_commit_allowed(
             self, settlement: PendingSettlement, scope: RetryCollisionSettlement,
@@ -5566,104 +5457,54 @@ class Controller:
                     self.__command_queue.put(command)
                 self._collisions.submit_merge_sync(settlement, scope.merge_sync, self.__perform_empty_retry_merge)
                 return
-        if scope is None or attempt is None:
-            if settlement.cancelled.is_set():
-                self._collisions.request_restore(settlement.claim)
+        completed = self._collisions.harvest_terminal(settlement, refresh_requested=lambda: self.__path_pair_refresh_requested)
+        if completed is None:
             return
-        if not attempt.done():
+        if completed is CollisionReadError.NOTIFY:
+            if isinstance(scope, QueueCollisionTerminal):
+                intent = scope.intent
+                if self.__deferred_queue_intents.get(intent.file_id) is intent:
+                    intent.collision_terminal_reason = "collision_conflict"
+                    self.__retire_deferred_queue_intent(intent, "collision_conflict")
+                    self.__notify_deferred_queue_failure(intent, "collision_conflict")
+            elif isinstance(scope, RetryCollisionSettlement) and (command := scope.take_command(scope.IO_FAILURE)) is not None:
+                self.__command_queue.put(command)
             return
-        claim = settlement.claim
-        superseded = settlement.cancelled.is_set() or self.__path_pair_refresh_requested
-        merging = isinstance(scope, RetryCollisionSettlement) and scope.merge_sync is not None
-        empty_merge = merging and scope.empty_merge is not None
-        result = None
-        sync_failed = False
-        try:
-            if not (merging and superseded):
-                result = attempt.result()
-        except OSError as error:
-            if merging:
-                self.logger.warning("Could not sync Retry Move merge for '%s': %s", scope.root, error)
-                sync_failed = True
-            else:
-                scope.tracker.uncertain()
-                if isinstance(error, collision_claim.CollisionRetirementPending):
-                    scope.retirement_pending = True
-                if not settlement.cancelled.is_set():
-                    if isinstance(scope, QueueCollisionTerminal):
-                        intent = scope.intent
-                        if self.__deferred_queue_intents.get(intent.file_id) is intent:
-                            intent.collision_terminal_reason = "collision_conflict"
-                            self.__retire_deferred_queue_intent(intent, "collision_conflict")
-                            self.__notify_deferred_queue_failure(intent, "collision_conflict")
-                    elif isinstance(scope, RetryCollisionSettlement) and \
-                            (command := scope.take_command(scope.IO_FAILURE)) is not None:
-                        self.__command_queue.put(command)
-                settlement.cancelled.set()
-                settlement.retry_at = time.monotonic() + 0.25
-                settlement.attempt = None
-                self.logger.error("Retained collision claim '%s' after settlement failed: %s", claim.private, error)
-                return
 
-        if not merging:
-            if result is None:
-                return
-            superseded = settlement.cancelled.is_set() or self.__path_pair_refresh_requested
-            if superseded and result.disposition in ("fallback", "proof_refused"):
-                settlement.attempt = None
-                self._collisions.request_restore(claim)
-                return
+        assert scope is not None
+        merged = isinstance(scope, RetryCollisionSettlement) and scope.merge_sync is not None and scope.empty_merge is None
         self.__updater.finish_final_move_local_root_invalidation(
             scope.root, scope.pair_id, scope.invalidation,
-            (merging and not empty_merge) or scope.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
+            merged or scope.tracker.outcome != _MoveMutationOutcome.NO_MUTATION, datetime.now(),
         )
         if isinstance(scope, RetryCollisionSettlement):
-            if empty_merge and not superseded and result is placement_publication.EmptyMergeDisposition.FALLBACK:
-                self.__commit_retry_collision(settlement, scope, replace(scope.retired, merge_fallback=True))
-                return
-            if empty_merge and not superseded and result is placement_publication.EmptyMergeDisposition.STAGING_ARTIFACT:
-                self.__commit_retry_collision(settlement, scope, scope.RETRY_LATER)
-                return
-            if empty_merge and isinstance(result, placement_publication.MergedDirectorySync):
-                scope.merge_sync = result
-            decision = (scope.after_verification(
-                superseded=superseded or (empty_merge and result is False), confirmed=not sync_failed, now=time.monotonic(),
-            )
-                        if merging else scope.after_comparison(result, superseded))
+            decision = completed.retry_decision(scope)
             if decision is None:
                 scope.scan_deadline = time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS
                 try:
                     force_scan_with_caller(scope.scanner, scope.pair_id, caller="final_move")
                 except Exception:
                     decision = scope.SCAN_UNAVAILABLE
-            self.__commit_retry_collision(settlement, scope, decision, None if merging else result)
-            return
-        assert isinstance(scope, QueueCollisionTerminal)
-        intent = scope.intent
-        try:
-            scope.batch.settle(
-                result.disposition, scope.index, stopped=intent.stop_requested,
+            self.__commit_retry_collision(settlement, scope, decision, completed.comparison)
+        else:
+            assert isinstance(scope, QueueCollisionTerminal) and completed.comparison is not None
+            self._collisions.finish_queue(
+                settlement, scope, completed.comparison,
                 authorized=self.__queue_collision_terminal_current(settlement, scope),
             )
-        except CollisionRefusal as refusal:
-            intent.collision_terminal_reason = str(refusal)
-        intent.prepared_collision_claim = None
-        with self._collisions.lock:
-            if not self._collisions.current(settlement):
-                return
-            self._collisions.clear(result)
-        settlement.settled.set_result(None)
 
     def __queue_collision_terminal_current(self, settlement: PendingSettlement, scope: QueueCollisionTerminal) -> bool:
         intent = scope.intent
-        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(intent.file_id, 0)
-        token, fingerprint = self.__queue_collision_remote(scope.root, intent.path_pair_id)
         return not settlement.cancelled.is_set() and not intent.stop_requested and not self.__path_pair_refresh_requested and \
-            self.__local_scan_process is scope.scanner and scope.lifecycle == lifecycle and \
-            scope.batch.accepts_remote(token, fingerprint) and \
-            self.__deferred_queue_intents.get(intent.file_id) is intent and \
-            intent.collision_leaf_batch is scope.batch and \
-            self._collisions.current(settlement)
+            self.__local_scan_process is scope.scanner and self._collisions.current(settlement) and \
+            self.__queue_collision_scope_current(intent, scope.root, scope.lifecycle, scope.batch)
+
+    def __queue_collision_scope_current(self, intent: DeferredQueueIntent, root: str, generation: int,
+                                        batch: QueueCollisionBatch | None) -> bool:
+        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(intent.file_id, 0)
+        return (generation == lifecycle and batch is not None and batch is intent.collision_leaf_batch and
+                self.__deferred_queue_intents.get(intent.file_id) is intent and
+                batch.accepts_remote(*self.__queue_collision_remote(root, intent.path_pair_id)))
 
     def __retry_collision_local_scan_is_current(
             self, file: ModelFile, target: RootProofTarget, scanner: ScannerProcess,
@@ -5684,15 +5525,9 @@ class Controller:
             self, settlement: PendingSettlement, scope: RetryCollisionSettlement,
             decision: RetryCollisionDecision | None, result: collision_claim.CollisionSettlement | None = None,
     ) -> None:
-        if decision is None:
+        if decision is None or not self._collisions.release(
+                settlement, result, retain_claim=isinstance(decision, RetainCollisionClaim)):
             return
-        with self._collisions.lock:
-            if not self._collisions.current(settlement):
-                return
-            if isinstance(decision, RetainCollisionClaim):
-                self._collisions.settlement = None
-            else:
-                self._collisions.clear(result)
         if not isinstance(decision, RetiredRetryCollision):
             authority = scope.retired.authority
             self._release_move_attempt(authority.target.file_id, authority)
@@ -5705,14 +5540,10 @@ class Controller:
         return CollisionWork(self.wake_process, self.logger)
 
     def _has_active_collision_comparison(self, name: str, path_pair_id: Optional[str] = None) -> bool:
-        claim = self._collisions.claim
         if self._collisions.idle():
             return False
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
-        return resolved is not None and (
-            self._collisions.io_overlaps(resolved[2], resolved[3]) or
-            (claim is not None and self._collisions.overlaps(claim.original, claim.destination, resolved[2], resolved[3]))
-        )
+        return resolved is not None and self._collisions.overlaps(resolved[2], resolved[3])
 
     has_active_collision_compare = _has_active_collision_comparison
 
@@ -7808,15 +7639,8 @@ class Controller:
                 return "deferred", "scoped_rescan_pending", intent, collision
             if intent.phase == "initial_rescan":
                 # Only a fresh initial admission can forget its scan intent.
-                # A deferred collision keeps its cursor and pre-cleanup token.
-                intent.reset_for_collision()
-                if intent.collision_leaf_batch is None:
-                    self.__deferred_queue_intents.discard(intent)
-                    intent = None
-            # A ready scan cannot authorize admission while the exact active
-            # claim is still private.  Re-enter collision settlement first;
-            # equal cleanup will request a new post-cleanup scan fence.
-            if intent is not None and claim_match:
+                intent = self.__deferred_queue_intents.resume_collision(intent)
+            elif claim_match:
                 intent.phase = "collision"
         # A scan can report no collision while a completed comparison still owns
         # its private claim. Settle the claim before trusting that snapshot.
@@ -9077,11 +8901,7 @@ class Controller:
                     joined_intent, file, allow_recoverable_local_root_proof=allow_local_root_proof,
             ) is None:
                 return None
-            if joined_intent.collision_leaf_batch is None:
-                self.__deferred_queue_intents.discard(joined_intent)
-            else:
-                # Renew scanner readiness without discarding the admitted collision evidence.
-                joined_intent.reset_for_collision()
+            self.__deferred_queue_intents.resume_collision(joined_intent)
         folder_resume_progress = None
         collision = QueueCollisionObservation()
         if command.origin == "startup_recovery":
