@@ -48,7 +48,9 @@ def _register(processes, process, file_id, result=None):
     if result is not None:
         owner.delete_local_result = result
         owner.delete_local_planned_location_count = 2
-    processes.start(owner)
+    assert processes.admissions.admit(command, file_id, waiter_limit=2, backlog_limit=32).kind is DeleteAdmissionKind.ENQUEUE
+    assert processes.admissions.claim(command)
+    assert processes.start(owner)
     return owner, callback
 
 
@@ -66,20 +68,28 @@ def _cleanup(lock, record):
     return CommandProcessCleanup(
         logger=logging.getLogger(__name__), diagnostics=None, command_lock=lock,
         stale_timeout=30, record_command=record, record_timing=Mock(),
-        complete_local=Mock(return_value=0), complete_remote=Mock(), clear_stopped=Mock(),
+        complete_local=Mock(return_value=0), complete_remote=Mock(), rollback_stop=Mock(),
         teardown=_teardown,
     )
+
+
+def _run_cleanup(cleanup, processes):
+    deliveries = []
+    cleanup.run(processes, deliveries)
+    for deliver in deliveries:
+        deliver()
 
 
 def _until(cleanup, processes, done):
     deadline = time.monotonic() + 6
     while not done() and time.monotonic() < deadline:
-        cleanup.run(processes)
+        _run_cleanup(cleanup, processes)
         time.sleep(0.01)
     assert done()
 
 
-def test_superseded_delete_proof_still_preserves_one_native_worker_slot():
+@pytest.mark.parametrize("refresh", [False, True])
+def test_superseded_delete_proof_still_preserves_one_native_worker_slot(refresh):
     lock = RLock()
     owner = CommandProcesses(lambda: None, 2)
     action = Controller.Command.Action.DELETE_LOCAL
@@ -91,28 +101,30 @@ def test_superseded_delete_proof_still_preserves_one_native_worker_slot():
     assert receipt.set_running_or_notify_cancel()
 
     def admit(command):
-        result = owner.admissions.admit(command, command.filename, remote=False, waiter_limit=2, backlog_limit=4)
+        result = owner.admissions.admit(command, command.filename, waiter_limit=2, backlog_limit=4)
         assert result.kind is DeleteAdmissionKind.ENQUEUE
 
     try:
         with lock:
             admit(stale)
             assert owner.admissions.claim(stale)
-            admit(selected)
-            admit(peer)
         with patch.object(owner, "submit", return_value=receipt):
             assert owner.prepare_local_delete(stale, "target", lock, [], Mock(), 4) is None
         deferred = []
         with lock:
+            if refresh:
+                assert owner.admissions.take_proofs(resume=False) == ((stale, stale.local_delete_preparation),)
+            admit(selected)
+            admit(peer)
             assert not owner.admissions.owns(stale)
             assert owner.admissions.owns(selected)
             assert owner.admissions.parked_commands() == ()
             assert not owner.defer_delete_worker(selected, deferred, lock, physical_file_id="target")
-            assert owner.defer_delete_worker(peer, deferred, lock, preparing=True)
+            assert owner.defer_delete_worker(peer, deferred, lock)
             assert deferred == [peer]
             owner.admissions.release(peer)
             receipt.set_result(None)
-            assert not owner.defer_delete_worker(selected, deferred, lock, preparing=True)
+            assert not owner.defer_delete_worker(selected, deferred, lock)
     finally:
         owner.close(_teardown, lock)
 
@@ -126,7 +138,7 @@ def test_unfinished_local_proof_keeps_the_same_parked_lease_and_reader():
     try:
         with lock:
             assert owner.admissions.admit(
-                command, "target", remote=False, waiter_limit=2, backlog_limit=4,
+                command, "target", waiter_limit=2, backlog_limit=4,
             ).kind is DeleteAdmissionKind.ENQUEUE
             assert owner.admissions.claim(command)
         with patch.object(owner, "submit", return_value=receipt) as submit, \
@@ -353,7 +365,7 @@ def test_late_start_failure_fences_exact_child_until_native_exit(native_context,
             owner, callback = _register(processes, process, "selected")
             assert isinstance(owner.startup.result(5).error, OSError)
         assert process.pid is not None and process.ready.wait(5)
-        cleanup.run(processes)
+        _run_cleanup(cleanup, processes)
         assert owner in processes and process.is_alive()
         assert not owner.worker_receipt.done()
         callback.on_failure.assert_not_called()

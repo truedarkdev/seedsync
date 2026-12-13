@@ -8,6 +8,8 @@ from typing import Literal
 
 from model import ModelFile
 
+from .file_event import FileEvent
+
 
 DownloadStartState = Literal["eligible", "notified", "suppressed", "fresh_after_delete"]
 
@@ -20,15 +22,8 @@ class DownloadStartLifecycleEntry:
 
 
 @dataclass(frozen=True)
-class DownloadStartMetadata:
-    name: str
-    path_pair_id: str | None
-    path_pair_name: str | None
-
-
-@dataclass(frozen=True)
 class DownloadStartMetadataListener:
-    notify: Callable[[DownloadStartMetadata], None]
+    notify: Callable[[FileEvent], None]
 
 
 DownloadStartListener = Callable[[ModelFile], None] | DownloadStartMetadataListener

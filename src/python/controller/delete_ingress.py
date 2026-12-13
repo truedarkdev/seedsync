@@ -8,10 +8,14 @@ from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Callable
 
+from .command import Command
+
 if TYPE_CHECKING:
     from .command_cleanup import CommandProcess
-    from .command import Command
     from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
+
+
+DELETE_ACTIONS = (Command.Action.DELETE_LOCAL, Command.Action.DELETE_REMOTE)
 
 
 class DeleteAdmissionKind(Enum):
@@ -82,30 +86,28 @@ class DeleteAdmissions:
 
     def __init__(self) -> None:
         self._waiting: dict[tuple[str, Command.Action], _Waiting] = {}
-        self._native: dict[tuple[str, Command.Action], list[CommandProcess]] = {}
+        self._native: dict[tuple[str, Command.Action], CommandProcess] = {}
         self._retiring_proofs: set[Future[LocalDeletePlan]] = set()
 
     def admit(
-            self, command: Command, file_id: str, *, remote: bool,
-            waiter_limit: int, backlog_limit: int,
+            self, command: Command, file_id: str, *, waiter_limit: int, backlog_limit: int,
     ) -> DeleteAdmission:
         command.delete_identity = file_id
         key = self._key(command)
         if command.auto_purge is None:
             self.cancel_auto_purge(file_id, command.action)
-        representative = next((
-            owner.command for owner in self._native.get(key, ()) if owner.accepts_callback_waiters
-            and (owner.command.auto_purge is None or command.auto_purge is not None)
-        ), None)
+        owner = self._native.get(key)
         waiting = self._waiting.get(key)
-        if representative is None and waiting is not None:
-            representative = waiting.command
+        representative = waiting.command if waiting is not None else None
+        if owner is not None and owner.accepts_callback_waiters and (
+                owner.command.auto_purge is None or command.auto_purge is not None):
+            representative = owner.command
         pending = None if representative is None else PendingDelete(
             representative.duplicate_waiter_count, representative.origin,
         )
         backlog = 0 if pending is not None else sum(lease.phase is not _Phase.DISPATCH for lease in self._waiting.values())
         decision = decide_delete_admission(
-            pending, backlog, waiters=len(command.callbacks), origin=command.origin, remote=remote,
+            pending, backlog, waiters=len(command.callbacks), origin=command.origin, remote=command.action is Command.Action.DELETE_REMOTE,
             waiter_limit=waiter_limit, backlog_limit=backlog_limit,
         )
         if decision.kind is DeleteAdmissionKind.ENQUEUE:
@@ -137,7 +139,8 @@ class DeleteAdmissions:
         key = file_id, command.action
         if key == old_key:
             return True
-        if key in self._waiting or any(owner.accepts_callback_waiters for owner in self._native.get(key, ())):
+        owner = self._native.get(key)
+        if key in self._waiting or (owner is not None and owner.accepts_callback_waiters):
             return False
         del self._waiting[old_key]
         command.delete_identity = file_id
@@ -148,7 +151,7 @@ class DeleteAdmissions:
         lease = self._waiting.get(self._key(command))
         return lease is not None and lease.command is command
 
-    def park(self, command: Command) -> bool:
+    def park(self, command: Command, deferred: list[Command] | None = None) -> bool:
         key = self._key(command)
         lease = self._waiting.get(key)
         if lease is None or lease.command is not command:
@@ -157,6 +160,8 @@ class DeleteAdmissions:
         del self._waiting[key]
         lease.phase = _Phase.PARKED
         self._waiting[key] = lease
+        if deferred is not None:
+            deferred.append(command)
         return True
 
     def cancel_auto_purge(self, file_id: str, action: Command.Action) -> None:
@@ -191,9 +196,12 @@ class DeleteAdmissions:
 
     def take_proofs(self, *, resume: bool) -> tuple[tuple[Command, LocalDeletePreparation], ...]:
         proofs = tuple((command, proof) for command, proof in self.parked_proofs() if not resume or proof.future.done())
-        transition = self.requeue if resume else self.release
-        for command, _ in proofs:
-            transition(command)
+        for command, proof in proofs:
+            if resume:
+                self.requeue(command)
+            else:
+                self.release(command)
+                self.cancel_proof(proof)
         return proofs
 
     def release(self, command: Command) -> None:
@@ -201,6 +209,12 @@ class DeleteAdmissions:
         lease = self._waiting.get(key)
         if lease is not None and lease.command is command:
             del self._waiting[key]
+
+    def refuse_auto_queue(self, command: Command) -> bool:
+        if command.origin != "auto_queue":
+            return False
+        self.release(command)
+        return True
 
     def release_dispatches(self) -> None:
         for key, lease in tuple(self._waiting.items()):
@@ -214,27 +228,34 @@ class DeleteAdmissions:
     def file_ids(self) -> set[str]:
         return {file_id for file_id, _ in self._waiting.keys() | self._native.keys()}
 
-    def bind_process(self, owner: CommandProcess) -> None:
+    def launch(self, owner: CommandProcess) -> bool:
+        key = owner.file_id, owner.command.action
+        lease = self._waiting.get(key)
+        return (lease is not None and lease.command is owner.command and lease.phase is _Phase.DISPATCH
+                and self.bind_process(owner))
+
+    def bind_process(self, owner: CommandProcess) -> bool:
+        key = owner.file_id, owner.command.action
+        if key in self._native:
+            return False
         self.release(owner.command)
         owner.command.delete_identity = owner.file_id
-        self._native.setdefault(self._key(owner.command), []).append(owner)
+        self._native[key] = owner
+        return True
 
     def native_for(self, file_id: str, action: Command.Action | None = None) -> tuple[CommandProcess, ...]:
-        if action is not None:
-            return tuple(self._native.get((file_id, action), ()))
-        return tuple(owner for (identity, _), owners in self._native.items() if identity == file_id for owner in owners)
+        actions = DELETE_ACTIONS if action is None else (action,)
+        return tuple(self._native[key] for kind in actions if (key := (file_id, kind)) in self._native)
 
     def native(self) -> tuple[CommandProcess, ...]:
-        return tuple(owner for owners in self._native.values() for owner in owners)
+        return tuple(self._native.values())
 
     def native_count(self) -> int:
-        return sum(map(len, self._native.values()))
+        return len(self._native)
 
     def retire_process(self, owner: CommandProcess) -> None:
         key = owner.file_id, owner.command.action
-        owners = self._native[key]
-        owners.remove(owner)
-        if not owners:
+        if self._native.get(key) is owner:
             del self._native[key]
 
     def clear(self) -> None:

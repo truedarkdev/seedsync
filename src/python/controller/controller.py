@@ -51,10 +51,10 @@ from .scan import (
     MultiPathRemoteScanner,
 )
 from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, PendingAuxiliaryStarts, auxiliary_preflight
-from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind
+from .delete_ingress import AutoPurgeRequest, DELETE_ACTIONS, DeleteAdmission, DeleteAdmissionKind
+from .file_event import FileEvent
 from .download_start_lifecycle import (
-    DownloadStartLifecycle, DownloadStartListener, DownloadStartMetadata,
-    DownloadStartMetadataListener,
+    DownloadStartLifecycle, DownloadStartListener, DownloadStartMetadataListener,
 )
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
@@ -543,7 +543,6 @@ class Controller:
     __lftp_idle_status_authoritative: bool
     __lftp_status_cache_expires_at: Optional[datetime]
     __command_processes: CommandProcesses
-    __remote_delete_success_listeners: list[Callable[[ModelFile], None]]
     _download_starts: DownloadStartLifecycle
     __startup_validation_error: Optional[str]
     __path_pair_runtime_error: Optional[str]
@@ -909,8 +908,6 @@ class Controller:
             "pair_delta_allowed": False,
             "pair_delta_fallback": False,
         }
-        self.__remote_delete_success_listeners = []
-        self.__remote_delete_success_listeners_lock = Lock()
         self._download_starts = DownloadStartLifecycle()
         self.__path_pair_refresh_lock = Lock()
         self.__path_pair_refresh_requested = False
@@ -3549,18 +3546,26 @@ class Controller:
             started_at = None
         try:
             native_publications: list[Callable[[], None]] = []
-            persist_wait_started = time.monotonic()
-            with self.__persist.state_transaction():
-                persist_wait_ms = int((time.monotonic() - persist_wait_started) * 1000)
-                if persist_wait_ms >= 100:
-                    self.__record_breadcrumb(
-                        stage="persist_transaction",
-                        message="persist_transaction_lock_acquired",
-                        details={"wait_ms": persist_wait_ms},
-                        event_type="diagnostic",
-                        corr_id="controller-persist",
-                    )
-                self.__process_persist_transaction(native_publications)
+            delete_deliveries: list[Callable[[], None]] = []
+            try:
+                persist_wait_started = time.monotonic()
+                with self.__persist.state_transaction():
+                    persist_wait_ms = int((time.monotonic() - persist_wait_started) * 1000)
+                    if persist_wait_ms >= 100:
+                        self.__record_breadcrumb(
+                            stage="persist_transaction",
+                            message="persist_transaction_lock_acquired",
+                            details={"wait_ms": persist_wait_ms},
+                            event_type="diagnostic",
+                            corr_id="controller-persist",
+                        )
+                    self.__process_persist_transaction(native_publications, delete_deliveries)
+            finally:
+                for deliver in delete_deliveries:
+                    try:
+                        deliver()
+                    except Exception:
+                        self.logger.warning("Delete terminal callback failed", exc_info=True)
             for submit in native_publications:
                 submit()
         finally:
@@ -3585,7 +3590,9 @@ class Controller:
                 except Exception:
                     pass
 
-    def __process_persist_transaction(self, native_publications: list[Callable[[], None]]):
+    def __process_persist_transaction(
+            self, native_publications: list[Callable[[], None]], delete_deliveries: list[Callable[[], None]],
+    ) -> None:
         """
         Advance the controller state
         This method should return relatively quickly as the heavy lifting is done by concurrent tasks
@@ -3605,7 +3612,7 @@ class Controller:
             self.__propagate_exceptions()
             self.__drain_lftp_operations()
             stage_timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)
-            self.__cleanup_commands()
+            self.__cleanup_commands(delete_deliveries)
             stage_timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
             self.__process_commands()
             stage_timer.switch(DURATION_CONTROLLER_CONFIGURATION)
@@ -3709,7 +3716,7 @@ class Controller:
         if (sampler := getattr(self, "_stop_samples", None)) is not None:
             sampler.close()
         if self.__started or getattr(self, "_Controller__startup_failed", False):
-            self.__command_processes.begin_close(self.__command_state_lock(), self.__clear_cancelled_delete_stop)
+            self.__command_processes.begin_close(self.__command_state_lock(), self.__rollback_delete_stop)
         with self.__work_state_lock:
             self.__native_children.stop_admitting()
             self.__settled_copies.close()
@@ -4122,10 +4129,11 @@ class Controller:
             getattr(self, "_Controller__remote_scan_process", None),
         )
 
-    def add_remote_delete_success_listener(self, listener: Callable[[ModelFile], None]):
-        with self.__remote_delete_success_listeners_lock:
-            if listener not in self.__remote_delete_success_listeners:
-                self.__remote_delete_success_listeners.append(listener)
+    def add_remote_delete_success_listener(self, listener: Callable[[FileEvent], None]) -> None:
+        self.__command_processes.add_remote_success_listener(listener)
+
+    def remove_remote_delete_success_listener(self, listener: Callable[[FileEvent], None]) -> None:
+        self.__command_processes.remove_remote_success_listener(listener)
 
     def add_download_start_listener(self, listener: DownloadStartListener) -> None:
         self._download_starts.add_listener(listener)
@@ -4210,7 +4218,7 @@ class Controller:
         )
         needs_snapshot = any(not isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
         needs_metadata = any(isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
-        notifications: list[tuple[DownloadStartMetadata | None, ModelFile | None]] = []
+        notifications: list[tuple[FileEvent | None, ModelFile | None]] = []
         for file_id, entry in candidates:
             try:
                 file = self.__model.get_file(file_id)
@@ -4221,7 +4229,7 @@ class Controller:
             self._record_download_start(file.file_id)
             if not listeners:
                 continue
-            metadata = DownloadStartMetadata(file.name, file.path_pair_id, file.path_pair_name) if needs_metadata else None
+            metadata = FileEvent.capture(file) if needs_metadata else None
             snapshot = None
             if needs_snapshot:
                 try:
@@ -4259,22 +4267,6 @@ class Controller:
             self, file_id: str, is_dir: bool, source_identity: Optional[tuple[int, int]],
     ) -> bool:
         return self.__file_resume_permission(file_id, is_dir, source_identity) is FileResumePermission.LEGACY_GET
-
-    def remove_remote_delete_success_listener(self, listener: Callable[[ModelFile], None]):
-        with self.__remote_delete_success_listeners_lock:
-            if listener in self.__remote_delete_success_listeners:
-                self.__remote_delete_success_listeners.remove(listener)
-
-    def __notify_remote_delete_success(self, file: Optional[ModelFile]):
-        if file is None:
-            return
-        with self.__remote_delete_success_listeners_lock:
-            listeners = list(self.__remote_delete_success_listeners)
-        for listener in listeners:
-            try:
-                listener(file)
-            except Exception:
-                self.logger.warning("Remote delete success listener failed", exc_info=True)
 
     def get_model_files_and_add_listener(self, listener: IModelListener) -> list[ModelFile]:
         self.__count_model_read("model_full_snapshot_listener_registrations")
@@ -4316,7 +4308,7 @@ class Controller:
             return
         admission = None
         queue_size = None
-        if self.__is_delete_command_action(command.action):
+        if command.action in DELETE_ACTIONS:
             delete_identity = self.__canonical_delete_command_identity(command)
             command_trace.stamp(timing, "flow_lock_attempt_ns")
             with self.__command_admission_lock(command) as admitted:
@@ -4324,7 +4316,7 @@ class Controller:
                     return
                 command_trace.stamp(timing, "flow_lock_acquired_ns")
                 admission = self.__command_processes.admissions.admit(
-                    command, delete_identity, remote=command.action == Controller.Command.Action.DELETE_REMOTE,
+                    command, delete_identity,
                     waiter_limit=self._MAX_DUPLICATE_DELETE_WAITERS, backlog_limit=self._MAX_PENDING_DELETE_COMMANDS,
                 )
                 if admission.kind is DeleteAdmissionKind.ENQUEUE:
@@ -4391,19 +4383,11 @@ class Controller:
             return
 
         if admission.kind is DeleteAdmissionKind.WAITERS_FULL:
-            self.logger.warning(
-                "Rejecting duplicate %s for '%s': %d duplicate delete waiters at limit %d",
-                command.action, command.filename, admission.count, admission.limit,
-            )
-            error = "Controller is busy with too many duplicate delete waiters"
-            count_field = "duplicate_waiter_count"
+            count_field, limit_reason = "duplicate_waiter_count", "duplicate delete waiters"
         else:
-            self.logger.warning(
-                "Rejecting %s for '%s': %d queued delete commands at limit %d",
-                command.action, command.filename, admission.count, admission.limit,
-            )
-            error = "Controller is busy with too many pending delete commands"
-            count_field = "queued_delete_count"
+            count_field, limit_reason = "queued_delete_count", "pending delete commands"
+        self.logger.warning("Rejecting %s for '%s': %d %s at limit %d",
+                            command.action, command.filename, admission.count, limit_reason, admission.limit)
         details.update({
             "queue_size": self.__safe_command_queue_size(),
             "error_code": 429,
@@ -4413,7 +4397,7 @@ class Controller:
         self.__record_command_breadcrumb(
             command=command, message="command_failed", details=details, event_type="failure",
         )
-        CommandReply(error, 429).notify(command)
+        CommandReply(f"Controller is busy with too many {limit_reason}", 429).notify(command)
 
     def __get_path_pair(self, path_pair_id: Optional[str]) -> Optional[PathPair]:
         if not path_pair_id:
@@ -7836,13 +7820,6 @@ class Controller:
             return
         self.__persist.resume_source_identities.pop(file_id, None)
 
-    @staticmethod
-    def __is_delete_command_action(action: "Controller.Command.Action") -> bool:
-        return action in (
-            Controller.Command.Action.DELETE_LOCAL,
-            Controller.Command.Action.DELETE_REMOTE,
-        )
-
     def __canonical_delete_command_identity(self, command: Command) -> str:
         try:
             file = self.__model.get_file(command.filename)
@@ -7870,15 +7847,13 @@ class Controller:
 
     def __defer_delete_command(self, command: Command, deferred_commands: list[Command]) -> None:
         with self.__command_state_lock():
-            if self.__command_processes.admissions.park(command):
-                deferred_commands.append(command)
+            self.__command_processes.admissions.park(command, deferred_commands)
 
     def __cancel_local_delete_proofs(self) -> None:
         with self.__command_state_lock():
             proofs = self.__command_processes.admissions.take_proofs(resume=False)
             self.__pending_command_dispatch_file_ids.difference_update(proof.file_id for _, proof in proofs)
-        for command, proof in proofs:
-            proof.future.cancel()
+        for command, _ in proofs:
             CommandProcess.notify_unstarted(tuple(command.callbacks))
 
     def __should_auto_purge_local_file(self, file: ModelFile) -> bool:
@@ -9442,11 +9417,10 @@ class Controller:
             self.__finish_stop_success(file_id, command.callbacks, (command, file))
 
 
-    def __clear_cancelled_delete_stop(self, owner: CommandProcess) -> None:
+    def __rollback_delete_stop(self, owner: CommandProcess) -> None:
         with self.__persist.state_transaction():
             with self.__command_state_lock():
-                epoch = owner.provisional_stop_epoch
-                if epoch is not None and self.__transfer_lifecycle_epochs.get(owner.file_id) == epoch:
+                if owner.owns_stop(self.__transfer_lifecycle_epochs.get(owner.file_id)):
                     self.__persist.stopped_file_names.discard(owner.file_id)
 
     def __rescan_after_delete_local(self, pair_id: str | None) -> None:
@@ -9460,7 +9434,7 @@ class Controller:
             fail: Callable[[Command, str, int, ModelFile], None], proof: LocalDeleteProof | None,
     ) -> None:
         local = command.action == Controller.Command.Action.DELETE_LOCAL
-        if not (local or command.action == Controller.Command.Action.DELETE_REMOTE) or local != (proof is not None):
+        if command.action not in DELETE_ACTIONS or local != (proof is not None):
             fail(command, "Delete target could not be verified", 409, file)
             return
         file_id, auto_purge = file.file_id, command.auto_purge
@@ -9573,14 +9547,10 @@ class Controller:
 
         try:
             scope = self.__local_delete_scope(file)
-            if command.local_delete_preparation is None and scope.move_failed and not scope.modeled_local:
-                # Metadata-only repair commits only with immediate exact physical absence.
-                plan = scope.prepare()
-            else:
-                plan = self.__command_processes.prepare_local_delete(
-                    command, file_id, self.__command_state_lock(), deferred_commands, scope,
-                    getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0), logger=self.logger,
-                )
+            plan = self.__command_processes.prepare_local_delete(
+                command, file_id, self.__command_state_lock(), deferred_commands, scope,
+                self.__transfer_lifecycle_epochs.get(file_id, 0), logger=self.logger,
+            )
         except CancelledError:
             CommandProcess.notify_unstarted(tuple(command.callbacks))
             return
@@ -9627,9 +9597,7 @@ class Controller:
                 or not self.is_remote_delete_eligible(file)
         ):
             with self.__command_state_lock():
-                refused = command.origin == "auto_queue"
-                if refused:
-                    self.__command_processes.admissions.release(command)
+                refused = self.__command_processes.admissions.refuse_auto_queue(command)
             if refused:
                 fail(command, "Auto-queue remote delete no longer has current lifecycle authority", 409, file)
                 return
@@ -10777,7 +10745,7 @@ class Controller:
             if isinstance(retired, RetiredRetryCollision):
                 _command.retry_collision_result = None
                 self._release_move_attempt(retired.authority.target.file_id, retired.authority)
-            if self.__is_delete_command_action(_command.action):
+            if _command.action in DELETE_ACTIONS:
                 with self.__command_state_lock():
                     self.__command_processes.admissions.release(_command)
             if _command.retry_move_copy is not None:
@@ -10845,7 +10813,7 @@ class Controller:
             file = self.__find_command_model_file(command.filename) if checked_overlap else None
             if file is not None and self.__wait_for_overlapping_folder_queue(command, file):
                 continue
-            if self.__is_delete_command_action(command.action):
+            if command.action in DELETE_ACTIONS:
                 with self.__command_state_lock():
                     if not self.__command_processes.admissions.claim(command):
                         continue
@@ -10880,7 +10848,7 @@ class Controller:
                 if not checked_overlap or target_generation != self.__model.structure_generation:
                     target_generation = self.__model.structure_generation
                     file = self.__find_command_model_file(command.filename)
-                if (file is not None and self.__is_delete_command_action(command.action)
+                if (file is not None and command.action in DELETE_ACTIONS
                         and command.delete_identity != file.file_id):
                     with self.__command_state_lock():
                         bound = self.__command_processes.admissions.bind_file(command, file.file_id)
@@ -11239,7 +11207,7 @@ class Controller:
             trace_scope="aggregate",
         )
 
-    def __complete_delete_remote_lifecycle(self, file_id: str, event_file: Optional[ModelFile]) -> None:
+    def __complete_delete_remote_lifecycle(self, file_id: str, event_file: FileEvent | None) -> None:
         self.__advance_transfer_lifecycle(file_id)
         self._download_starts.clear(file_id)
         if not isinstance(getattr(self.__persist, "downloaded_timestamps", None), dict):
@@ -11253,9 +11221,8 @@ class Controller:
             self.__persist.final_move_succeeded_file_names.discard(file_id)
             getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file_id)
             self._sync_final_move_succeeded_files_to_model()
-        self.__notify_remote_delete_success(event_file)
 
-    def __cleanup_commands(self) -> None:
+    def __cleanup_commands(self, deliveries: list[Callable[[], None]]) -> None:
         active = self.__command_processes
         self.__temp_diag("cleanup_commands", active_command_count=len(active))
         if active:
@@ -11268,9 +11235,9 @@ class Controller:
                 record_timing=self.__record_breadcrumb,
                 complete_local=self.__complete_delete_local_lifecycle,
                 complete_remote=self.__complete_delete_remote_lifecycle,
-                clear_stopped=lambda file_id: self.__persist.stopped_file_names.discard(file_id),
+                rollback_stop=self.__rollback_delete_stop,
                 teardown=self.__teardown_process,
-            ).run(active)
+            ).run(active, deliveries)
 
     _Controller__active_extracting_file_tuple = __active_extracting_file_tuple
     _Controller__extract_status_matches_failed_result = __extract_status_matches_failed_result

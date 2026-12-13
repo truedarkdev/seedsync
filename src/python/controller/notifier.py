@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 from common import Config, overrides
 from model import IModelListener, ModelFile
 
-from .download_start_lifecycle import DownloadStartMetadata
+from .file_event import FileEvent
 
 
 logger = logging.getLogger(__name__)
@@ -131,7 +131,7 @@ class NotificationEvent:
     occurred_at: str
 
     @classmethod
-    def create(cls, event_type: str, file: ModelFile | DownloadStartMetadata) -> "NotificationEvent":
+    def create(cls, event_type: str, file: ModelFile | FileEvent) -> "NotificationEvent":
         return cls(
             event_type=event_type,
             file_name=file.name,
@@ -511,13 +511,13 @@ class NotificationService(IModelListener):
             return
         self.enqueue(NotificationEvent.create(event_type, new_file))
 
-    def remote_delete_completed(self, file: ModelFile) -> None:
+    def remote_delete_completed(self, file: ModelFile | FileEvent) -> None:
         with self._settings_lock:
             settings = self._settings
         if settings.enabled and settings.delete_complete:
             self.enqueue(NotificationEvent.create("delete_complete", file))
 
-    def download_started(self, file: ModelFile | DownloadStartMetadata) -> None:
+    def download_started(self, file: ModelFile | FileEvent) -> None:
         with self._settings_lock:
             settings = self._settings
         if settings.enabled and settings.download_start:

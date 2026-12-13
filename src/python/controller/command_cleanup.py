@@ -5,9 +5,11 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from logging import Logger
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Callable, ContextManager, Iterator, TypeVar
 
@@ -23,6 +25,7 @@ from lftp import LftpError
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
+from .file_event import FileEvent
 from .command_trace import timing_correlation
 from .delete.delete_plan import LocalDeleteProof
 from .delete.delete_process import DeleteLocalProcess, DeleteProcess
@@ -59,7 +62,7 @@ class CommandProcess:
     post_callback: Callable[[], None]
     await_completion: bool
     started_at_monotonic: float | None = None
-    event_file: ModelFile | None = None
+    event_file: FileEvent | None = None
     delete_local_result: Connection | None = None
     delete_local_planned_location_count: int | None = None
     result_deadline: float | None = None
@@ -74,6 +77,7 @@ class CommandProcess:
     worker_receipt: Future[Exception | None] | None = None
     result_receipt: Future[dict[str, object] | None] | None = None
     disposal: Future[bool] | None = None
+    local_scope: tuple[str | None, str] | None = None
 
     def __post_init__(self) -> None:
         if self.started_at_monotonic is None:
@@ -84,6 +88,9 @@ class CommandProcess:
         if self.disposal is not None or self.result_receipt is not None:
             return None
         return self.result_deadline
+
+    def owns_stop(self, current_epoch: int | None) -> bool:
+        return self.provisional_stop_epoch is not None and self.provisional_stop_epoch == current_epoch
 
     def close_result(self) -> None:
         result = self.delete_local_result
@@ -153,6 +160,8 @@ class CommandProcesses:
         self._closing = False
         self._limit = limit
         self._wake = wake
+        self._remote_success_listeners: tuple[Callable[[FileEvent], None], ...] = ()
+        self._listener_lock = Lock()
         self._executor = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="seedsync-delete-cleanup")
 
     def __len__(self) -> int:
@@ -161,25 +170,35 @@ class CommandProcesses:
     def __iter__(self) -> Iterator[CommandProcess]:
         return iter(self.admissions.native())
 
-    def register(self, owner: CommandProcess) -> None:
-        self.admissions.bind_process(owner)
+    def add_remote_success_listener(self, listener: Callable[[FileEvent], None]) -> None:
+        with self._listener_lock:
+            if listener not in self._remote_success_listeners:
+                self._remote_success_listeners += (listener,)
+
+    def remove_remote_success_listener(self, listener: Callable[[FileEvent], None]) -> None:
+        with self._listener_lock:
+            self._remote_success_listeners = tuple(item for item in self._remote_success_listeners if item != listener)
+
+    def remote_success(self, file: FileEvent) -> tuple[Callable[[], None], ...]:
+        with self._listener_lock:
+            listeners = self._remote_success_listeners
+        return tuple(partial(listener, file) for listener in listeners)
 
     def defer_delete_worker(
             self, command: Command, deferred_commands: list[Command],
-            command_lock: ContextManager[object], *, logger: Logger | None = None, preparing: bool = False,
+            command_lock: ContextManager[object], *, logger: Logger | None = None,
             physical_file_id: str | None = None,
     ) -> bool:
         """Park an exact request behind worker capacity or an existing native owner."""
         with command_lock:
             preparations = self.admissions.proof_count()
             active = len(self) + preparations
-            # Leave one executor thread available to collect or dispose a native Delete.
-            at_capacity = active >= self._limit or (preparing and preparations >= self._limit - 1)
+            # A new proof must leave a reader slot for collection or disposal.
+            at_capacity = active >= self._limit or (physical_file_id is None and preparations >= self._limit - 1)
             if not at_capacity and (physical_file_id is None or
                                     not self.admissions.native_for(physical_file_id, command.action)):
                 return False
-            if self.admissions.park(command):
-                deferred_commands.append(command)
+            self.admissions.park(command, deferred_commands)
         if at_capacity and logger is not None:
             logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename, active)
         return True
@@ -191,7 +210,10 @@ class CommandProcesses:
     ) -> LocalDeletePlan | None:
         preparation = command.local_delete_preparation
         if preparation is None:
-            if self.defer_delete_worker(command, deferred_commands, command_lock, logger=logger, preparing=True):
+            if scope.move_failed and not scope.modeled_local:
+                # Metadata repair is admitted only after immediate exact absence.
+                return scope.prepare()
+            if self.defer_delete_worker(command, deferred_commands, command_lock, logger=logger):
                 return None
             prepare = scope.prepare if command.auto_purge is None else lambda: scope.prepare(auto_purge=True)
             preparation = LocalDeletePreparation(file_id, scope, lifecycle, self.submit(prepare))
@@ -212,22 +234,21 @@ class CommandProcesses:
             *, provisional_stop_epoch: int | None = None,
     ) -> CommandProcess | None:
         """Keep the launch assets until the exact native lease is accepted or refused."""
-        event_file = file.detached_snapshot()
-        result = planned = None
+        result = planned = local_scope = event_file = None
         if isinstance(target, LocalDeleteProof):
             count = int(target.plan.delete_primary) + len(target.plan.additional_targets)
             result, writer = Pipe(duplex=False) if count > 1 else (None, None)
             process = DeleteLocalProcess(proof=target, result_writer=writer)
             planned = count if result is not None else None
-            local = True
+            local_scope = file.path_pair_id, file.full_path
         else:
+            event_file = FileEvent.capture(file)
             process = target()
-            local = False
         process.set_mp_log_queue(logger.queue, logger.log_level)
         owner = CommandProcess(
-            command, file.file_id, file.name, process, post_callback, local, event_file=event_file,
+            command, file.file_id, file.name, process, post_callback, local_scope is not None, event_file=event_file,
             delete_local_result=result, delete_local_planned_location_count=planned,
-            provisional_stop_epoch=provisional_stop_epoch,
+            provisional_stop_epoch=provisional_stop_epoch, local_scope=local_scope,
         )
         with command_lock:
             if self.start(owner):
@@ -243,11 +264,9 @@ class CommandProcesses:
         return None
 
     def start(self, owner: CommandProcess) -> bool:
-        if (self._closing or self.admissions.native_for(owner.file_id, owner.command.action)
-                or (owner.command.auto_purge is not None and not self.admissions.owns(owner.command))):
+        if self._closing or not self.admissions.launch(owner):
             self.admissions.release(owner.command)
             return False
-        self.register(owner)
         startup: Future[_DeleteStartReceipt] = Future()
         owner.startup = startup
         worker = self.submit(lambda: self._start_and_read(owner.process, startup))
@@ -273,9 +292,6 @@ class CommandProcesses:
             return process.read_report()
         return None
 
-    def retire(self, owner: CommandProcess) -> None:
-        self.admissions.retire_process(owner)
-
     def submit(self, collect: Callable[[], _Receipt], *, wake: bool = True) -> Future[_Receipt]:
         future = self._executor.submit(collect)
         if wake:
@@ -288,7 +304,7 @@ class CommandProcesses:
 
     def begin_close(
             self, command_lock: ContextManager[object],
-            clear_cancelled_stop: Callable[[CommandProcess], None] | None = None,
+            rollback_stop: Callable[[CommandProcess], None] | None = None,
     ) -> None:
         with command_lock:
             if self._closing:
@@ -303,8 +319,8 @@ class CommandProcesses:
             if isinstance(owner.process, DeleteProcess):
                 owner.process.interrupt_report()
         for owner, callbacks in cancelled:
-            if clear_cancelled_stop is not None:
-                clear_cancelled_stop(owner)
+            if rollback_stop is not None:
+                rollback_stop(owner)
             owner.notify_unstarted(callbacks)
 
     def close(self, teardown: Callable[..., bool], command_lock: ContextManager[object]) -> None:
@@ -326,8 +342,8 @@ class CommandProcessCleanup:
         command_lock: ContextManager[object], stale_timeout: float,
         record_command: Callable[..., None], record_timing: Callable[..., None],
         complete_local: Callable[[str, str | None, str, str | None], int],
-        complete_remote: Callable[[str, ModelFile | None], None],
-        clear_stopped: Callable[[str], None], teardown: Callable[..., bool],
+        complete_remote: Callable[[str, FileEvent | None], None],
+        rollback_stop: Callable[[CommandProcess], None], teardown: Callable[..., bool],
     ) -> None:
         self._logger = logger
         self._diagnostics = diagnostics
@@ -337,10 +353,10 @@ class CommandProcessCleanup:
         self._record_timing = record_timing
         self._complete_local = complete_local
         self._complete_remote = complete_remote
-        self._clear_stopped = clear_stopped
+        self._rollback_stop = rollback_stop
         self._teardown = teardown
 
-    def run(self, active: CommandProcesses) -> None:
+    def run(self, active: CommandProcesses, deliveries: list[Callable[[], None]]) -> None:
         now = monotonic()
         with self._command_lock:
             snapshot = tuple(active)
@@ -349,7 +365,7 @@ class CommandProcessCleanup:
                 if owner.disposal.done():
                     if owner.disposal.result():
                         with self._command_lock:
-                            active.retire(owner)
+                            active.admissions.retire_process(owner)
                     else:
                         owner.disposal = active.submit(lambda owner=owner: self._dispose(owner), wake=False)
                 continue
@@ -383,7 +399,9 @@ class CommandProcessCleanup:
                     if owner.outcome.failure is None:
                         # As before, a successful delete signals its outcome
                         # before reading the optional physical-result report.
-                        self._signal(owner, final=False)
+                        if owner.event_file is not None and owner.command.action.name == "DELETE_REMOTE":
+                            deliveries.extend(active.remote_success(owner.event_file))
+                        self._signal(deliveries, owner, final=False)
                 result = self._collect_result(owner, active)
                 if result is None:
                     # Preserve the selected transfer fence and coalesced waiters
@@ -392,9 +410,9 @@ class CommandProcessCleanup:
                     continue
                 owner.outcome.details.update(result)
                 if owner.outcome.failure is not None:
-                    self._fail(owner, owner.outcome.details, *owner.outcome.failure)
+                    self._fail(deliveries, owner, owner.outcome.details, *owner.outcome.failure)
                 else:
-                    self._signal(owner)
+                    self._signal(deliveries, owner)
                     self._record_command(command=owner.command, message="command_finished", details=owner.outcome.details)
             finally:
                 if finished:
@@ -403,7 +421,7 @@ class CommandProcessCleanup:
                     owner.disposal = active.submit(lambda owner=owner: self._dispose(owner), wake=False)
                     if owner.disposal.done() and owner.disposal.result():
                         with self._command_lock:
-                            active.retire(owner)
+                            active.admissions.retire_process(owner)
 
     def _collect_result(self, owner: CommandProcess, active: CommandProcesses) -> dict[str, object] | None:
         if owner.result_receipt is None:
@@ -499,9 +517,9 @@ class CommandProcessCleanup:
             if action == "DELETE_LOCAL" and owner.command.auto_purge is None:
                 with self._stage(owner, "delete_lifecycle", DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
                                  "controller_cleanup_delete_lifecycle_exceptions"):
+                    pair_id, full_path = owner.local_scope or (None, None)
                     details["invalidated_ancestor_count"] = self._complete_local(
-                        owner.file_id, getattr(owner.event_file, "path_pair_id", None), owner.file_name,
-                        getattr(owner.event_file, "full_path", None),
+                        owner.file_id, pair_id, owner.file_name, full_path,
                     )
         elif action == "DELETE_REMOTE":
             self._complete_remote(owner.file_id, owner.event_file)
@@ -528,18 +546,18 @@ class CommandProcessCleanup:
         breadcrumb = "Delete Local failed" if self._is_multi_location_delete(owner) else str(error)
         return breadcrumb, message, code
 
-    def _fail(self, owner: CommandProcess, details: dict[str, object], breadcrumb: str, message: str, code: int) -> None:
+    def _fail(self, deliveries: list[Callable[[], None]], owner: CommandProcess, details: dict[str, object],
+              breadcrumb: str, message: str, code: int) -> None:
         details.update(message=breadcrumb, error_code=code, file_name=owner.file_name)
         self._record_command(command=owner.command, message="command_failed", details=details, event_type="failure")
         if owner.await_completion:
-            if owner.command.auto_purge is None:
-                self._clear_stopped(owner.file_id)
+            self._rollback_stop(owner)
             if self._is_multi_location_delete(owner):
                 try:
                     self._post_callback(owner)
                 except Exception:
                     self._logger.warning("Delete Local post-failure rescan callback failed", exc_info=True)
-        self._signal(owner, message, code)
+        self._signal(deliveries, owner, message, code)
 
     @staticmethod
     def _is_multi_location_delete(owner: CommandProcess) -> bool:
@@ -551,18 +569,30 @@ class CommandProcessCleanup:
                          "controller_cleanup_post_callback_exceptions"):
             owner.post_callback()
 
-    def _signal(self, owner: CommandProcess, failure: str | None = None, code: int = 0, *, final: bool = True) -> None:
+    def _signal(self, deliveries: list[Callable[[], None]], owner: CommandProcess,
+                failure: str | None = None, code: int = 0, *, final: bool = True) -> None:
         with self._command_lock:
             callbacks = owner.reserve_callbacks(final)
-        if final and failure is None and not callbacks:
+        if not callbacks:
             return
-        with self._stage(owner, "callback_signal", DURATION_CONTROLLER_CLEANUP_CALLBACKS,
-                         "controller_cleanup_callback_exceptions"):
-            for callback in callbacks:
-                if failure is None:
-                    callback.on_success()
-                else:
-                    callback.on_failure(failure, code)
+
+        def notify() -> None:
+            with self._stage(owner, "callback_signal", DURATION_CONTROLLER_CLEANUP_CALLBACKS,
+                             "controller_cleanup_callback_exceptions"):
+                first_error = None
+                for callback in callbacks:
+                    try:
+                        if failure is None:
+                            callback.on_success()
+                        else:
+                            callback.on_failure(failure, code)
+                    except Exception as error:
+                        if first_error is None:
+                            first_error = error
+                if first_error is not None:
+                    raise first_error
+
+        deliveries.append(notify)
 
     def _diagnostic(self, method: str, *args):
         try:

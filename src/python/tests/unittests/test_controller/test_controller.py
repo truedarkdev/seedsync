@@ -200,8 +200,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__progress_publication_epoch = 0
         self.controller._Controller__scan_authority_publication_id = 0
         self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
-        self.controller._Controller__remote_delete_success_listeners = []
-        self.controller._Controller__remote_delete_success_listeners_lock = Lock()
         self.controller._download_starts = DownloadStartLifecycle()
         self.controller._Controller__path_pair_refresh_lock = Lock()
         self.controller._Controller__path_pair_refresh_requested = False
@@ -2770,6 +2768,12 @@ class TestController(unittest.TestCase):
             self.controller._Controller__teardown_process, self.controller.logger, self.controller.wake_process,
         )
 
+    def _run_command_cleanup(self, controller=None):
+        deliveries = []
+        (controller or self.controller)._Controller__cleanup_commands(deliveries)
+        for deliver in deliveries:
+            deliver()
+
     def _set_command_processes(self, owners):
         processes = CommandProcesses(self.controller.wake_process, Controller._MAX_CONCURRENT_COMMAND_PROCESSES)
 
@@ -2783,7 +2787,7 @@ class TestController(unittest.TestCase):
 
         processes._executor = SimpleNamespace(submit=inline, shutdown=lambda **_: None)
         for owner in owners:
-            processes.register(owner)
+            processes.admissions.bind_process(owner)
         self.controller._Controller__command_processes = processes
 
     def _set_exit_worker_processes_not_alive(self):
@@ -3754,7 +3758,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(1, first_command.duplicate_waiter_count)
         self.assertEqual(1, self.controller._Controller__command_queue.qsize())
 
-    def test_delete_ingress_uses_first_accepting_exact_action_and_preserves_fifo(self):
+    def test_delete_ingress_keeps_one_exact_native_owner_and_preserves_fifo(self):
         controller = self.controller
         action = Controller.Command.Action
         name = ModelFile.build_file_id("same", "pair-a")
@@ -3763,14 +3767,16 @@ class TestController(unittest.TestCase):
         active = Controller.Command(action.DELETE_LOCAL, name)
         first_callback = MagicMock()
         active.add_callback(first_callback)
-        self._set_command_processes([
-            SimpleNamespace(command=old, file_id=name, accepts_callback_waiters=False),
-        ])
+        old_owner = SimpleNamespace(command=old, file_id=name, accepts_callback_waiters=False)
+        self._set_command_processes([old_owner])
         queued = Controller.Command(action.DELETE_LOCAL, name)
         controller.queue_command(queued)
-        controller._Controller__command_processes.register(
-            SimpleNamespace(command=active, file_id=name, accepts_callback_waiters=True),
-        )
+        processes = controller._Controller__command_processes
+        new_owner = SimpleNamespace(command=active, file_id=name, accepts_callback_waiters=True)
+        self.assertFalse(processes.admissions.bind_process(new_owner))
+        processes.admissions.retire_process(old_owner)
+        self.assertTrue(processes.admissions.bind_process(new_owner))
+        processes.admissions.retire_process(old_owner)
         duplicate = Controller.Command(action.DELETE_LOCAL, name)
         callbacks = [MagicMock(), MagicMock()]
         duplicate.callbacks.extend(callbacks)
@@ -3848,7 +3854,7 @@ class TestController(unittest.TestCase):
             finally:
                 release.set()
             drain.result(timeout=5)
-            controller._Controller__cleanup_commands()
+            self._run_command_cleanup(controller)
         worker.assert_called_once()
         process.start.assert_called_once_with()
         callback.on_success.assert_called_once_with()
@@ -4759,7 +4765,7 @@ class TestController(unittest.TestCase):
             owner = persist._ControllerPersist__lock._hold
             submission_after_transaction.append(owner is None or owner.thread_id != threading.get_ident())
 
-        def process_tick(native_publications):
+        def process_tick(native_publications, _delete_deliveries):
             native_publications.append(submit_native_publication)
             process_started.set()
             self.assertTrue(continue_process.wait(2))
@@ -4877,7 +4883,7 @@ class TestController(unittest.TestCase):
         self.assertEqual("*.nfo,Season */*.nfo", self.controller._Controller__exclude_patterns)
         self.assertFalse(self.controller._Controller__lftp_reconfigure_requested)
         self.controller._Controller__propagate_exceptions.assert_called_once_with()
-        self.controller._Controller__cleanup_commands.assert_called_once_with()
+        self.controller._Controller__cleanup_commands.assert_called_once_with([])
         self.controller._Controller__process_commands.assert_called_once_with()
         self.controller._Controller__updater.update.assert_called_once_with()
         self.controller._Controller__log_memory_usage.assert_called_once_with()
@@ -5846,7 +5852,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__started = True
         self.controller._Controller__path_pair_refresh_requested = True
         self.controller._Controller__propagate_exceptions = MagicMock(side_effect=lambda: call_order.append("propagate"))
-        self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda: call_order.append("cleanup"))
+        self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda _deliveries: call_order.append("cleanup"))
         self.controller._Controller__process_commands = MagicMock(
             side_effect=lambda: call_order.append("commands"),
         )
@@ -11344,7 +11350,7 @@ class TestController(unittest.TestCase):
         wrapper.process.join(timeout=15)
         self.assertFalse(wrapper.process.is_alive())
         self.assertEqual(0, wrapper.process.exitcode)
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         self.assertFalse(os.path.exists(target_path))
         callback.on_success.assert_called_once_with()
@@ -11395,12 +11401,12 @@ class TestController(unittest.TestCase):
         self._set_command_processes([
             Controller.CommandProcessWrapper(
                 command, file.file_id, file.name, failed_process, MagicMock(), True,
-                event_file=file,
+                local_scope=(file.path_pair_id, file.full_path),
             ),
         ])
-        self.assertEqual(file_path, tuple(self.controller._Controller__command_processes)[0].event_file.full_path)
+        self.assertEqual((file.path_pair_id, file_path), tuple(self.controller._Controller__command_processes)[0].local_scope)
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         callback.on_failure.assert_called_once()
         self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
@@ -11496,7 +11502,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
         self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         failed_process.propagate_exception.assert_called_once_with()
         delete_callback.on_failure.assert_called_once_with(
@@ -11814,7 +11820,7 @@ class TestController(unittest.TestCase):
             delete_process = tuple(self.controller._Controller__command_processes)[-1].process
             delete_process.join(5)
             self.assertFalse(delete_process.is_alive())
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             self.assertFalse(target.exists())
             self.assertIn(child.file_id, self.controller._Controller__persist.stopped_file_names)
 
@@ -12083,11 +12089,17 @@ class TestController(unittest.TestCase):
             "movies": SimpleNamespace(remote_path="/remote/movies", local_path="/local/movies")
         }
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        file.path_pair_name = "Selected"
+        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process, \
+                patch.object(ModelFile, "detached_snapshot", side_effect=AssertionError("copied folder tree")):
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id))
             self.controller._Controller__process_commands()
 
         self.assertEqual("release/movie.mkv", delete_remote_process.call_args.kwargs["file_name"])
+        event = tuple(self.controller._Controller__command_processes)[-1].event_file
+        expected = file.file_id, file.name, file.path_pair_id, file.path_pair_name
+        file.path_pair_name = "Changed"
+        self.assertEqual(expected, (event.file_id, event.name, event.path_pair_id, event.path_pair_name))
 
     def test_process_commands_delete_remote_defers_when_delete_cap_reached(self):
         file = ModelFile("dup", False)
@@ -12211,7 +12223,7 @@ class TestController(unittest.TestCase):
                 delete_local_process.return_value = process
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
-                self.controller._Controller__cleanup_commands()
+                self._run_command_cleanup()
 
             artifact_plan.assert_not_called()
             delete_local_process.assert_called_once_with(proof=ANY, result_writer=None)
@@ -12266,7 +12278,7 @@ class TestController(unittest.TestCase):
                 self.controller.queue_command(malformed_command)
                 self.controller.queue_command(normal_command)
                 self.controller._Controller__process_commands()
-                self.controller._Controller__cleanup_commands()
+                self._run_command_cleanup()
 
             malformed_callback.on_success.assert_not_called()
             malformed_callback.on_failure.assert_called_once()
@@ -12316,7 +12328,7 @@ class TestController(unittest.TestCase):
                 delete_local_process.return_value = process
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
-                self.controller._Controller__cleanup_commands()
+                self._run_command_cleanup()
 
             artifact_plan.assert_not_called()
             delete_local_process.assert_called_once()
@@ -12356,7 +12368,7 @@ class TestController(unittest.TestCase):
                 delete_local_process.return_value = process
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
-                self.controller._Controller__cleanup_commands()
+                self._run_command_cleanup()
 
             delete_local_process.assert_called_once()
             plan = delete_local_process.call_args.kwargs["proof"].plan
@@ -12403,7 +12415,7 @@ class TestController(unittest.TestCase):
                 active = tuple(self.controller._Controller__command_processes)[-1]
                 active.process.join(timeout=5)
                 child_exitcode = active.process.exitcode
-                self.controller._Controller__cleanup_commands()
+                self._run_command_cleanup()
             finally:
                 mp_logger.stop()
                 trace.close(timeout=2.0)
@@ -12488,7 +12500,7 @@ class TestController(unittest.TestCase):
                     active.process.join(timeout=10)
                     child_exitcode = active.process.exitcode
                     self.assertFalse(active.process.is_alive())
-                    self.controller._Controller__cleanup_commands()
+                    self._run_command_cleanup()
                     lifecycle.assert_not_called()
             finally:
                 mp_logger.stop()
@@ -12768,7 +12780,7 @@ class TestController(unittest.TestCase):
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         post_callback.assert_called_once_with()
         self.controller._Controller__model_builder.confirm_local_deletions.assert_called_once_with(
@@ -12859,10 +12871,10 @@ class TestController(unittest.TestCase):
                     process=process,
                     post_callback=MagicMock(),
                     await_completion=True,
-                    event_file=target_model_file,
+                    local_scope=(target_model_file.path_pair_id, target_model_file.full_path),
                 )
             ])
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             return callback
 
         failed_callback = cleanup_worker(FileNotFoundError("incomplete operation"))
@@ -12945,6 +12957,7 @@ class TestController(unittest.TestCase):
         file.local_size = 10
         file.state = ModelFile.State.DEFAULT
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
+        self.controller._Controller__transfer_lifecycle_epochs[file.file_id] = 2
         self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
@@ -12963,11 +12976,12 @@ class TestController(unittest.TestCase):
                 file_name=file.name,
                 process=process,
                 post_callback=post_callback,
-                await_completion=True
+                provisional_stop_epoch=2,
+                await_completion=True,
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         post_callback.assert_not_called()
         callback.on_success.assert_not_called()
@@ -12981,6 +12995,42 @@ class TestController(unittest.TestCase):
         self.assertEqual(1, snapshot["durations"][DURATION_CONTROLLER_CLEANUP_CALLBACKS]["count"])
         self.assertEqual(1, snapshot["counters"]["controller_cleanup_worker_exceptions"])
         self.assertEqual(1, snapshot["counters"]["controller_cleanup_process_completed"])
+
+    def test_failed_delete_notifies_remaining_waiters_when_first_callback_raises(self):
+        command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "file")
+        first, peer = MagicMock(), MagicMock()
+        first.on_failure.side_effect = RuntimeError("waiter disconnected")
+        command.add_callback(first)
+        command.add_callback(peer)
+        process = MagicMock()
+        process.is_alive.return_value = False
+        process.propagate_exception.side_effect = FileNotFoundError()
+        self._set_command_processes([
+            Controller.CommandProcessWrapper(command, "file", "file", process, MagicMock(), True),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "waiter disconnected"):
+            self._run_command_cleanup()
+        first.on_failure.assert_called_once()
+        peer.on_failure.assert_called_once_with("File 'file' does not exist locally", 404)
+
+    def test_failed_delete_keeps_stop_owned_by_another_lifecycle(self):
+        file_id = ModelFile.build_file_id("file", "movies")
+        peer = ModelFile.build_file_id("file", "tv")
+        persist = self.controller._Controller__persist
+        self.controller._Controller__transfer_lifecycle_epochs[file_id] = 3
+        for epoch in (None, 2):
+            with self.subTest(provisional_epoch=epoch):
+                persist.stopped_file_names = {file_id, peer}
+                command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file_id)
+                process = MagicMock()
+                process.is_alive.return_value = False
+                process.propagate_exception.side_effect = FileNotFoundError()
+                self._set_command_processes([
+                    Controller.CommandProcessWrapper(command, file_id, "file", process, MagicMock(), True,
+                                                     provisional_stop_epoch=epoch),
+                ])
+                self._run_command_cleanup()
+                self.assertEqual({file_id, peer}, persist.stopped_file_names)
 
     def test_cleanup_commands_ignores_diagnostic_sink_failures(self):
         diagnostics = MagicMock()
@@ -13001,7 +13051,7 @@ class TestController(unittest.TestCase):
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         post_callback.assert_called_once_with()
         callback.on_success.assert_called_once_with()
@@ -13025,7 +13075,7 @@ class TestController(unittest.TestCase):
         ])
 
         with self.assertRaisesRegex(RuntimeError, "callback failed"):
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
 
         process.join.assert_called_once_with(Controller._Controller__JOIN_TIMEOUT_IN_SECS)
         process.close_queues.assert_called_once_with()
@@ -13046,7 +13096,6 @@ class TestController(unittest.TestCase):
         process.propagate_exception.side_effect = Exception("boom")
         post_callback = self.controller._Controller__remote_scan_process.force_scan
         remote_delete_listener = MagicMock()
-        self.controller.add_remote_delete_success_listener(remote_delete_listener)
         self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
@@ -13065,7 +13114,8 @@ class TestController(unittest.TestCase):
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self.controller.add_remote_delete_success_listener(remote_delete_listener)
+        self._run_command_cleanup()
 
         callback.on_failure.assert_called_once_with("Failed to delete remote file 'dup'", 500)
 
@@ -13103,7 +13153,7 @@ class TestController(unittest.TestCase):
             Controller.CommandProcessWrapper(command, file.file_id, file.name, process, MagicMock(), False)
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         callback.on_failure.assert_called_once_with(
             "Failed to delete remote file: permission denied on the remote server.", 500
@@ -13129,7 +13179,6 @@ class TestController(unittest.TestCase):
         process.propagate_exception.return_value = None
         post_callback = self.controller._Controller__remote_scan_process.force_scan
         remote_delete_listener = MagicMock()
-        self.controller.add_remote_delete_success_listener(remote_delete_listener)
         self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
@@ -13147,7 +13196,8 @@ class TestController(unittest.TestCase):
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self.controller.add_remote_delete_success_listener(remote_delete_listener)
+        self._run_command_cleanup()
 
         post_callback.assert_called_once_with()
         self.controller.logger.warning.assert_not_called()
@@ -13199,7 +13249,7 @@ class TestController(unittest.TestCase):
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         self.assertNotIn(file.file_id, self.controller._Controller__persist.downloaded_file_names)
 
@@ -13223,6 +13273,7 @@ class TestController(unittest.TestCase):
         process.terminate.return_value = None
         post_callback = self.controller._Controller__local_scan_process.force_scan
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
+        self.controller._Controller__transfer_lifecycle_epochs[file.file_id] = 2
         self._set_command_processes([
             Controller.CommandProcessWrapper(
                 command=command,
@@ -13230,6 +13281,7 @@ class TestController(unittest.TestCase):
                 file_name=file.name,
                 process=process,
                 post_callback=post_callback,
+                provisional_stop_epoch=2,
                 await_completion=True,
                 started_at_monotonic=(
                     time.monotonic() - Controller._DELETE_COMMAND_STALE_TIMEOUT_IN_SECS - 1
@@ -13240,19 +13292,19 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(duplicate_command)
         now = time.monotonic()
         with patch("controller.command_cleanup.monotonic", return_value=now) as clock:
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             process.request_termination.assert_called_once_with()
             process.join.assert_not_called()
             callback.on_failure.assert_not_called()
             self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
             clock.return_value += 1
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             process.force_termination.assert_called_once_with()
             process.join.assert_not_called()
             callback.on_failure.assert_not_called()
             self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
             process.is_alive.return_value = False
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
 
         post_callback.assert_not_called()
         duplicate_callback.on_success.assert_not_called()
@@ -13301,12 +13353,12 @@ class TestController(unittest.TestCase):
             )
         ])
 
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
         self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
         callback.on_failure.assert_not_called()
         process.join.assert_not_called()
         process.is_alive.return_value = False
-        self.controller._Controller__cleanup_commands()
+        self._run_command_cleanup()
 
         post_callback.assert_not_called()
         process.request_termination.assert_called_once_with()
@@ -13364,13 +13416,13 @@ class TestController(unittest.TestCase):
         delete_callback.on_success.side_effect = delete_accepted.set
         delete.add_callback(delete_callback)
         owner = Controller.CommandProcessWrapper(
-            delete, selected.file_id, selected.name, process, MagicMock(), True, event_file=selected,
+            delete, selected.file_id, selected.name, process, MagicMock(), True, local_scope=(selected.path_pair_id, selected.full_path),
         )
         owner.result_deadline = time.monotonic() - 0.1
         controller._Controller__command_processes = CommandProcesses(
             controller.wake_process, Controller._MAX_CONCURRENT_COMMAND_PROCESSES,
         )
-        controller._Controller__command_processes.register(owner)
+        controller._Controller__command_processes.admissions.bind_process(owner)
         queue = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id)
         queue_callback = MagicMock()
         queue_callback.on_success.side_effect = peer_accepted.set
@@ -13414,7 +13466,7 @@ class TestController(unittest.TestCase):
         self._set_command_processes([owner])
         controller._Controller__teardown_process = MagicMock(side_effect=[False, True])
 
-        controller._Controller__cleanup_commands()
+        self._run_command_cleanup(controller)
 
         callback.on_success.assert_called_once_with()
         self.assertTrue(controller._has_active_command_for_file(file.file_id))
@@ -13430,8 +13482,8 @@ class TestController(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual([later], deferred)
         fail.assert_not_called()
-        controller._Controller__cleanup_commands()
-        controller._Controller__cleanup_commands()
+        self._run_command_cleanup(controller)
+        self._run_command_cleanup(controller)
         self.assertFalse(controller._has_active_command_for_file(file.file_id))
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
@@ -13463,8 +13515,8 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command.add_callback(callback)
         owner = Controller.CommandProcessWrapper(command, "selected", "selected", process, MagicMock(), True)
-        processes.register(owner)
-        controller._Controller__cleanup_commands()
+        processes.admissions.bind_process(owner)
+        self._run_command_cleanup(controller)
         with patch.object(processes._executor, "shutdown", side_effect=observe_shutdown):
             with ThreadPoolExecutor(max_workers=1) as executor:
                 finished = executor.submit(controller.exit)
@@ -13549,13 +13601,13 @@ class TestController(unittest.TestCase):
             # Hold persistence while shutdown reaches the rollback callback.
             # The deferred Stop now accepts without changing the saved epoch.
             rollback_entered = threading.Event()
-            clear_cancelled = controller._Controller__clear_cancelled_delete_stop
+            clear_cancelled = controller._Controller__rollback_delete_stop
 
             def observe_rollback(*args):
                 rollback_entered.set()
                 clear_cancelled(*args)
 
-            with patch.object(controller, "_Controller__clear_cancelled_delete_stop", side_effect=observe_rollback), \
+            with patch.object(controller, "_Controller__rollback_delete_stop", side_effect=observe_rollback), \
                     ThreadPoolExecutor(max_workers=1) as executor:
                 with persist.state_transaction():
                     closing = executor.submit(controller.exit)
@@ -13658,11 +13710,13 @@ class TestController(unittest.TestCase):
         process.is_alive.return_value = False
         process.propagate_exception.side_effect = FileNotFoundError("worker-target")
         rescan = MagicMock()
-        owner = Controller.CommandProcessWrapper(command, "file", "file", process, rescan, True)
+        owner = Controller.CommandProcessWrapper(command, "file", "file", process, rescan, True,
+                                                 provisional_stop_epoch=2)
+        self.controller._Controller__transfer_lifecycle_epochs["file"] = 2
         owner.delete_local_planned_location_count = 2
         owner.delete_local_result = transport = MagicMock()
         transport.poll.return_value = False
-        self.controller._Controller__command_processes.register(owner)
+        self.controller._Controller__command_processes.admissions.bind_process(owner)
         self.controller._Controller__persist.stopped_file_names.add("file")
 
         request = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "file")
@@ -13670,10 +13724,10 @@ class TestController(unittest.TestCase):
         request.add_callback(duplicate_callback)
         now = time.monotonic()
         with patch("controller.command_cleanup.monotonic", return_value=now) as clock:
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             self.controller.queue_command(request)
             clock.return_value += 0.499
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             process.propagate_exception.assert_called_once_with()
             original_callback.on_failure.assert_not_called()
             duplicate_callback.on_failure.assert_not_called()
@@ -13682,8 +13736,8 @@ class TestController(unittest.TestCase):
             clock.return_value = now + 0.5
             transport.poll.return_value = True
             transport.recv.return_value = {"known": True, "removed": 1, "partial": True}
-            self.controller._Controller__cleanup_commands()
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
+            self._run_command_cleanup()
 
         self.assertEqual(2, transport.poll.call_count)
         transport.recv.assert_not_called()
@@ -13756,7 +13810,7 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(command)
 
             self.controller._Controller__process_commands()
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
 
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
@@ -13996,7 +14050,7 @@ class TestController(unittest.TestCase):
             work_lock_release.set()
             holder_thread.join(timeout=2)
             drain_thread.join(timeout=2)
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
             handler_thread.join(timeout=2)
             self.assertFalse(holder_thread.is_alive())
             self.assertFalse(drain_thread.is_alive())
@@ -14145,7 +14199,7 @@ class TestController(unittest.TestCase):
                 handler_thread.start()
                 self.assertTrue(queued.wait(timeout=1))
                 self.controller._Controller__process_commands()
-                self.controller._Controller__cleanup_commands()
+                self._run_command_cleanup()
                 handler_thread.join(timeout=2)
                 self.assertFalse(handler_thread.is_alive())
                 self.assertTrue(handler_result[0][1])
@@ -14280,7 +14334,7 @@ class TestController(unittest.TestCase):
         ])
 
         with self.assertRaisesRegex(RuntimeError, "callback sentinel"):
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
 
         entries = [
             entry for entry in trace.snapshot()["entries"]
@@ -14318,7 +14372,7 @@ class TestController(unittest.TestCase):
         ])
 
         with self.assertRaisesRegex(RuntimeError, "post callback sentinel"):
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
 
         entries = [
             entry for entry in trace.snapshot()["entries"]
@@ -14357,7 +14411,7 @@ class TestController(unittest.TestCase):
             self.controller.queue_command(command)
 
             self.controller._Controller__process_commands()
-            self.controller._Controller__cleanup_commands()
+            self._run_command_cleanup()
 
         callback.on_success.assert_not_called()
         callback.on_failure.assert_called_once_with("File 'dup' does not exist locally", 404)
