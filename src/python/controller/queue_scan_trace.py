@@ -5,7 +5,8 @@ from logging import Logger
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled
 
-from .queue_retry import DeferredQueueIntent, read_rescan_baselines
+from .queue_retry import DeferredQueueIntent
+from .scan.queue_rescan import read_rescan_baselines
 from .queue_trace import queue_trace_correlation
 from .scan.authority import external_scan_failure_reason
 

@@ -17,69 +17,8 @@ if TYPE_CHECKING:
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
     from .stop_settlement import StopSettlement
 
-from .scan.authority import PairId, ScanSide, ScanToken, generation_order, read_scan_token, scan_baseline, token_parts
-
-
-def classify_rescan_ack(value: object, baseline: ScanToken) -> tuple[str, ScanToken | None]:
-    """Use one receipt classification for both Queue readiness and its diagnostics."""
-    token = read_scan_token(value, nonempty=False)
-    if token is None:
-        return ("missing" if value is None else "invalid"), None
-    if token[0] != baseline[0]:
-        return "run_mismatch", token
-    return generation_order(token[1], baseline[1]), token
-
-
-def read_rescan_baselines(generations: object) -> tuple[ScanToken | None, ScanToken | None]:
-    return (read_scan_token(scan_baseline(generations, "local"), nonempty=False),
-            read_scan_token(scan_baseline(generations, "remote"), nonempty=False))
-
-
-def scoped_rescan_ack(tokens: dict, side: ScanSide, pair_id: PairId) -> object:
-    by_pair = tokens.get(side)
-    return by_pair.get(pair_id) if isinstance(by_pair, dict) else None
-
-
-@dataclass(frozen=True, slots=True)
-class RescanRefusal:
-    reason: str
-    side: ScanSide
-    ack_state: str
-    token: ScanToken | None
-
-
-@dataclass(frozen=True, slots=True)
-class ScopedRescanDecision:
-    local: ScanToken | None
-    remote: ScanToken | None
-    refusal: RescanRefusal | None
-    pair_refusal: RescanRefusal | None
-
-
-def decide_scoped_rescan(
-        baselines: tuple[ScanToken, ScanToken], receipts: tuple[object, object], *,
-        selected_root: bool, remote_process: ScanToken | None = None,
-) -> ScopedRescanDecision:
-    """Classify one receipt set for both selected-root and ordinary pair readiness."""
-    local_state, local = classify_rescan_ack(receipts[0], baselines[0])
-    remote_state, remote = classify_rescan_ack(receipts[1], baselines[1])
-
-    def refusal(side: ScanSide, state: str, token: ScanToken | None) -> RescanRefusal | None:
-        if state == "newer":
-            return None
-        suffix = "_run_mismatch" if state == "run_mismatch" else "_ack_" + state
-        return RescanRefusal(side + suffix, side, state, token)
-
-    remote_refusal = refusal("remote", remote_state, remote)
-    pair_refusal = refusal("local", local_state, local) or remote_refusal
-    preferred_refusal = pair_refusal
-    if selected_root:
-        preferred_refusal = remote_refusal
-        if (remote_process is None or remote_process[0] != baselines[1][0] or remote_process[1] < baselines[1][1]
-                or token_parts(receipts[1])[0] != remote_process[0]):
-            preferred_refusal = RescanRefusal("remote_process_mismatch", "remote", remote_state, remote)
-    return ScopedRescanDecision(local if local_state == "newer" else None, remote if remote_state == "newer" else None,
-                                preferred_refusal, pair_refusal)
+from .scan.authority import ScanToken
+from .scan.queue_rescan import read_rescan_baselines
 
 
 class InitialScanWait(Enum):

@@ -29,10 +29,11 @@ from dataclasses import dataclass, field, replace
 from .scan.scanner_process import force_scan_with_caller
 from .scan import root_proof
 from .scan.authority import (
-    ScanAuthorityIntake, ScanSide, external_scan_failure_reason, read_scan_token,
+    ScanAuthorityIntake, external_scan_failure_reason, read_scan_token,
 )
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
-from .scan.intake import current_pair_scan_cohort, scan_session_token
+from .scan.intake import scan_session_token
+from .scan.queue_rescan import QueueScanReady, ScopedQueueScan, process_token
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, directory_merge, retirement_journal
@@ -85,8 +86,7 @@ from .queue_admission import (
 from . import queue_scan_trace
 from .queue_retry import (
     DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait,
-    StagingQueueScanWait as _StagingQueueScanWait, decide_scoped_rescan,
-    is_recoverable_initial_local_failure, read_rescan_baselines, scoped_rescan_ack,
+    StagingQueueScanWait as _StagingQueueScanWait, is_recoverable_initial_local_failure,
 )
 from .child_resume import (
     CensusRoots, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
@@ -10669,73 +10669,30 @@ class Controller:
         fields["ready"] = False
         self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", fields)
 
+    def __queue_scanners(self, pair_id: str | None) -> ScopedQueueScan:
+        return ScopedQueueScan(pair_id, self.__local_scan_process, self.__remote_scan_process,
+                               getattr(self, "_Controller__scan_authority_tokens", None))
+
     def __queue_scoped_rescan(
             self, intent: DeferredQueueIntent, phase: str = "rescan", *, join_active: bool = True,
     ) -> bool:
         """Request new authority where an initial Queue cannot join current work."""
         if intent.rescan_requested:
             return intent.rescan_generations is not None
-        pair_id = intent.path_pair_id
-        scan_tokens = getattr(self, "_Controller__scan_authority_tokens", {})
-        if not isinstance(scan_tokens, dict):
-            scan_tokens = {}
-        joined: dict[str, tuple[str, int]] = {}
-        can_join = join_active and phase == "initial_rescan" and isinstance(pair_id, str) and \
-            getattr(intent.command, "origin", "manual") == "manual"
-
-        def baseline(side: ScanSide, process: object) -> Optional[tuple[str, int]]:
-            if can_join and isinstance(process, ScannerProcess):
-                current = process.current_targeted_scan_token(pair_id)
-                if current is not None:
-                    joined[side] = current
-                    # The existing baseline excludes older results. This
-                    # exact admitted generation is the first acceptable one.
-                    return current[0], current[1] - 1
-            if side == "local":
-                snapshotter = getattr(process, "root_scan_authority_snapshot", None)
-                snapshot = snapshotter(pair_id) if callable(snapshotter) else None
-                if not isinstance(snapshot, tuple) or len(snapshot) != 3:
-                    return None
-                session_token, generation = snapshot[:2]
-            else:
-                session_token = getattr(process, "session_token", None)
-                generation = getattr(process, "generation", None)
-            if type(session_token) is not str or not session_token or type(generation) is not int:
-                return None
-            prior_token = read_scan_token(scoped_rescan_ack(scan_tokens, side, pair_id), nonempty=False)
-            if prior_token is not None and prior_token[0] == session_token:
-                generation = max(generation, prior_token[1])
-            return session_token, generation
-
-        local_baseline = baseline("local", self.__local_scan_process)
-        remote_baseline = baseline("remote", self.__remote_scan_process)
-        if local_baseline is None or remote_baseline is None:
+        scans = self.__queue_scanners(intent.path_pair_id)
+        plan = scans.plan(join=join_active and phase == "initial_rescan" and getattr(intent.command, "origin", "manual") == "manual")
+        if plan is None:
             self.__record_queue_rescan_request(intent, "rejected", "scoped_rescan_token_unknown")
             return False
-        intent.rescan_generations = (
-            local_baseline,
-            remote_baseline,
-        )
-        intent.joined_rescan_tokens = joined
-        if "local" not in joined:
-            self.__reconciled_local_path_pair_ids.discard(pair_id)
+        intent.rescan_generations, intent.joined_rescan_tokens = plan.baselines, plan.joined
+        if "local" not in plan.joined:
+            self.__reconciled_local_path_pair_ids.discard(intent.path_pair_id)
             self.__last_local_reconciliation_healthy = False
-        if "remote" not in joined:
-            self.__reconciled_remote_path_pair_ids.discard(pair_id)
+        if "remote" not in plan.joined:
+            self.__reconciled_remote_path_pair_ids.discard(intent.path_pair_id)
             self.__last_remote_reconciliation_healthy = False
         try:
-            if pair_id is None:
-                # The legacy root has no scoped identity to prioritize. Keep
-                # its existing whole-root scan contract.
-                force_scan_with_caller(self.__local_scan_process, pair_id, caller="queue_rescan")
-                self.__remote_scan_process.force_scan(pair_id)
-            else:
-                # Post-mutation Queue and uncovered initial scans both need
-                # a targeted successor ahead of ordinary full-scan work.
-                if "local" not in joined:
-                    self.__local_scan_process.prioritize_scan(pair_id, require_successor=True)
-                if "remote" not in joined:
-                    self.__remote_scan_process.prioritize_scan(pair_id, require_successor=True)
+            scans.request(plan)
         except Exception:
             self.logger.debug("Queue collision scoped rescan request failed", exc_info=True)
             intent.abort_scan_request()
@@ -10743,7 +10700,7 @@ class Controller:
             return False
         initial_timeout = self._initial_rescan_timeout_seconds() if phase == "initial_rescan" else 0.0
         intent.accept_scan_request(phase, initial_timeout)
-        self.__record_queue_rescan_request(intent, "pending", "scoped_rescan_requested", joined)
+        self.__record_queue_rescan_request(intent, "pending", "scoped_rescan_requested", plan.joined)
         return True
 
     def __deferred_collision_claim_match(
@@ -10935,112 +10892,30 @@ class Controller:
             diagnostic: Optional[dict[str, object]] = None,
             dispatch_reservation: Optional[PendingQueueDispatch] = None,
     ) -> InitialScanHandoff | None:
-        proof_state = "not_checked"
-
-        def reject(reason: str, *, side: Optional[str] = None,
-                   ack_state: Optional[str] = None, ack_token: Optional[tuple[str, int]] = None,
-                   pair_ready: Optional[bool] = None) -> None:
-            if isinstance(diagnostic, dict):
+        def fresh_root(candidate: ModelFile | None) -> tuple[ModelFile | None, bool]:
+            if candidate is None:
                 try:
-                    diagnostic.update(reason=reason, proof="not_checked" if allow_pair_fallback else proof_state)
-                    if side is not None:
-                        diagnostic[side + "_ack_state"] = ack_state
-                        diagnostic[side + "_ack_generation"] = ack_token[1] if ack_token is not None else None
-                    if pair_ready is not None:
-                        diagnostic["pair_ready"] = pair_ready
+                    candidate = self.__model.get_file(intent.command.filename)
                 except Exception:
-                    # Optional observation cannot change the readiness result.
-                    pass
+                    return None, False
+            if not isinstance(candidate, ModelFile):
+                return None, False
+            return candidate, local_root_proved or self.__has_fresh_local_root_scan_proof(candidate, intent)
 
-        if not intent.rescan_requested:
-            return reject("not_requested")
-        local, remote = read_rescan_baselines(intent.rescan_generations)
-        if local is None or remote is None:
-            return reject("fence_unknown")
-        if isinstance(diagnostic, dict):
-            try:
-                diagnostic.update(fence_known=True, local_base=local[1], remote_base=remote[1])
-            except Exception:
-                pass
-        scan_tokens = getattr(self, "_Controller__scan_authority_tokens", None)
-        if not isinstance(scan_tokens, dict):
-            return reject("token_store_unknown")
-        local_root_proof_fresh = False
-        if allow_recoverable_local_root_proof and \
-                getattr(intent.command, "origin", "manual") == "manual":
-            if file is None:
-                try:
-                    file = self.__model.get_file(intent.command.filename)
-                except Exception:
-                    file = None
-            if isinstance(file, ModelFile):
-                local_root_proof_fresh = local_root_proved or self.__has_fresh_local_root_scan_proof(file, intent)
-                proof_state = "fresh" if local_root_proof_fresh else "rejected"
-        receipts = (scoped_rescan_ack(scan_tokens, "local", intent.path_pair_id),
-                    scoped_rescan_ack(scan_tokens, "remote", intent.path_pair_id))
-        current_remote = None
-        if local_root_proof_fresh:
-            process = getattr(self, "_Controller__remote_scan_process", None)
-            current_remote = read_scan_token(self.__queue_scan_token(process))
-        decision = decide_scoped_rescan(
-            (local, remote), receipts, selected_root=local_root_proof_fresh, remote_process=current_remote,
+        read_fresh = fresh_root if allow_recoverable_local_root_proof and getattr(intent.command, "origin", "manual") == "manual" else None
+        reserve = partial(self.__pending_queues.admit, intent.file_id, dispatch_reservation) if dispatch_reservation is not None else None
+        ready = self.__queue_scanners(intent.path_pair_id).handoff(
+            intent.file_id, file, requested=intent.rescan_requested, baselines=intent.rescan_generations,
+            joined=intent.joined_rescan_tokens, fresh_root=read_fresh,
+            current_root=self.__current_local_root_scan_proof, pair_reconciled=self.is_path_pair_reconciled,
+            remote_reconciled=getattr(self, "_Controller__reconciled_remote_path_pair_ids", None),
+            allow_pair_fallback=allow_pair_fallback, reserve=reserve, diagnostic=diagnostic,
         )
-        refusal = decision.pair_refusal if allow_pair_fallback else decision.refusal
-        if decision.refusal is not None and refusal is not None:
-            return reject(refusal.reason, side=refusal.side, ack_state=refusal.ack_state, ack_token=refusal.token)
-        try:
-            pair_ready = self.is_path_pair_reconciled(intent.path_pair_id)
-        except Exception:
-            pair_ready = False
-        if decision.refusal is not None:
-            if pair_ready:
-                return InitialScanHandoff(False, pair_fallback=True)
-            return reject("pair_unreconciled", pair_ready=False)
-        if not pair_ready:
-            remote_reconciled = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None) \
-                if local_root_proof_fresh else None
-            if not isinstance(remote_reconciled, set) or intent.path_pair_id not in remote_reconciled:
-                if allow_pair_fallback and decision.pair_refusal is not None:
-                    refusal = decision.pair_refusal
-                    return reject(refusal.reason, side=refusal.side, ack_state=refusal.ack_state, ack_token=refusal.token)
-                return reject("pair_unreconciled", pair_ready=False)
-        if intent.joined_rescan_tokens:
-            if not isinstance(file, ModelFile) or file.file_id != intent.file_id \
-                    or file.path_pair_id != intent.path_pair_id:
-                return reject("joined_file_identity_unproven", pair_ready=True)
-            processes: tuple[tuple[ScanSide, ScannerProcess], ...] = (
-                ("local", self.__local_scan_process), ("remote", self.__remote_scan_process),
-            )
-            with ExitStack() as locks:
-                # Take both current floors at one boundary. Never wait here
-                # while a scanner starts, and release before any Queue work.
-                for side, process in processes:
-                    if not isinstance(process, ScannerProcess) or \
-                            not process.root_scan_admission_lock.acquire(blocking=False):
-                        return reject(side + "_joined_scan_not_current")
-                    locks.callback(process.root_scan_admission_lock.release)
-                for side, process in processes:
-                    if side == "local" and local_root_proof_fresh:
-                        current_root = self.__current_local_root_scan_proof(file)
-                        if current_root is not None and current_root[1] == local[0] and current_root[2] > local[1]:
-                            continue
-                        if not pair_ready:
-                            return reject("pair_unreconciled", pair_ready=False)
-                    token = decision.local if side == "local" else decision.remote
-                    if current_pair_scan_cohort(process, intent.path_pair_id, token) is None:
-                        return reject(side + "_joined_scan_not_current", side=side,
-                                      ack_state="newer" if token is not None else "missing", ack_token=token)
-                if "local" in intent.joined_rescan_tokens and file.local_present:
-                    # The exact modeled root must still have its accepted
-                    # source even after a completed pair result arrived.
-                    proof = self.__current_local_root_scan_proof(file, allow_reconciled=True)
-                    if proof is None or proof[1:] != receipts[0]:
-                        return reject("joined_local_root_unproven", pair_ready=True)
-                if dispatch_reservation is not None:
-                    self.__pending_queues.admit(file.file_id, dispatch_reservation)
-        elif dispatch_reservation is not None:
-            return reject("joined_scan_reservation_unavailable")
-        self.__record_queue_rescan_ready(intent, selected_root=local_root_proof_fresh)
+        if ready is None:
+            return None
+        if ready is QueueScanReady.PAIR_FALLBACK:
+            return InitialScanHandoff(False, pair_fallback=True)
+        self.__record_queue_rescan_ready(intent, selected_root=ready is QueueScanReady.SELECTED_ROOT)
         return InitialScanHandoff(allow_recoverable_local_root_proof)
 
     def __record_queue_rescan_ready(self, intent: DeferredQueueIntent, *, selected_root: bool) -> None:
@@ -11081,10 +10956,6 @@ class Controller:
             # Optional observations cannot change admission or retry state.
             pass
 
-    @staticmethod
-    def __queue_scan_token(process: object) -> tuple[object, object]:
-        return getattr(process, "session_token", None), getattr(process, "generation", None)
-
     __external_initial_rescan_failure_reason = staticmethod(external_scan_failure_reason)
 
     def __queue_retry_diagnostics_enabled(self) -> bool:
@@ -11124,7 +10995,7 @@ class Controller:
     ) -> InitialScanHandoff | None:
         """Consume this turn or return the authority for a normal Queue retry."""
         failure_reason = intent.initial_rescan_failure(
-            self.__queue_scan_token(self.__local_scan_process), self.__queue_scan_token(self.__remote_scan_process),
+            process_token(self.__local_scan_process), process_token(self.__remote_scan_process),
         )
         allow_local_root_proof = False
         proof_diagnostic: dict[str, object] | None = None

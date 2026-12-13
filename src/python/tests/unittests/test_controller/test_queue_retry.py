@@ -1,8 +1,10 @@
 from controller import queue_retry
 from controller.queue_retry import (
-    DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait, RescanRefusal,
-    ScopedRescanDecision, classify_rescan_ack, decide_scoped_rescan, is_recoverable_initial_local_failure,
-    read_rescan_baselines, scoped_rescan_ack,
+    DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait,
+    is_recoverable_initial_local_failure,
+)
+from controller.scan.queue_rescan import (
+    RescanRefusal, ScopedRescanDecision, classify_rescan_ack, decide_scoped_rescan, read_rescan_baselines, scoped_rescan_ack,
 )
 
 
