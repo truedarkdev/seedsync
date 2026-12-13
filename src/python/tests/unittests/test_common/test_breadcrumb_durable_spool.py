@@ -1012,6 +1012,39 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
             self.assertLess(elapsed, 0.8)
             self.assertFalse(health.get("thread_alive", True))
 
+    def test_worker_reserving_lane_does_not_exclude_a_direct_record(self):
+        with tempfile.TemporaryDirectory() as path:
+            collector = BreadcrumbTraceCollector(lambda: True, durable_enabled=True, durable_path=path)
+            emitter = collector.create_emitter()
+            reserved = emitter._BreadcrumbTraceEmitter__normal_reservation_count
+            acquire = reserved.get_lock
+            entered, release = threading.Event(), threading.Event()
+            results = []
+
+            def held():
+                if threading.current_thread() is sender and not entered.is_set():
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("reservation hold expired")
+                return acquire()
+
+            sender = threading.Thread(target=lambda: results.append(emitter.record("worker", "reserve")))
+            try:
+                with patch.object(reserved, "get_lock", held):
+                    sender.start()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        self.assertEqual("retained", collector.record("parent", "independent"))
+                    finally:
+                        release.set()
+                        sender.join(timeout=2)
+                self.assertEqual(["enqueued"], results)
+                self.assertTrue(collector.flush_durable(3), collector.durable_snapshot())
+                health = collector.durable_snapshot()
+                self.assertEqual((2, 2, 0), (health["accepted"], health["written"], health["upstream_collector_rejected"]))
+            finally:
+                collector.close(timeout=3)
+
     def test_reserved_worker_put_does_not_drop_direct_records_or_escape_close(self):
         with tempfile.TemporaryDirectory() as path:
             collector = BreadcrumbTraceCollector(lambda: True, durable_enabled=True, durable_path=path)

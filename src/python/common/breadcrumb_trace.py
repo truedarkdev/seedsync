@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from threading import Event, Lock, RLock, Thread
 from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Protocol, cast
 
+from . import breadcrumb_admission as admission
 from .diagnostic_observation import ObservationLock, diagnostic_section, try_observe, utc_sample_time
 from .redaction import redact_sensitive_text
 
@@ -103,12 +104,10 @@ BREADCRUMB_INGRESS_CRITICAL_BURST = 8
 # Keeping this separate from Queue capacity bounds close-time quiescence state
 # even if a child process is hostile or stalls inside a handoff.
 _BREADCRUMB_INGRESS_INFLIGHT_CAPACITY = BREADCRUMB_INGRESS_TOTAL_CAPACITY
-_BREADCRUMB_LIFECYCLE_OPEN = 0
-_BREADCRUMB_LIFECYCLE_CLOSING = 1
-_BREADCRUMB_LIFECYCLE_CLOSED = 2
-_ADMISSION_ACCEPTED = "ADMITTED"
-_ADMISSION_REJECTED_OPEN = "REJECTED_OPEN"
-_ADMISSION_INERT = "INERT"
+_BREADCRUMB_LIFECYCLE_OPEN = admission.OPEN
+_BREADCRUMB_LIFECYCLE_CLOSING = admission.CLOSING
+_BREADCRUMB_LIFECYCLE_CLOSED = admission.CLOSED
+_ADMISSION_REJECTED_OPEN = admission.REJECTED_OPEN
 
 # The parent-local durable queues are intentionally smaller than process
 # ingress. Their aggregate bound is independent of retained-memory settings.
@@ -1773,7 +1772,7 @@ class BreadcrumbTraceEmitter:
                             metadata.get("category", source), metadata.get("_root_progress"),
                         )
                 finally:
-                    self.__end_ingress_token()
+                    admission.release(self.__ingress_inflight_count)
             # The helper's disposition is only considered a loss candidate;
             # rejection token is the final linearized disposition; if close
             # won before that token was acquired, the caller is inert rather
@@ -1782,7 +1781,7 @@ class BreadcrumbTraceEmitter:
         try:
             return self.__record_internal(source, message, details, **metadata)
         finally:
-            self.__end_ingress_token()
+            admission.release(self.__ingress_inflight_count)
 
     def __record_internal(self, source: str, message: str, details: object = None, **metadata: Any) -> str:
         if not self.is_enabled():
@@ -1798,7 +1797,9 @@ class BreadcrumbTraceEmitter:
             )
             return "dropped"
         critical = is_critical_breadcrumb(source, message, details, metadata)
-        admission_lock = self.__admission_lock
+        # A counted producer already owns a token until this handoff ends.
+        # Only legacy emitters without a counter need the gate here.
+        admission_lock = self.__admission_lock if self.__ingress_inflight_count is None else None
         acquired = False
         reservation_counter = (
             self.__critical_reservation_count
@@ -1916,60 +1917,10 @@ class BreadcrumbTraceEmitter:
             return False
 
     def __begin_ingress_token(self) -> tuple[bool, str]:
-        """Atomically admit a bounded pre-gate call or return its state.
-
-        The second result is the final disposition at this admission point,
-        not a stale caller-side copy of the lifecycle bit. A rejected OPEN
-        call may account bounded loss; CLOSING/CLOSED is inert and performs no
-        rejection, loss, version, gap, or spool mutation.
-        """
-        gate = self.__closed_gate
-        admission_lock = self.__admission_lock
-        if gate is None or admission_lock is None:
-            return True, _ADMISSION_ACCEPTED
-        acquired = False
-        try:
-            acquired = bool(admission_lock.acquire(False))
-        except Exception:
-            acquired = False
-        if not acquired:
-            try:
-                return False, (
-                    _ADMISSION_REJECTED_OPEN
-                    if int(gate.value) == _BREADCRUMB_LIFECYCLE_OPEN
-                    else _ADMISSION_INERT
-                )
-            except Exception:
-                return False, _ADMISSION_INERT
-        try:
-            try:
-                if int(gate.value) != _BREADCRUMB_LIFECYCLE_OPEN:
-                    return False, _ADMISSION_INERT
-            except Exception:
-                return False, _ADMISSION_INERT
-            reconcile_gate = self.__durable_reconcile_gate
-            if reconcile_gate is not None:
-                try:
-                    if bool(reconcile_gate.value):
-                        return False, _ADMISSION_REJECTED_OPEN
-                except Exception:
-                    return False, _ADMISSION_REJECTED_OPEN
-            counter = self.__ingress_inflight_count
-            if counter is None:
-                return True, _ADMISSION_ACCEPTED
-            try:
-                with counter.get_lock():
-                    if int(counter.value) >= _BREADCRUMB_INGRESS_INFLIGHT_CAPACITY:
-                        return False, _ADMISSION_REJECTED_OPEN
-                    counter.value += 1
-            except Exception:
-                return False, _ADMISSION_REJECTED_OPEN
-            return True, _ADMISSION_ACCEPTED
-        finally:
-            try:
-                admission_lock.release()
-            except Exception:
-                pass
+        return admission.admit(
+            self.__closed_gate, self.__admission_lock, self.__durable_reconcile_gate,
+            self.__ingress_inflight_count, _BREADCRUMB_INGRESS_INFLIGHT_CAPACITY,
+        )
 
     def __ingress_state_is_open(self) -> bool:
         try:
@@ -1989,27 +1940,17 @@ class BreadcrumbTraceEmitter:
                 counter.value += 1
             if self.__ingress_state_is_open():
                 return True
-            self.__end_ingress_token()
+            admission.release(self.__ingress_inflight_count)
             return False
         except Exception:
             try:
                 counter.value = int(counter.value) + 1
                 if self.__ingress_state_is_open():
                     return True
-                self.__end_ingress_token()
+                admission.release(self.__ingress_inflight_count)
                 return False
             except Exception:
                 return False
-
-    def __end_ingress_token(self) -> None:
-        counter = self.__ingress_inflight_count
-        if counter is None:
-            return
-        try:
-            with counter.get_lock():
-                counter.value = max(0, int(counter.value) - 1)
-        except Exception:
-            pass
 
     def record_root_progress_health(
             self, outcome: object, stage: object, job_digest: object = None,
@@ -2032,12 +1973,12 @@ class BreadcrumbTraceEmitter:
                     if self.__ingress_state_is_open() and self.is_enabled():
                         self.__reject(False)
                 finally:
-                    self.__end_ingress_token()
+                    admission.release(self.__ingress_inflight_count)
             return False
         try:
             return self.__record_root_progress_health_internal(outcome)
         finally:
-            self.__end_ingress_token()
+            admission.release(self.__ingress_inflight_count)
 
     def __record_root_progress_health_internal(self, outcome: object) -> bool:
         if type(outcome) is not str:
@@ -5342,51 +5283,10 @@ class BreadcrumbTraceCollector:
         return result
 
     def __begin_direct_admission(self) -> tuple[bool, str]:
-        """Join the same bounded gate used by child emitters.
-
-        Direct collector writers run in the parent, but they still need a
-        reservation so close cannot publish terminal health while a mutation
-        is between its admission check and collector lock.
-        """
-        try:
-            if self.__ingress_lifecycle_state() != _BREADCRUMB_LIFECYCLE_OPEN:
-                return False, _ADMISSION_INERT
-            if not self.__ingress_admission_lock.acquire(False):
-                # Re-read the lifecycle after the nonblocking lock miss.  A
-                # concurrent closer may already have published CLOSING while
-                # holding the same lock; that path must remain an inert
-                # post-gate call rather than adding a late rejection gap.
-                return False, (
-                    _ADMISSION_REJECTED_OPEN
-                    if self.__ingress_lifecycle_state() == _BREADCRUMB_LIFECYCLE_OPEN
-                    else _ADMISSION_INERT
-                )
-            try:
-                if self.__ingress_lifecycle_state() != _BREADCRUMB_LIFECYCLE_OPEN:
-                    return False, _ADMISSION_INERT
-                reconcile_gate = self.__durable_reconcile_gate
-                if reconcile_gate is not None:
-                    try:
-                        if bool(reconcile_gate.value):
-                            return False, _ADMISSION_REJECTED_OPEN
-                    except Exception:
-                        return False, _ADMISSION_REJECTED_OPEN
-                with self.__ingress_inflight_count.get_lock():
-                    if int(self.__ingress_inflight_count.value) >= _BREADCRUMB_INGRESS_INFLIGHT_CAPACITY:
-                        return False, _ADMISSION_REJECTED_OPEN
-                    self.__ingress_inflight_count.value += 1
-                return True, _ADMISSION_ACCEPTED
-            finally:
-                self.__ingress_admission_lock.release()
-        except Exception:
-            try:
-                return False, (
-                    _ADMISSION_REJECTED_OPEN
-                    if self.__ingress_lifecycle_state() == _BREADCRUMB_LIFECYCLE_OPEN
-                    else _ADMISSION_INERT
-                )
-            except Exception:
-                return False, _ADMISSION_INERT
+        return admission.admit(
+            self.__ingress_closed_gate, self.__ingress_admission_lock, self.__durable_reconcile_gate,
+            self.__ingress_inflight_count, _BREADCRUMB_INGRESS_INFLIGHT_CAPACITY,
+        )
 
     def __record_direct_rejection(self, disposition: str) -> bool:
         """Account an OPEN rejection and return its final disposition."""
@@ -5400,7 +5300,7 @@ class BreadcrumbTraceCollector:
                 self.__increment_shared_counter(self.__ingress_rejected_count)
             return True
         finally:
-            self.__end_direct_admission()
+            admission.release(self.__ingress_inflight_count)
 
     def record(self, source: str, message: str, details: object = None, **metadata: Any) -> str:
         if self.__ingress_lifecycle_state() != _BREADCRUMB_LIFECYCLE_OPEN:
@@ -5417,7 +5317,7 @@ class BreadcrumbTraceCollector:
         try:
             return self.__record_direct_body(source, message, details, **metadata)
         finally:
-            self.__end_direct_admission()
+            admission.release(self.__ingress_inflight_count)
 
     def __record_direct_body(
             self, source: str, message: str, details: object = None,
@@ -5431,15 +5331,6 @@ class BreadcrumbTraceCollector:
             _from_ingress=True, **metadata,
         )
 
-    def __end_direct_admission(self) -> None:
-        try:
-            with self.__ingress_inflight_count.get_lock():
-                self.__ingress_inflight_count.value = max(
-                    0, int(self.__ingress_inflight_count.value) - 1,
-                )
-        except Exception:
-            pass
-
     def __begin_rejection_token(self) -> bool:
         if self.__ingress_lifecycle_state() != _BREADCRUMB_LIFECYCLE_OPEN:
             return False
@@ -5448,14 +5339,14 @@ class BreadcrumbTraceCollector:
                 self.__ingress_inflight_count.value += 1
             if self.__ingress_lifecycle_state() == _BREADCRUMB_LIFECYCLE_OPEN:
                 return True
-            self.__end_direct_admission()
+            admission.release(self.__ingress_inflight_count)
             return False
         except Exception:
             try:
                 self.__ingress_inflight_count.value = int(self.__ingress_inflight_count.value) + 1
                 if self.__ingress_lifecycle_state() == _BREADCRUMB_LIFECYCLE_OPEN:
                     return True
-                self.__end_direct_admission()
+                admission.release(self.__ingress_inflight_count)
             except Exception:
                 pass
             return False
@@ -5484,7 +5375,7 @@ class BreadcrumbTraceCollector:
         try:
             return callback()
         finally:
-            self.__end_direct_admission()
+            admission.release(self.__ingress_inflight_count)
 
     def __record_entry(
         self,
