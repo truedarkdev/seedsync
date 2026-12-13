@@ -13483,14 +13483,21 @@ class Controller:
     def __has_pending_delete_local_command(self, file_id: str) -> bool:
         return self.__has_pending_delete_command(file_id, Controller.Command.Action.DELETE_LOCAL)
 
-    def __has_queued_queue_command(self, file_id: str) -> bool:
-        """Whether an exact Queue command owns the next command handoff."""
+    def __local_delete_overlaps_transfer(self, file: ModelFile) -> bool:
+        """A folder operation and a transfer underneath it share the same physical tree."""
+        owned = self.__queue_dispatch_pending().keys() | self.__deferred_queue_intents_map().keys()
+        owned.update(ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names)
+        owned.update(
+            status.file_id for status in self.__last_lftp_statuses or ()
+            if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+        )
         with self.__command_queue.mutex:
-            return any(
-                command.action == Controller.Command.Action.QUEUE and
-                command.filename == file_id
-                for command in self.__command_queue.queue
-            )
+            owned.update(command.filename for command in self.__command_queue.queue
+                         if command.action == Controller.Command.Action.QUEUE)
+        return file.file_id in owned or any(
+            self.__pending_completion_overlaps_scope(path, file.full_path)
+            for path in self.__startup_recovery_relative_paths(owned, file.path_pair_id)
+        )
 
     def __pending_delete_command_count_unlocked(self) -> int:
         with self.__command_queue.mutex:
@@ -17598,22 +17605,7 @@ class Controller:
                     )
 
             elif command.action == Controller.Command.Action.DELETE_LOCAL:
-                active_lftp_file_ids = {
-                    ModelFile.build_file_id(name, path_pair_id)
-                    for name, path_pair_id, _ in self.__active_downloading_file_names
-                }
-                active_lftp_file_ids.update(
-                    status.file_id
-                    for status in (self.__last_lftp_statuses or [])
-                    if getattr(status, "state", None) in (
-                        LftpJobStatus.State.QUEUED,
-                        LftpJobStatus.State.RUNNING,
-                    )
-                )
-                if file.file_id in self.__queue_dispatch_pending() or \
-                        file.file_id in self.__deferred_queue_intents_map() or \
-                        self.__has_queued_queue_command(file.file_id) or \
-                        file.file_id in active_lftp_file_ids:
+                if self.__local_delete_overlaps_transfer(file):
                     _notify_failure(
                         command,
                         "Transfer is still pending or active; Delete Local was rejected",

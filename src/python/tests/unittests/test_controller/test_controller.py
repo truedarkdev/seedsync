@@ -11771,6 +11771,50 @@ class TestController(unittest.TestCase):
             actual_settle()
             temp_dir.cleanup()
 
+    def test_local_delete_cannot_plan_overlapping_transfers(self):
+        for name, pair, blocked in (
+                ("folder/episode", "first", True), ("folder/episode", "peer", False),
+                ("folder-copy/episode", "first", False), ("folder/episode", None, True),
+        ):
+            with self.subTest(name=name, pair=pair):
+                file = ModelFile("folder", True)
+                file.path_pair_id = "first" if pair else None
+                file.state = ModelFile.State.DEFAULT
+                file.local_size = 100
+                self.controller._Controller__model.get_file.return_value = file
+                self.controller._Controller__last_lftp_statuses = [
+                    SimpleNamespace(file_id=ModelFile.build_file_id(name, pair), state=LftpJobStatus.State.RUNNING)
+                ]
+                command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+                callback = MagicMock()
+                command.add_callback(callback)
+                with patch.object(self.controller, "_Controller__plan_delete_local_targets",
+                                  side_effect=OSError("planning boundary")) as plan:
+                    self.controller.queue_command(command)
+                    self.controller._Controller__process_commands()
+                if blocked:
+                    plan.assert_not_called()
+                    callback.on_failure.assert_called_once_with(
+                        "Transfer is still pending or active; Delete Local was rejected", 409,
+                    )
+                else:
+                    plan.assert_called_once_with(file)
+                    callback.on_failure.assert_called_once_with("planning boundary", 409)
+                callback.on_success.assert_not_called()
+
+    def test_local_delete_child_waits_for_parent_queue(self):
+        parent = ModelFile("folder", True)
+        parent.path_pair_id = "first"
+        child = ModelFile("episode", False)
+        child.path_pair_id = parent.path_pair_id
+        parent.add_child(child)
+        controller = self.controller
+        queue = Controller.Command(Controller.Command.Action.QUEUE, parent.file_id)
+        controller._Controller__command_queue.put(queue)
+        self.assertTrue(controller._Controller__local_delete_overlaps_transfer(child))
+        self.assertIs(controller._Controller__command_queue.get_nowait(), queue)
+        self.assertFalse(controller._Controller__local_delete_overlaps_transfer(child))
+
     def test_process_commands_delete_local_directory_keeps_active_root_rejection(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             final_root = os.path.join(temp_dir, "final")
