@@ -3,12 +3,29 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from controller import collision_claim
-from controller.collision_work import CollisionWork
+from controller.collision_work import CollisionWork, PendingSettlement, QueueCollisionTerminal
+
+
+def test_only_the_parked_queue_waits_for_its_preparation_and_settlement():
+    work = CollisionWork(lambda: None, logging.getLogger("test"))
+    intent, replacement = SimpleNamespace(), SimpleNamespace()
+    work.preparation = SimpleNamespace(intent=intent)
+    assert work.waiting_for_queue(intent)
+    assert not work.waiting_for_queue(replacement)
+    work.preparation = None
+    scope = QueueCollisionTerminal(root="folder", pair_id="pair", scanner=None, tracker=None, invalidation=1,
+                                   intent=intent, lifecycle=0, batch=None, index=0)
+    work.settlement = PendingSettlement(claim=None, epoch=0, scope=scope)
+    assert work.waiting_for_queue(intent)
+    assert not work.waiting_for_queue(replacement)
+    work.settlement = None
+    assert not work.waiting_for_queue(intent)
 
 
 @pytest.mark.parametrize("interrupt", ["settle", "shutdown"])

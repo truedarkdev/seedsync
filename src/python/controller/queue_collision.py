@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import errno
-import os
 from dataclasses import dataclass, field
 from typing import Callable
 
+from . import collision_claim, placement_publication, retirement_journal
+from .collision_claim import CollisionClaim, Signature
 from .scan.authority import ScanToken
-
-Signature = tuple[int, int, int, int, int, int]
+from .storage_geometry import safe_local_candidate
 RemoteIdentity = tuple[str, int | None, int | None]
 
 
@@ -21,21 +21,25 @@ class CollisionRefusal(Exception):
 class CollisionLeafReaders:
     staging: str
     final: str
-    candidate: Callable[[str, str], str | None]
-    signature: Callable[[str], Signature]
-    matches: Callable[[Signature, Signature], bool]
     remote_identity: Callable[[str], RemoteIdentity]
     has_temporary_source: Callable[[str], bool]
 
     def paths(self, relative: str) -> tuple[str, str] | None:
-        source = self.candidate(self.staging, relative)
-        destination = self.candidate(self.final, relative)
+        source = safe_local_candidate(self.staging, relative)
+        destination = safe_local_candidate(self.final, relative)
         return (source, destination) if source is not None and destination is not None else None
+
+
+def check_collision_mounts(roots: tuple[str, str], trace: CollisionLeafTrace) -> None:
+    trace.gate = "mount_boundary"
+    for root in roots:
+        placement_publication.reject_nested_mounts_or_reparse_points(root)
 
 
 @dataclass(frozen=True)
 class CollisionLeaf:
     relative: str
+    paths: tuple[str, str]
     source: Signature
     destination: Signature
     remote: RemoteIdentity
@@ -45,17 +49,32 @@ class CollisionLeaf:
 class QueueCollisionBatch:
     leaves: tuple[CollisionLeaf, ...]
     token: ScanToken
-    index: int = 0
-    rescan_requested: bool = False
+    _deferred_mount_roots: tuple[str, str] | None = None
+    _index: int = field(default=0, init=False)
+    _rescan_requested: bool = field(default=False, init=False)
 
     @property
-    def all_retired(self) -> bool:
-        return self.index == len(self.leaves)
+    def index(self) -> int:
+        return self._index
+
+    @property
+    def awaiting_successor(self) -> bool:
+        return self._rescan_requested
+
+    @property
+    def mounts_before_first_claim(self) -> tuple[str, str] | None:
+        return self._deferred_mount_roots if self._index == 0 else None
+
+    def candidate_for_mount_check(self, readers: CollisionLeafReaders, token: ScanToken) -> CollisionLeaf:
+        """Only for preparing the first claim. Selection still requires a fresh proof."""
+        if self.mounts_before_first_claim != (readers.staging, readers.final) or token != self.token:
+            raise CollisionRefusal("collision_authority_stale")
+        return self.leaves[0]
 
     @classmethod
     def capture(
             cls, readers: CollisionLeafReaders, paths: object, token: ScanToken,
-            limit: int, max_bytes: int, check_mounts: Callable[[str], None], trace: CollisionLeafTrace,
+            limit: int, max_bytes: int, trace: CollisionLeafTrace, *, defer_mounts: bool = False,
     ) -> QueueCollisionBatch:
         if not isinstance(paths, tuple):
             trace.snapshot = "not_tuple"
@@ -64,9 +83,9 @@ class QueueCollisionBatch:
         trace.snapshot = "over_limit" if count > limit else "valid" if count else "empty"
         if not count or count > limit:
             raise CollisionRefusal("collision_not_terminalizable")
-        trace.gate = "mount_boundary"
-        check_mounts(readers.staging)
-        check_mounts(readers.final)
+        roots = readers.staging, readers.final
+        if not defer_mounts:
+            check_collision_mounts(roots, trace)
         leaves = []
         total_bytes = 0
         for relative in paths:
@@ -81,9 +100,9 @@ class QueueCollisionBatch:
                 raise CollisionRefusal("collision_claim_identity_unknown")
             source, destination = candidates
             trace.gate = "source_signature"
-            source_signature = trace.source = readers.signature(source)
+            source_signature = trace.source = collision_claim.path_signature(source)
             trace.gate = "destination_signature"
-            destination_signature = trace.destination = readers.signature(destination)
+            destination_signature = trace.destination = collision_claim.path_signature(destination)
             trace.gate = "temp_artifact"
             if readers.has_temporary_source(source):
                 raise CollisionRefusal("collision_not_terminalizable")
@@ -101,32 +120,73 @@ class QueueCollisionBatch:
             trace.total_bytes = total_bytes
             if total_bytes > max_bytes:
                 raise CollisionRefusal("collision_not_terminalizable")
-            leaves.append(CollisionLeaf(relative, source_signature, destination_signature, identity))
+            leaves.append(CollisionLeaf(relative, candidates, source_signature, destination_signature, identity))
             trace.checked += 1
-        return cls(tuple(leaves), token)
+        return cls(tuple(leaves), token, roots if defer_mounts else None)
 
-    def is_current(self, readers: CollisionLeafReaders,
-                   claimed_source: Callable[[str, Signature], tuple[str, Signature]] | None = None,
-                   trace: CollisionLeafTrace | None = None) -> bool:
-        """Prove all members before claiming one or accepting the successor scan."""
+    def select(
+            self, readers: CollisionLeafReaders, token: ScanToken, owner: tuple[str, str],
+            claim: CollisionClaim | None, trace: CollisionLeafTrace,
+    ) -> CollisionLeaf | None:
+        if self._rescan_requested or token != self.token:
+            trace.gate = "retained_batch" if self._rescan_requested else "remote_token"
+            raise CollisionRefusal("collision_authority_stale")
+        trace.gate = "revalidation"
+        self._revalidate(readers, claim, trace)
+        if self._index == len(self.leaves):
+            return None
+        leaf = self.leaves[self._index]
+        if claim is not None:
+            trace.gate = "claim_owner"
+            if (claim.file_id, claim.pair_id, claim.original, claim.destination) != (*owner, *leaf.paths):
+                raise CollisionRefusal("collision_claim_identity_unknown")
+        return leaf
+
+    def settle(
+            self, disposition: str | None, index: int, *, authorized: bool = True, stopped: bool = False,
+    ) -> None:
+        if stopped:
+            return
+        if not authorized or index != self._index or index >= len(self.leaves):
+            raise CollisionRefusal("collision_authority_stale")
+        if disposition == "equal":
+            self._index += 1
+        elif disposition != "pending":
+            raise CollisionRefusal("collision_conflict")
+
+    def request_successor(self, request: Callable[[], bool]) -> None:
+        if self._rescan_requested or self._index != len(self.leaves):
+            raise CollisionRefusal("collision_authority_stale")
+        if not request():
+            raise CollisionRefusal("scoped_rescan_request_failed")
+        self._rescan_requested = True
+
+    def prove_successor(self, readers: CollisionLeafReaders) -> None:
+        if not self._rescan_requested:
+            raise CollisionRefusal("collision_authority_stale")
+        self._revalidate(readers)
+
+    def _revalidate(
+            self, readers: CollisionLeafReaders, claim: CollisionClaim | None = None,
+            trace: CollisionLeafTrace | None = None,
+    ) -> None:
+        """Check each member and reuse this turn's verified paths for the selected leaf."""
         for index, leaf in enumerate(self.leaves):
             if trace is not None:
                 trace.identity = leaf.remote
-            paths = readers.paths(leaf.relative)
-            if paths is None:
-                return False
-            source, destination = paths
-            if readers.remote_identity(leaf.relative) != leaf.remote or \
-                    not readers.matches(readers.signature(destination), leaf.destination):
-                return False
-            if index < self.index:
-                if os.path.lexists(source):
-                    return False
-            else:
-                active, before = claimed_source(source, leaf.source) if claimed_source else (source, leaf.source)
-                if not readers.matches(readers.signature(active), before) or readers.has_temporary_source(source):
-                    return False
-        return True
+            source, destination = leaf.paths
+            if readers.paths(leaf.relative) != leaf.paths or readers.remote_identity(leaf.relative) != leaf.remote or \
+                    not collision_claim.signatures_match(collision_claim.path_signature(destination), leaf.destination):
+                raise CollisionRefusal("collision_authority_stale")
+            if index < self._index:
+                if retirement_journal.path_exists(source):
+                    raise CollisionRefusal("collision_authority_stale")
+                continue
+            active, before = (claim.private, claim.source_signature) if claim is not None and source == claim.original \
+                else (source, leaf.source)
+            if not collision_claim.signatures_match(collision_claim.path_signature(active), before) or \
+                    readers.has_temporary_source(source):
+                raise CollisionRefusal("collision_authority_stale")
 
 
 def _exception_kind(error: Exception, gate: str = "", *, shape: bool = False) -> str:

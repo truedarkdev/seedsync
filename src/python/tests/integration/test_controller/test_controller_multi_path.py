@@ -28,10 +28,11 @@ from webtest import TestApp as WebTestApp
 from common import Args, Config, Context, Status, overrides
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation
 from common.path_pair import PathPair, PathPairManager
-from controller import AutoQueuePersist, Controller, ControllerPersist
+from controller import AutoQueuePersist, Controller, ControllerPersist, collision_claim, placement_publication
 from controller.controller import _LftpOperation
 from controller.delete.delete_process import DeleteLocalProcess
 from controller.queue_admission import StagingQueueGuard
+from controller.queue_collision import CollisionRefusal, QueueCollisionBatch
 from controller.scan import ScannerProcess
 from lftp import Lftp, LftpJobStatus
 from model import ModelError, ModelFile
@@ -207,6 +208,195 @@ class TestControllerMultiPath(unittest.TestCase):
     def _start_controller(self):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
+
+    def test_queue_collision_mount_walk_allows_same_pair_peer_and_refuses_changed_remote(self):
+        self._exercise_queue_collision_mount_walk(self.movies_pair_id, "stale-source")
+
+    def test_queue_collision_mount_walk_rechecks_a_later_final_leaf(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "stale-final")
+
+    def test_queue_collision_mount_walk_cannot_prepare_in_a_substituted_stage_root(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "root-link")
+
+    def test_queue_collision_mount_walk_allows_cross_pair_peer_and_stop(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "stop")
+
+    def test_queue_collision_mount_walk_rejoins_for_one_native_send(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete")
+
+    def _exercise_queue_collision_mount_walk(self, peer_pair, outcome):
+        pair, name, peer_name = self.movies_pair_id, "collision-root", "independent-root"
+        selected_id, peer_id = ModelFile.build_file_id(name, pair), ModelFile.build_file_id(peer_name, peer_pair)
+        peer_remote, peer_local = ((self.remote_movies, self.local_movies) if peer_pair == pair
+                                  else (self.remote_tv, self.local_tv))
+        stage_stamp = 1_700_000_000_000_000_000
+        retained = b"selected native collision"
+        peer_size = 1024 * 1024
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.controller.interval_ms_remote_scan = 10_000
+        self.controller = owner = Controller(self.context, self.controller_persist)
+        stage = Path(owner._Controller__get_staging_path(pair), name, "retained.bin")
+        source = Path(self.remote_movies, name, stage.name)
+        final = Path(self.local_movies, name, stage.name)
+        for path in (stage, source, final):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(retained)
+            os.utime(path, ns=(stage_stamp, stage_stamp))
+        if outcome == "stale-final":
+            for path in (stage, source, final):
+                sibling = path.with_name("sibling.bin")
+                sibling.write_bytes(retained)
+                os.utime(sibling, ns=(stage_stamp, stage_stamp))
+        original_inode = stage.stat().st_ino
+        self._write_file(source.parent, "remaining.bin", 16 * 1024)
+        peer_source = Path(peer_remote, peer_name, "payload.bin")
+        peer_source.parent.mkdir()
+        self._write_file(peer_source.parent, peer_source.name, peer_size)
+        for root in (self.remote_movies, peer_remote):
+            self._allow_group_access(root)
+        owner.start()
+        builder = owner._Controller__model_builder
+        self._process_until(lambda: all(owner.is_path_pair_reconciled(scope) for scope in (pair, peer_pair))
+                            and builder.has_unresolved_staging_collision(selected_id),
+                            "Native scanners did not establish the selected collision")
+        self.assertNotIn(selected_id, builder.get_terminalizable_staging_collision_file_ids())
+        app = self._authenticated_delete_app()
+        held, release, stop_enqueued = Event(), Event(), Event()
+        joining, release_join = Event(), Event()
+        stale_outcomes = []
+        seen_rejoins = []
+        mounts = placement_publication.reject_nested_mounts_or_reparse_points
+        select = QueueCollisionBatch.select
+        claim = collision_claim.begin_comparison
+        sidecar = collision_claim.write_sidecar
+        ingress, native = owner.queue_command, owner._Controller__lftp.queue
+
+        def action(verb, filename, file_id):
+            return app.post(f"/server/command/{verb}/{filename}?{urlencode({'file_id': file_id})}", expect_errors=True)
+
+        def observe_ingress(command):
+            ingress(command)
+            if command.action is Controller.Command.Action.STOP and command.filename == selected_id:
+                stop_enqueued.set()
+
+        def hold_mount(path, **kwargs):
+            if path == str(stage.parent) and not held.is_set():
+                held.set()
+                self.assertTrue(release.wait(9), "selected mount walk expired")
+            return mounts(path, **kwargs)
+
+        def hold_rejoin(batch, readers, token, identity, active_claim, trace):
+            if identity[0] == selected_id:
+                seen_rejoins.append((tuple(leaf.relative for leaf in batch.leaves), token, active_claim is None))
+            if outcome == "stale-final" and identity[0] == selected_id and not joining.is_set():
+                self.assertIsNone(active_claim)
+                self.assertEqual(["retained.bin", "sibling.bin"], [leaf.relative for leaf in batch.leaves])
+                sibling = final.with_name("sibling.bin")
+                original = sibling.stat()
+                replacement = final.with_name("replacement.bin")
+                replacement.write_bytes(b"x" * len(retained))
+                os.utime(replacement, ns=(stage_stamp, stage_stamp))
+                os.replace(replacement, sibling)
+                self.assertNotEqual(original.st_ino, sibling.stat().st_ino)
+                joining.set()
+                try:
+                    return select(batch, readers, token, identity, active_claim, trace)
+                except CollisionRefusal as refusal:
+                    stale_outcomes.append(str(refusal))
+                    raise
+            if outcome == "stop" and identity[0] == selected_id and not joining.is_set():
+                self.assertIsNone(active_claim)
+                self.assertTrue(list(stage.parent.glob(".seedsync-retire-*.json")))
+                joining.set()
+                self.assertTrue(release_join.wait(3), "selected rename authority rejoin expired")
+            return select(batch, readers, token, identity, active_claim, trace)
+
+        with patch.object(placement_publication, "reject_nested_mounts_or_reparse_points", hold_mount), \
+                patch.object(QueueCollisionBatch, "select", hold_rejoin), \
+                patch.object(collision_claim, "begin_comparison", wraps=claim) as claimed, \
+                patch.object(collision_claim, "write_sidecar", wraps=sidecar) as sidecars, \
+                patch.object(owner, "queue_command", side_effect=observe_ingress), \
+                patch.object(owner._Controller__lftp, "queue", wraps=native) as sent, \
+                ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
+            target = requests.submit(action, "queue", name, selected_id)
+            turn = processing.submit(self._process_until, held.is_set, "Selected Queue missed its mount walk")
+            try:
+                self.assertTrue(held.wait(5))
+                turn.result(timeout=0.75)
+                preparation = owner._collisions.preparation
+                self.assertEqual((str(stage.parent), str(final.parent)), preparation.queue_mount_roots)
+                self.assertFalse(target.done())
+                self.assertTrue(stage.is_file() and not list(stage.parent.glob(".seedsync-retire-*")))
+                queue = owner._Controller__command_queue
+                with patch.object(queue, "put", wraps=queue.put) as enqueue:
+                    peer = requests.submit(action, "queue", peer_name, peer_id)
+                    self._process_until(peer.done, "Peer Queue waited for the selected mount walk")
+                    self.assertEqual(200, peer.result().status_int)
+                    samples = set()
+
+                    def peer_progress():
+                        records = owner.get_model_root_updates(peer_pair, [peer_id])["records"]
+                        if records and 0 < (records[0]["transferred_size"] or 0) < peer_size:
+                            samples.add(records[0]["transferred_size"])
+                        return len(samples) >= 2
+
+                    self._process_until(peer_progress, "Peer native progress did not advance under the held walk")
+                self.assertFalse(release.is_set())
+                stop = None
+                if outcome == "stop":
+                    release.set()
+                    rejoin_turn = processing.submit(self._process_until, joining.is_set, "Selected Queue missed its rejoin")
+                    self.assertTrue(joining.wait(3))
+                    stop = requests.submit(action, "stop", name, selected_id)
+                    self.assertTrue(stop_enqueued.wait(1))
+                    release_join.set()
+                    rejoin_turn.result(timeout=2)
+                elif outcome == "stale-source":
+                    self._write_file(source.parent, "remaining.bin", 32 * 1024)
+                    owner._Controller__remote_scan_process.force_scan(pair, caller="collision_mount_test")
+                    self._process_until(
+                        lambda: owner._Controller__scan_authority_tokens["remote"].get(pair) != preparation.scan_token
+                        and owner._Controller__model.published_file(selected_id).remote_size == len(retained) + 32 * 1024,
+                        "Genuine changed Remote source did not reach the Controller",
+                    )
+                elif outcome == "root-link":
+                    other = Path(self.work_dir, "detached-collision")
+                    stage.parent.rename(other)
+                    stage.parent.symlink_to(other, target_is_directory=True)
+            finally:
+                release.set()
+                release_join.set()
+            self._process_until(lambda: target.done() and (stop is None or stop.done()),
+                                "Selected Queue did not settle after the mount walk")
+            if stop is not None:
+                self.assertEqual(200, stop.result().status_int)
+            self.assertFalse(any(call.args[0] is preparation.intent.command for call in enqueue.call_args_list),
+                             "Queue restarted preflight while its preparation was still running")
+            self.assertEqual(200 if outcome == "complete" else 409, target.result().status_int, target.result().text)
+            if outcome == "stale-final":
+                self.assertEqual(["collision_authority_stale"], stale_outcomes, seen_rejoins)
+            self.assertEqual([peer_name] if outcome != "complete" else [peer_name, name],
+                             [call.args[0] for call in sent.call_args_list])
+            self.assertEqual(1 if outcome == "complete" else 0, claimed.call_count)
+            if outcome == "root-link":
+                sidecars.assert_not_called()
+                self.assertTrue(stage.parent.is_symlink())
+        peer_final = Path(peer_local, peer_name, peer_source.name)
+        self._process_until(peer_final.is_file, "Independent payload did not reach Final")
+        self.assertEqual(peer_source.read_bytes(), peer_final.read_bytes())
+        self.assertEqual(retained, final.read_bytes())
+        if outcome == "complete":
+            self._process_until(lambda: final.with_name("remaining.bin").is_file(), "Selected Queue did not reach Final")
+            self.assertEqual(source.with_name("remaining.bin").read_bytes(),
+                             final.with_name("remaining.bin").read_bytes())
+        else:
+            self.assertEqual(original_inode, stage.stat().st_ino)
+            self.assertEqual(retained, stage.read_bytes())
+            if outcome == "stale-final":
+                self.assertEqual(retained, stage.with_name("sibling.bin").read_bytes())
+        self.assertFalse(list(stage.parent.glob(".seedsync-retire-*")))
 
     def test_admitted_stop_commits_restart_revocation_before_native_kill_without_holding_peer(self):
         self._exercise_ordered_folder_stop("accepted")

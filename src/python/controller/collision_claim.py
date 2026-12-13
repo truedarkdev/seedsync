@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Optional
 
 from . import placement_publication, retirement_journal
 from .placement_observation import _MoveMutationTracker
-from .queue_collision import Signature
 
 if TYPE_CHECKING:
     from .scan.scanner_process import ScannerProcess
@@ -23,6 +22,7 @@ COMPARE_MAX_BYTES = 16 * 1024 * 1024 * 1024
 _COMPARE_CHUNK_BYTES = 128 * 1024
 _SIDECAR_MAX_BYTES = 4096
 
+Signature = tuple[int, int, int, int, int, int]
 ClaimKey = tuple[str, str, Signature, Signature]
 Comparison = tuple[str, Signature, Signature]
 

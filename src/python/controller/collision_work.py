@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from lftp import LftpJobStatus
     from .command import Command
     from .placement_publication import MergedDirectorySync
-    from .queue_collision import CollisionLeafTrace, QueueCollisionBatch, Signature
+    from .collision_claim import Signature
+    from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
     from .queue_retry import DeferredQueueIntent
     from .retry_root_proof import RootProofTarget
     from .scan import ScannerProcess
@@ -67,6 +68,7 @@ class CollisionPreparation:
     merge_roots: tuple[str, str] | None = None
     prefix_tracker: _MoveMutationTracker | None = None
     rename_admitted: bool = False
+    queue_mount_roots: tuple[str, str] | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -105,6 +107,15 @@ class CollisionWork:
         self.terminal_outcome: str | None = None
         self.cancelled: Event | None = None
         self.settlement: PendingSettlement | None = None
+
+    def waiting_for_queue(self, intent: DeferredQueueIntent) -> bool:
+        """A parked command resumes once its owner has handed back the claim."""
+        if (owner := self.preparation) is not None and owner.intent is intent:
+            return True
+        scope = getattr(self.settlement, "scope", None)
+        if isinstance(scope, QueueCollisionTerminal) and scope.intent is intent:
+            return True
+        return (future := self.comparison) is not None and not future.done()
 
     def idle(self) -> bool:
         scope = getattr(self.settlement, "scope", None)
