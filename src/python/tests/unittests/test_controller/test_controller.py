@@ -27,6 +27,7 @@ import pexpect
 from controller import child_placement, collision_claim, directory_merge, path_pair_runtime, placement_publication
 from controller.archive_trace import ArchiveTrace
 from controller.collision_work import PendingSettlement
+from controller.child_placement_retries import ChildPlacementRetries
 from controller.child_resume import ChildResumeOwner
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
@@ -148,6 +149,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         self.controller._Controller__pending_queues = QueueDispatchRegistry()
         self.controller._Controller__child_resumes = ChildResumeOwner()
+        self.controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
@@ -11079,6 +11081,7 @@ class TestController(unittest.TestCase):
         controller._Controller__lftp.last_status_poll_healthy = True
         controller._Controller__lftp_owner._operations = []
         controller._Controller__child_resumes = ChildResumeOwner()
+        controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
         epoch = 5
         poll = "lftp-poll:" + "a" * 16
         peer = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "peer.bin", "",
@@ -16405,7 +16408,7 @@ class TestController(unittest.TestCase):
                 Controller.MoveFromStagingResult.FAILED,
                 self.controller._finalize_staging_child("release", "complete.bin"),
             )
-            self.assertEqual(1, self.controller._Controller__child_final_move_failure_counts[child_id])
+            self.assertEqual(1, self.controller._Controller__child_retries.failures(child_id))
             self.assertEqual(
                 Controller.MoveFromStagingResult.DEFERRED,
                 self.controller._finalize_staging_child("release", "complete.bin"),
@@ -16865,9 +16868,33 @@ class TestController(unittest.TestCase):
         self.assertIsNone(descriptor)
         close_file.assert_called_once_with(41)
 
+    def test_child_finalization_new_exact_queue_reopens_only_its_failed_leaf(self):
+        controller = self.controller
+        root = ModelFile("folder", True)
+        root.path_pair_id = "pair"
+        child = ModelFile("leaf", False)
+        child.path_pair_id = root.path_pair_id
+        root.add_child(child)
+        controller._Controller__is_explicitly_stopped = MagicMock(return_value=False)
+        controller._reserve_move_attempt = MagicMock(return_value=None)
+        for pair, name in (("pair", "leaf"), ("pair", "leaf-two"), ("other", "leaf")):
+            for _ in range(4):
+                controller._Controller__record_staging_child_result(
+                    "folder/" + name, pair, Controller.MoveFromStagingResult.FAILED,
+                )
+        controller._finalize_staging_child("folder", "leaf", "pair")
+        controller._reserve_move_attempt.assert_not_called()
+        controller._Controller__publish_accepted_queue(
+            child, Controller.Command(Controller.Command.Action.QUEUE, child.file_id), 1, False, True,
+        )
+        for pair, name in (("pair", "leaf"), ("pair", "leaf-two"), ("other", "leaf")):
+            controller._finalize_staging_child("folder", name, pair)
+        controller._reserve_move_attempt.assert_called_once_with(child.file_id)
+
     def test_child_finalization_terminal_failure_count_prevents_reservation(self):
         child_id = ModelFile.build_file_id("release/complete.bin", None)
-        self.controller._Controller__child_final_move_failure_counts = {child_id: 4}
+        for _ in range(4):
+            self.controller._Controller__child_retries.failed(child_id)
         self.controller._reserve_move_attempt = MagicMock()
 
         result = self.controller._finalize_staging_child("release", "complete.bin")
@@ -16883,27 +16910,26 @@ class TestController(unittest.TestCase):
         result = self.controller._finalize_staging_child("release", "complete.bin")
 
         self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
-        self.assertEqual(1, self.controller._Controller__child_final_move_failure_counts[child_id])
+        self.assertEqual(1, self.controller._Controller__child_retries.failures(child_id))
 
     def test_child_finalization_new_root_lifecycle_clears_descendant_retry_state(self):
         child_id = ModelFile.build_file_id("release/complete.bin", None)
-        self.controller._Controller__child_final_move_failure_counts = {child_id: 2}
-        self.controller._Controller__child_final_move_retry_due = {child_id: datetime.now()}
+        self.controller._Controller__child_retries.failed(child_id)
+        self.controller._Controller__child_retries.failed(child_id)
 
         self.controller._Controller__advance_transfer_lifecycle("release")
 
-        self.assertEqual({}, self.controller._Controller__child_final_move_failure_counts)
-        self.assertEqual({}, self.controller._Controller__child_final_move_retry_due)
+        self.assertEqual(0, self.controller._Controller__child_retries.failures(child_id))
+        self.assertFalse(self.controller._Controller__child_retries.blocked(child_id))
 
     def test_child_finalization_prunes_state_when_candidate_disappears(self):
         child_id = ModelFile.build_file_id("release/complete.bin", None)
-        self.controller._Controller__child_final_move_failure_counts = {child_id: 1}
-        self.controller._Controller__child_final_move_retry_due = {child_id: datetime.now()}
+        self.controller._Controller__child_retries.failed(child_id)
 
         self.controller._prune_child_finalization_retry_state(set())
 
-        self.assertEqual({}, self.controller._Controller__child_final_move_failure_counts)
-        self.assertEqual({}, self.controller._Controller__child_final_move_retry_due)
+        self.assertEqual(0, self.controller._Controller__child_retries.failures(child_id))
+        self.assertFalse(self.controller._Controller__child_retries.blocked(child_id))
 
     @unittest.skipUnless(os.name == "posix" and os.path.isdir("/proc/self/fd"),
                          "descriptor-anchored child source check requires POSIX procfs")
@@ -16936,9 +16962,9 @@ class TestController(unittest.TestCase):
             result = self.controller._finalize_staging_child("release", "complete.bin")
 
             self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
-            self.assertEqual(1, self.controller._Controller__child_final_move_failure_counts[
+            self.assertEqual(1, self.controller._Controller__child_retries.failures(
                 ModelFile.build_file_id("release/complete.bin", None)
-            ])
+            ))
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
     def test_child_finalization_releases_descriptors_and_reservation_after_interruption(self):
@@ -17075,14 +17101,15 @@ class TestController(unittest.TestCase):
                 elif final_kind == "symlink":
                     self.assertEqual("missing.bin", os.readlink(destination))
 
-    def test_child_finalization_lifecycle_reset_removes_orphan_due_entry(self):
-        child_id = ModelFile.build_file_id("release/complete.bin", None)
-        self.controller._Controller__child_final_move_failure_counts = {}
-        self.controller._Controller__child_final_move_retry_due = {child_id: datetime.now()}
-
-        self.controller._Controller__advance_transfer_lifecycle("release")
-
-        self.assertEqual({}, self.controller._Controller__child_final_move_retry_due)
+    def test_child_finalization_scoped_lifecycle_releases_only_this_folders_backoff(self):
+        child_id = ModelFile.build_file_id("release/complete.bin", "first")
+        peer_id = ModelFile.build_file_id("release/complete.bin", "second")
+        retries = self.controller._Controller__child_retries
+        retries.failed(child_id)
+        retries.failed(peer_id)
+        self.controller._Controller__advance_transfer_lifecycle(ModelFile.build_file_id("release", "first"))
+        self.assertFalse(retries.blocked(child_id))
+        self.assertTrue(retries.blocked(peer_id))
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_move_from_staging_allows_directory_with_remote_lftp_payload_name(self, move):

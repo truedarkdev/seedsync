@@ -424,10 +424,11 @@ class TestRetirementRecovery(unittest.TestCase):
                     published.write_bytes(b"already published")
                 else:
                     payload.write_bytes(b"child payload")
-                self.controller._Controller__child_final_move_retry_due = {}
-                self.controller._Controller__child_final_move_failure_counts = {
-                    "item/payload": 4,
-                } if state == "failure_limit" else {}
+                retries = self.controller._Controller__child_retries
+                retries.discard("item/payload")
+                if state == "failure_limit":
+                    for _ in range(4):
+                        retries.failed("item/payload")
                 self.controller._Controller__persist.stopped_file_names = {
                     "item/payload",
                 } if state == "stopped" else set()

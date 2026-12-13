@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
+from controller.child_placement_retries import ChildPlacementRetries
 from controller.child_resume import ChildResumeOwner
 from controller import placement_publication
 from controller import retirement_journal
@@ -168,6 +169,7 @@ class _SynchronousStatusController(SimpleNamespace):
         super().__init__(**attributes)
         self._download_starts = DownloadStartLifecycle()
         self._Controller__child_resumes = ChildResumeOwner()
+        self._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
 
     def _get_lftp_status_snapshot(self):
         backend = self._Controller__lftp
@@ -2404,8 +2406,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__progress_publication_epoch=0,
             _Controller__transfer_lifecycle_epochs={},
             _Controller__child_resumes=ChildResumeOwner(),
-            _Controller__child_final_move_failure_counts={},
-            _Controller__child_final_move_retry_due={},
+            _Controller__child_retries=ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS),
             _Controller__retire_lftp_status_future_locked=lambda: None,
         )
         Controller._Controller__advance_transfer_lifecycle(controller, file_id)
@@ -2423,8 +2424,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__progress_publication_epoch=0,
             _Controller__transfer_lifecycle_epochs={},
             _Controller__child_resumes=ChildResumeOwner(),
-            _Controller__child_final_move_failure_counts={},
-            _Controller__child_final_move_retry_due={},
+            _Controller__child_retries=ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS),
             _Controller__retire_lftp_status_future_locked=lambda: None,
         )
         Controller._Controller__advance_transfer_lifecycle(controller, file_id)
@@ -9537,6 +9537,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
             controller._Controller__deferred_queue_intents = {}
             controller._Controller__child_resumes = ChildResumeOwner()
+            controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
             controller._Controller__lftp_owner.discard_status()
             controller._Controller__lftp_owner._operations = []
             controller._Controller__file_id_targets_path_pair = Controller._Controller__file_id_targets_path_pair
@@ -16804,11 +16805,9 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 controller._Controller__reconciled_local_path_pair_ids = {"private-pair"}
                 controller._Controller__reconciled_remote_path_pair_ids = {"private-pair"}
-                controller._Controller__child_final_move_failure_counts = {
-                    ModelFile.build_file_id(
-                        "private-root/private-child.bin", "private-pair",
-                    ): failure_count,
-                }
+                child_id = ModelFile.build_file_id("private-root/private-child.bin", "private-pair")
+                for _ in range(failure_count):
+                    controller._Controller__child_retries.failed(child_id)
                 controller._finalize_staging_child = MagicMock(
                     return_value=Controller.MoveFromStagingResult.FAILED,
                 )
@@ -16860,6 +16859,7 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 controller._Controller__settle_stops_from_snapshot = MagicMock()
                 controller._Controller__child_resumes = ChildResumeOwner()
+                controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
                 controller._poll_trace = PollTrace()
                 controller._get_lftp_status_snapshot = Controller._get_lftp_status_snapshot.__get__(
                     controller, Controller,

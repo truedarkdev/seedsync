@@ -215,7 +215,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
             if control == "late-hardlink":
                 assert late_link_refused.is_set()
                 assert current_thread().name != "SeedSyncNativeChild"
-                assert controller._Controller__child_final_move_failure_counts.get(CHILD_ID, 0) == 0
+                assert controller._Controller__child_retries.failures(CHILD_ID) == 0
                 assert _inode_hash(linked_source) == expected
                 assert staged_child.stat().st_nlink == linked_source.stat().st_nlink == 2
             anchored_parents.extend((os.path.dirname(source), os.path.dirname(destination)))

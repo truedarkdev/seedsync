@@ -85,6 +85,7 @@ from .queue_retry import (
     DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait,
     StagingQueueScanWait as _StagingQueueScanWait, is_recoverable_initial_local_failure,
 )
+from .child_placement_retries import ChildPlacementRetries
 from .child_resume import (
     CensusRoots, ChildQueueSource, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
     child_census_inventory,
@@ -951,8 +952,7 @@ class Controller:
         self.__pending_completion_authority_rebuild_ids = set()
         self.__pending_completion_progress = PendingCompletionProgress()
         self.__move_retry_due = {}
-        self.__child_final_move_retry_due = {}
-        self.__child_final_move_failure_counts = {}
+        self.__child_retries = ChildPlacementRetries(self.__MOVE_RETRY_DELAYS)
         self.__move_attempt_reservations = {}
         self.__move_attempt_lock = Lock()
         self.__deferred_move_file_ids = set()
@@ -2571,26 +2571,23 @@ class Controller:
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
         self.__transfer_lifecycle_epochs[file_id] = self.__transfer_lifecycle_epochs.get(file_id, 0) + 1
+
         def belongs(child_id: str) -> bool:
-            if child_id.startswith(file_id + "/"):
+            if child_id == file_id or child_id.startswith(file_id + "/"):
                 return True
+            if not child_id.startswith("[") or not file_id.startswith("["):
+                return False
             try:
                 root = json.loads(file_id)
                 child = json.loads(child_id)
-            except (TypeError, ValueError):
+            except (ValueError, RecursionError):
                 return False
-            return isinstance(root, list) and isinstance(child, list) and len(root) == len(child) == 2 and \
-                root[0] == child[0] and isinstance(root[1], str) and isinstance(child[1], str) and \
-                child[1].startswith(root[1] + "/")
-        self.__child_resumes.invalidate_lifecycle(lambda child_id: child_id == file_id or belongs(child_id))
-        counts = getattr(self, "_Controller__child_final_move_failure_counts", {})
-        due = getattr(self, "_Controller__child_final_move_retry_due", {})
-        if not isinstance(counts, dict) or not isinstance(due, dict):
-            return
-        for child_id in set(counts).union(due):
-            if belongs(child_id):
-                counts.pop(child_id, None)
-                due.pop(child_id, None)
+            return (isinstance(root, list) and isinstance(child, list) and len(root) == len(child) == 2
+                    and root[0] == child[0] and isinstance(root[1], str) and isinstance(child[1], str)
+                    and child[1].startswith(root[1] + "/"))
+
+        self.__child_resumes.invalidate_lifecycle(belongs)
+        self.__child_retries.invalidate(belongs)
 
     def __retire_lftp_status_future_locked(self) -> None:
         """Invalidate the one in-flight status snapshot at a fence boundary."""
@@ -6357,12 +6354,7 @@ class Controller:
                            self.__pending_completion_file_names}
             manual_ids = {attempt.authority.target.file_id for attempt in self.__manual_retry_moves()}
             self.__copy_ownership.retain(pending_ids | candidate_file_ids | manual_ids)
-        for attribute in ("_Controller__child_final_move_failure_counts", "_Controller__child_final_move_retry_due"):
-            state = getattr(self, attribute, None)
-            if isinstance(state, dict):
-                for file_id in tuple(state):
-                    if file_id not in candidate_file_ids:
-                        state.pop(file_id, None)
+        self.__child_retries.invalidate(lambda file_id: file_id not in candidate_file_ids)
 
     def _child_placement_source_proof(
             self, root_name: str, relative_path: str, path_pair_id: str,
@@ -6393,13 +6385,6 @@ class Controller:
             return Controller.MoveFromStagingResult.DEFERRED
         child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
         native_scope = NativeChildScope(path_pair_id, child_name) if isinstance(path_pair_id, str) else None
-        if not hasattr(self, "_Controller__child_final_move_retry_due"):
-            self.__child_final_move_retry_due = {}
-        if not hasattr(self, "_Controller__child_final_move_failure_counts"):
-            self.__child_final_move_failure_counts = {}
-        max_failures = getattr(self, "_Controller__MAX_MOVE_FAILURES", 4)
-        if type(max_failures) is not int:
-            max_failures = 4
         parent_stopped = self.__is_explicitly_stopped(root_name, path_pair_id)
         scope = PlacementCommandScope(root_name, child_name, path_pair_id)
         child_resume = self.__child_resumes.get(child_file_id)
@@ -6442,10 +6427,7 @@ class Controller:
             if self.__copy_ownership is not None:
                 self.__copy_ownership.discard(child_file_id)
             return Controller.MoveFromStagingResult.DEFERRED
-        if self.__child_final_move_failure_counts.get(child_file_id, 0) >= max_failures:
-            return Controller.MoveFromStagingResult.DEFERRED
-        retry_due = self.__child_final_move_retry_due.get(child_file_id)
-        if retry_due is not None and datetime.now() < retry_due:
+        if self.__child_retries.blocked(child_file_id):
             return Controller.MoveFromStagingResult.DEFERRED
 
         def prepare_child(parents: ExitStack) -> Controller.MoveFromStagingResult | tuple[
@@ -6551,7 +6533,7 @@ class Controller:
                             self.__child_resumes.consume(child_file_id, resume_receipt.resume)
             except Exception:
                 result = Controller.MoveFromStagingResult.FAILED
-            self.__record_staging_child_result(child_name, path_pair_id, result, max_failures=max_failures)
+            self.__record_staging_child_result(child_name, path_pair_id, result)
             if result is not MoveFromStagingResult.COMPLETED and native_scope is not None and isinstance(preparation, tuple) and \
                     boundary.native_retirement is not None and retirement_journal.path_exists(boundary.native_retirement[0].path):
                 self.__native_children.remember(native_scope, boundary.native_retirement[0])
@@ -6562,13 +6544,12 @@ class Controller:
 
     def __record_staging_child_result(
             self, child_name: str, path_pair_id: Optional[str], result: MoveFromStagingResult,
-            *, max_failures: int = 4, request_active_scan: bool = True,
+            *, request_active_scan: bool = True,
     ) -> None:
         child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
         if result in (Controller.MoveFromStagingResult.COMPLETED,
                       Controller.MoveFromStagingResult.ALREADY_COMPLETED):
-            getattr(self, "_Controller__child_final_move_failure_counts", {}).pop(child_file_id, None)
-            getattr(self, "_Controller__child_final_move_retry_due", {}).pop(child_file_id, None)
+            self.__child_retries.discard(child_file_id)
             child_file = ModelFile(child_name, False)
             child_file.path_pair_id = path_pair_id
             self._record_download_completion(child_file)
@@ -6605,13 +6586,7 @@ class Controller:
                 completion_trace.child_hook(child_file_id, "returned", hook_callable, effective_gate)
         elif result in (Controller.MoveFromStagingResult.FAILED,
                         Controller.MoveFromStagingResult.CONFLICT):
-            count = min(max_failures,
-                        self.__child_final_move_failure_counts.get(child_file_id, 0) + 1)
-            self.__child_final_move_failure_counts[child_file_id] = count
-            if count < max_failures:
-                self.__child_final_move_retry_due[child_file_id] = datetime.now() + timedelta(
-                    seconds=self.__MOVE_RETRY_DELAYS[count - 1]
-                )
+            self.__child_retries.failed(child_file_id)
 
     def _reset_move_retry_rebuild_gate(self, file_id: str) -> None:
         gate = getattr(self, "_Controller__move_retry_rebuild_gate", None)
