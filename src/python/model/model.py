@@ -76,6 +76,14 @@ class IModelListener(ABC):
         pass
 
 
+class VersionOnlyModelListener(IModelListener):
+    """Subscribe to committed versions without receiving recursive file snapshots."""
+
+    def file_added(self, file: ModelFile) -> None: pass
+    def file_removed(self, file: ModelFile) -> None: pass
+    def file_updated(self, old_file: ModelFile, new_file: ModelFile) -> None: pass
+
+
 @dataclass
 class _PreparedOwnerAdditions:
     owner: "Model"
@@ -505,7 +513,7 @@ class Model:
         file = self.__files_by_id.get(file_id)
         published = self.__published_files_by_id.get(file_id)
         corrected = file is not None and published is not None and file.state != published.state
-        old_legacy = self.__full_effective_file(file) if corrected and self.listener_count else None
+        old_legacy = self.__full_effective_file(file) if corrected and self.__file_listeners() else None
         self.__remove_startup_folder_queue(file_id)
         if corrected:
             self.__refresh_published_file(file, caller="startup_folder_queue_retired")
@@ -815,9 +823,7 @@ class Model:
         """Send legacy consumers the same committed projection as scoped ones."""
         if old_file is None:
             return
-        with self.__listeners_lock:
-            listeners = list(self.__listeners)
-        for listener in listeners:
+        for listener in self.__file_listeners():
             listener.file_updated(old_file, new_file)
 
     def __notify_legacy_overlay_correction_if_needed(
@@ -946,7 +952,7 @@ class Model:
             file_id: self.__full_effective_file(file)
             for file_id in self.__active_progress_overlays
             if (file := self.__files_by_id.get(file_id)) is not None
-        }
+        } if self.__active_progress_overlays and self.__file_listeners() else {}
         pending_before = {
             file_id: (self.__files_by_id.get(file_id), overlay)
             for file_id in pending_completion_ids
@@ -1473,6 +1479,10 @@ class Model:
             return "{} [{}]".format(file.name, path_pair_id[:8])
         return file.name
 
+    def __file_listeners(self) -> tuple[IModelListener, ...]:
+        with self.__listeners_lock:
+            return tuple(item for item in self.__listeners if not isinstance(item, VersionOnlyModelListener))
+
     def add_listener(self, listener: IModelListener) -> None:
         with self.__listeners_lock:
             if listener not in self.__listeners:
@@ -1510,11 +1520,10 @@ class Model:
         if file.name not in self.__file_ids_by_name:
             self.__file_ids_by_name[file.name] = set()
         self.__file_ids_by_name[file.name].add(file_id)
-        published = self.__refresh_published_file(
+        self.__refresh_published_file(
             self.__files_by_id[file_id], structural_job_identity, caller="add_file",
         )
-        with self.__listeners_lock:
-            listeners = list(self.__listeners)
+        listeners = self.__file_listeners()
         legacy_published = self.__full_effective_file(self.__files_by_id[file_id]) if listeners else None
         global_version, scope_version = self.__advance_version(file)
         if legacy_published is not None:
@@ -1544,7 +1553,8 @@ class Model:
         published = self.__published_files_by_id.get(file_id) or self.__refresh_published_file(
             file, caller="remove_file",
         )
-        legacy_published = self.__full_effective_file(file)
+        listeners = self.__file_listeners()
+        legacy_published = self.__full_effective_file(file) if listeners else None
         self.logger.debug("LftpModel: Removing file '{}'".format(self.__format_file_for_log(file)))
         del self.__files_by_id[file_id]
         self.__pairless_root_count -= file.path_pair_id is None
@@ -1567,10 +1577,9 @@ class Model:
         self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
         self.__pending_legacy_overlay_corrections.pop(file_id, None)
         global_version, scope_version = self.__advance_version(file)
-        with self.__listeners_lock:
-            listeners = list(self.__listeners)
-        for listener in listeners:
-            listener.file_removed(legacy_published)
+        if legacy_published is not None:
+            for listener in listeners:
+                listener.file_removed(legacy_published)
         self.__notify_versioned_change(file, global_version, scope_version)
 
     def update_file(
@@ -1596,21 +1605,21 @@ class Model:
         old_published = self.__published_files_by_id.get(file_id) or self.__refresh_published_file(
             old_file, caller="update_file_previous", publication_context=publication_context,
         )
-        legacy_old_published = self.__full_effective_file(old_file)
+        listeners = self.__file_listeners()
+        legacy_old_published = self.__full_effective_file(old_file) if listeners else None
         new_file = file
         self.__files_by_id[file_id] = new_file
         self.__pairless_root_count += (new_file.path_pair_id is None) - (old_file.path_pair_id is None)
         self.__structure_generation += 1
-        new_published = self.__refresh_published_file(
+        self.__refresh_published_file(
             new_file, structural_job_identity, caller="update_file_candidate",
             publication_context=publication_context,
         )
-        legacy_new_published = self.__full_effective_file(new_file)
+        legacy_new_published = self.__full_effective_file(new_file) if listeners else None
         global_version, scope_version = self.__advance_version(new_file)
-        with self.__listeners_lock:
-            listeners = list(self.__listeners)
-        for listener in listeners:
-            listener.file_updated(legacy_old_published, legacy_new_published)
+        if legacy_old_published is not None and legacy_new_published is not None:
+            for listener in listeners:
+                listener.file_updated(legacy_old_published, legacy_new_published)
         self.__notify_versioned_change(new_file, global_version, scope_version)
 
     def get_file(self, name: str) -> ModelFile:

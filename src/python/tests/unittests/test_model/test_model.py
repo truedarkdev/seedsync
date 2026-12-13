@@ -13,6 +13,47 @@ from controller.model_updater import _accepted_structural_mirror_identity
 from lftp import LftpJobStatus
 
 
+def test_scoped_updates_only_freeze_trees_for_file_listeners():
+    from web.handler.model_api import ScopedModelListener, SummaryModelListener
+
+    model = Model()
+    scope = ScopedModelListener("pair")
+    summary = SummaryModelListener()
+    legacy = MagicMock(spec=IModelListener)
+
+    def root(size):
+        folder = ModelFile("folder", True)
+        folder.path_pair_id = "pair"
+        child = ModelFile("payload", False)
+        child.local_size = size
+        folder.add_child(child)
+        return folder
+
+    with patch.object(model, "_Model__full_effective_file", wraps=model._Model__full_effective_file) as freeze:
+        model.add_file(root(1))
+        model.update_file(root(2))
+        freeze.assert_not_called()
+        model.add_listener(scope)
+        model.add_listener(summary)
+        model.update_file(root(3))
+        assert scope.wake_event.is_set() and summary.wake_event.is_set()
+        freeze.assert_not_called()
+        model.add_listener(legacy)
+        current = root(4)
+        model.set_version_publication_callback(lambda *_: setattr(current.get_children()[0], "local_size", 88))
+        model.update_file(current)
+        assert current.get_children()[0].local_size == 88
+        model.set_version_publication_callback(None)
+        assert freeze.call_count == 2
+        old, new = legacy.file_updated.call_args.args
+        current.get_children()[0].local_size = 99
+        assert [f.get_children()[0].local_size for f in (old, new)] == [3, 4]
+        model.remove_listener(legacy)
+        model.remove_file(current.file_id)
+        model.add_file(root(5))
+        assert freeze.call_count == 2
+
+
 def test_authoritative_replacement_uses_indexed_roots_for_new_and_existing_overlays():
     class ObservedRoots(dict):
         scans = 0

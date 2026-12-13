@@ -34,7 +34,7 @@ from controller.controller import (
 )
 from controller import private_observation
 from controller.model_read_trace import SCAN_AUTHORITY_PROJECTION
-from model import IModelListener, ModelFile
+from model import VersionOnlyModelListener
 from ..web_app import IHandler, StreamShutdown, WebApp
 
 
@@ -65,7 +65,7 @@ class _StreamPhase:
     outcome: str = "completed"
 
 
-class ScopedModelListener(IModelListener):
+class ScopedModelListener(VersionOnlyModelListener):
     """Coalesce only primitive identities for one model scope.
 
     It intentionally implements the old listener methods as no-ops: Model
@@ -91,15 +91,6 @@ class ScopedModelListener(IModelListener):
         self.__closed = False
         self.__lock = Lock()
         self.wake_event = Event()
-
-    def file_added(self, file: ModelFile) -> None:
-        pass
-
-    def file_removed(self, file: ModelFile) -> None:
-        pass
-
-    def file_updated(self, old_file: ModelFile, new_file: ModelFile) -> None:
-        pass
 
     def model_version_changed(
         self, version: int, path_pair_id: Optional[str], file_id: str
@@ -251,7 +242,7 @@ class ScopedModelListener(IModelListener):
             self.wake_event.set()
 
 
-class SummaryModelListener(IModelListener):
+class SummaryModelListener(VersionOnlyModelListener):
     """Bounded coalescer for summary-only SSE; never retains file records."""
     _MAX_SCOPES = 128
 
@@ -261,10 +252,6 @@ class SummaryModelListener(IModelListener):
         self.__closed = False
         self.__lock = Lock()
         self.wake_event = Event()
-
-    def file_added(self, file: ModelFile) -> None: pass
-    def file_removed(self, file: ModelFile) -> None: pass
-    def file_updated(self, old_file: ModelFile, new_file: ModelFile) -> None: pass
 
     def model_version_changed(self, version: int, path_pair_id: Optional[str], file_id: str) -> None:
         del file_id
