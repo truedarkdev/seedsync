@@ -9,7 +9,7 @@ delegates the model refresh boundary.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 
 import copy
 import hashlib
@@ -157,6 +157,7 @@ from .scan.source_settlement import (
 from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
+from .automatic_move import AutomaticMoveAttempts, AutomaticMoveOutcome, MoveReservationDenial
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
@@ -9587,7 +9588,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             "retry_rearmed" if retry_was_pending else "retry_admitted",
                         )
                     if reservation_file is not None:
-                        release_pre_reserved_move(reservation_file)
+                        moves.cancel_pre_admission(reservation_file)
                     raise
 
             def publish_final_move_pending(file: ModelFile, pending: bool) -> None:
@@ -10062,27 +10063,21 @@ class ModelUpdater(_ControllerCoreAccess):
                 controller._Controller__model_lock, diagnostics,
                 controller, lftp_status_poll_correlation,
             )
+            move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
+            reserve_move = getattr(controller, "_reserve_move_attempt", None)
+            release_move = getattr(controller, "_release_move_attempt", None)
+            moves = AutomaticMoveAttempts(
+                reserve_move if callable(reserve_move) and callable(move_from_staging) else None,
+                release_move if callable(release_move) else None,
+                publish_final_move_pending, lambda file_id: model.get_file(file_id),
+                lambda name, pair_id: controller._Controller__is_explicitly_stopped(name, pair_id),
+            )
             with _CandidateLifecycleFallback(
                     model_builder, authoritative_pair_build, pair_fallback_committer,
                     record_candidate_lifecycle_fallback,
             ), timed_model_lock, _ModelUpdateDurationSpan(
                     diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
-            ), ExitStack() as move_reservation_stack:
-                move_tokens: dict[str, object] = {}
-
-                def acquire_move(file_id: str) -> bool:
-                    token = controller._reserve_move_attempt(file_id)
-                    if not token:
-                        return False
-                    move_tokens[file_id] = token
-                    move_reservation_stack.callback(release_move_token, file_id, token)
-                    return True
-
-                def release_move_token(file_id: str, expected_token: object = None) -> None:
-                    token = move_tokens.get(file_id)
-                    if token is not None and (expected_token is None or token is expected_token):
-                        del move_tokens[file_id]
-                        controller._release_move_attempt(file_id, token)
+            ), closing(moves):
 
                 def discard_pending_completion_file(file_id: str) -> None:
                     controller._discard_pending_completion_admission(file_id)
@@ -10244,8 +10239,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         self.__archive_trace.file_event("downloaded_marker_added", file)
                     discard_pending_completion_file(file.file_id)
 
-                pre_reserved_move_file_ids: set[str] = set()
-                pre_admitted_completion_file_ids: set[str] = set()
                 prepublication_deferred_file_ids: set[str] = set()
 
                 def record_prepublication_completion_deferred(
@@ -10274,53 +10267,13 @@ class ModelUpdater(_ControllerCoreAccess):
                             # Optional trace output cannot change model publication.
                             pass
 
-                def release_pre_reserved_move(file: ModelFile) -> None:
-                    """Release a pre-publication admission if its move is cancelled."""
-                    if file.file_id not in pre_reserved_move_file_ids:
-                        return
-                    pre_reserved_move_file_ids.discard(file.file_id)
-                    pre_admitted_completion_file_ids.discard(file.file_id)
-                    release_move = getattr(controller, "_release_move_attempt", None)
-                    try:
-                        publish_final_move_pending(file, False)
-                    finally:
-                        if callable(release_move):
-                            release_move_token(file.file_id)
-
                 def run_reserved_automatic_move(
-                        file: ModelFile, trace_completion_gate: bool = False,
-                        trace_pending_decision: bool = False,
-                ):
+                        file: ModelFile, trace_completion_gate: bool = False, *, quiet: bool = False,
+                ) -> None:
                     if selected_pending_join is not None and file.file_id == selected_pending_id:
                         selected_pending_join["move_visited"] = True
-                    reserve_move = getattr(controller, "_reserve_move_attempt", None)
-                    release_move = getattr(controller, "_release_move_attempt", None)
-                    move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
-                    # Lightweight legacy controller adapters can render the
-                    # candidate but do not implement the real move boundary.
-                    # Production Controllers always expose all three methods.
-                    if not callable(reserve_move) or not callable(release_move) or \
-                            not callable(move_from_staging):
-                        if file.file_id in pre_reserved_move_file_ids:
-                            release_pre_reserved_move(file)
-                        if trace_completion_gate:
-                            self._record_completion_gate_breadcrumb(
-                                file.file_id, "completion_gate_move_deferred",
-                                {"reason": "move_boundary_unavailable"},
-                                poll_correlation=lftp_status_poll_correlation,
-                            )
-                        if trace_pending_decision:
-                            record_pending_completion_move_decision(
-                                file.file_id, "move", "skipped", "move_boundary_unavailable",
-                                "move_reservation",
-                            )
-                        elif file.file_id == selected_pending_id:
-                            selected_pending_event(file.file_id, "move", "skipped", "move_boundary_unavailable", "move_reservation")
-                        return None
-                    already_reserved = file.file_id in pre_reserved_move_file_ids
-                    origin, final_mtime = candidate_local_source(file.file_id, file)
                     if (
-                        not already_reserved
+                        moves.available and not moves.pre_admitted(file.file_id)
                         and not retirement_discovery_unknown
                         and file.parent is None
                         and not file.is_dir
@@ -10328,43 +10281,37 @@ class ModelUpdater(_ControllerCoreAccess):
                         and file.complete_local_coverage is True
                         and file.remote_size is not None
                         and file.local_size == file.remote_size
-                        and origin == "final"
                     ):
-                        needs_recovery = file.file_id in retirement_recovery_ids
-                        confirm_settled = getattr(controller, "_settled_regular_retirement_final_outcome", None)
-                        settled = (
-                            confirm_settled(file.name, file.path_pair_id, file.remote_size, final_mtime)
-                            if needs_recovery and callable(confirm_settled) else None
-                        )
-                        if not needs_recovery or type(settled) is bool:
-                            # Publish the already placed Final through the normal
-                            # completion bookkeeping without advertising a move.
-                            publish_completed_download(
-                                file, settled is True or file.file_id in persist.final_move_succeeded_file_names,
+                        origin, final_mtime = candidate_local_source(file.file_id, file)
+                        if origin == "final":
+                            needs_recovery = file.file_id in retirement_recovery_ids
+                            confirm_settled = getattr(controller, "_settled_regular_retirement_final_outcome", None)
+                            settled = (
+                                confirm_settled(file.name, file.path_pair_id, file.remote_size, final_mtime)
+                                if needs_recovery and callable(confirm_settled) else None
                             )
-                            publish_final_move_pending(file, False)
-                            return None
-                    if not already_reserved and not acquire_move(file.file_id):
-                        if trace_completion_gate:
-                            self._record_completion_gate_breadcrumb(
-                                file.file_id, "completion_gate_move_deferred",
-                                {"reason": "move_reservation_unavailable"},
-                                poll_correlation=lftp_status_poll_correlation,
-                            )
-                        if trace_pending_decision:
-                            record_pending_completion_move_decision(
-                                file.file_id, "move", "skipped", "move_reservation_unavailable",
-                                "move_reservation",
-                            )
-                        elif file.file_id == selected_pending_id:
-                            selected_pending_event(file.file_id, "move", "skipped", "move_reservation_unavailable", "move_reservation")
-                        return None
-                    pre_reserved_move_file_ids.discard(file.file_id)
-                    pre_admitted_completion_file_ids.discard(file.file_id)
-                    keep_reservation = False
-                    try:
-                        if not already_reserved:
-                            publish_final_move_pending(file, True)
+                            if not needs_recovery or type(settled) is bool:
+                                publish_completed_download(
+                                    file, settled is True or file.file_id in persist.final_move_succeeded_file_names,
+                                )
+                                publish_final_move_pending(file, False)
+                                return
+                    with moves.running(file) as attempt:
+                        if isinstance(attempt, MoveReservationDenial):
+                            reason = attempt.value
+                            if trace_completion_gate:
+                                self._record_completion_gate_breadcrumb(
+                                    file.file_id, "completion_gate_move_deferred", {"reason": reason},
+                                    poll_correlation=lftp_status_poll_correlation,
+                                )
+                            if quiet:
+                                record_pending_completion_move_decision(
+                                    file.file_id, "move", "skipped", reason, "move_reservation",
+                                )
+                            elif file.file_id == selected_pending_id:
+                                selected_pending_event(file.file_id, "move", "skipped", reason, "move_reservation")
+                            return
+                        assert callable(move_from_staging)
                         if trace_completion_gate:
                             self._record_completion_gate_breadcrumb(
                                 file.file_id, "completion_gate_move_attempted",
@@ -10421,7 +10368,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                         )
                                 except Exception:
                                     controller.logger.debug("Ignoring completed folder presentation failure", exc_info=True)
-                        if trace_pending_decision or file.file_id == selected_pending_id:
+                        if quiet or file.file_id == selected_pending_id:
                             record_pending_completion_move_result(file.file_id, move_result)
                         if trace_completion_gate:
                             try:
@@ -10436,45 +10383,21 @@ class ModelUpdater(_ControllerCoreAccess):
                             except Exception:
                                 # Optional result metadata cannot change move ownership.
                                 pass
-                        keep_reservation = move_result is not None
-                        return move_result
-                    finally:
-                        if not keep_reservation:
-                            publish_final_move_pending(file, False)
-                            release_move_token(file.file_id)
-
-                def finish_reserved_automatic_move(
-                        file: ModelFile, move_result: "Controller.MoveFromStagingResult",
-                ) -> None:
-                    try:
-                        deferred = move_result == controller.MoveFromStagingResult.DEFERRED
-                        failed = move_result in (
-                            controller.MoveFromStagingResult.FAILED,
-                            controller.MoveFromStagingResult.CONFLICT,
-                        )
-                        if deferred or failed:
-                            try:
-                                current = model.get_file(file.file_id)
-                            except ModelError:
-                                return
-                            if not current.explicitly_stopped and not controller._Controller__is_explicitly_stopped(
-                                    current.full_path, current.path_pair_id,
-                            ):
-                                # An unsuccessful attempt keeps its staged completion pending.
-                                # Retain the current phase until a retry or the Move Failed rebuild
-                                # publishes the outcome, without affecting the reservation.
-                                if deferred or (
-                                    current.file_id == file.file_id and current.parent is None
-                                    and current.final_move_pending and not current.final_move_succeeded
-                                    and current.complete_local_coverage
-                                    and current.state in (
-                                        ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.DOWNLOADED,
-                                    )
-                                ):
-                                    return
-                        publish_final_move_pending(file, False)
-                    finally:
-                        release_move_token(file.file_id)
+                        if move_result is None:
+                            return
+                        outcome = attempt.finish(move_result, quiet=quiet)
+                        if not quiet:
+                            attempted_move_file_ids.add(file.file_id)
+                        if outcome in (AutomaticMoveOutcome.RETRY, AutomaticMoveOutcome.DEFERRED):
+                            keep_completion_pending_after_failed_staging_move(file, outcome is AutomaticMoveOutcome.RETRY)
+                        elif outcome is AutomaticMoveOutcome.SAME_PATH:
+                            persist.resume_source_identities.pop(file.file_id, None)
+                            publish_completed_download(file, False)
+                        else:
+                            placed = outcome is AutomaticMoveOutcome.PLACED
+                            publish_completed_download(
+                                file, placed or file.file_id in persist.final_move_succeeded_file_names, placed,
+                            )
 
                 terminalized_collision_file_ids: set[str] = set()
 
@@ -10927,27 +10850,12 @@ class ModelUpdater(_ControllerCoreAccess):
                                         new_file, "retry_or_failure_limit",
                                     )
                                     continue
-                                reserve_move = getattr(controller, "_reserve_move_attempt", None)
-                                release_move = getattr(controller, "_release_move_attempt", None)
-                                move_from_staging = getattr(
-                                    controller, "_Controller__move_from_staging", None,
-                                )
-                                if not callable(reserve_move) or not callable(release_move) or \
-                                        not callable(move_from_staging):
-                                    record_prepublication_completion_deferred(
-                                        new_file, "move_boundary_unavailable",
-                                    )
+                                denial = moves.pre_admit(new_file)
+                                if denial is not None:
+                                    record_prepublication_completion_deferred(new_file, denial.value)
                                     continue
-                                if not acquire_move(new_file.file_id):
-                                    record_prepublication_completion_deferred(
-                                        new_file, "move_reservation_unavailable",
-                                    )
-                                    continue
-                                pre_reserved_move_file_ids.add(new_file.file_id)
-                                pre_admitted_completion_file_ids.add(new_file.file_id)
                                 if selected_pending_join is not None and new_file.file_id == selected_pending_id:
                                     selected_pending_join["pre_admitted"] = True
-                                new_file.final_move_pending = True
 
                     if isinstance(new_file, ModelFile):
                         annotate_folder_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
@@ -10967,7 +10875,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 new_file, "full_diff", structural_identity, floor_disposition,
                             )
                         except Exception:
-                            release_pre_reserved_move(new_file)
+                            moves.cancel_pre_admission(new_file)
                             raise
                         apply_model_replacement(lambda: model.update_file(
                             new_file,
@@ -11076,7 +10984,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     completion_reason = "not_pending"
                     completion_candidate = new_file is not None and \
                         new_file.file_id in pending_completion_file_ids() and \
-                        (old_file is not None or new_file.file_id in pre_admitted_completion_file_ids)
+                        (old_file is not None or moves.pre_admitted(new_file.file_id))
                     try:
                         explicitly_stopped = completion_candidate and \
                             controller._Controller__is_explicitly_stopped(
@@ -11085,13 +10993,13 @@ class ModelUpdater(_ControllerCoreAccess):
                             )
                     except Exception:
                         if new_file is not None:
-                            release_pre_reserved_move(new_file)
+                            moves.cancel_pre_admission(new_file)
                         raise
                     if completion_candidate and explicitly_stopped:
-                        release_pre_reserved_move(new_file)
+                        moves.cancel_pre_admission(new_file)
                         discard_pending_completion_file(new_file.file_id)
                         completion_reason = "explicitly_stopped"
-                    elif completion_candidate and new_file.file_id in pre_admitted_completion_file_ids:
+                    elif completion_candidate and moves.pre_admitted(new_file.file_id):
                         completion_proved = True
                         completion_reason = (
                             "terminal_state" if new_file.state in (
@@ -11125,7 +11033,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         elif completion_reason == "not_pending":
                             completion_reason = "completion_evidence_missing"
 
-                        if completion_proved and new_file.file_id not in pre_admitted_completion_file_ids and \
+                        if completion_proved and not moves.pre_admitted(new_file.file_id) and \
                                 not pending_completion_move_authorized(new_file.file_id):
                             completion_proved = False
                             completion_reason = "completion_authority_missing"
@@ -11163,10 +11071,10 @@ class ModelUpdater(_ControllerCoreAccess):
                                 )
                             )
                         except Exception:
-                            release_pre_reserved_move(new_file)
+                            moves.cancel_pre_admission(new_file)
                             raise
                         if retry_blocked:
-                            release_pre_reserved_move(new_file)
+                            moves.cancel_pre_admission(new_file)
                             if completion_trace_enabled:
                                 self._record_completion_gate_breadcrumb(
                                     new_file.file_id, "completion_gate_move_deferred",
@@ -11178,34 +11086,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                     poll_correlation=lftp_status_poll_correlation,
                                 )
                             continue
-                        move_result = run_reserved_automatic_move(
-                            new_file, trace_completion_gate=completion_trace_enabled,
-                        )
-                        if move_result is None:
-                            continue
-                        try:
-                            attempted_move_file_ids.add(new_file.file_id)
-                            if move_result in (
-                                controller.MoveFromStagingResult.FAILED,
-                                controller.MoveFromStagingResult.CONFLICT,
-                                controller.MoveFromStagingResult.DEFERRED,
-                            ):
-                                keep_completion_pending_after_failed_staging_move(
-                                    new_file,
-                                    move_result in (
-                                        controller.MoveFromStagingResult.FAILED,
-                                        controller.MoveFromStagingResult.CONFLICT,
-                                    ),
-                                )
-                            else:
-                                publish_completed_download(
-                                    new_file,
-                                    move_result == controller.MoveFromStagingResult.COMPLETED or
-                                    new_file.file_id in persist.final_move_succeeded_file_names,
-                                    move_result == controller.MoveFromStagingResult.COMPLETED,
-                                )
-                        finally:
-                            finish_reserved_automatic_move(new_file, move_result)
+                        run_reserved_automatic_move(new_file, trace_completion_gate=completion_trace_enabled)
 
                     # Detect if a file was just downloaded through a direct state transition.
                     # Pending-completion files are handled above so disappearance does not
@@ -11239,32 +11120,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 new_file.full_path, new_file.path_pair_id,
                         ):
                             continue
-                        move_result = run_reserved_automatic_move(new_file)
-                        if move_result is None:
-                            continue
-                        try:
-                            attempted_move_file_ids.add(new_file.file_id)
-                            if move_result in (
-                                controller.MoveFromStagingResult.FAILED,
-                                controller.MoveFromStagingResult.CONFLICT,
-                                controller.MoveFromStagingResult.DEFERRED,
-                            ):
-                                keep_completion_pending_after_failed_staging_move(
-                                    new_file,
-                                    move_result in (
-                                        controller.MoveFromStagingResult.FAILED,
-                                        controller.MoveFromStagingResult.CONFLICT,
-                                    ),
-                                )
-                            else:
-                                publish_completed_download(
-                                    new_file,
-                                    move_result == controller.MoveFromStagingResult.COMPLETED or
-                                    new_file.file_id in persist.final_move_succeeded_file_names,
-                                    move_result == controller.MoveFromStagingResult.COMPLETED,
-                                )
-                        finally:
-                            finish_reserved_automatic_move(new_file, move_result)
+                        run_reserved_automatic_move(new_file)
 
                 # A pending file often has no subsequent model diff. Drive its
                 # initial attempt and retry budget from the durable pending
@@ -11274,7 +11130,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     if selected_pending_join is not None and file_id == selected_pending_id:
                         selected_pending_join["candidate_visited"] = True
                         selected_pending_join["pre_admitted"] = bool(selected_pending_join["pre_admitted"]) or \
-                            file_id in pre_admitted_completion_file_ids
+                            moves.pre_admitted(file_id)
                     if file_id in prepublication_deferred_file_ids:
                         selected_pending_event(file_id, "candidate", "skipped", "prepublication_deferred", "candidate_scope")
                         continue
@@ -11345,41 +11201,10 @@ class ModelUpdater(_ControllerCoreAccess):
                     # active-only branch or collision since the last attempt.
                     # Leave pending/retry state intact until coverage is
                     # proven again.
-                    if file_id not in pre_admitted_completion_file_ids and \
+                    if not moves.pre_admitted(file_id) and \
                             not pending_completion_move_authorized(file_id, trace_pending_decision=True):
                         continue
-                    move_result = run_reserved_automatic_move(
-                        pending_file, trace_pending_decision=True,
-                    )
-                    if move_result is None:
-                        continue
-                    try:
-                        if move_result in (
-                            controller.MoveFromStagingResult.COMPLETED,
-                            controller.MoveFromStagingResult.ALREADY_COMPLETED,
-                        ):
-                            publish_completed_download(
-                                pending_file,
-                                move_result == controller.MoveFromStagingResult.COMPLETED or
-                                pending_file.file_id in persist.final_move_succeeded_file_names,
-                                move_result == controller.MoveFromStagingResult.COMPLETED,
-                            )
-                        elif move_result == controller.MoveFromStagingResult.NO_MOVE_APPLICABLE:
-                            # A terminal same-path completion has no staging
-                            # source left to resume. Retain bindings on deferred
-                            # or failed moves, but never let this terminal case
-                            # authorize a future unrelated partial.
-                            persist.resume_source_identities.pop(pending_file.file_id, None)
-                            publish_completed_download(pending_file, False)
-                        elif move_result in (
-                            controller.MoveFromStagingResult.FAILED,
-                            controller.MoveFromStagingResult.CONFLICT,
-                        ):
-                            keep_completion_pending_after_failed_staging_move(pending_file, True)
-                        else:
-                            keep_completion_pending_after_failed_staging_move(pending_file, False)
-                    finally:
-                        finish_reserved_automatic_move(pending_file, move_result)
+                    run_reserved_automatic_move(pending_file, quiet=True)
 
                 for diff in model_diff:
                     new_file = getattr(diff, "new_file", None)
