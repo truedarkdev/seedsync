@@ -5,13 +5,18 @@ from __future__ import annotations
 import errno
 import os
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Literal
 
 from . import collision_claim, placement_publication, retirement_journal
 from .collision_claim import CollisionClaim, Signature
 from .placement_artifacts import staging_artifacts_present
 from .scan.authority import ScanToken
 from .storage_geometry import safe_local_candidate
+
+if TYPE_CHECKING:
+    from .model_builder import ModelBuilder
+    from .queue_admission import QueueCollisionObservation
+    from .queue_retry import DeferredQueueIntent
 
 
 RemoteIdentity = tuple[str, int | None, int | None]
@@ -26,6 +31,19 @@ class CollisionLeafReaders:
     staging: str
     final: str
     remote_identity: Callable[[str], RemoteIdentity]
+
+    @classmethod
+    def bind(cls, model: ModelBuilder, resolved: tuple[str, str, str, str], authority: set[str | None],
+             file_id: str, name: str, pair_id: str | None) -> CollisionLeafReaders:
+        reconciled = frozenset(authority)
+
+        def remote_identity(leaf: str) -> RemoteIdentity:
+            if leaf:
+                return model.get_queue_collision_source_identity(file_id, leaf, reconciled)
+            identity = model.get_remote_resume_source_identity(name, pair_id) if pair_id in reconciled else None
+            return ("file", identity[0], identity[1] * 1_000_000_000) if identity is not None else ("unknown", None, None)
+
+        return cls(resolved[2], resolved[3], remote_identity)
 
     def paths(self, relative: str) -> tuple[str, str] | None:
         if relative == "":
@@ -48,6 +66,28 @@ class CollisionLeaf:
     source: Signature
     destination: Signature
     remote: RemoteIdentity
+
+
+CollisionPreflight = tuple[Literal["clear", "reject", "rescan", "wait", "advance"], str]
+
+
+def decide_collision_preflight(observation: QueueCollisionObservation, file_id: str, is_directory: bool,
+                               intent: DeferredQueueIntent | None, comparing: bool) -> CollisionPreflight:
+    """Decide what the current selected model observation permits after private claims are checked."""
+    if observation.verified_file_id != file_id:
+        return "reject", "collision_authority_unknown"
+    if intent is not None and intent.file_id != file_id:
+        return "reject", "collision_claim_identity_unknown"
+    attempts = intent.scoped_rescan_attempts if intent is not None else 0
+    if not observation.unresolved:
+        if intent is None or intent.phase != "collision":
+            return "clear", "no_unresolved_collision"
+        return ("reject", "collision_authority_stale") if attempts >= 1 else ("rescan", "collision_state_rescan_required")
+    if comparing:
+        return "wait", "comparison_pending"
+    if observation.terminalizable or (attempts >= 1 and is_directory):
+        return "advance", ""
+    return ("rescan", "collision_scan_not_terminalizable") if attempts < 1 else ("reject", "collision_not_terminalizable")
 
 
 @dataclass
@@ -76,13 +116,30 @@ class QueueCollisionBatch:
             token == self.token if self.fingerprint is None else fingerprint == self.fingerprint
         )
 
-    def candidate_for_mount_check(
-            self, readers: CollisionLeafReaders, token: ScanToken, fingerprint: str | None = None,
-    ) -> CollisionLeaf:
-        """Only for preparing the first claim. Selection still requires a fresh proof."""
-        if self.mounts_before_first_claim != (readers.staging, readers.final) or not self.accepts_remote(token, fingerprint):
-            raise CollisionRefusal("collision_authority_stale")
-        return self.leaves[0]
+    @classmethod
+    def advance(cls, intent: DeferredQueueIntent, readers: CollisionLeafReaders, token: ScanToken,
+                inventory: Callable[[], object] | None, limit: int, trace: CollisionLeafTrace, *,
+                fingerprint: str | None = None, claim: CollisionClaim | None = None,
+                ) -> tuple[QueueCollisionBatch, CollisionLeaf | None]:
+        """Open or resume the exact batch. An exhausted batch needs a scan successor."""
+        if claim is not None and (claim.file_id, claim.pair_id) != (intent.file_id, intent.path_pair_id):
+            trace.gate = "claim_owner"
+            raise CollisionRefusal("collision_claim_identity_unknown")
+        batch = intent.collision_leaf_batch
+        if batch is None:
+            trace.gate = "snapshot"
+            batch = cls.capture(readers, inventory() if inventory is not None else ("",), token, limit,
+                                collision_claim.COMPARE_MAX_BYTES, trace, fingerprint=fingerprint, claim=claim)
+            intent.collision_leaf_batch = batch
+            # Cleanup needs a successor beyond the earlier classification scan.
+            intent.reset_for_collision()
+        if claim is None and batch.mounts_before_first_claim is not None:
+            # The worker's mount check is followed by select() with fresh authority.
+            if batch._mount_roots != (readers.staging, readers.final) or not batch.accepts_remote(token, fingerprint):
+                raise CollisionRefusal("collision_authority_stale")
+            return batch, batch.leaves[0]
+        leaf = batch.select(readers, token, (intent.file_id, intent.path_pair_id), claim, trace, fingerprint=fingerprint)
+        return batch, leaf
 
     @classmethod
     def capture(

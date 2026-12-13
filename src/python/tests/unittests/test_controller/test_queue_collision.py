@@ -1,11 +1,17 @@
 import logging
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from controller import collision_claim, placement_publication, queue_collision
-from controller.queue_collision import CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch
+from controller.command import Command
+from controller.queue_admission import QueueCollisionObservation
+from controller.queue_collision import (
+    CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, decide_collision_preflight,
+)
+from controller.queue_retry import DeferredQueueIntent
 
 
 TOKEN = ("test-scan", 1)
@@ -169,3 +175,56 @@ def test_revalidated_leaf_must_be_owned_by_the_exact_claim(twins):
     with pytest.raises(CollisionRefusal, match="collision_claim_identity_unknown"):
         batch.select(readers, TOKEN, ("sibling", OWNER[1]), claim, trace)
     assert batch.index == 0
+
+
+def test_advance_captures_one_inventory_and_changes_current_leaf_only_after_settlement(twins):
+    staging, _, _, readers = twins
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, OWNER[0]), *OWNER, phase="rescan",
+                                 rescan_generations=(("local", 2), TOKEN), scoped_rescan_attempts=1)
+    inventory = Mock(return_value=NAMES)
+    trace = CollisionLeafTrace()
+    batch, first = QueueCollisionBatch.advance(intent, readers, TOKEN, inventory, 2, trace, fingerprint="root")
+    assert first.relative == NAMES[0] and batch.mounts_before_first_claim is not None
+    assert intent.phase == "collision" and intent.rescan_generations is None
+    assert intent.scoped_rescan_attempts == 1
+    (staging / NAMES[0]).unlink()
+    batch.settle("equal", 0)
+    later, second = QueueCollisionBatch.advance(intent, readers, (TOKEN[0], 2), inventory, 2, trace, fingerprint="root")
+    assert later is batch and second.relative == NAMES[1] and batch.mounts_before_first_claim is None
+    inventory.assert_called_once_with()
+    with pytest.raises(CollisionRefusal, match="collision_authority_stale"):
+        QueueCollisionBatch.advance(intent, readers, (TOKEN[0], 3), inventory, 2, trace, fingerprint="changed")
+
+
+def test_advance_refuses_foreign_claim_before_inventory_or_physical_reads(twins):
+    _, _, _, readers = twins
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, OWNER[0]), *OWNER)
+    inventory = Mock(side_effect=AssertionError("foreign claim must fail before reading inventory"))
+    claim = collision_claim.CollisionClaim("original", "private", "destination", None, None, OWNER[1], "other-file")
+    with pytest.raises(CollisionRefusal, match="collision_claim_identity_unknown"):
+        QueueCollisionBatch.advance(intent, readers, TOKEN, inventory, 2, CollisionLeafTrace(), claim=claim)
+    assert intent.collision_leaf_batch is None
+    inventory.assert_not_called()
+
+
+@pytest.mark.parametrize("observed,attempts,directory,comparing,expected", [
+    (QueueCollisionObservation("absent", verified_file_id="other"), 0, True, False, ("reject", "collision_authority_unknown")),
+    (QueueCollisionObservation("absent", verified_file_id=OWNER[0]), 0, True, False, ("rescan", "collision_state_rescan_required")),
+    (QueueCollisionObservation("absent", verified_file_id=OWNER[0]), 1, True, False, ("reject", "collision_authority_stale")),
+    (QueueCollisionObservation("present", True, True, OWNER[0]), 0, False, True, ("wait", "comparison_pending")),
+    (QueueCollisionObservation("present", True, True, OWNER[0]), 0, False, False, ("advance", "")),
+    (QueueCollisionObservation("present", True, False, OWNER[0]), 0, True, False, ("rescan", "collision_scan_not_terminalizable")),
+    (QueueCollisionObservation("present", True, False, OWNER[0]), 1, True, False, ("advance", "")),
+    (QueueCollisionObservation("present", True, False, OWNER[0]), 1, False, False, ("reject", "collision_not_terminalizable")),
+])
+def test_collision_preflight_uses_verified_model_and_retained_wait_state(observed, attempts, directory, comparing, expected):
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, OWNER[0]), *OWNER, scoped_rescan_attempts=attempts)
+    assert decide_collision_preflight(observed, OWNER[0], directory, intent, comparing) == expected
+
+
+def test_collision_preflight_refuses_a_retained_intent_for_another_canonical_file():
+    observation = QueueCollisionObservation("present", True, True, OWNER[0])
+    other_intent = DeferredQueueIntent(Command(Command.Action.QUEUE, "other"), "other", OWNER[1])
+    assert decide_collision_preflight(observation, OWNER[0], False, other_intent, False) == (
+        "reject", "collision_claim_identity_unknown",
+    )

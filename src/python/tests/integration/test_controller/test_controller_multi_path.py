@@ -228,6 +228,12 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_duplicate_queue_joins_held_collision_mount_walk_for_one_native_send(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", duplicate=True)
 
+    def test_queue_collision_mount_walk_records_preflight_without_changing_send(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", trace_mode="enabled")
+
+    def test_duplicate_queue_collision_mount_walk_survives_raising_preflight_trace(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", duplicate=True, trace_mode="raising")
+
     def test_queue_child_collision_mount_walk_rejoins_for_one_native_send(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", child=True)
 
@@ -256,7 +262,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", cross_device=True)
 
     def _exercise_queue_collision_mount_walk(self, peer_pair, outcome, *, cross_device=False, child=False,
-                                             terminalizable=False, name="collision-root", duplicate=False):
+                                             terminalizable=False, name="collision-root", duplicate=False, trace_mode=None):
         pair, peer_name = self.movies_pair_id if peer_pair is not None else None, "independent-root"
         leaf_name = "retained.bin"
         selected = f"{name}/{leaf_name}" if child else name
@@ -275,6 +281,25 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.num_max_parallel_downloads = 2
         self.context.config.lftp.num_max_connections_per_dir_file = 1
         self.context.config.controller.interval_ms_remote_scan = 10_000
+        trace = None
+        trace_attempts = []
+        if trace_mode is not None:
+            trace = BreadcrumbTraceCollector(
+                lambda: True, max_entries=256, policy={"default": "off", "rules": {"queue.readiness": "info"}},
+            )
+            self.context.breadcrumb_trace = trace
+            self.addCleanup(trace.close)
+            record = trace.record
+            selected_correlation = f"fractional-mtime:{opaque_trace_correlation(selected_id)}"
+
+            def record_preflight(source, message, details, **envelope):
+                if message == "queue_preflight_outcome" and envelope["corr_id"] == selected_correlation:
+                    trace_attempts.append(details)
+                    if trace_mode == "raising":
+                        raise RuntimeError("selected collision trace sink")
+                return record(source, message, details, **envelope)
+
+            self.enterContext(patch.object(trace, "record", side_effect=record_preflight))
         self.controller = owner = Controller(self.context, self.controller_persist)
         stage = Path(owner._Controller__get_staging_path(pair), name, leaf_name)
         source = Path(self.remote_movies, name, stage.name)
@@ -514,6 +539,12 @@ class TestControllerMultiPath(unittest.TestCase):
             if outcome == "stale-final":
                 self.assertEqual(retained, stage.with_name("sibling.bin").read_bytes())
         self.assertFalse(list(stage.parent.glob(".seedsync-retire-*")))
+        if trace is not None:
+            self.assertTrue(any(event["reason"] == "collision_equal_scoped_rescan" for event in trace_attempts))
+            events = trace.query_events(category="queue.readiness", stage="queue_readiness", limit=256)["events"]
+            selected_events = [event for event in events if event["message"] == "queue_preflight_outcome" and
+                               event["corr_id"] == selected_correlation]
+            self.assertEqual(trace_mode == "enabled", bool(selected_events))
 
     def test_admitted_stop_commits_restart_revocation_before_native_kill_without_holding_peer(self):
         self._exercise_ordered_folder_stop("accepted")

@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from . import collision_claim, directory_merge
 from .collision_claim import CollisionClaim
+from .model_query import model_scope_id, scoped_file_path
 from .placement_observation import _MoveMutationOutcome, _MoveMutationTracker
 from .retry_move import RetryCollisionSettlement
-from .storage_geometry import local_path_pairs_overlap
+from .storage_geometry import local_path_pairs_overlap, path_is_within
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -121,6 +122,30 @@ class CollisionWork:
         if isinstance(scope, QueueCollisionTerminal) and scope.intent is intent:
             return True
         return (future := self.comparison) is not None and not future.done()
+
+    def match_queue_claim(self, intent: DeferredQueueIntent, resolve_paths: Callable[
+            [str, str | None], tuple[str, str, str, str] | None,
+    ]) -> bool | None:
+        """Bind private claim custody to the exact selected Queue namespace."""
+        claim = self.claim
+        if claim is None:
+            future = self.comparison
+            return None if future is not None and not future.done() else False
+        if not isinstance(claim, CollisionClaim) or not isinstance(claim.file_id, str):
+            return None
+        pair_id = intent.path_pair_id
+        if (pair_id is None or claim.pair_id is None) and claim is not intent.prepared_collision_claim:
+            return None
+        if (claim.file_id, claim.pair_id) != (intent.file_id, pair_id):
+            return False
+        try:
+            name = scoped_file_path(model_scope_id(pair_id), intent.file_id)
+            resolved = resolve_paths(name, pair_id)
+        except Exception:
+            return None
+        if resolved is None:
+            return None
+        return path_is_within(claim.original, resolved[2]) and path_is_within(claim.destination, resolved[3])
 
     def idle(self) -> bool:
         scope = getattr(self.settlement, "scope", None)

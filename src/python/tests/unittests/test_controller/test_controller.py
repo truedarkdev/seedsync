@@ -8987,16 +8987,18 @@ class TestController(unittest.TestCase):
         nested_file_id = ModelFile.build_file_id("sample-directory/same.bin", file.path_pair_id)
         nested_command = Controller.Command(Controller.Command.Action.QUEUE, nested_file_id)
         nested_intent = DeferredQueueIntent(nested_command, nested_file_id, file.path_pair_id)
+        resolve = self.controller._Controller__resolve_safe_final_move_paths
+        collisions = self.controller._collisions
 
         try:
-            self.assertTrue(self.controller._Controller__deferred_collision_claim_match(root_intent))
-            self.assertFalse(self.controller._Controller__deferred_collision_claim_match(nested_intent))
+            self.assertTrue(collisions.match_queue_claim(root_intent, resolve))
+            self.assertFalse(collisions.match_queue_claim(nested_intent, resolve))
 
             self.controller._collisions.claim = collision_claim.CollisionClaim(
                 original, claimed, os.path.join(temp_dir.name, "final", "sample-directory", "same.bin"),
                 None, sidecar, file.path_pair_id, None,
             )
-            self.assertIsNone(self.controller._Controller__deferred_collision_claim_match(root_intent))
+            self.assertIsNone(collisions.match_queue_claim(root_intent, resolve))
             self.assertIs(DeferredQueueRetirement.BLOCKED,
                           self.controller._Controller__cancel_matching_deferred_collision_claim(root_intent))
         finally:
@@ -20165,9 +20167,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = {
             file.file_id,
         }
-        self.controller._Controller__queue_collision_leaf_batch = (
-            lambda _file, intent: self.controller._Controller__queue_collision_rescan(intent, "collision_equal_scoped_rescan")
-        )
+        def finish_collision(_file, intent):
+            self.assertTrue(self.controller._Controller__queue_scoped_rescan(intent))
+            return "deferred", "collision_equal_scoped_rescan", intent
+
+        self.controller._Controller__queue_collision_leaf_batch = finish_collision
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         command.add_callback(callback)
@@ -21795,7 +21799,7 @@ class TestController(unittest.TestCase):
         claim = self.controller._collisions.claim
         self.assertEqual(root.file_id, claim[6])
         wrong_intent = DeferredQueueIntent(intent.command, root.file_id, "pair-b")
-        self.assertFalse(self.controller._Controller__deferred_collision_claim_match(wrong_intent))
+        self.assertFalse(self.controller._collisions.match_queue_claim(wrong_intent, self.controller._Controller__resolve_safe_final_move_paths))
         self.controller._collisions.comparison.result(timeout=5)
         self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
@@ -22517,7 +22521,7 @@ class TestController(unittest.TestCase):
             retry = Controller.Command(Controller.Command.Action.STOP, file.file_id)
             retry.add_callback(retry_callback)
             self.controller.queue_command(retry)
-            with patch.object(self.controller, "_Controller__deferred_collision_claim_match", return_value=None):
+            with patch.object(self.controller._collisions, "match_queue_claim", return_value=None):
                 self.controller._Controller__process_commands()
             retry_callback.on_failure.assert_called_once_with("Queue stop is waiting for collision cleanup", 409)
 
