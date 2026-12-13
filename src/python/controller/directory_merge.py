@@ -6,26 +6,29 @@ import errno
 import os
 import stat
 import sys
+from dataclasses import dataclass
 from logging import Logger
+from typing import Callable
 
 from . import collision_claim
+from .placement_artifacts import StagingArtifactScope
 from .placement_namespace import PRIVATE_COLLISION_ARTIFACT, file_stamp
 from .placement_observation import _MoveMutationTracker
-from .storage_geometry import path_is_within
+from .storage_geometry import linux_mountinfo_roots, path_is_within, retry_root_layout_is_disjoint
 
 
 _MAX_REUSED_NAMES = 1024
 
 
-def safe_existing_directory(path: str) -> bool:
+def safe_existing_directory(path: str, identity: tuple[int, ...] | None = None) -> bool:
     try:
-        mode = os.lstat(path).st_mode
+        info = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISDIR(mode)
+    return stat.S_ISDIR(info.st_mode) and (identity is None or (info.st_dev, info.st_ino) == identity)
 
 
-def safe_merge_child(parent: str, name: str) -> str | None:
+def safe_merge_child(parent: str, name: str, identity: tuple[int, ...] | None = None) -> str | None:
     """Resolve one immediate child under a currently ordinary directory."""
     if not name or name in (".", "..") or os.sep in name or (os.altsep and os.altsep in name):
         return None
@@ -33,7 +36,7 @@ def safe_merge_child(parent: str, name: str) -> str | None:
         candidate = os.path.normpath(os.path.join(parent, name))
         root = os.path.abspath(parent)
         if os.path.normcase(os.path.commonpath([root, candidate])) == os.path.normcase(root) and \
-                safe_existing_directory(parent):
+                safe_existing_directory(parent, identity):
             return candidate
     except (OSError, ValueError):
         pass
@@ -46,6 +49,78 @@ def _directory_stamp(path: str) -> tuple[int, ...] | None:
     except OSError:
         return None
     return file_stamp(info) if stat.S_ISDIR(info.st_mode) and info.st_ino else None
+
+
+@dataclass(frozen=True)
+class FlatMergeScope:
+    source: str
+    final: str
+    staging_root: str
+    final_root: str
+    peer_roots: tuple[str | None, ...]
+
+    def layout_is_disjoint(self) -> bool:
+        try:
+            mounts = linux_mountinfo_roots()
+        except (OSError, ValueError):
+            return False
+        return retry_root_layout_is_disjoint(
+            os.path.basename(self.source), self.staging_root, self.final_root, self.peer_roots, mounts,
+        )
+
+
+@dataclass(frozen=True)
+class FlatMergePreflight:
+    scope: FlatMergeScope
+    source_stamp: tuple[int, ...]
+    final_stamp: tuple[int, ...]
+    children: tuple[str, ...]
+
+    def is_current(self) -> bool:
+        return (self.scope.layout_is_disjoint() and _directory_stamp(self.scope.source) == self.source_stamp
+                and _directory_stamp(self.scope.final) == self.final_stamp)
+
+    def parents_are_current(self) -> bool:
+        return (safe_existing_directory(self.scope.source, self.source_stamp[:2]) and
+                safe_existing_directory(self.scope.final, self.final_stamp[:2]))
+
+
+def read_flat_merge_preflight(
+        scope: FlatMergeScope, artifacts: StagingArtifactScope, cancelled: Callable[[], bool],
+) -> FlatMergePreflight | None:
+    """Observe bounded, collision-free regular children and their split roots."""
+    if not scope.layout_is_disjoint():
+        return None
+    source_stamp, final_stamp = _directory_stamp(scope.source), _directory_stamp(scope.final)
+    if source_stamp is None or final_stamp is None:
+        raise OSError(errno.EAGAIN, "merge roots changed")
+    staging_root = os.path.realpath(scope.staging_root)
+
+    def entries(path: str, stage: bool) -> set[str] | None:
+        names = set()
+        with os.scandir(path) as children:
+            for entry in children:
+                if cancelled():
+                    raise OSError(errno.EAGAIN, "merge preflight superseded")
+                if len(names) >= _MAX_REUSED_NAMES or PRIVATE_COLLISION_ARTIFACT.fullmatch(entry.name):
+                    return None
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    return None
+                if stage:
+                    artifacts.check_entry(entry.path, info, staging_root)
+                names.add(entry.name)
+        return names
+
+    staged = entries(scope.source, True)
+    if staged is None:
+        return None
+    final = entries(scope.final, False)
+    if final is None or not staged.isdisjoint(final):
+        return None
+    if cancelled():
+        raise OSError(errno.EAGAIN, "merge preflight superseded")
+    return FlatMergePreflight(scope, source_stamp, final_stamp, tuple(sorted(staged)))
 
 
 def has_required_source(paths: set[str] | None, scope: str, *, missing: bool = False) -> bool:

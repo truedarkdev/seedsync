@@ -3280,6 +3280,7 @@ class _AutomaticMoveBoundary:
         self.__file = file
         self.__trace = partial(self.__record, updater, file.file_id, poll_correlation)
         self.__requires_pending_regular = require_pending_regular
+        self.__merge_namespace: Callable[[], bool] | None = None
         self.native_only = native_only
         self.publication_scope: Optional[MovePublicationScope] = None
         self.final_publication: Optional[FinalPublicationReceipt] = None
@@ -3380,12 +3381,16 @@ class _AutomaticMoveBoundary:
             return None
         return CopyRecoverySource(published.job_identity, self.__file.remote_size, self.__file.remote_modified_timestamp)
 
+    def bind_merge_namespace(self, current: Callable[[], bool]) -> None:
+        self.__merge_namespace = current
+
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
         try:
             denial = self.__publication_gate.publish(
                 operation, capture_authority=self.__capture_authority, require_regular_proof=self.__requires_pending_regular,
                 fence_bound=self.publication_scope is not None,
                 prepared_source_current=self.copy_placement.prepared_source_current,
+                namespace_current=self.__merge_namespace,
             )
         except BaseException:
             self.__trace("prepublish_gate", "failed", "publication_failed")

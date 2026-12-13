@@ -96,10 +96,15 @@ class MoveCopyAttempt:
             self, binding: tuple[object, ...],
             read: Callable[[Callable[[], bool]], retirement_journal.PreparedCopyRecovery | None],
     ) -> Future[retirement_journal.PreparedCopyRecovery | None] | None:
-        def scoped_read(cancelled: Callable[[], bool]) -> retirement_journal.PreparedCopyRecovery | None:
+        return self.check_placement_read(("copy-recovery", *binding), read)
+
+    def check_placement_read(
+            self, binding: tuple[object, ...], read: Callable[[Callable[[], bool]], _ChildResult],
+    ) -> Future[_ChildResult] | None:
+        def scoped_read(cancelled: Callable[[], bool]) -> _ChildResult:
             return read(lambda: cancelled() or not self._current())
 
-        return self._lane.check_copy_recovery(self._target, binding, scoped_read) if self._current() else None
+        return self._lane.check_placement_read(self._target, binding, scoped_read) if self._current() else None
 
     def clear_native_child_intent(self, clear: Callable[[], _ChildResult]) -> Future[_ChildResult] | None:
         # A refreshed pair may no longer admit publication. Its existing lane
@@ -164,6 +169,12 @@ class AutomaticCopyPlacement:
 
     def directory_recovery_attempt(self) -> MoveCopyAttempt | None:
         return self._attempt if self._directory else None
+
+    def check_merge_preflight(
+        self, binding: tuple[object, ...], read: Callable[[Callable[[], bool]], _ChildResult],
+    ) -> Future[_ChildResult] | None:
+        assert self._attempt is not None
+        return self._attempt.check_placement_read(("merge-preflight", *self._binding, *binding), read)
 
     def active_scratch_directory(self) -> str | None:
         return self._attempt.scratch_directory() if self._attempt is not None else None

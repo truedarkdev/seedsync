@@ -112,7 +112,8 @@ class AutomaticPublicationGate:
 
     def publish(self, operation: Callable[[], object], *, capture_authority: Callable[[], AutomaticPlacementAuthority],
                 require_regular_proof: bool, fence_bound: bool,
-                prepared_source_current: Callable[[], bool] | None) -> AutomaticPublicationDenial | None:
+                prepared_source_current: Callable[[], bool] | None,
+                namespace_current: Callable[[], bool] | None = None) -> AutomaticPublicationDenial | None:
         original = self._original
         proof = original.regular_proof
         if require_regular_proof and (not fence_bound or proof is None):
@@ -136,6 +137,8 @@ class AutomaticPublicationGate:
             with self._controls() as controls:
                 if controls.stopped(self._name, self._scope.pair_id) or controls.blocks_automatic(self._scope):
                     return AutomaticPublicationDenial("stop_or_delete_pending")
+                if namespace_current is not None and not namespace_current():
+                    return AutomaticPublicationDenial("stale_authority")
                 if prepared_source_current is not None and not prepared_source_current():
                     return AutomaticPublicationDenial("stale_authority")
                 if require_regular_proof and proof is not None:

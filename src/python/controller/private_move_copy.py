@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import AbstractSet, Callable, Optional, TypeVar
+from typing import AbstractSet, Callable, Optional, TypeVar, cast
 import errno
 import hashlib
 import json
@@ -19,7 +19,6 @@ import stat
 import tempfile
 
 from .placement_manifest import TreeManifest, publication_tree_identity, publication_tree_manifest
-from .retirement_journal import PreparedCopyRecovery
 
 try:
     import fcntl
@@ -113,9 +112,9 @@ class PreparedMoveCopy:
 
 
 @dataclass
-class _CopyRecoveryCheck:
+class _PlacementRead:
     key: tuple[object, ...]
-    future: Future[PreparedCopyRecovery | None] | None
+    future: Future[object] | None
     cancelled: Event
     notified: bool = False
 
@@ -140,7 +139,7 @@ class PrivateMoveCopy:
         self._lock = Lock()
         self._copy: Optional[_Copy] = None
         self._native_child: tuple[str, Thread] | None = None
-        self._copy_recovery: _CopyRecoveryCheck | None = None
+        self._placement_read: _PlacementRead | None = None
         self._failures: dict[str, _FailedCopy] = {}
         self._closing = False
         self._cleanup_blocked = False
@@ -198,16 +197,16 @@ class PrivateMoveCopy:
             raise
         return future
 
-    def check_copy_recovery(
+    def check_placement_read(
             self, target: str, binding: tuple[object, ...],
-            read: Callable[[Callable[[], bool]], PreparedCopyRecovery | None],
-    ) -> Future[PreparedCopyRecovery | None] | None:
+            read: Callable[[Callable[[], bool]], _ChildResult],
+    ) -> Future[_ChildResult] | None:
         """Retain one matching result between serialized Controller turns."""
         key = (target, *binding)
         with self._lock:
             if self._closing:
                 return None
-            pending = self._copy_recovery
+            pending = self._placement_read
             if pending is not None:
                 if pending.key[0] != target:
                     return None
@@ -215,18 +214,18 @@ class PrivateMoveCopy:
                     if not pending.future.done():
                         return None
                     if pending.key == key:
-                        self._copy_recovery = None
-                        return pending.future
-                self._copy_recovery = None
+                        self._placement_read = None
+                        return cast(Future[_ChildResult], pending.future)
+                self._placement_read = None
             cancelled = Event()
             future = self._run_native_child_locked(target, lambda: read(cancelled.is_set))
-            self._copy_recovery = _CopyRecoveryCheck(key, future, cancelled)
+            self._placement_read = _PlacementRead(key, cast(Future[object] | None, future), cancelled)
         return None
 
-    def _cancel_copy_recovery_locked(self) -> None:
-        if self._copy_recovery is not None:
-            self._copy_recovery.cancelled.set()
-            self._copy_recovery = None
+    def _cancel_placement_read_locked(self) -> None:
+        if self._placement_read is not None:
+            self._placement_read.cancelled.set()
+            self._placement_read = None
 
     def _lease(self) -> Optional[int]:
         assert fcntl is not None
@@ -734,12 +733,12 @@ class PrivateMoveCopy:
 
     def take_ready_signal(self, target: str) -> bool:
         with self._lock:
-            recovery = self._copy_recovery
-            if recovery is not None and recovery.key[0] == target and not recovery.notified:
-                ready = (recovery.future.done() if recovery.future is not None
+            placement = self._placement_read
+            if placement is not None and placement.key[0] == target and not placement.notified:
+                ready = (placement.future.done() if placement.future is not None
                          else self._native_child is None and self._copy is None)
                 if ready:
-                    recovery.notified = True
+                    placement.notified = True
                     return True
             failure = self._failures.get(target)
             if failure is not None and not failure.notified:
@@ -777,15 +776,15 @@ class PrivateMoveCopy:
     def discard(self, target: str) -> None:
         with self._lock:
             self._failures.pop(target, None)
-            if self._copy_recovery is not None and self._copy_recovery.key[0] == target:
-                self._cancel_copy_recovery_locked()
+            if self._placement_read is not None and self._placement_read.key[0] == target:
+                self._cancel_placement_read_locked()
             if self._copy is not None and self._copy.target == target:
                 self._discard_locked(self._copy)
 
     def drop_unowned(self, owned: set[str]) -> None:
         with self._lock:
-            if self._copy_recovery is not None and self._copy_recovery.key[0] not in owned:
-                self._cancel_copy_recovery_locked()
+            if self._placement_read is not None and self._placement_read.key[0] not in owned:
+                self._cancel_placement_read_locked()
             for target in self._failures.keys() - owned:
                 del self._failures[target]
             job = self._copy
@@ -795,7 +794,7 @@ class PrivateMoveCopy:
     def close(self) -> None:
         with self._lock:
             self._closing = True
-            self._cancel_copy_recovery_locked()
+            self._cancel_placement_read_locked()
             self._failures.clear()
             job = self._copy
             if job is not None:
