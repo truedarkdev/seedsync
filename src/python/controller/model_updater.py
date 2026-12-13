@@ -139,6 +139,7 @@ from .scan.intake import (
     current_pair_scan_cohort, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
+from .scan.active_demand import ActiveScanDemand
 from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
 from .scan.reconciliation_trace import record_reconciliation
 from .scan.authority_trace import (
@@ -3372,10 +3373,6 @@ def _merge_targeted_legacy_scan_files(
 class ModelUpdater:
     """Runs the per-tick model update loop for a controller instance."""
 
-    # LFTP persists pget checkpoints every two seconds. Keep the active
-    # scanner responsive to that cadence without changing the user's normal
-    # scan interval or waking it on every controller tick.
-    _ACTIVE_SCAN_FORCE_INTERVAL = timedelta(seconds=2)
     _COMPLETION_GATE_TRACE_SIGNATURE_LIMIT = 64
     # Allow a few ordinary controller health ticks without scheduling scans.
     _REMOTE_OVERLAY_RECHECK_SECONDS = 30.0
@@ -3389,6 +3386,8 @@ class ModelUpdater:
         if not isinstance(controller, (ControllerType, SimpleNamespace)):
             raise TypeError("ModelUpdater requires the controller core runtime boundary")
         self._controller = cast(ControllerType, controller)
+        if not hasattr(controller, "_active_demand"):
+            self._controller._active_demand = ActiveScanDemand()
         _ensure_progressive_scan_state(self._controller, "local")
         # Diagnostic-only dedupe. Correlations are opaque and this cache never
         # participates in completion, scan, or model authority.
@@ -5503,102 +5502,15 @@ class ModelUpdater:
         latest_active_scan: object = None,
         now: Optional[datetime] = None,
     ) -> None:
-        """Wake the active scanner while a running transfer lacks its stop sidecar.
-
-        The configured active-scan interval can be deliberately large. A
-        newly running regular file still needs a bounded opportunity to expose
-        its pget checkpoint, so retry at the same cadence as lftp's
-        ``pget:save-status`` snapshots. Once the scan reports readiness (or the
-        transfer is no longer active), the retry state is discarded.
-        """
         controller = self._controller
-        transfer_backend = getattr(controller, "_Controller__lftp", None)
-        if getattr(transfer_backend, "backend_name", "lftp") == "rclone":
-            # Rclone has no lftp pget status sidecar; checkpoint wakeups are
-            # inapplicable and would otherwise become an endless retry loop.
-            controller._Controller__active_scan_force_file_ids = set()
-            controller._Controller__active_scan_ready_file_ids = set()
-            controller._Controller__next_active_scan_force_at = None
-            return
-        active_ids = {
-            ModelFile.build_file_id(name, path_pair_id)
-            for name, path_pair_id, _ in active_file_names
+        # Rclone never writes LFTP pget checkpoints.
+        backend = getattr(controller, "_Controller__lftp", None)
+        active = set() if getattr(backend, "backend_name", "lftp") == "rclone" else {
+            ModelFile.build_file_id(name, pair) for name, pair, _ in active_file_names
         }
-        pending_ids = getattr(controller, "_Controller__active_scan_force_file_ids", None)
-        if not isinstance(pending_ids, set):
-            pending_ids = set()
-            controller._Controller__active_scan_force_file_ids = pending_ids
-
-        ready_ids = getattr(controller, "_Controller__active_scan_ready_file_ids", None)
-        if not isinstance(ready_ids, set):
-            ready_ids = set()
-            controller._Controller__active_scan_ready_file_ids = ready_ids
-        ready_ids.intersection_update(active_ids)
-
-        active_scan_failed = latest_active_scan is not None and bool(
-            getattr(latest_active_scan, "failed", False)
-        )
-        healthy_observed_ids: set[str] = set()
-        if active_scan_failed:
-            # Recoverable/partial scans are not authoritative evidence for a
-            # checkpoint. Invalidate current active readiness and retry after
-            # the bounded cadence instead of trusting stale sidecar state.
-            ready_ids.difference_update(active_ids)
-        elif latest_active_scan is not None:
-            observed_ids = {
-                ModelFile.build_file_id(
-                    scanned_file.name,
-                    getattr(scanned_file, "path_pair_id", None),
-                )
-                for scanned_file in getattr(latest_active_scan, "files", []) or []
-            } & active_ids
-            healthy_observed_ids = observed_ids
-            # A missing active scan result means the sidecar/path is not
-            # currently observable; do not retain a stale stop-ready gate.
-            ready_ids.intersection_update(observed_ids)
-            for scanned_file in getattr(latest_active_scan, "files", []) or []:
-                file_id = ModelFile.build_file_id(
-                    scanned_file.name,
-                    getattr(scanned_file, "path_pair_id", None),
-                )
-                if file_id not in active_ids:
-                    continue
-                if getattr(scanned_file, "is_dir", False) or getattr(
-                    scanned_file, "status_sidecar_ready", False
-                ):
-                    ready_ids.add(file_id)
-                else:
-                    ready_ids.discard(file_id)
-
-        # Directory transfers are stoppable without a pget sidecar. Apply
-        # this invariant after scan-result invalidation so failed scans do not
-        # turn directories into pointless checkpoint retries.
-        current_model = getattr(controller, "_Controller__model", None)
-        if current_model is not None:
-            for file_id in active_ids:
-                if file_id in healthy_observed_ids:
-                    continue
-                try:
-                    model_file = current_model.get_file(file_id)
-                except (AttributeError, ModelError):
-                    continue
-                if isinstance(model_file, ModelFile) and model_file.is_dir:
-                    ready_ids.add(file_id)
-
-        pending_ids.clear()
-        pending_ids.update(active_ids - ready_ids)
-        if not pending_ids:
-            controller._Controller__next_active_scan_force_at = None
-            return
-
-        current_time = now if now is not None else datetime.now()
-        next_force_at = getattr(controller, "_Controller__next_active_scan_force_at", None)
-        if next_force_at is not None and current_time < next_force_at:
-            return
-
-        controller._Controller__active_scan_process.force_scan()
-        controller._Controller__next_active_scan_force_at = (
-            current_time + self._ACTIVE_SCAN_FORCE_INTERVAL
+        controller._active_demand.check_stoppability(
+            active, latest_active_scan if active else None, getattr(controller, "_Controller__model", None),
+            lambda: controller._Controller__active_scan_process.force_scan(), now or datetime.now(),
         )
 
     def update(self) -> None:
@@ -5999,10 +5911,6 @@ class ModelUpdater:
             controller._Controller__pending_completion_file_names = set()
         if not hasattr(controller, "_Controller__pending_completion_authority_rebuild_ids"):
             controller._Controller__pending_completion_authority_rebuild_ids = set()
-        if not hasattr(controller, "_Controller__active_scan_lftp_roots_awaiting"):
-            controller._Controller__active_scan_lftp_roots_awaiting = set()
-        if not hasattr(controller, "_Controller__active_scan_lftp_roots_seen"):
-            controller._Controller__active_scan_lftp_roots_seen = set()
         if not hasattr(controller, "_Controller__successful_final_move_handoff_file_ids"):
             controller._Controller__successful_final_move_handoff_file_ids = set()
         if not hasattr(controller, "_Controller__current_process_final_publication_file_ids"):
@@ -6018,12 +5926,6 @@ class ModelUpdater:
         controller._Controller__pending_completion_authority_rebuild_ids.intersection_update(
             pending_completion_ids
         )
-        if not hasattr(controller, "_Controller__active_scan_force_file_ids"):
-            controller._Controller__active_scan_force_file_ids = set()
-        if not hasattr(controller, "_Controller__active_scan_ready_file_ids"):
-            controller._Controller__active_scan_ready_file_ids = set()
-        if not hasattr(controller, "_Controller__next_active_scan_force_at"):
-            controller._Controller__next_active_scan_force_at = None
         if not hasattr(controller, "_root_retries"):
             controller._root_retries = RootMoveRetries()
         if not hasattr(controller, "_Controller__move_attempt_reservations"):
@@ -6089,8 +5991,7 @@ class ModelUpdater:
         if getattr(controller, "_Controller__progressive_scan_session_changed", False):
             controller._Controller__progressive_joint_authoritative = False
             controller._Controller__progressive_joint_first_publication = False
-            controller._Controller__active_scan_lftp_roots_awaiting.clear()
-            controller._Controller__active_scan_lftp_roots_seen.clear()
+            controller._active_demand.await_status()
         joint_reconciler = getattr(controller, "_Controller__progressive_joint_reconciler", None)
         if progressive_mode and not isinstance(joint_reconciler, JointScanReconciler):
             joint_reconciler = JointScanReconciler()
@@ -6352,35 +6253,9 @@ class ModelUpdater:
             except Exception:
                 # Diagnostics must not change the active scan or polling path.
                 pre_poll_active_scan_targets_incomplete = True
-        active_scan_awaiting_lftp_file_ids: set[str] = set()
-        if latest_active_scan is not None and not bool(getattr(latest_active_scan, "failed", False)):
-            active_scan_file_ids = {
-                ModelFile.build_file_id(
-                    active_file.name, getattr(active_file, "path_pair_id", None),
-                )
-                for active_file in getattr(latest_active_scan, "files", ())
-                if isinstance(getattr(active_file, "name", None), str)
-            }
-            active_scan_awaiting_lftp_file_ids = active_scan_file_ids.intersection(
-                controller._Controller__active_scan_lftp_roots_awaiting,
-            )
-            if not active_scan_awaiting_lftp_file_ids:
-                controller._Controller__active_scan_lftp_roots_awaiting.clear()
-                controller._Controller__active_scan_lftp_roots_seen.clear()
-        new_active_scan_lftp_file_ids = active_scan_awaiting_lftp_file_ids.difference(
-            controller._Controller__active_scan_lftp_roots_seen,
+        active_scan_poll_wakeup = controller._active_demand.needs_status(
+            latest_active_scan, idle=status_state.idle_authoritative, retry=status_state.retry_active,
         )
-        if active_scan_awaiting_lftp_file_ids:
-            controller._Controller__active_scan_lftp_roots_seen.intersection_update(
-                active_scan_awaiting_lftp_file_ids,
-            )
-        active_scan_poll_wakeup = (
-            bool(new_active_scan_lftp_file_ids)
-            and status_state.idle_authoritative
-            and not status_state.retry_active
-        )
-        if active_scan_poll_wakeup:
-            controller._Controller__active_scan_lftp_roots_seen.update(active_scan_awaiting_lftp_file_ids)
         take_manual_refresh = getattr(controller, "take_manual_retry_status_refresh", None)
         manual_refresh_due = callable(take_manual_refresh) and take_manual_refresh(now) is True
         request = status_state.request(
@@ -6428,8 +6303,7 @@ class ModelUpdater:
                 and isinstance(source := model_builder.get_remote_source_root(status.file_id), SystemFile)
             } if isinstance(model_builder, ModelBuilder) else {}
             if not lftp_statuses and pre_poll_active_lftp_file_ids:
-                controller._Controller__active_scan_lftp_roots_awaiting = set(pre_poll_active_lftp_file_ids)
-                controller._Controller__active_scan_lftp_roots_seen.clear()
+                controller._active_demand.await_status(pre_poll_active_lftp_file_ids)
 
         if intake.observation.settled:
             accept_display_status = getattr(controller, "_accept_ordinary_stop_display_status", None)

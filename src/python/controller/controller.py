@@ -28,6 +28,7 @@ from dataclasses import dataclass, replace
 from .scan.scanner_process import force_scan_with_caller
 from .scan import dispatch as scan_dispatch, root_proof
 from .scan.authority import external_scan_failure_reason, read_scan_token
+from .scan.active_demand import ActiveScanDemand
 from .scan.queue_intake import admit_scan, handoff_sample
 from .scan.intake import scan_session_token
 from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan, reserve_local_queue
@@ -775,11 +776,7 @@ class Controller:
         self.__startup_validation_error = None
         self.__active_downloading_file_names = []
         self.__active_extracting_file_names = []
-        self.__active_scan_force_file_ids = set()
-        self.__active_scan_ready_file_ids = set()
-        self.__active_scan_lftp_roots_awaiting = set()
-        self.__active_scan_lftp_roots_seen = set()
-        self.__next_active_scan_force_at = None
+        self._active_demand = ActiveScanDemand()
         # Keep completed transfers visible until the model reaches a terminal state.
         self.__prev_downloading_file_names = set()
         self.__pending_completion_file_names = set()
@@ -2608,7 +2605,7 @@ class Controller:
         retry_poll = retry_moves.pending_poll_delay(now, now_monotonic) if retry_moves is not None else None
         if retry_poll is not None:
             delays.append(retry_poll)
-        next_active_scan = getattr(self, "_Controller__next_active_scan_force_at", None)
+        next_active_scan = self._active_demand.next_check
         if isinstance(next_active_scan, datetime):
             delays.append(max(0.0, (next_active_scan - now).total_seconds()))
         retry_delay = self._root_retries.next_delay(self.__persist.move_failure_counts, self.__MAX_MOVE_FAILURES, now)
@@ -2766,8 +2763,7 @@ class Controller:
         self.__reconciled_local_path_pair_ids = set()
         self.__reconciled_remote_path_pair_ids = set()
         self.__current_process_final_publication_file_ids = set()
-        self.__active_scan_lftp_roots_awaiting = set()
-        self.__active_scan_lftp_roots_seen = set()
+        self._active_demand = ActiveScanDemand()
         self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
         with self.__work_state_lock:
             active_files = list(
@@ -2775,18 +2771,6 @@ class Controller:
                 getattr(self, "_Controller__active_extracting_file_names", []) +
                 list(getattr(self, "_Controller__pending_completion_file_names", []))
             )
-        # The replacement scanner starts with a new root set; readiness from
-        # the previous process must not authorize STOP before it reports a
-        # fresh checkpoint for the active transfer.
-        self.__active_scan_force_file_ids = set(
-            getattr(self, "_Controller__active_scan_force_file_ids", set())
-        )
-        self.__active_scan_ready_file_ids = set(
-            getattr(self, "_Controller__active_scan_ready_file_ids", set())
-        )
-        self.__active_scan_force_file_ids.clear()
-        self.__active_scan_ready_file_ids.clear()
-        self.__next_active_scan_force_at = None
         try:
             previous_runtime = self.__refresh_path_pair_runtime_state(active_files=active_files)
         except _PathPairRuntimeRestoreError:
@@ -2816,8 +2800,7 @@ class Controller:
         self.__reconciled_local_path_pair_ids = set()
         self.__reconciled_remote_path_pair_ids = set()
         self.__current_process_final_publication_file_ids = set()
-        self.__active_scan_lftp_roots_awaiting = set()
-        self.__active_scan_lftp_roots_seen = set()
+        self._active_demand = ActiveScanDemand()
         self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
         runtime = self.__capture_path_pair_runtime()
         runtime.paths.preflight(self.__context.config.controller)
@@ -7586,7 +7569,7 @@ class Controller:
             deferred_queue=deferred is not None,
             pending_completion=completion,
             retry_stopped=self.__is_explicitly_stopped(file.full_path, file.path_pair_id),
-            active_scan_ready=file_id in getattr(self, "_Controller__active_scan_ready_file_ids", set()),
+            active_scan_ready=file_id in self._active_demand.ready,
             deletion_pending=lambda: self.__has_pending_delete_local_command(file_id),
             idle_proven=self.__stop_idle_is_proven,
             saved_startup=partial(self.__has_pending_saved_folder_stop, file_id, folder),

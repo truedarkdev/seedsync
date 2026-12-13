@@ -52,6 +52,7 @@ from controller.queue_admission import QueueCollisionObservation
 from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
 )
+from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanWait
 from controller.queue_dispatch import QueueStagingPlan
@@ -139,6 +140,7 @@ from tests.unittests.test_controller.test_child_resume_owner import accept_child
 class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
+        controller._active_demand = ActiveScanDemand()
         self.controller._Controller__model_reads = ModelReads()
         self.controller.logger = MagicMock()
         sampler = controller._stop_samples = stop_trace.BoundarySampler()
@@ -4495,6 +4497,20 @@ class TestController(unittest.TestCase):
         process.close_queues.assert_called_once_with()
 
     @patch.object(PathPairRuntimePaths, "preflight", autospec=True)
+    def test_start_discards_previous_scanner_stop_readiness(self, preflight):
+        demand = self.controller._active_demand
+        demand.ready.add("old-ready")
+        demand.pending.add("old-needs-check")
+        demand.next_check = datetime.now()
+        demand.await_status({"old-ready"})
+        self.controller.start()
+
+        self.assertFalse(self.controller._active_demand.ready)
+        self.assertFalse(self.controller._active_demand.pending)
+        self.assertFalse(self.controller._active_demand.awaiting)
+        self.assertIsNone(self.controller._active_demand.next_check)
+
+    @patch.object(PathPairRuntimePaths, "preflight", autospec=True)
     def test_start_records_breadcrumb_when_enabled(self, preflight):
         self.controller._Controller__context.breadcrumb_trace = MagicMock()
 
@@ -6571,7 +6587,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.DOWNLOADING
         file.is_stoppable = False
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__active_scan_ready_file_ids = {file.file_id}
+        self.controller._active_demand.ready = {file.file_id}
         self.controller._Controller__lftp.kill.return_value = True
 
         command = Controller.Command(Controller.Command.Action.STOP, "example")
@@ -7077,8 +7093,8 @@ class TestController(unittest.TestCase):
             setattr(self.controller._Controller__persist, attr, {stale_key})
         self.controller._Controller__last_remote_reconciliation_healthy = True
         self.controller._Controller__last_local_reconciliation_healthy = True
-        self.controller._Controller__active_scan_lftp_roots_awaiting = {"stale-root"}
-        self.controller._Controller__active_scan_lftp_roots_seen = {"stale-root"}
+        self.controller._active_demand.awaiting = {"stale-root"}
+        self.controller._active_demand.seen = {"stale-root"}
         self.controller._Controller__refresh_path_pair_runtime_state = MagicMock()
         self.controller._Controller__model_builder.has_changes.return_value = True
         self.controller._Controller__model_builder.build_model.return_value = MagicMock()
@@ -7089,8 +7105,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__apply_path_pair_refresh()
         self.assertFalse(self.controller._Controller__last_remote_reconciliation_healthy)
         self.assertFalse(self.controller._Controller__last_local_reconciliation_healthy)
-        self.assertEqual(set(), self.controller._Controller__active_scan_lftp_roots_awaiting)
-        self.assertEqual(set(), self.controller._Controller__active_scan_lftp_roots_seen)
+        self.assertEqual(set(), self.controller._active_demand.awaiting)
+        self.assertEqual(set(), self.controller._active_demand.seen)
 
         # The new scan runtime must not let a root retained by the old runtime
         # wake an otherwise authoritative idle poller.

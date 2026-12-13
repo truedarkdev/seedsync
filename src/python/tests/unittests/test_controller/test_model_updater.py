@@ -83,6 +83,7 @@ from controller.model_updater import (
     _ensure_progressive_scan_state,
 )
 from web.serialize.serialize_model import SerializeModel
+from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.reconciliation import JointScanReconciler, ScanSideState, filter_remote_roots
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
@@ -8159,8 +8160,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._lftp_status.rows = [status]
         controller._get_lftp_status_snapshot = MagicMock(return_value=None)
         controller._lftp_status.idle_authoritative = False
-        controller._Controller__active_scan_lftp_roots_awaiting = set()
-        controller._Controller__active_scan_lftp_roots_seen = set()
+        controller._active_demand = ActiveScanDemand()
 
         selector = MagicMock(wraps=builder.active_transfer_delta_file_ids)
         builder.active_transfer_delta_file_ids = selector
@@ -23392,9 +23392,7 @@ class TestModelUpdater(unittest.TestCase):
     def test_active_scan_force_retries_at_checkpoint_cadence_with_long_scan_interval(self):
         controller = SimpleNamespace(
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids=set(),
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(),
             _Controller__context=SimpleNamespace(
                 config=SimpleNamespace(
                     controller=SimpleNamespace(interval_ms_downloading_scan=60000),
@@ -23420,9 +23418,7 @@ class TestModelUpdater(unittest.TestCase):
     def test_active_scan_force_stops_after_sidecar_readiness_without_new_scan_result(self):
         controller = SimpleNamespace(
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids={"movie.mkv"},
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(pending={"movie.mkv"}),
         )
         updater = ModelUpdater(controller)
         start = datetime(2026, 1, 1)
@@ -23439,15 +23435,13 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         controller._Controller__active_scan_process.force_scan.assert_not_called()
-        self.assertEqual(set(), controller._Controller__active_scan_force_file_ids)
-        self.assertIsNone(controller._Controller__next_active_scan_force_at)
+        self.assertEqual(set(), controller._active_demand.pending)
+        self.assertIsNone(controller._active_demand.next_check)
 
     def test_failed_active_scan_invalidates_cached_readiness_for_still_active_job(self):
         controller = SimpleNamespace(
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids=set(),
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(),
         )
         updater = ModelUpdater(controller)
         start = datetime(2026, 1, 1)
@@ -23467,8 +23461,8 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         controller._Controller__active_scan_process.force_scan.assert_called_once_with()
-        self.assertEqual({"movie.mkv"}, controller._Controller__active_scan_force_file_ids)
-        self.assertEqual(set(), controller._Controller__active_scan_ready_file_ids)
+        self.assertEqual({"movie.mkv"}, controller._active_demand.pending)
+        self.assertEqual(set(), controller._active_demand.ready)
 
     def test_failed_directory_scan_does_not_force_checkpoint_retry(self):
         directory = ModelFile("movie-folder", True)
@@ -23477,9 +23471,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__model=model,
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids=set(),
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(),
         )
         updater = ModelUpdater(controller)
         active_file = [("movie-folder", None, None)]
@@ -23492,7 +23484,7 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         controller._Controller__active_scan_process.force_scan.assert_not_called()
-        self.assertEqual(set(), controller._Controller__active_scan_force_file_ids)
+        self.assertEqual(set(), controller._active_demand.pending)
 
     def test_fresh_regular_scan_overrides_stale_model_directory_fallback(self):
         stale_directory = ModelFile("movie.mkv", True)
@@ -23501,9 +23493,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__model=model,
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids=set(),
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(),
         )
         updater = ModelUpdater(controller)
         regular_file = SystemFile("movie.mkv", 100)
@@ -23516,15 +23506,13 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         controller._Controller__active_scan_process.force_scan.assert_called_once_with()
-        self.assertEqual({"movie.mkv"}, controller._Controller__active_scan_force_file_ids)
+        self.assertEqual({"movie.mkv"}, controller._active_demand.pending)
 
     def test_rclone_active_download_does_not_force_lftp_checkpoint_scan(self):
         controller = SimpleNamespace(
             _Controller__lftp=SimpleNamespace(backend_name="rclone"),
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids={"movie.mkv"},
-            _Controller__active_scan_ready_file_ids={"movie.mkv"},
-            _Controller__next_active_scan_force_at=datetime(2026, 1, 1),
+            _active_demand=ActiveScanDemand(pending={"movie.mkv"}, ready={"movie.mkv"}, next_check=datetime(2026, 1, 1)),
         )
         updater = ModelUpdater(controller)
 
@@ -23534,9 +23522,9 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         controller._Controller__active_scan_process.force_scan.assert_not_called()
-        self.assertEqual(set(), controller._Controller__active_scan_force_file_ids)
-        self.assertEqual(set(), controller._Controller__active_scan_ready_file_ids)
-        self.assertIsNone(controller._Controller__next_active_scan_force_at)
+        self.assertEqual(set(), controller._active_demand.pending)
+        self.assertEqual(set(), controller._active_demand.ready)
+        self.assertIsNone(controller._active_demand.next_check)
 
     def test_pending_completion_floor_uses_raw_progress_not_display_union(self):
         file = ModelFile("sample", True)
@@ -24912,9 +24900,7 @@ class TestModelUpdater(unittest.TestCase):
     def test_delayed_ready_scan_does_not_suppress_same_identity_restart_wake(self):
         controller = SimpleNamespace(
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids=set(),
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(),
         )
         updater = ModelUpdater(controller)
         start = datetime(2026, 1, 1)
@@ -24932,14 +24918,12 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         controller._Controller__active_scan_process.force_scan.assert_called_once_with()
-        self.assertEqual({"movie.mkv"}, controller._Controller__active_scan_force_file_ids)
+        self.assertEqual({"movie.mkv"}, controller._active_demand.pending)
 
     def test_failed_active_scan_does_not_certify_checkpoint_across_path_pairs(self):
         controller = SimpleNamespace(
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids=set(),
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(),
         )
         updater = ModelUpdater(controller)
         start = datetime(2026, 1, 1)
@@ -24964,7 +24948,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelFile.build_file_id("movie.mkv", "movies"),
             ModelFile.build_file_id("movie.mkv", "tv"),
         }
-        self.assertEqual(expected_pending, controller._Controller__active_scan_force_file_ids)
+        self.assertEqual(expected_pending, controller._active_demand.pending)
 
         updater._force_active_scan_for_stoppability(
             active_files,
@@ -24974,23 +24958,21 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual(
             {ModelFile.build_file_id("movie.mkv", "tv")},
-            controller._Controller__active_scan_force_file_ids,
+            controller._active_demand.pending,
         )
 
     def test_active_scan_force_state_clears_when_no_jobs_remain(self):
         controller = SimpleNamespace(
             _Controller__active_scan_process=MagicMock(),
-            _Controller__active_scan_force_file_ids={"movie.mkv"},
-            _Controller__active_scan_ready_file_ids=set(),
-            _Controller__next_active_scan_force_at=None,
+            _active_demand=ActiveScanDemand(pending={"movie.mkv"}),
         )
         updater = ModelUpdater(controller)
 
         updater._force_active_scan_for_stoppability([], now=datetime(2026, 1, 1))
 
         controller._Controller__active_scan_process.force_scan.assert_not_called()
-        self.assertEqual(set(), controller._Controller__active_scan_force_file_ids)
-        self.assertEqual(set(), controller._Controller__active_scan_ready_file_ids)
+        self.assertEqual(set(), controller._active_demand.pending)
+        self.assertEqual(set(), controller._active_demand.ready)
 
     def test_mirror_pending_floor_survives_delayed_authoritative_scan_publications(self):
         """Compare the last active MIRROR counter after a real updater overlay exists."""
