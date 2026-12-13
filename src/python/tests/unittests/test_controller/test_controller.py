@@ -30778,7 +30778,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__deferred_queue_intents = NoValuesDict()
         self.controller._record_path_pair_reconciliation(set(), set())
-        with patch.dict(os.environ, {Controller._EXPERIMENTAL_AUTHORITY_TIMEOUT_ENV: "599"}):
+        with patch.dict(os.environ, {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "599"}):
             self.controller._record_path_pair_scan_tokens(
                 SimpleNamespace(
                     failed=False,
@@ -30823,7 +30823,7 @@ class TestController(unittest.TestCase):
                 rescan_generations=(("session", 1), ("remote", 1)),
             )
         self.controller._Controller__deferred_queue_intents = intents
-        with patch.dict(os.environ, {Controller._EXPERIMENTAL_AUTHORITY_TIMEOUT_ENV: "599"}):
+        with patch.dict(os.environ, {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "599"}):
             self.controller._record_path_pair_scan_tokens(
                 SimpleNamespace(
                     failed=False,

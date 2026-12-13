@@ -25,7 +25,7 @@ from dataclasses import dataclass, replace
 
 # my libs
 from .scan.scanner_process import force_scan_with_caller
-from .scan import root_proof
+from .scan import dispatch as scan_dispatch, root_proof
 from .scan.authority import (
     ScanAuthorityIntake, external_scan_failure_reason, read_scan_token,
 )
@@ -453,17 +453,6 @@ def _fractional_queue_flow_id(
     return result if isinstance(result, str) else None
 
 
-def _incoming_recovery_debug_enabled(controller: object) -> bool:
-    """Read the exact debug gate without requiring a full Controller core."""
-    checker = getattr(controller, "_incoming_recovery_debug_enabled", None)
-    if not callable(checker):
-        return False
-    try:
-        return checker() is True
-    except Exception:
-        return False
-
-
 class _PathPairTransferBackend(Protocol):
     def set_path_pairs(self, path_pairs: list[PathPair]) -> None: ...
 
@@ -675,53 +664,11 @@ class Controller:
     # collision rescan keeps its existing generation/failure policy and is
     # intentionally not covered here.
     _DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS = Constants.INITIAL_SCAN_AUTHORITY_TIMEOUT_IN_SECS
-    _EXPERIMENTAL_AUTHORITY_TIMEOUT_ENV = "INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS"
-    _FULL_SCAN_OPERATION = "full_scan"
-    _FULL_SCAN_SCHEMA = "full_scan.v1"
-    _FULL_SCAN_MAX_GENERATION = 2_147_483_647
-
-    @classmethod
-    def _incoming_recovery_debug_enabled(cls) -> bool:
-        """Return true only for the exact maintainer-authorized debug image gate."""
-        return os.environ.get(cls._EXPERIMENTAL_AUTHORITY_TIMEOUT_ENV) == "600"
 
     @classmethod
     def _initial_rescan_timeout_seconds(cls) -> float:
         """Return the normal initial scan-authority fence."""
         return float(cls._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS)
-
-    @classmethod
-    def _full_scan_result(
-            cls,
-            accepted: bool,
-            local_generation: object,
-            remote_generation: object,
-            dispatch: str,
-            reason: str,
-    ) -> dict[str, object]:
-        def bounded_generation(generation: object) -> int | None:
-            return generation if type(generation) is int and \
-                0 <= generation <= cls._FULL_SCAN_MAX_GENERATION else None
-
-        return {
-            "schema": cls._FULL_SCAN_SCHEMA,
-            "accepted": accepted,
-            "rejected": not accepted,
-            "operation": cls._FULL_SCAN_OPERATION,
-            "local_generation": bounded_generation(local_generation),
-            "remote_generation": bounded_generation(remote_generation),
-            "dispatch": dispatch,
-            "reason": reason,
-        }
-
-    @classmethod
-    def _full_scan_generation(cls, scan_process: object) -> int | None:
-        try:
-            generation = getattr(scan_process, "generation", None)
-        except Exception:
-            return None
-        return generation if type(generation) is int and \
-            0 <= generation <= cls._FULL_SCAN_MAX_GENERATION else None
 
     __context: Context
     __persist: ControllerPersist
@@ -4622,76 +4569,17 @@ class Controller:
             self.__model.remove_listener(listener)
 
     def request_full_scan(self) -> dict[str, object]:
-        """Enqueue one gated local/remote full scan without asserting completion.
-
-        The local scanner is dispatched before the remote scanner in a fixed
-        order.  Both callables are checked before either one is invoked so a
-        missing scanner cannot produce a one-sided request accidentally.
-        """
-        if not self._incoming_recovery_debug_enabled():
-            return self._full_scan_result(False, None, None, "none", "debug_gate_off")
-
-        local_scan_process = getattr(self, "_Controller__local_scan_process", None)
-        remote_scan_process = getattr(self, "_Controller__remote_scan_process", None)
-        try:
-            local_force_scan = getattr(local_scan_process, "force_scan", None)
-            remote_force_scan = getattr(remote_scan_process, "force_scan", None)
-        except Exception:
-            return self._full_scan_result(False, None, None, "none", "scanner_unavailable")
-        if not callable(local_force_scan) or not callable(remote_force_scan):
-            return self._full_scan_result(False, None, None, "none", "scanner_unavailable")
-
-        local_dispatched = False
-        remote_dispatched = False
-        try:
-            force_scan_with_caller(local_scan_process, None, caller="debug_full_scan")
-            local_dispatched = True
-        except Exception:
-            pass
-
-        try:
-            remote_force_scan(None)
-            remote_dispatched = True
-        except Exception:
-            pass
-
-        dispatch = (
-            "both" if local_dispatched and remote_dispatched else
-            "local" if local_dispatched else
-            "remote" if remote_dispatched else
-            "none"
-        )
-        return self._full_scan_result(
-            local_dispatched and remote_dispatched,
-            self._full_scan_generation(local_scan_process),
-            self._full_scan_generation(remote_scan_process),
-            dispatch,
-            "enqueued" if dispatch == "both" else (
-                "partial_dispatch" if dispatch != "none" else "dispatch_failed"
-            ),
-        )
-
-    def prioritize_path_pair_scan(self, path_pair_id: str) -> None:
-        """Move the browser-selected pair ahead of an in-flight full scan."""
-        path_pairs_by_id = getattr(self, "_Controller__path_pairs_by_id", {})
-        if not isinstance(path_pair_id, str) or not path_pair_id or (
-            path_pairs_by_id and path_pair_id not in path_pairs_by_id
-        ):
-            return
-        scan_processes = (
+        return scan_dispatch.request_full_scan(
             getattr(self, "_Controller__local_scan_process", None),
             getattr(self, "_Controller__remote_scan_process", None),
         )
-        for scan_process in scan_processes:
-            if scan_process is None:
-                continue
-            prioritize = getattr(scan_process, "prioritize_scan", None)
-            if callable(prioritize):
-                prioritize(path_pair_id)
-            elif scan_process is scan_processes[0]:
-                force_scan_with_caller(scan_process, path_pair_id, caller="priority_fallback")
-            else:
-                scan_process.force_scan(path_pair_id)
+
+    def prioritize_path_pair_scan(self, path_pair_id: str) -> None:
+        scan_dispatch.prioritize_pair(
+            path_pair_id, getattr(self, "_Controller__path_pairs_by_id", {}),
+            getattr(self, "_Controller__local_scan_process", None),
+            getattr(self, "_Controller__remote_scan_process", None),
+        )
 
     def add_remote_delete_success_listener(self, listener: Callable[[ModelFile], None]):
         with self.__remote_delete_success_listeners_lock:

@@ -10,6 +10,7 @@ import multiprocessing
 import threading
 from collections import deque
 from datetime import datetime, timezone
+from functools import partial
 from typing import Callable, List, Optional, Protocol
 import queue
 import uuid
@@ -34,12 +35,16 @@ class _BreadcrumbEmitter(Protocol):
     def record(self, source: str, message: str, details: object = None, **metadata: object) -> str: ...
 
 
+def bind_force_scan(process: object, *, caller: str) -> Callable[..., None]:
+    """Bind the checked adapter once, preserving native caller attribution."""
+    force = getattr(process, "force_scan")
+    if not callable(force):
+        raise TypeError("scanner does not support forced scans")
+    return partial(force, caller=caller) if type(process) is ScannerProcess else force
+
+
 def force_scan_with_caller(process: object, *args: object, caller: str) -> None:
-    """Annotate the native scanner while preserving legacy adapter signatures."""
-    if type(process) is ScannerProcess:
-        process.force_scan(*args, caller=caller)
-    else:
-        getattr(process, "force_scan")(*args)
+    bind_force_scan(process, caller=caller)(*args)
 
 
 class ScannerError(AppError):

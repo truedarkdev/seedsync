@@ -75,7 +75,7 @@ def test_real_full_scan_producer_reaches_native_force_collector():
     remote = SimpleNamespace(force_scan=MagicMock(), generation=0)
     controller._Controller__remote_scan_process = remote
     try:
-        with patch.object(Controller, "_incoming_recovery_debug_enabled", return_value=True):
+        with patch.dict("os.environ", {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"}):
             result = controller.request_full_scan()
         assert result["dispatch"] == "both"
         remote.force_scan.assert_called_once_with(None)
@@ -83,3 +83,43 @@ def test_real_full_scan_producer_reaches_native_force_collector():
         assert entries[0]["details"]["caller"] == "debug_full_scan"
     finally:
         process.close_queues()
+
+
+def test_full_scan_invokes_the_checked_adapter_even_if_its_binding_changes(monkeypatch):
+    monkeypatch.setenv("INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS", "600")
+    checked, replaced = MagicMock(), MagicMock()
+
+    class LocalAdapter:
+        force_scan = checked
+        generation = 11
+
+    local = LocalAdapter()
+
+    class RemoteAdapter:
+        generation = 12
+
+        @property
+        def force_scan(self):
+            local.force_scan = replaced
+            return remote
+
+    remote = MagicMock()
+    controller = Controller.__new__(Controller)
+    controller._Controller__local_scan_process = local
+    controller._Controller__remote_scan_process = RemoteAdapter()
+    assert controller.request_full_scan()["dispatch"] == "both"
+    checked.assert_called_once_with(None)
+    replaced.assert_not_called()
+    remote.assert_called_once_with(None)
+
+
+def test_browser_priority_skips_unknown_pairs_and_uses_legacy_fallback():
+    from controller.scan.dispatch import prioritize_pair
+
+    local, remote = MagicMock(), SimpleNamespace(force_scan=MagicMock())
+    prioritize_pair("unknown", {"scope"}, local, remote)
+    local.prioritize_scan.assert_not_called()
+    remote.force_scan.assert_not_called()
+    prioritize_pair("scope", {"scope"}, local, remote)
+    local.prioritize_scan.assert_called_once_with("scope")
+    remote.force_scan.assert_called_once_with("scope")

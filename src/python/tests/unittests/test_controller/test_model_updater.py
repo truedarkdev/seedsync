@@ -3163,9 +3163,6 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__local_scan_process = local_process
         controller._Controller__remote_scan_process = remote_process
         controller.request_full_scan = Controller.request_full_scan.__get__(controller, Controller)
-        controller._incoming_recovery_debug_enabled = Controller._incoming_recovery_debug_enabled
-        controller._full_scan_result = Controller._full_scan_result
-        controller._full_scan_generation = Controller._full_scan_generation
         controller._Controller__command_queue = Queue()
 
         def publish(process, result):
