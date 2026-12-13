@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 from webtest import TestApp
 
 from common import BreadcrumbTraceCollector, Config, Status
+from common.completion_trace import CompletionTrace
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller
@@ -1217,10 +1218,8 @@ class TestModelApi(unittest.TestCase):
             policy={"default": "off", "rules": {"completion.gate": "info"}},
         )
         self.controller._Controller__context.breadcrumb_trace = trace
-        self.model.set_completion_provenance_diagnostics(
-            self.controller._completion_provenance_trace_enabled,
-            self.controller._record_model_completion_provenance,
-        )
+        completion_trace = CompletionTrace(trace)
+        self.model.set_completion_provenance_diagnostics(completion_trace.provenance_enabled, completion_trace.provenance)
         root = self._file("ack-root", "pair-a", directory=True)
         root.state = ModelFile.State.DOWNLOADING
         self.model.add_file(root)

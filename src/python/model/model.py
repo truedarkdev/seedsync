@@ -12,6 +12,7 @@ from typing import AbstractSet, Callable, Dict, Iterable, Iterator, Optional, Se
 from threading import Lock
 
 # my libs
+from common.completion_trace import completion_boolean, completion_counter
 from common import AppError
 from .file import ModelFile
 
@@ -182,10 +183,7 @@ class Model:
             else:
                 recorder(file_id, reason, previous_identity, identity, level, publication_snapshot)
         except Exception:
-            try:
-                self.logger.debug("Ignoring completion provenance diagnostic failure", exc_info=True)
-            except Exception:
-                pass
+            return
 
     def __refresh_published_file(
             self, file: ModelFile,
@@ -346,21 +344,8 @@ class Model:
                 self.__completion_provenance_trace_is_enabled("info") and \
                 callable(self.__completion_provenance_trace_recorder):
             try:
-                def finite_state(value: object) -> Optional[str]:
-                    name = getattr(value, "name", None)
-                    return name.lower() if isinstance(name, str) and name.lower() in {
-                        "default", "downloading", "queued", "downloaded", "deleted",
-                        "extracting", "extracted", "validating", "validated", "corrupt", "move_failed",
-                    } else None
-
-                def finite_integer(value: object) -> Optional[int]:
-                    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
-
-                def finite_progress(value: object) -> Optional[int]:
-                    return value if type(value) is int and 0 <= value <= 100 else None
-
-                def finite_boolean(value: object) -> Optional[bool]:
-                    return value if type(value) is bool else None
+                def state_name(value: object) -> str | None:
+                    return value.name.lower() if isinstance(value, ModelFile.State) else None
 
                 identity_is_valid = isinstance(identity, tuple) and len(identity) == 2 and \
                     type(identity[0]) is int and identity[0] >= 0 and \
@@ -370,20 +355,20 @@ class Model:
                     "caller": caller,
                     "basis": identity_source if identity_is_valid and
                         identity_source in {"active", "structural", "retiring"} else "base",
-                    "raw_state": finite_state(file.state),
-                    "before_state": finite_state(previous_published.state),
-                    "after_state": finite_state(published.state),
-                    "before_download_progress": finite_progress(previous_published.download_progress),
-                    "after_download_progress": finite_progress(published.download_progress),
-                    "before_display_transferred_size": finite_integer(previous_published.display_transferred_size),
-                    "after_display_transferred_size": finite_integer(published.display_transferred_size),
-                    "before_display_size_total": finite_integer(previous_published.display_size_total),
-                    "after_display_size_total": finite_integer(published.display_size_total),
-                    "before_local_size": finite_integer(previous_published.local_size),
-                    "after_local_size": finite_integer(published.local_size),
-                    "before_coverage": finite_boolean(previous_published.complete_local_coverage),
-                    "after_coverage": finite_boolean(published.complete_local_coverage),
-                    "explicit_stop": finite_boolean(published.explicitly_stopped),
+                    "raw_state": state_name(file.state),
+                    "before_state": state_name(previous_published.state),
+                    "after_state": state_name(published.state),
+                    "before_download_progress": completion_counter(previous_published.download_progress, 100),
+                    "after_download_progress": completion_counter(published.download_progress, 100),
+                    "before_display_transferred_size": completion_counter(previous_published.display_transferred_size),
+                    "after_display_transferred_size": completion_counter(published.display_transferred_size),
+                    "before_display_size_total": completion_counter(previous_published.display_size_total),
+                    "after_display_size_total": completion_counter(published.display_size_total),
+                    "before_local_size": completion_counter(previous_published.local_size),
+                    "after_local_size": completion_counter(published.local_size),
+                    "before_coverage": completion_boolean(previous_published.complete_local_coverage),
+                    "after_coverage": completion_boolean(published.complete_local_coverage),
+                    "explicit_stop": completion_boolean(published.explicitly_stopped),
                     "overlay_present": overlay is not None,
                 }
                 if publication_context is not None:
@@ -394,10 +379,7 @@ class Model:
                     publication_snapshot=snapshot, gate_checked=True,
                 )
             except Exception:
-                try:
-                    self.logger.debug("Ignoring published snapshot diagnostic failure", exc_info=True)
-                except Exception:
-                    pass
+                pass
         return published
 
     def private_selected_publication(self, file_id: str) -> Optional[dict[str, object]]:

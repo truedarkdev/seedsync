@@ -192,6 +192,7 @@ from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
     opaque_trace_correlation,
 )
+from common.completion_trace import CompletionTrace
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
 from model.file import rendered_descendant_matches
@@ -1083,10 +1084,8 @@ class Controller:
         # The model
         self.__model = Model(self.__persist.folder_resume_intents)
         self.__model.set_base_logger(self.logger)
-        self.__model.set_completion_provenance_diagnostics(
-            self._completion_provenance_trace_enabled,
-            self._record_model_completion_provenance,
-        )
+        completion_trace = CompletionTrace(getattr(context, "breadcrumb_trace", None))
+        self.__model.set_completion_provenance_diagnostics(completion_trace.provenance_enabled, completion_trace.provenance)
         # Lock for the model. Listeners may re-enter controller model access
         # while the model updater is mutating the model, so this must be reentrant.
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
@@ -5557,221 +5556,7 @@ class Controller:
     def _record_completion_scan_join_breadcrumb(
             self, file_id: str, message: str, details: dict[str, object],
     ) -> None:
-        """Emit a privacy-safe root scan/completion join through existing lanes."""
-        try:
-            if message in {"scan_root_adopted", "active_scan_root_adopted"}:
-                category = "scan.authority"
-            elif message == "downloaded_marker_added":
-                category = "completion.gate"
-            else:
-                return
-            if not _breadcrumb_effectively_enabled(
-                    getattr(self.__context, "breadcrumb_trace", None), category, "info"):
-                return
-            correlation = opaque_trace_correlation(file_id)
-            self.__record_breadcrumb(
-                stage=("scan_authority" if message in {
-                    "scan_root_adopted", "active_scan_root_adopted",
-                } else "completion_gate"),
-                message=message, event_type="state_transition",
-                category=category, level="info", trace_scope="flow",
-                corr_id="completion:{}".format(correlation),
-                details={"schema": "completion_scan_join.v1", "root": True, **details},
-            )
-        except Exception:
-            logger = getattr(self, "logger", None)
-            if logger is not None:
-                logger.debug("Ignoring completion scan-join breadcrumb failure", exc_info=True)
-
-    def _completion_provenance_trace_enabled(self, level: str) -> bool:
-        return _breadcrumb_effectively_enabled(
-            getattr(self.__context, "breadcrumb_trace", None), "completion.gate", level,
-        )
-
-    def _record_model_completion_provenance(
-            self,
-            file_id: str,
-            reason: str,
-            previous_identity: Optional[tuple[int, str]],
-            identity: Optional[tuple[int, str]],
-            level: str,
-            publication_snapshot: Optional[dict[str, object]] = None,
-    ) -> None:
-        """Record identity-only Model transitions with opaque root/job joins."""
-        reasons = {
-            "identity_bound", "retiring_identity_published", "equal_publication_preserved",
-            "changed_unbound_publication", "identity_consumed", "identity_replaced",
-            "published_root_removed", "published_state_rollback",
-        }
-        if reason not in reasons or level not in {"info", "debug"}:
-            return
-        if reason == "published_state_rollback":
-            if not isinstance(publication_snapshot, dict):
-                return
-            expected_keys = {
-                "schema", "caller", "basis", "raw_state", "before_state", "after_state",
-                "before_download_progress", "after_download_progress",
-                "before_display_transferred_size", "after_display_transferred_size",
-                "before_display_size_total", "after_display_size_total", "before_local_size",
-                "after_local_size", "before_coverage", "after_coverage", "explicit_stop",
-                "overlay_present",
-            }
-            context_keys = expected_keys | {"publication_context"}
-            callers = {
-                "apply_with_active_progress_retained", "apply_authoritative_root_replacement",
-                "clear_active_progress_overlays", "clear_active_progress_overlays_except",
-                "restore_active_progress_overlays", "clear_active_progress_overlay_if_job_identity_matches",
-                "replace_active_progress_overlays", "publish_active_lftp_root_counters", "add_file",
-                "remove_file", "update_file_previous", "update_file_candidate",
-            }
-            states = {
-                "default", "downloading", "queued", "downloaded", "deleted", "extracting",
-                "extracted", "validating", "validated", "corrupt", "move_failed",
-            }
-            if set(publication_snapshot) not in (expected_keys, context_keys) or \
-                    publication_snapshot.get("schema") != "model_published_snapshot_transition.v1" or \
-                    publication_snapshot.get("caller") not in callers or \
-                    publication_snapshot.get("basis") not in {"active", "structural", "retiring", "base"}:
-                return
-            for key in ("raw_state", "before_state", "after_state"):
-                value = publication_snapshot.get(key)
-                if value is not None and value not in states:
-                    return
-            for key in ("before_download_progress", "after_download_progress"):
-                value = publication_snapshot.get(key)
-                if value is not None and (type(value) is not int or value < 0 or value > 100):
-                    return
-            for key in (
-                    "before_display_transferred_size", "after_display_transferred_size",
-                    "before_display_size_total", "after_display_size_total",
-                    "before_local_size", "after_local_size"):
-                value = publication_snapshot.get(key)
-                if value is not None and (type(value) is not int or value < 0 or value > 2**63 - 1):
-                    return
-            for key in ("before_coverage", "after_coverage", "explicit_stop"):
-                value = publication_snapshot.get(key)
-                if value is not None and type(value) is not bool:
-                    return
-            if type(publication_snapshot.get("overlay_present")) is not bool:
-                return
-            if "publication_context" in publication_snapshot:
-                context = publication_snapshot.get("publication_context")
-                context_expected = {
-                    "schema", "route", "pending", "floor_present", "floor_identity_match",
-                    "publication_present", "publication_identity_match", "floor_disposition",
-                }
-                if not isinstance(context, dict) or set(context) != context_expected or \
-                        context.get("schema") != "model_route_floor_context.v1" or \
-                        context.get("route") not in {
-                            "progressive_root", "active_delta", "full_diff", "unknown",
-                        } or context.get("floor_disposition") not in {
-                            "applied", "missing_local", "reset_stop", "reset_zero", "invalidated",
-                            "not_called", "unknown",
-                        }:
-                    return
-                for key in (
-                        "pending", "floor_present", "floor_identity_match", "publication_present",
-                        "publication_identity_match"):
-                    value = context.get(key)
-                    if value is not None and type(value) is not bool:
-                        return
-        elif publication_snapshot is not None:
-            return
-        try:
-            trace = getattr(self.__context, "breadcrumb_trace", None)
-            if not _breadcrumb_effectively_enabled(trace, "completion.gate", level):
-                return
-            root_correlation = opaque_trace_correlation(file_id)
-
-            def job_correlation(value: Optional[tuple[int, str]]) -> Optional[str]:
-                if isinstance(value, tuple) and len(value) == 2 and \
-                        type(value[0]) is int and value[0] >= 0 and \
-                        isinstance(value[1], str) and value[1]:
-                    return opaque_trace_correlation("{}:{}".format(value[0], value[1]))
-                return None
-
-            previous_correlation = job_correlation(previous_identity)
-            identity_correlation = job_correlation(identity)
-            if previous_correlation is None:
-                relation = "bound" if identity_correlation is not None else "unknown"
-            elif identity_correlation is None:
-                relation = "cleared"
-            else:
-                relation = "same" if previous_correlation == identity_correlation else "changed"
-            flow_correlation = identity_correlation or previous_correlation
-            details: dict[str, object] = {
-                "schema": "model_completion_provenance.v1",
-                "reason": reason,
-                "identity_relation": relation,
-                "root_correlation": root_correlation,
-                "previous_job_correlation": previous_correlation,
-                "job_correlation": identity_correlation,
-            }
-            if reason == "published_state_rollback":
-                snapshot = dict(publication_snapshot)
-                context = snapshot.get("publication_context")
-                if isinstance(context, dict):
-                    snapshot["publication_context"] = dict(context)
-                details["publication_snapshot"] = snapshot
-            self.__record_breadcrumb(
-                stage="completion_gate", message="model_completion_provenance",
-                event_type="state_transition", corr_id="completion:" + root_correlation,
-                flow_id=("completion-job:" + flow_correlation) if flow_correlation else None,
-                trace_scope="flow", category="completion.gate", level=level,
-                details=details,
-            )
-        except Exception:
-            try:
-                self.logger.debug("Ignoring Model completion provenance breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
-
-    def __record_child_completion_hook_breadcrumb(
-            self,
-            child_file_id: str,
-            phase: str,
-            hook_callable: bool,
-            effective_gate: Optional[bool] = None,
-            error: Optional[str] = None,
-    ) -> None:
-        """Record bounded completion-hook phases without affecting finalization."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "finalization.child", "info"):
-            return
-        if phase not in {"entered", "returned", "error"}:
-            return
-        if type(hook_callable) is not bool:
-            return
-        if error is not None and error != "hook_exception":
-            return
-        try:
-            child_identity = opaque_trace_correlation(child_file_id)
-            correlation = "child:{}".format(child_identity)
-            details: dict[str, object] = {
-                "schema": "finalization_child.v1",
-                "phase": phase,
-                "hook_callable": hook_callable,
-            }
-            if type(effective_gate) is bool:
-                details["effective_gate"] = effective_gate
-            if error is not None:
-                details["error"] = error
-            self.__record_breadcrumb(
-                stage="finalization_child",
-                message="completion_arbitration_hook",
-                details=details,
-                event_type="state_transition",
-                category="finalization.child",
-                level="info",
-                corr_id=correlation,
-                flow_id=correlation,
-                trace_scope="flow",
-            )
-        except Exception:
-            try:
-                self.logger.debug("Ignoring completion hook breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
+        CompletionTrace(getattr(self.__context, "breadcrumb_trace", None)).scan_join(file_id, message, details)
 
     def __record_fractional_queue_trace(
             self, file_id: str, event: str,
@@ -8364,22 +8149,8 @@ class Controller:
                 self.__model_builder, "record_lifecycle_completion_arbitration", None,
             )
             hook_callable = callable(record_completion_arbitration)
-            effective_gate = None
-            breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-            public_gate = getattr(breadcrumb_trace, "is_effectively_enabled", None)
-            if callable(public_gate):
-                try:
-                    public_gate_result = public_gate("finalization.child", "info")
-                except Exception:
-                    public_gate_result = None
-                if type(public_gate_result) is bool:
-                    effective_gate = public_gate_result
-            self.__record_child_completion_hook_breadcrumb(
-                child_file_id,
-                "entered",
-                hook_callable,
-                effective_gate,
-            )
+            completion_trace = CompletionTrace(getattr(self.__context, "breadcrumb_trace", None))
+            effective_gate = completion_trace.child_hook(child_file_id, "entered", hook_callable)
             try:
                 if hook_callable:
                     record_completion_arbitration(
@@ -8389,13 +8160,9 @@ class Controller:
                         self.has_current_process_final_publication(child_file),
                     )
             except Exception:
-                self.__record_child_completion_hook_breadcrumb(
-                    child_file_id, "error", hook_callable, effective_gate, "hook_exception",
-                )
+                completion_trace.child_hook(child_file_id, "error", hook_callable, effective_gate)
             else:
-                self.__record_child_completion_hook_breadcrumb(
-                    child_file_id, "returned", hook_callable, effective_gate,
-                )
+                completion_trace.child_hook(child_file_id, "returned", hook_callable, effective_gate)
         elif result in (Controller.MoveFromStagingResult.FAILED,
                         Controller.MoveFromStagingResult.CONFLICT):
             count = min(max_failures,

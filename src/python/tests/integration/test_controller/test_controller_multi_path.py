@@ -1786,6 +1786,15 @@ class TestControllerMultiPath(unittest.TestCase):
             trace.close()
 
     def test_authenticated_same_name_queues_keep_finalized_traces_scoped(self):
+        self._assert_authenticated_same_name_completion_traces("enabled")
+
+    def test_authenticated_same_name_queues_complete_with_completion_trace_disabled(self):
+        self._assert_authenticated_same_name_completion_traces("disabled")
+
+    def test_authenticated_same_name_queues_complete_when_completion_trace_raises(self):
+        self._assert_authenticated_same_name_completion_traces("raising")
+
+    def _assert_authenticated_same_name_completion_traces(self, mode):
         name = "trace-selected.bin"
         peers = (
             (self.movies_pair_id, self.remote_movies, self.local_movies, 200 * 1024),
@@ -1797,9 +1806,23 @@ class TestControllerMultiPath(unittest.TestCase):
         spool = os.path.join(self.work_dir, "queue-spool")
         trace = BreadcrumbTraceCollector(
             lambda: True, max_entries=128, durable_enabled=True, durable_path=spool,
-            policy={"default": "off", "rules": {"queue.readiness": "info", "queue.exclusion": "info"}},
+            policy={"default": "off", "rules": {
+                "queue.readiness": "info", "queue.exclusion": "info",
+                "completion.gate": "off" if mode == "disabled" else "info",
+            }},
         )
         self.context.breadcrumb_trace = trace
+        original_record = trace.record
+        marker_attempts = set()
+
+        def record(source, message, details, **envelope):
+            if message == "downloaded_marker_added":
+                marker_attempts.add(envelope["corr_id"])
+                if mode == "raising":
+                    raise RuntimeError("completion breadcrumb sink")
+            return original_record(source, message, details, **envelope)
+
+        self.enterContext(patch.object(trace, "record", side_effect=record))
         try:
             self._start_controller()
             self._process_until(lambda: all(self.controller.is_path_pair_reconciled(pair) for pair, *_ in peers),
@@ -1822,7 +1845,11 @@ class TestControllerMultiPath(unittest.TestCase):
                     self._process_until(lambda: os.path.isfile(final_path), "Scoped file did not reach Final")
                     with open(final_path, "rb") as file:
                         self.assertEqual(bytes([255]) * size, file.read())
+                    self._process_until(lambda: find(file_id).state is ModelFile.State.DOWNLOADED,
+                                        "Scoped file was not published as downloaded")
                     selected.append(file_id)
+            self.controller.exit()
+            self.controller = None
             self.assertTrue(trace.wait_for_ingress(4.0), trace.durable_snapshot())
             self.assertTrue(trace.flush_durable(4.0), trace.durable_snapshot())
             with open(os.path.join(spool, "breadcrumbs.jsonl"), encoding="utf-8") as file:
@@ -1840,8 +1867,28 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertEqual("success", by_event["queue_http_wait"]["details"]["outcome"])
                 self.assertTrue(all(row["file_id"] is None and row["path_pair_id"] is None for row in target))
                 self.assertNotIn(name, json.dumps(target))
+                completion_ref = f"completion:{opaque_trace_correlation(file_id)}"
+                markers = [row for row in rows if row.get("corr_id") == completion_ref
+                           and row.get("message") == "downloaded_marker_added"]
+                if mode == "enabled":
+                    self.assertEqual(1, len(markers))
+                    marker = markers[0]
+                    self.assertEqual("completion.gate", marker["category"])
+                    self.assertEqual("completion_gate", marker["stage"])
+                    self.assertEqual({"schema", "root", "marker_mutation", "captured_monotonic_ns"},
+                                     marker["details"].keys())
+                    self.assertEqual("completion_scan_join.v1", marker["details"]["schema"])
+                    self.assertEqual("inserted", marker["details"]["marker_mutation"])
+                    self.assertIs(marker["details"]["root"], True)
+                    self.assertIsNone(marker["file_id"])
+                    self.assertNotIn(name, json.dumps(marker))
+                else:
+                    self.assertEqual([], markers)
                 observed.add(flow)
             self.assertEqual(2, len(observed))
+            self.assertEqual(set() if mode == "disabled" else {
+                f"completion:{opaque_trace_correlation(file_id)}" for file_id in selected
+            }, marker_attempts)
         finally:
             trace.close()
 

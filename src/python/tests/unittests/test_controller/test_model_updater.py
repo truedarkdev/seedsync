@@ -21825,7 +21825,6 @@ class TestModelUpdater(unittest.TestCase):
             real_context.breadcrumb_trace = trace
             with patch("controller.controller.create_transfer_backend", return_value=MagicMock()):
                 real_controller = Controller(real_context, ControllerPersist())
-            self.assertTrue(real_controller._completion_provenance_trace_enabled("info"))
             live_model = real_controller._Controller__model
             initial_root = builder_model.get_file(file_name)
             self.assertIsNotNone(initial_root)

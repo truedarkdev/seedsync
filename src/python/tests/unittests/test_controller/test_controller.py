@@ -2921,13 +2921,14 @@ class TestController(unittest.TestCase):
         root.is_stoppable = True
         model.add_file(root)
         file_id = root.file_id
-        with patch("controller.controller.opaque_trace_correlation", side_effect=AssertionError("hash while disabled")):
+        with patch("common.completion_trace.opaque_trace_correlation") as opaque:
             result = model.publish_active_lftp_root_counters(
                 {file_id: ActiveProgressOverlay(50, 500, None, None)},
                 {file_id: (5, "pget")}, lambda _file_id: True,
             )
         self.assertEqual(({file_id}, "accepted"), result)
         self.assertEqual((5, "pget"), model.published_file_job_identity(file_id))
+        opaque.assert_not_called()
         trace.close()
 
     def test_completion_provenance_failing_sink_preserves_model_outcome(self):
@@ -2949,6 +2950,7 @@ class TestController(unittest.TestCase):
         )
         self.assertEqual(({file_id}, "accepted"), result)
         self.assertEqual((6, "pget"), model.published_file_job_identity(file_id))
+        self.assertIn("model_completion_provenance", [call.args[1] for call in trace.record.call_args_list])
         trace.close()
 
     @patch("controller.controller.create_transfer_backend")

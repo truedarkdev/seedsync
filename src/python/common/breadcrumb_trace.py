@@ -1607,6 +1607,14 @@ def breadcrumb_effectively_enabled(trace: object, category: str, level: str = "i
     return True
 
 
+def safe_lftp_poll_correlation(value: object) -> Optional[str]:
+    """Accept only the opaque identity emitted by the LFTP poll owner."""
+    if isinstance(value, str) and len(value) == 26 and value.startswith("lftp-poll:") and \
+            all(character in "0123456789abcdef" for character in value[10:]):
+        return value
+    return None
+
+
 def opaque_trace_correlation(identity: object) -> str:
     """Return a short process-local opaque correlation for a canonical identity."""
     if not isinstance(identity, str):
