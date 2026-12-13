@@ -17192,6 +17192,9 @@ class TestController(unittest.TestCase):
             os.makedirs(os.path.dirname(source)); os.makedirs(os.path.dirname(destination))
             Path(source).write_bytes(b"equivalent")
             Path(destination).write_bytes(b"equivalent")
+            # The comparison requires equal LFTP timestamps, even across a clock tick.
+            for path in (source, destination):
+                os.utime(path, ns=(1_786_400_000_000_000_000,) * 2)
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
 

@@ -15,6 +15,7 @@ from controller.command_cleanup import CommandProcesses
 from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll
+from controller.poll_trace import PollTrace
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from lftp import LftpJobStatus
 from web.auth_store import ApiKeyStore
@@ -41,6 +42,7 @@ def _controller() -> Controller:
     controller._Controller__last_lftp_statuses = []
     controller._Controller__lftp_status_cache_expires_at = None
     controller._Controller__lftp_status_poll_retry_active = False
+    controller._poll_trace = PollTrace()
     controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
     controller._Controller__lftp_reconfigure_lock = Lock()
     controller._Controller__lftp_reconfigure_requested = False
