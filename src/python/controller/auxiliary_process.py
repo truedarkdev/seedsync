@@ -8,17 +8,29 @@ from dataclasses import dataclass
 from enum import IntEnum
 from functools import partial
 from logging import Logger
-from typing import TYPE_CHECKING, Callable, Generic, Protocol, TypeVar
+from time import monotonic
+from typing import Callable, Generic, Protocol, TypeVar
 
 from common import AppProcess, MultiprocessingLogger
+from model import ModelFile
 
 from .placement_commands import retry_paths_overlap
 
-if TYPE_CHECKING:
-    from model import ModelFile
-    from .command import Command
-
 _Process = TypeVar("_Process", bound=AppProcess)
+_Command = TypeVar("_Command")
+
+
+def auxiliary_preflight(file: ModelFile, filename: str, *, extracting: bool) -> tuple[str, int, str] | None:
+    states = ((ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED) if extracting else
+              (ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED, ModelFile.State.VALIDATED, ModelFile.State.CORRUPT))
+    if file.state not in states:
+        requested = "extracted" if extracting else "validated"
+        return f"File '{filename}' in state {file.state} cannot be {requested}", 409, "state_not_allowed"
+    if file.local_size is None:
+        return f"File '{filename}' does not exist locally", 404, "missing_local_file"
+    if not extracting and file.remote_size is None:
+        return f"File '{filename}' does not exist remotely", 404, "missing_remote_file"
+    return None
 
 
 class IdleReapInProgress(RuntimeError):
@@ -46,44 +58,60 @@ class _PendingAuxiliaryStart:
     ready: Callable[[], bool | None]
 
 
-class PendingAuxiliaryStarts:
+class PendingAuxiliaryStarts(Generic[_Command]):
     """Own parked commands under the controller work lock until their start settles."""
 
     def __init__(self) -> None:
-        self._pending: dict[Command, _PendingAuxiliaryStart] = {}
+        self._pending: dict[_Command, _PendingAuxiliaryStart] = {}
 
-    def park(self, command: Command, file: ModelFile, deadline: float, receipt: AuxiliaryStartReceipt,
-             started: Callable[[AuxiliaryStartReceipt], bool | None]) -> None:
+    def offer(
+            self, command: _Command, file: ModelFile, worker: AuxiliaryProcess[_Process],
+            pending_ids: set[str], send: Callable[[_Process], None], *, timeout: float,
+    ) -> AuxiliaryDispatchStatus | None:
+        """Return the dispatch result or park for a fresh dispatch after native startup."""
+        outcome = worker.dispatch(file.file_id, pending_ids, send)
+        if not isinstance(outcome, AuxiliaryStartReceipt):
+            return outcome
         self._pending[command] = _PendingAuxiliaryStart(
-            file.file_id, file.full_path, file.path_pair_id, deadline, partial(started, receipt),
+            file.file_id, file.full_path, file.path_pair_id, monotonic() + timeout, partial(worker.started, outcome),
         )
+        return None
 
     def file_ids(self) -> set[str]:
         return {start.file_id for start in self._pending.values()}
 
-    def take_ready(self, now: float, drain_ids: set[str]) -> Iterator[tuple[Command, str | None]]:
-        """Return the expected canonical ID on success and None on retirement."""
+    def resume(
+            self, now: float, drain_ids: set[str], reject: Callable[[_Command], None],
+    ) -> Iterator[tuple[_Command, str]]:
+        """Report start failures before offering ready attempts for canonical re-resolution."""
+        resumed = []
         for command, start in tuple(self._pending.items()):
             ready = False if now >= start.deadline else start.ready()
-            if ready is not None:
-                del self._pending[command]
-                drain_ids.add(start.file_id)
-                yield command, start.file_id if ready else None
-
-    def _overlapping(self, file: ModelFile) -> Iterator[tuple[Command, _PendingAuxiliaryStart]]:
-        return ((command, start) for command, start in self._pending.items()
-                if start.path_pair_id == file.path_pair_id and retry_paths_overlap(start.full_path, file.full_path))
-
-    def blocks(self, file: ModelFile) -> bool:
-        return next(self._overlapping(file), None) is not None
-
-    def cancel_scope(self, file: ModelFile, drain_ids: set[str]) -> Iterator[Command]:
-        for command, start in tuple(self._overlapping(file)):
+            if ready is None:
+                continue
             del self._pending[command]
             drain_ids.add(start.file_id)
-            yield command
+            if ready:
+                resumed.append((command, start.file_id))
+            else:
+                reject(command)
+        return iter(resumed)
 
-    def take_all(self, dispatch_ids: set[str]) -> tuple[Command, ...]:
+    def control_scope(
+            self, file: ModelFile, drain_ids: set[str], reject: Callable[[_Command], None], *, stop: bool,
+    ) -> bool:
+        """Tell a competing command whether startup blocks it, or let a Stop retire the overlap."""
+        overlapping = ((command, start) for command, start in self._pending.items()
+                       if start.path_pair_id == file.path_pair_id and retry_paths_overlap(start.full_path, file.full_path))
+        if not stop:
+            return next(overlapping, None) is not None
+        for command, start in tuple(overlapping):
+            del self._pending[command]
+            drain_ids.add(start.file_id)
+            reject(command)
+        return False
+
+    def take_all(self, dispatch_ids: set[str]) -> tuple[_Command, ...]:
         dispatch_ids.difference_update(self.file_ids())
         commands = tuple(self._pending)
         self._pending.clear()

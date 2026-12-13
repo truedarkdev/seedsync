@@ -14415,6 +14415,41 @@ class TestController(unittest.TestCase):
                 callback.on_success.assert_not_called()
                 worker.close()
 
+    def test_resumed_validate_rejects_an_alias_bound_to_a_different_pair(self):
+        controller = self.controller
+        worker = self._make_auxiliary_worker("validate")
+        controller._Controller__validate_worker = worker
+        worker.process.start.side_effect = lambda: setattr(worker.process, "pid", 123)
+        worker.process.is_alive.return_value = True
+        file, replacement = ModelFile("source.bin", False), ModelFile("source.bin", False)
+        file.path_pair_id, replacement.path_pair_id = "selected", "other"
+        for item in (file, replacement):
+            item.state = ModelFile.State.DOWNLOADED
+            item.local_size = item.remote_size = 100
+        controller._Controller__model.get_file.return_value = file
+        command = Controller.Command(Controller.Command.Action.VALIDATE, file.name)
+        callback = MagicMock()
+        command.add_callback(callback)
+        try:
+            controller.queue_command(command)
+            controller._Controller__process_commands()
+            receipt = worker._start
+            self.assertTrue(receipt.finished.result(timeout=2))
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_not_called()
+
+            controller._Controller__model.get_file.return_value = replacement
+            worker.observe()
+            controller._Controller__process_commands()
+
+            callback.on_failure.assert_called_once_with("Controller is busy", 503)
+            callback.on_success.assert_not_called()
+            worker.process.validate.assert_not_called()
+            self.assertFalse(controller._Controller__pending_validation_file_ids)
+            self.assertFalse(controller._Controller__pending_command_dispatch_file_ids)
+        finally:
+            worker.close()
+
     def test_shutdown_fails_waiting_validate_and_closes_the_late_started_child(self):
         controller = self.controller
         controller._Controller__started = True

@@ -49,7 +49,7 @@ from .scan import (
     MultiPathLocalScanner,
     MultiPathRemoteScanner,
 )
-from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, PendingAuxiliaryStarts
+from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, PendingAuxiliaryStarts, auxiliary_preflight
 from .delete_ingress import AutoPurgeRequest, DeleteAdmission, DeleteAdmissionKind
 from .download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartListener, DownloadStartMetadata,
@@ -1320,7 +1320,7 @@ class Controller:
         # A dequeued command remains reserved until its drain finishes or
         # releases its parked proof, start, or folder write.
         self.__pending_command_dispatch_file_ids: set[str] = set()
-        self.__auxiliary_starts = PendingAuxiliaryStarts()
+        self.__auxiliary_starts = PendingAuxiliaryStarts[Controller.Command]()
         self.__pending_extract_file_ids: set[str] = set()
         self.__pending_validation_file_ids: set[str] = set()
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
@@ -11907,27 +11907,17 @@ class Controller:
                 "extract_command_evaluating", file, local_size=file.local_size, remote_size=file.remote_size,
             )
             traced = self.__archive_trace.matches(file.name, file.file_id)
-            states = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
         else:
             traced = False
-            states = (ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED,
-                      ModelFile.State.VALIDATED, ModelFile.State.CORRUPT)
 
-        error = None
-        if file.state not in states:
-            requested = "extracted" if extracting else "validated"
-            error = (f"File '{command.filename}' in state {file.state} cannot be {requested}", 409, "state_not_allowed")
-        elif file.local_size is None:
-            error = (f"File '{command.filename}' does not exist locally", 404, "missing_local_file")
-        elif not extracting and file.remote_size is None:
-            error = (f"File '{command.filename}' does not exist remotely", 404, "missing_remote_file")
-        if error is not None:
+        if (error := auxiliary_preflight(file, command.filename, extracting=extracting)) is not None:
             message, status, reason = error
             if extracting:
                 self.__trace_extract_command("extract_command_blocked", file, traced, reason=reason)
             fail(command, message, status, file)
             return False
 
+        timeout = self.__AUXILIARY_START_TIMEOUT_IN_SECS
         if extracting:
             self.__trace_extract_command("extract_command_queued", file, traced)
             try:
@@ -11939,20 +11929,17 @@ class Controller:
             if request is None:
                 fail(command, f"Path pair '{file.path_pair_id}' is unavailable for extraction", 404, file)
                 return False
-            worker = self.__extract_worker
-            outcome = worker.dispatch(
-                file.file_id, self.__pending_extract_file_ids, lambda process: process.extract(request, flow_id=command.flow_id),
+            outcome = self.__auxiliary_starts.offer(
+                command, file, self.__extract_worker, self.__pending_extract_file_ids,
+                lambda process: process.extract(request, flow_id=command.flow_id), timeout=timeout,
             )
         else:
-            worker = self.__validate_worker
-            outcome = worker.dispatch(
-                file.file_id, self.__pending_validation_file_ids, lambda process: process.validate(file),
+            outcome = self.__auxiliary_starts.offer(
+                command, file, self.__validate_worker, self.__pending_validation_file_ids,
+                lambda process: process.validate(file), timeout=timeout,
             )
 
-        if isinstance(outcome, AuxiliaryStartReceipt):
-            self.__auxiliary_starts.park(
-                command, file, time.monotonic() + self.__AUXILIARY_START_TIMEOUT_IN_SECS, outcome, worker.started,
-            )
+        if outcome is None:
             return False
         if outcome is not AuxiliaryDispatchStatus.DISPATCHED:
             fail(command, self.__auxiliary_unavailable(command), outcome.value, file)
@@ -11964,29 +11951,6 @@ class Controller:
             details={"command": command.action.name, "mode": f"{command.action.name.lower()}_process_queue"}, file=file,
         )
         return True
-
-    def __take_auxiliary_starts(
-            self, drain_file_ids: set[str], fail: Callable[[Command, str, int, ModelFile | None], None],
-    ) -> dict[Command, str]:
-        resumed: dict[Controller.Command, str] = {}
-        for command, file_id in self.__auxiliary_starts.take_ready(time.monotonic(), drain_file_ids):
-            if file_id is None:
-                fail(command, self.__auxiliary_unavailable(command), 503, None)
-            else:
-                resumed[command] = file_id
-        return resumed
-
-    def __auxiliary_start_conflicts(
-            self, command: Command, file: ModelFile, drain_file_ids: set[str],
-            fail: Callable[[Command, str, int, ModelFile | None], None],
-    ) -> bool:
-        if command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE):
-            return False
-        if command.action != Controller.Command.Action.STOP:
-            return self.__auxiliary_starts.blocks(file)
-        for pending in self.__auxiliary_starts.cancel_scope(file, drain_file_ids):
-            fail(pending, self.__auxiliary_unavailable(pending), 503, None)
-        return False
 
     def __join_deferred_queue_waiter(self, intent: DeferredQueueIntent, command: Command) -> DeferredQueueWaiter:
         decision = intent.join_waiter(command)
@@ -12893,6 +12857,9 @@ class Controller:
                 callback_failed=self.__queue_callback_failed if is_queue else None,
             )
 
+        def _reject_auxiliary_start(command: Controller.Command) -> None:
+            _notify_failure(command, self.__auxiliary_unavailable(command), 503)
+
         deferred_commands: list[Controller.Command] = []
         # Queue commands are drained before the next model refresh. Retain
         # accepted identities until their authoritative lifecycle is observed
@@ -12914,20 +12881,20 @@ class Controller:
                 status_pending=self.__lftp_owner.status_future is not None,
         ):
             self.__command_queue.put(continuation)
-        resumed_starts: dict[Controller.Command, str] = {}
         resumed_commands = None
         while True:
             if resumed_commands is None and not self.__command_queue.empty():
-                command = self.__command_queue.get()
+                command, resumed_id = self.__command_queue.get(), None
             else:
                 # Resolve Stops already in the ingress queue before a newly
                 # ready receipt can authorize a dispatch.
                 if resumed_commands is None:
-                    resumed_starts = self.__take_auxiliary_starts(drain_file_ids, _notify_failure)
-                    resumed_commands = iter(resumed_starts)
-                command = next(resumed_commands, None)
-                if command is None:
+                    resumed_commands = self.__auxiliary_starts.resume(
+                        time.monotonic(), drain_file_ids, _reject_auxiliary_start,
+                    )
+                if (resumed := next(resumed_commands, None)) is None:
                     break
+                command, resumed_id = resumed
             checked_overlap = bool(self.__folder_writes)
             target_generation = self.__model.structure_generation
             file = self.__find_command_model_file(command.filename) if checked_overlap else None
@@ -13032,11 +12999,13 @@ class Controller:
                     self._has_active_collision_comparison(file.full_path, file.path_pair_id):
                 _notify_failure(command, "Collision custody is still pending", 409, file)
                 continue
-            resumed = resumed_starts.get(command)
-            if resumed is not None and file.file_id != resumed:
+            if resumed_id is not None and file.file_id != resumed_id:
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
-            if self.__auxiliary_start_conflicts(command, file, drain_file_ids, _notify_failure):
+            auxiliary = command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE)
+            if not auxiliary and self.__auxiliary_starts.control_scope(
+                    file, drain_file_ids, _reject_auxiliary_start, stop=command.action == Controller.Command.Action.STOP,
+            ):
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
             if command.action != Controller.Command.Action.RETRY_MOVE:
@@ -13282,7 +13251,7 @@ class Controller:
                                             _notify_failure)
                 continue
 
-            elif command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE):
+            elif auxiliary:
                 if not self.__dispatch_auxiliary_command(command, file, _notify_failure):
                     continue
 

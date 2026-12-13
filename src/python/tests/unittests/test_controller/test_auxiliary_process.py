@@ -8,8 +8,10 @@ import pytest
 
 from controller.auxiliary_process import (
     AuxiliaryDispatchStatus, AuxiliaryProcess, AuxiliaryStartReceipt, IdleReapInProgress, PendingAuxiliaryStarts,
+    auxiliary_preflight,
 )
 from controller.auxiliary_command_queue import AuxiliaryCommandQueue
+from model import ModelFile
 
 
 def _process():
@@ -36,51 +38,82 @@ def _start(owner):
     return receipt.process
 
 
-def test_parked_starts_keep_distinct_scope_receipts_and_release_exact_fences():
+def test_parked_starts_keep_distinct_scope_receipts_and_release_exact_fences(monkeypatch):
+    monkeypatch.setattr("controller.auxiliary_process.monotonic", lambda: 0.0)
     starts = PendingAuxiliaryStarts()
     selected = SimpleNamespace(file_id="selected", path_pair_id="pair-a", full_path="Archive/part.zip")
     peer = SimpleNamespace(file_id="peer", path_pair_id="pair-b", full_path=selected.full_path)
     sibling = SimpleNamespace(file_id="other", path_pair_id="pair-a", full_path="Archive2/part.zip")
     first, duplicate, other = (object() for _ in range(3))
-    started = Mock(return_value=None)
     receipt = AuxiliaryStartReceipt(_process(), Future())
+    worker = Mock()
+    worker.dispatch.return_value = receipt
+    worker.started.return_value = None
+    pending = set()
+    send, reject = Mock(), Mock()
     for command, file in ((first, selected), (duplicate, selected), (other, peer)):
-        starts.park(command, file, 5, receipt, started)
+        assert starts.offer(command, file, worker, pending, send, timeout=5) is None
     in_drain = {"unrelated"}
     assert starts.file_ids() == {selected.file_id, peer.file_id}
-    assert list(starts.take_ready(3, in_drain)) == []
+    assert list(starts.resume(3, in_drain, reject)) == []
     assert in_drain == {"unrelated"}
     ancestor = SimpleNamespace(path_pair_id="pair-a", full_path="archive")
-    assert starts.blocks(ancestor) and not starts.blocks(sibling)
-    assert list(starts.cancel_scope(ancestor, in_drain)) == [first, duplicate]
+    assert starts.control_scope(ancestor, in_drain, reject, stop=False)
+    assert not starts.control_scope(sibling, in_drain, reject, stop=False)
+    assert not starts.control_scope(ancestor, in_drain, reject, stop=True)
+    assert reject.call_args_list == [call(first), call(duplicate)]
     assert in_drain == {"unrelated", selected.file_id}
-    assert not starts.blocks(ancestor) and starts.blocks(peer)
-    started.return_value = True
-    assert list(starts.take_ready(4, in_drain)) == [(other, peer.file_id)]
+    assert not starts.control_scope(ancestor, in_drain, reject, stop=False)
+    assert starts.control_scope(peer, in_drain, reject, stop=False)
+    worker.started.return_value = True
+    assert list(starts.resume(4, in_drain, reject)) == [(other, peer.file_id)]
     assert in_drain == {"unrelated", selected.file_id, peer.file_id}
-    assert list(starts.take_ready(4, in_drain)) == []
+    assert list(starts.resume(4, in_drain, reject)) == []
 
 
-def test_parked_starts_expire_or_refuse_a_receipt_and_shutdown_clears_remaining_fences():
+def test_parked_starts_report_expired_or_refused_before_resuming_ready_work(monkeypatch):
+    monkeypatch.setattr("controller.auxiliary_process.monotonic", lambda: 0.0)
     starts = PendingAuxiliaryStarts()
-    failed, expired, pending = (object() for _ in range(3))
+    ready, failed, expired, pending = (object() for _ in range(4))
     file = SimpleNamespace(file_id="one", path_pair_id="a", full_path="file")
     next_file = SimpleNamespace(file_id="two", path_pair_id="b", full_path="file")
     receipt = AuxiliaryStartReceipt(_process(), Future())
-    refused, late, waiting = Mock(return_value=False), Mock(return_value=True), Mock(return_value=None)
-    starts.park(failed, file, 8, receipt, refused)
-    starts.park(expired, file, 5, receipt, late)
-    starts.park(pending, next_file, 8, receipt, waiting)
+    workers = [Mock() for _ in range(4)]
+    for worker, command, target, timeout, allowed in zip(
+            workers, (ready, failed, expired, pending), (file, file, file, next_file), (8, 8, 5, 8),
+            (True, False, True, None), strict=True,
+    ):
+        worker.dispatch.return_value = receipt
+        worker.started.return_value = allowed
+        assert starts.offer(command, target, worker, set(), Mock(), timeout=timeout) is None
     in_drain = set()
-    assert list(starts.take_ready(5, in_drain)) == [(failed, None), (expired, None)]
+    reject = Mock()
+    resumed = starts.resume(5, in_drain, reject)
+    assert reject.call_args_list == [call(failed), call(expired)]
+    assert list(resumed) == [(ready, file.file_id)]
     assert in_drain == {file.file_id}
-    refused.assert_called_once_with(receipt)
-    late.assert_not_called()
-    waiting.assert_called_once_with(receipt)
+    for worker in (workers[0], workers[1], workers[3]):
+        worker.started.assert_called_once_with(receipt)
+    workers[2].started.assert_not_called()
     dispatch_ids = {file.file_id, next_file.file_id}
     assert starts.take_all(dispatch_ids) == (pending,)
     assert dispatch_ids == {file.file_id}
     assert not starts.file_ids()
+
+
+@pytest.mark.parametrize(("extracting", "state", "local", "remote", "expected"), [
+    (True, ModelFile.State.DEFAULT, 0, None, None),
+    (True, ModelFile.State.QUEUED, None, None, (409, "state_not_allowed")),
+    (False, ModelFile.State.DEFAULT, 5, 5, (409, "state_not_allowed")),
+    (False, ModelFile.State.DOWNLOADED, None, None, (404, "missing_local_file")),
+    (False, ModelFile.State.DOWNLOADED, 5, None, (404, "missing_remote_file")),
+    (False, ModelFile.State.CORRUPT, 5, 5, None),
+])
+def test_auxiliary_preflight_preserves_state_and_presence_priority(extracting, state, local, remote, expected):
+    file = ModelFile("target", False)
+    file.state, file.local_size, file.remote_size = state, local, remote
+    error = auxiliary_preflight(file, file.name, extracting=extracting)
+    assert (error[1:] if error is not None else None) == expected
 
 
 def test_dispatch_reserves_an_id_only_when_sent_and_preserves_a_failed_duplicate():
