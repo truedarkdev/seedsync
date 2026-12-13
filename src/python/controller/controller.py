@@ -154,6 +154,7 @@ from .archive_trace import ArchiveTrace, MoveReport
 from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_drain import CommandDrain
+from .command_targets import CommandTargets, EMPTY_TARGETS
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents,
@@ -209,7 +210,7 @@ from model.file import rendered_descendant_matches
 from .errors import ControllerError, ModelPageBusyError as ModelPageBusyError, ModelPageCursorError
 from .model_query import (
     MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelSummarySources,
-    model_file_progress_presentation, model_page_record, model_scope_id, resolve_scoped_model_file, scoped_file_path,
+    model_file_progress_presentation, model_page_record, model_scope_id, resolve_scoped_model_file,
 )
 from .model_read_trace import record_scoped_stream, scoped_stream_trace_enabled
 from model.model import ModelFileCommandIdentity
@@ -513,7 +514,7 @@ class Controller:
     __persist: ControllerPersist
     __command_queue: Queue[Controller.Command]
     __model: Model
-    __model_file_command_identities: tuple[ModelFileCommandIdentity, ...]
+    __command_targets: CommandTargets
     __model_builder: ModelBuilder
     __updater: ModelUpdater
     __path_pairs_by_id: dict[str, PathPair]
@@ -559,7 +560,6 @@ class Controller:
     _Controller__context: Context
     _Controller__persist: ControllerPersist
     _Controller__model: Model
-    _Controller__model_file_command_identities: tuple[ModelFileCommandIdentity, ...]
     _Controller__model_builder: ModelBuilder
     _Controller__path_pairs_by_id: dict[str, PathPair]
     _Controller__active_scan_process: ScannerProcess
@@ -879,8 +879,7 @@ class Controller:
         # Immutable root identity snapshot for command resolution.  Readers
         # return this tuple without taking the model lock; the model updater
         # replaces it atomically after each authoritative publication.
-        self.__model_file_command_identities = ()
-        self.__model_file_command_identity_generation = None
+        self.__command_targets = EMPTY_TARGETS
         # Monotonic diagnostic identity for the standing scan-authority
         # publication.  This is deliberately separate from scanner result
         # sequence numbers, which identify collector activity rather than the
@@ -3824,98 +3823,23 @@ class Controller:
         self.__count_model_read("model_full_snapshot_requests")
         return self.__model_reads.full(self.__model_read_access())
 
-    def get_model_file_command_identities(self) -> tuple[ModelFileCommandIdentity, ...]:
-        """Return immutable rendered identities needed to resolve commands.
-
-        Unlike :meth:`get_model_files`, this API never copies a ``ModelFile``
-        tree.  The tuple is replaced only after an authoritative model
-        publication, so each HTTP read sees one coherent snapshot without
-        retaining model references.
-        """
-        return getattr(self, "_Controller__model_file_command_identities", ())
+    def get_model_file_command_identities(self, file_id: str | None = None) -> tuple[ModelFileCommandIdentity, ...]:
+        """Read a published identity snapshot, or one unambiguous exact target."""
+        return getattr(self, "_Controller__command_targets", EMPTY_TARGETS).select(file_id)
 
     def _prepare_owner_command_additions(self, additions: Model, live: Model):
-        """Splice changed roots into the current immutable command order."""
-        if getattr(self, "_Controller__model_file_command_identity_generation", None) != live.structure_generation:
-            return None
-        inserted = additions.rendered_command_identities(limit=64)
-        if not inserted:
-            return None
-        previous = self.get_model_file_command_identities()
-
-        def root_id(identity):
-            file_id, _, pair_id = identity
-            if pair_id is None:
-                raise ModelPageCursorError("Detached commands require a path-pair identity")
-            path = scoped_file_path(pair_id, file_id)
-            return ModelFile.build_file_id(path.split(os.sep, 1)[0], pair_id)
-
-        # The ordinary snapshot visits canonical roots in descending order,
-        # keeping all descendants of one root consecutive. Binary searches
-        # find insertion points without revisiting unaffected model trees.
-        try:
-            branches = {}
-            for identity in inserted:
-                branches.setdefault(root_id(identity), []).append(identity)
-            at = {}
-            for root, branch in branches.items():
-                low, high = 0, len(previous)
-                while low < high:
-                    position = (low + high) // 2
-                    current = root_id(previous[position])
-                    if current == root:
-                        return None
-                    if current > root:
-                        low = position + 1
-                    else:
-                        high = position
-                at.setdefault(low, []).extend(branch)
-        except ModelPageCursorError:
-            return None
-        merged = []
-        applied = 0
-        for index, branch in sorted(at.items()):
-            merged.extend(previous[applied:index])
-            merged.extend(branch)
-            applied = index
-        merged.extend(previous[applied:])
-        return tuple(merged)
+        return getattr(self, "_Controller__command_targets", EMPTY_TARGETS).additions(additions, live)
 
     def _install_owner_model_file_command_identities_locked(self, identities) -> None:
-        """Install an owner-prevalidated command snapshot before notifications."""
-        self.__model_file_command_identities = identities
-        self.__model_file_command_identity_generation = self.__model.structure_generation
+        self.__command_targets = CommandTargets.publish(self.__model.structure_generation, identities)
 
     def _refresh_model_file_command_identities_locked(self) -> None:
-        """Publish all rendered command identities while the model lock is held."""
         identities = self.__model.rendered_command_identities()
         assert identities is not None
         Controller._install_owner_model_file_command_identities_locked(self, identities)
 
     def __find_command_model_file(self, file_id: str) -> ModelFile | None:
-        """Resolve a root directly, or an exact rendered descendant for commands."""
-        try:
-            return self.__model.get_file(file_id)
-        except ModelError:
-            pass
-        if isinstance(file_id, str) and file_id.startswith("[") and isinstance(self.__model, Model) and getattr(
-                self, "_Controller__model_file_command_identity_generation", None) == self.__model.structure_generation:
-            try:
-                scope, path = json.loads(file_id)
-                if isinstance(scope, str) and scope and isinstance(path, str) and os.sep in path:
-                    candidates = (key for key, _, _ in self.get_model_file_command_identities() if key == file_id)
-                    if next(candidates, None) is not None and next(candidates, None) is None:
-                        return resolve_scoped_model_file(self.__model, scope, file_id)
-            except (TypeError, ValueError, RecursionError, ModelPageCursorError):
-                pass
-        # Older unscoped or unusual rendered shapes still use their historic order.
-        frontier = list(self.__model.iter_files_by_id())
-        while frontier:
-            file = frontier.pop()
-            if file.file_id == file_id:
-                return file
-            frontier.extend(file.get_children())
-        return None
+        return getattr(self, "_Controller__command_targets", EMPTY_TARGETS).resolve(self.__model, file_id)
 
     def _get_model_root_references(self) -> List[ModelFile]:
         """Shallow, controller-internal root snapshot for same-process consumers.

@@ -8660,7 +8660,7 @@ class TestModelUpdater(unittest.TestCase):
 
         def publish_identity_snapshot():
             Controller._refresh_model_file_command_identities_locked(controller)
-            identity_refresh_snapshots.append(controller._Controller__model_file_command_identities)
+            identity_refresh_snapshots.append(Controller.get_model_file_command_identities(controller))
 
         controller._refresh_model_file_command_identities_locked = publish_identity_snapshot
         controller._Controller__context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
@@ -8762,7 +8762,7 @@ class TestModelUpdater(unittest.TestCase):
             def publish_identity_snapshot():
                 Controller._refresh_model_file_command_identities_locked(controller)
                 identity_refresh_snapshots.append(
-                    controller._Controller__model_file_command_identities,
+                    Controller.get_model_file_command_identities(controller),
                 )
 
             controller._refresh_model_file_command_identities_locked = publish_identity_snapshot
@@ -11971,7 +11971,7 @@ class TestModelUpdater(unittest.TestCase):
 
         def publish_identity_snapshot():
             Controller._refresh_model_file_command_identities_locked(controller)
-            identity_refresh_snapshots.append(controller._Controller__model_file_command_identities)
+            identity_refresh_snapshots.append(Controller.get_model_file_command_identities(controller))
 
         controller._refresh_model_file_command_identities_locked = publish_identity_snapshot
         updater = ModelUpdater(controller)
@@ -15332,12 +15332,12 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__model = live_model
         Controller._refresh_model_file_command_identities_locked(controller)
-        identities_before = controller._Controller__model_file_command_identities
+        identities_before = Controller.get_model_file_command_identities(controller)
         identity_refreshes = []
 
         def refresh_command_identities():
             Controller._refresh_model_file_command_identities_locked(controller)
-            identity_refreshes.append(controller._Controller__model_file_command_identities)
+            identity_refreshes.append(Controller.get_model_file_command_identities(controller))
 
         controller._refresh_model_file_command_identities_locked = refresh_command_identities
         builder.build_model = MagicMock(wraps=builder.build_model)
@@ -15345,7 +15345,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         self.assertEqual([], identity_refreshes)
-        self.assertEqual(identities_before, controller._Controller__model_file_command_identities)
+        self.assertEqual(identities_before, Controller.get_model_file_command_identities(controller))
         builder.build_model.assert_not_called()
         span = trace.snapshot()["progress_lineage"]["spans"][0]
         direct = next(step for step in span["steps"] if step["phase"] == "direct_root_counter_publish")

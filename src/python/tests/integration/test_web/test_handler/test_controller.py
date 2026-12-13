@@ -38,9 +38,9 @@ class TestControllerHandler(BaseTestWebApp):
         self.test_app = self.build_browser_test_app(auth_secret=self.integration_admin_secret)
         self.controller.get_model_files = MagicMock(return_value=[])
         self.controller.get_model_file_command_identities = MagicMock(
-            side_effect=lambda: tuple(
+            side_effect=lambda file_id=None: tuple(
                 (model_file.file_id, model_file.name, model_file.path_pair_id)
-                for model_file in self.controller.get_model_files()
+                for model_file in self.controller.get_model_files() if file_id is None or model_file.file_id == file_id
             )
         )
 
@@ -141,9 +141,9 @@ class TestControllerHandler(BaseTestWebApp):
         controller._Controller__lftp.backend_name = "sync-test"
         controller._Controller__lftp.net_socket_buffer = ""
         controller.get_model_file_command_identities = MagicMock(
-            side_effect=lambda: tuple(
+            side_effect=lambda file_id=None: tuple(
                 (model_file.file_id, model_file.name, model_file.path_pair_id)
-                for model_file in files.values()
+                for model_file in files.values() if file_id is None or model_file.file_id == file_id
             )
         )
         controller.get_model_summary = MagicMock(return_value={"model_version": 1})
@@ -517,7 +517,7 @@ class TestControllerHandler(BaseTestWebApp):
 
         self.assertEqual(200, response.status_code)
         self.controller.get_model_files.assert_not_called()
-        self.controller.get_model_file_command_identities.assert_called_once_with()
+        self.controller.get_model_file_command_identities.assert_called_once_with("movie-id")
         command = self.controller.queue_command.call_args.args[0]
         self.assertEqual("movie-id", command.filename)
 

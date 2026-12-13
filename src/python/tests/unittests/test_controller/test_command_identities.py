@@ -88,6 +88,29 @@ class TestControllerCommandIdentities(unittest.TestCase):
             controller.get_model_file_command_identities(),
         )
 
+    def test_exact_lookup_uses_the_published_index_without_iterating_any_rows(self):
+        class Rows(tuple):
+            published = False
+
+            def __iter__(self):
+                if self.published:
+                    raise AssertionError("searched all published identities")
+                return super().__iter__()
+
+        model = Model()
+        root, selected = ModelFile("folder", True), ModelFile("child", False)
+        root.path_pair_id = selected.path_pair_id = "pair"
+        root.add_child(selected)
+        model.add_file(root)
+        controller = self._controller_for_model(model)
+        records = Rows(model.rendered_command_identities())
+        controller._install_owner_model_file_command_identities_locked(records)
+        records.published = True
+        self.assertEqual(((selected.file_id, "child", "pair"),),
+                         controller.get_model_file_command_identities(selected.file_id))
+        self.assertEqual((), controller.get_model_file_command_identities("missing"))
+        self.assertIs(selected, controller._Controller__find_command_model_file(selected.file_id))
+
     def test_owner_additions_splice_exact_command_order_with_large_unrelated_model(self):
         def make_root(name, pair):
             root = ModelFile(name, True)
@@ -179,6 +202,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
         controller = self._controller_for_model(model)
         controller._refresh_model_file_command_identities_locked()
         self.assertEqual(leaf.file_id, alias.file_id)
+        self.assertEqual((), controller.get_model_file_command_identities(leaf.file_id))
         self.assertIs(alias, controller._Controller__find_command_model_file(leaf.file_id))
 
     def test_named_file_identity_keeps_the_exact_json_encoding(self):

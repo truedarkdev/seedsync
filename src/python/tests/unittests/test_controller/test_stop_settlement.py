@@ -48,7 +48,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
     file.is_stoppable = True
     file.remote_size = 100
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, file.path_pair_id),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, file.path_pair_id),))
     controller._Controller__path_pairs_by_id = {'pair-a': SimpleNamespace(remote_path='/remote/a', local_path='/local/a')}
     controller._Controller__path_pair_staging_paths = {'pair-a': '/stage/a'}
     backend = Lftp.__new__(Lftp)
@@ -449,7 +449,7 @@ def test_stop_handler_receives_shutdown_failure_while_worker_is_blocked():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     controller._Controller__lftp.backend_name = 'lftp'
     entered, release = threading.Event(), threading.Event()
     def kill(*_args, **_kwargs):
@@ -499,7 +499,7 @@ def test_actual_queue_supersedes_inflight_stop_without_stale_rollback():
     file.is_stoppable = True
     file.remote_size = 100
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     backend = controller._Controller__lftp
     backend.backend_name = 'lftp'
     entered, release = threading.Event(), threading.Event()
@@ -558,7 +558,7 @@ def test_bulk_duplicate_stop_settles_once_after_status():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(return_value=True)
     backend._status_with_private_census = MagicMock(return_value=([], True, True))
@@ -603,7 +603,7 @@ def test_stop_handler_timeout_remains_unknown_and_late_failure_rolls_back(dispat
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     backend = controller._Controller__lftp
     backend.backend_name = 'lftp'
     entered, release = threading.Event(), threading.Event()
@@ -658,7 +658,7 @@ def test_actual_stop_pending_completion_requires_current_idle_census(proof, expe
     file = ModelFile('terminal.bin', False)
     file.state = ModelFile.State.DEFAULT
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     controller._Controller__has_pending_completion_transaction = MagicMock(return_value=True)
     controller._Controller__persist.stopped_file_names = set()
     controller._Controller__lftp.backend_name = 'lftp'
@@ -706,7 +706,7 @@ def test_handler_timeout_after_kill_keeps_target_owner_until_later_census():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(return_value=True)
     backend._status_with_private_census = MagicMock(return_value=([], True, False))
@@ -794,7 +794,7 @@ def test_actual_stop_pending_completion_consumed_only_after_confirmed_census():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._Controller__model_file_command_identities = ((file.file_id, file.name, None),)
+    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     controller._Controller__has_pending_completion_transaction = MagicMock(return_value=True)
     controller._Controller__consume_pending_completion_transaction = MagicMock()
     controller._Controller__pending_queues._pending = {
@@ -848,7 +848,7 @@ def test_pending_stop_waiter_cap_does_not_block_unrelated_requests():
     other = ModelFile('other.bin', False)
     other.remote_size = 100
     controller._Controller__model.get_file.side_effect = lambda file_id: {'target.bin': target, 'other.bin': other}[file_id]
-    controller._Controller__model_file_command_identities = ((target.file_id, target.name, None), (other.file_id, other.name, None))
+    controller._install_owner_model_file_command_identities_locked(((target.file_id, target.name, None), (other.file_id, other.name, None)))
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(return_value=True)
     backend.queue = MagicMock(return_value=True)
@@ -914,7 +914,7 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
     other = ModelFile('other.bin', False)
     other.remote_size = 100
     controller._Controller__model.get_file.side_effect = lambda key: {'target.bin': target, 'other.bin': other}[key]
-    controller._Controller__model_file_command_identities = ((target.file_id, target.name, None), (other.file_id, other.name, None))
+    controller._install_owner_model_file_command_identities_locked(((target.file_id, target.name, None), (other.file_id, other.name, None)))
     controller.get_model_summary = lambda *, lock_timeout=None: {'model_version': 1}
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(side_effect=[True, False])

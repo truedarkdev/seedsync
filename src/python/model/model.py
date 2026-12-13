@@ -592,7 +592,10 @@ class Model:
                     return None
                 seen.add(file_id)
             identities.append((file_id, file.name, file.path_pair_id))
-            frontier.extend(file.iter_children() if type(file) is ModelFile else file.get_children())
+            if type(file) is not ModelFile:
+                frontier.extend(file.get_children())
+            elif file.child_count:
+                frontier.extend(file.iter_children())
         return tuple(identities)
 
     def scoped_root_page(
