@@ -146,13 +146,27 @@ def test_native_child_preparation_bounds_ready_unharvested_parent_descriptors(tm
             scanner.close_queues()
 
 
+@pytest.fixture
+def native_web():
+    """Each manual HTTP fixture must release its temporary root and logging handler."""
+    web = web_fixtures.TestControllerHandler()
+    try:
+        web.setUp()
+        try:
+            yield web
+        finally:
+            web.tearDown()
+    finally:
+        web.doCleanups()
+
+
 @pytest.mark.parametrize(("peer_pair", "control"), [
     (PAIR, "normal"), ("pair-b", "normal"), (PAIR, "stop-delete"), ("pair-b", "refresh"),
     (PAIR, "rename-error"), ("pair-b", "alias"), (PAIR, "shutdown"), ("pair-b", "hardlink"),
     ("pair-b", "late-hardlink"),
 ], ids=["same-pair", "cross-pair", "stop-delete", "refresh", "rename-error", "alias", "shutdown", "hardlink",
         "late-hardlink"])
-def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer_pair, control):
+def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer_pair, control, native_web):
     controller, scans, roots, _, _, _, target_id, peer_id = _collision_controller(
         tmp_path, peer_pair, shared_final=control == "alias",
     )
@@ -178,8 +192,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
     persist = controller._Controller__persist
     persist.move_failure_counts[target_id] = Controller._Controller__MAX_MOVE_FAILURES
     controller._Controller__model_builder.set_move_failed_files({target_id})
-    fixture = web_fixtures.TestControllerHandler()
-    fixture.setUp()
+    fixture = native_web
     web = WebAppBuilder(fixture.context, controller, fixture.auto_queue_persist, fixture.auth_store)
     web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
     wsgi = web.build()
@@ -437,7 +450,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
     (PAIR, "publication-handoff-stop"), (PAIR, "publication-handoff-refresh"),
     (PAIR, "publication-effects-submission"), (PAIR, "handoff-config-sync-retry"),
 ])
-def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_placement_live(tmp_path, peer_pair, control):
+def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_placement_live(tmp_path, peer_pair, control, native_web):
     controller, scans, roots, collided, retained, _, target_id, peer_id = _collision_controller(tmp_path, peer_pair)
     stage, remote, final = roots[PAIR]
     peer_stage, peer_remote, peer_final = roots[peer_pair]
@@ -457,8 +470,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
     persist = controller._Controller__persist
     persist.move_failure_counts[target_id] = Controller._Controller__MAX_MOVE_FAILURES
     controller._Controller__model_builder.set_move_failed_files({target_id})
-    web_fixture = web_fixtures.TestControllerHandler()
-    web_fixture.setUp()
+    web_fixture = native_web
     web = WebAppBuilder(web_fixture.context, controller, web_fixture.auto_queue_persist, web_fixture.auth_store)
     web.controller_handler = ControllerHandler(controller, local_path=str(tmp_path))
     wsgi = web.build()

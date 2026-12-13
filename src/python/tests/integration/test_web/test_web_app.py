@@ -36,6 +36,7 @@ class BaseTestWebApp(unittest.TestCase):
         handler = logging.StreamHandler(sys.stdout)
         logger.addHandler(handler)
         self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, logger.level)
         logger.setLevel(logging.DEBUG)
         formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(name)s - %(message)s")
         handler.setFormatter(formatter)
