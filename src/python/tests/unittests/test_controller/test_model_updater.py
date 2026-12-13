@@ -8735,23 +8735,10 @@ class TestModelUpdater(unittest.TestCase):
                     lambda category, level="info": False
                 )
 
-            selector_errors = []
-            if selector_mode == "error":
-                from controller import model_updater as updater_module
-
-                original_gate = updater_module._controller_breadcrumb_effectively_enabled
-
-                def fail_inside_selector(candidate_controller, category, level="info"):
-                    if candidate_controller is controller and \
-                            sys._getframe(1).f_code.co_name == "diagnostic_target_root_ids":
-                        selector_errors.append(category)
-                        raise RuntimeError("injected optional selector failure")
-                    return original_gate(candidate_controller, category, level)
-
-                with patch(
-                        "controller.model_updater._controller_breadcrumb_effectively_enabled",
-                        new=fail_inside_selector):
+            if selector_mode in ("sample_local_roots", "sample_update_roots"):
+                with patch("controller.model_updater." + selector_mode, side_effect=RuntimeError("optional selector")) as sample:
                     ModelUpdater(controller).update()
+                sample.assert_called()
             else:
                 ModelUpdater(controller).update()
 
@@ -8771,19 +8758,18 @@ class TestModelUpdater(unittest.TestCase):
                 "diagnostic_ids": builder.build_authoritative_pair_roots.call_args.kwargs.get(
                     "diagnostic_target_root_ids",
                 ),
-                "selector_errors": tuple(selector_errors),
             }
 
         enabled = run_case("on")
         disabled = run_case("off")
-        failed = run_case("error")
+        failed = run_case("sample_update_roots")
+        local_failure = run_case("sample_local_roots")
 
-        self.assertEqual(enabled["state"], disabled["state"])
-        self.assertEqual(enabled["state"], failed["state"])
+        for case in (disabled, failed, local_failure):
+            self.assertEqual(enabled["state"], case["state"])
         self.assertIn(ModelFile.build_file_id("new.bin", "pair-a"), enabled["diagnostic_ids"])
         self.assertIsNone(disabled["diagnostic_ids"])
         self.assertIsNone(failed["diagnostic_ids"])
-        self.assertTrue(failed["selector_errors"])
 
     def test_full_build_selector_keeps_filtered_current_status_membership(self):
         remote = SystemFile("queued.bin", 30, False)

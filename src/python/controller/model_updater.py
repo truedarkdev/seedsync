@@ -142,6 +142,9 @@ from .scan.intake import (
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.active_demand import ActiveScanDemand
+from .scan.trace_targets import (
+    SCAN_ROOT_LIMIT as _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT, sample_local_roots, sample_update_roots,
+)
 from .scan.final_visibility import FinalMoveVisibility
 from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
 from .scan.reconciliation_trace import record_reconciliation
@@ -187,7 +190,6 @@ _COMPLETION_GATE_LFTP_SOURCES = frozenset({
 _ACTIVE_DELTA_REJECTION_CORRELATION_TARGET_LIMIT = 16
 _ACTIVE_DELTA_REJECTION_CORRELATION_COUNT_LIMIT = 128
 _SCAN_ADOPTION_TRACE_CATEGORY = "scan.adoption"
-_SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT = 16
 _SCAN_STATUS_PUBLICATION_JOIN_LIMIT = 4
 
 
@@ -5953,88 +5955,17 @@ class ModelUpdater:
                     if result is not None and isinstance(accumulator, _ProgressiveScanAccumulator):
                         revoke_saved_progress(accumulator.committed_changed_keys())
 
-        local_scan_root_targets_cache: Optional[tuple[tuple[str, Optional[str]], ...]] = None
-
+        @cache
         def current_local_scan_root_targets() -> tuple[tuple[str, Optional[str]], ...]:
-            """Return a bounded sample from only this invocation's local scan scope."""
-            nonlocal local_scan_root_targets_cache
-            if local_scan_root_targets_cache is not None:
-                return local_scan_root_targets_cache
-            if not _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
-                local_scan_root_targets_cache = ()
-                return local_scan_root_targets_cache
-            result = latest_local_scan
-            if result is None:
-                local_scan_root_targets_cache = ()
-                return local_scan_root_targets_cache
-            if bool(getattr(result, "failed", False)):
-                # Failed aggregate results intentionally have no completed
-                # scanned-pair set. Select only a deferred Queue intent whose
-                # exact local failure token is fresh against its captured
-                # session/generation baseline; this is diagnostic identity,
-                # not scan or Queue authority.
-                intents = getattr(controller, "_Controller__deferred_queue_intents", None)
-                failure_tokens = getattr(result, "_scan_failure_tokens_by_pair", None)
-                session = getattr(result, "session_token", None)
-                selected_failed: list[tuple[str, Optional[str]]] = []
-                if isinstance(intents, Mapping) and isinstance(failure_tokens, dict):
-                    for intent in intents.values():
-                        if getattr(intent, "phase", None) not in ("initial_rescan", "rescan"):
-                            continue
-                        file_id = getattr(intent, "file_id", None)
-                        pair_id = getattr(intent, "path_pair_id", None)
-                        baselines = getattr(intent, "rescan_generations", None)
-                        token = failure_tokens.get(pair_id) if isinstance(pair_id, str) else None
-                        if not isinstance(file_id, str) or not file_id or \
-                                not isinstance(baselines, tuple) or len(baselines) != 2 or \
-                                not isinstance(baselines[0], tuple) or len(baselines[0]) != 2 or \
-                                type(baselines[0][0]) is not str or \
-                                type(baselines[0][1]) is not int or \
-                                not 0 <= baselines[0][1] <= 2**63 - 1 or \
-                                not isinstance(token, tuple) or len(token) != 2 or \
-                                token[0] != session or token[0] != baselines[0][0] or \
-                                type(token[1]) is not int or not 0 <= token[1] <= 2**63 - 1 or \
-                                token[1] <= baselines[0][1]:
-                            continue
-                        selected_failed.append((file_id, pair_id))
-                        if len(selected_failed) >= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT:
-                            break
-                local_scan_root_targets_cache = tuple(selected_failed)
-                return local_scan_root_targets_cache
-            raw_scanned_ids = getattr(result, "scanned_path_pair_ids", None)
-            if not isinstance(raw_scanned_ids, (set, frozenset)):
-                local_scan_root_targets_cache = ()
-                return local_scan_root_targets_cache
-            scanned_ids = raw_scanned_ids
-            selected: list[tuple[str, Optional[str]]] = []
-            seen: set[str] = set()
-
-            def add(path_pair_id: Optional[str], root_name: object) -> bool:
-                if path_pair_id not in scanned_ids or not isinstance(root_name, str) or not root_name:
-                    return True
-                file_id = ModelFile.build_file_id(root_name, path_pair_id)
-                if file_id in seen:
-                    return True
-                seen.add(file_id)
-                selected.append((file_id, path_pair_id))
-                # Keep one extra identity as a bounded omission sentinel for
-                # the existing scan-join sample-limit accounting.
-                return len(selected) <= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT
-
-            if progressive_mode:
-                for path_pair_id, root_name in local_scan_input.touched_keys():
-                    if not add(path_pair_id, root_name):
-                        break
-            else:
-                roots = getattr(result, "files", None)
-                if not isinstance(roots, (list, tuple)):
-                    local_scan_root_targets_cache = ()
-                    return local_scan_root_targets_cache
-                for root in roots:
-                    if isinstance(root, SystemFile) and not add(root.path_pair_id, root.name):
-                        break
-            local_scan_root_targets_cache = tuple(selected)
-            return local_scan_root_targets_cache
+            try:
+                if _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
+                    return sample_local_roots(
+                        local_scan_input, progressive_mode, getattr(controller, "_Controller__deferred_queue_intents", None),
+                    )
+            except Exception:
+                # A failed sample must not interrupt publication or consume a Queue intent.
+                pass
+            return ()
 
         unknown_overlay_changed = False
         # The reconciler owns uncertainty.  The builder only retains its
@@ -6479,25 +6410,6 @@ class ModelUpdater:
                 category = "scan.root_shape" if root_proof else "scan.authority"
                 if not _controller_breadcrumb_effectively_enabled(controller, category, "info"):
                     return ()
-                selection_limit = 8
-                selected = []
-                seen = set()
-
-                def add(values: object) -> None:
-                    if len(selected) >= selection_limit:
-                        return
-                    if not isinstance(values, Iterable) or isinstance(values, (str, bytes, Mapping)):
-                        return
-                    for file_id in values:
-                        if len(selected) >= selection_limit:
-                            return
-                        if isinstance(file_id, str) and file_id not in seen:
-                            seen.add(file_id)
-                            selected.append(file_id)
-                            if len(selected) >= selection_limit:
-                                return
-
-                add(pending_completion_file_ids())
                 if current_active_ids is None:
                     current_active_ids = (
                         status.file_id for status in post_filter_lftp_statuses
@@ -6505,28 +6417,13 @@ class ModelUpdater:
                             LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
                         ) and isinstance(status.file_id, str)
                     )
-                add(current_active_ids)
-                add(pre_poll_active_lftp_file_ids)
-                deferred_intents = getattr(
-                    controller, "_Controller__deferred_queue_intents", None,
+                intents = getattr(controller, "_Controller__deferred_queue_intents", None)
+                return sample_update_roots(
+                    pending_completion_file_ids(), current_active_ids, pre_poll_active_lftp_file_ids,
+                    intents.keys() if isinstance(intents, Mapping) else (), extra_ids,
+                    (file_id for file_id, _ in current_local_scan_root_targets()),
+                    final_pairs=scoped_final_pair_ids, local=joint_local_files, remote=joint_remote_files,
                 )
-                if isinstance(deferred_intents, Mapping):
-                    add(deferred_intents.keys())
-                add(extra_ids)
-                add(tuple(
-                    file_id for file_id, _pair_id in current_local_scan_root_targets()
-                ))
-                if scoped_final_pair_ids and len(selected) < selection_limit:
-                    for file in tuple(joint_local_files) + tuple(joint_remote_files):
-                        if file.path_pair_id not in scoped_final_pair_ids:
-                            continue
-                        file_id = ModelFile.build_file_id(file.name, file.path_pair_id)
-                        if file_id not in seen:
-                            seen.add(file_id)
-                            selected.append(file_id)
-                            if len(selected) >= selection_limit:
-                                break
-                return tuple(selected)
             except Exception:
                 # Optional selection must not change model route or eligibility.
                 return ()
