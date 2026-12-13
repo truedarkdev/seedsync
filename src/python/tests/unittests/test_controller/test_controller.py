@@ -23,6 +23,7 @@ import pexpect
 
 from controller import child_placement, collision_claim, directory_merge, placement_publication
 from controller.archive_trace import ArchiveTrace
+from controller.collision_work import PendingSettlement
 from controller.child_resume import ChildResumeOwner
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
@@ -61,7 +62,7 @@ from controller.scan import (
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
-    _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _StagingQueueScanWait,
+    _FolderStop, _LftpOperation, _LftpQueueResult, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
@@ -807,12 +808,12 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_root))
 
     def _settle_collision_compare(self):
-        future = getattr(self.controller, "_Controller__collision_compare_future", None)
+        future = self.controller._collisions.comparison
         self.assertIsNotNone(future)
         future.result(timeout=5)
 
     def _wait_for_collision_restoration(self):
-        cancellation = getattr(self.controller, "_Controller__collision_settlement", None)
+        cancellation = self.controller._collisions.settlement
         if cancellation is not None:
             cancellation.settled.result(timeout=2)
 
@@ -829,7 +830,7 @@ class TestController(unittest.TestCase):
 
     def test_idle_process_delay_uses_health_deadline_without_polling(self):
         self.controller._Controller__pending_queues._pending = {}
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.comparison = None
         self.controller._Controller__lftp_idle_status_authoritative = True
 
         self.assertFalse(self.controller.has_active_runtime_work())
@@ -838,7 +839,7 @@ class TestController(unittest.TestCase):
 
     def test_active_transfer_process_delay_remains_100ms(self):
         self.controller._Controller__pending_queues._pending = {}
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.comparison = None
         self.controller._Controller__active_downloading_file_names = [("active.bin", None, None)]
 
         self.assertTrue(self.controller.has_active_runtime_work())
@@ -886,7 +887,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process = process
         self.controller._Controller__lftp_idle_status_authoritative = True
         self.controller._Controller__pending_queues._pending = {}
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.comparison = None
 
         self.assertTrue(self.controller.has_active_runtime_work())
         self.assertEqual(Controller._ACTIVE_PROCESS_INTERVAL_SECONDS, self.controller.next_process_delay_seconds())
@@ -916,7 +917,7 @@ class TestController(unittest.TestCase):
             setattr(self.controller, attribute, process)
             processes.append(process)
         self.controller._Controller__pending_queues._pending = {}
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.comparison = None
         self.controller._Controller__lftp_idle_status_authoritative = True
 
         self.assertTrue(self.controller.has_active_runtime_work())
@@ -926,7 +927,7 @@ class TestController(unittest.TestCase):
 
     def test_pending_async_lftp_status_future_keeps_bounded_scheduler_cadence(self):
         self.controller._Controller__pending_queues._pending = {}
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.comparison = None
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
         pending_status = Future()
@@ -947,7 +948,7 @@ class TestController(unittest.TestCase):
 
     def test_pending_async_lftp_operations_keep_bounded_scheduler_cadence(self):
         self.controller._Controller__pending_queues._pending = {}
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.comparison = None
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
         self.controller._Controller__lftp_owner.discard_status()
@@ -1387,7 +1388,7 @@ class TestController(unittest.TestCase):
 
     def test_async_lftp_status_path_pair_refresh_fence_drops_completed_pre_transition_result(self):
         self.controller._Controller__started = False
-        self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock(
+        self.controller._collisions.cancel_for_refresh = MagicMock(
             return_value=True,
         )
         self.controller._Controller__refresh_path_pair_runtime_state = MagicMock()
@@ -4389,7 +4390,7 @@ class TestController(unittest.TestCase):
         controller._Controller__progress_publication_epoch = 4
         controller._Controller__command_flow_sequence = 3
         controller._Controller__path_pair_refresh_generation = 2
-        controller._Controller__collision_compare_epoch = 1
+        controller._collisions.epoch = 1
         controller._Controller__lftp_status_cache_max_age_seconds = 3
         scan = {"floor": 2}
         local = SimpleNamespace(root_scan_admission_lock=RLock(),
@@ -8753,7 +8754,7 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command = self.controller._Controller__deferred_queue_intents[file.file_id].command
         command.add_callback(callback)
-        self.controller._Controller__request_collision_restore = MagicMock(return_value=Future())
+        self.controller._collisions.request_restore = MagicMock(return_value=Future())
 
         try:
             self.controller.queue_command(command)
@@ -8767,7 +8768,7 @@ class TestController(unittest.TestCase):
             self.assertIsNotNone(retained)
             self.assertTrue(retained.stop_requested)
             self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
             self.assertTrue(os.path.exists(claimed))
             self.assertTrue(os.path.exists(sidecar))
             self.assertFalse(os.path.exists(original))
@@ -8787,7 +8788,7 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         command.add_callback(callback)
-        self.controller._Controller__request_collision_restore = MagicMock(return_value=Future())
+        self.controller._collisions.request_restore = MagicMock(return_value=Future())
 
         try:
             self.controller.queue_command(command)
@@ -8814,7 +8815,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging = MagicMock(
             side_effect=RuntimeError("preflight failure"),
         )
-        self.controller._Controller__request_collision_restore = MagicMock(return_value=Future())
+        self.controller._collisions.request_restore = MagicMock(return_value=Future())
 
         try:
             self.controller.queue_command(intent_command)
@@ -8849,7 +8850,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(self.controller._Controller__deferred_collision_claim_match(root_intent))
             self.assertFalse(self.controller._Controller__deferred_collision_claim_match(nested_intent))
 
-            self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
+            self.controller._collisions.claim = collision_claim.CollisionClaim(
                 original, claimed, os.path.join(temp_dir.name, "final", "sample-directory", "same.bin"),
                 None, sidecar, file.path_pair_id, None,
             )
@@ -12361,7 +12362,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.MOVE_FAILED
         self.controller._Controller__deferred_queue_intents.clear()
         order = []
-        settle = self.controller._Controller__cancel_and_settle_collision_claim_for_refresh
+        settle = self.controller._collisions.cancel_for_refresh
         plan = LocalDeleteScope.prepare
         release_restore = threading.Event()
         native_restore = collision_claim.restore_source
@@ -12381,7 +12382,7 @@ class TestController(unittest.TestCase):
             self.assertFalse(os.path.lexists(sidecar))
             return plan(scope)
 
-        self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock(
+        self.controller._collisions.cancel_for_refresh = MagicMock(
             side_effect=settle_claim,
         )
         self.controller._Controller__command_processes.launch = MagicMock(
@@ -12402,7 +12403,7 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__process_commands()
 
             self.assertEqual(["settle", "plan"], order)
-            self.controller._Controller__cancel_and_settle_collision_claim_for_refresh.assert_called_once_with()
+            self.controller._collisions.cancel_for_refresh.assert_called_once_with()
             prepare.assert_called_once()
             self.controller._Controller__command_processes.launch.assert_called_once()
             proof = self.controller._Controller__command_processes.launch.call_args.args[2]
@@ -12419,7 +12420,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.MOVE_FAILED
         self.controller._Controller__deferred_queue_intents.clear()
         callback = MagicMock()
-        future = self.controller._Controller__collision_compare_future
+        future = self.controller._collisions.comparison
         self.controller._Controller__command_processes.launch = MagicMock()
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         command.add_callback(callback)
@@ -12439,10 +12440,10 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.lexists(claimed))
             self.assertTrue(os.path.lexists(sidecar))
             self.assertFalse(os.path.lexists(original))
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
         finally:
             future.set_result(("equal", None, None))
-            self.controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+            self.controller._collisions.cancel_for_refresh()
             self._wait_for_collision_restoration()
             temp_dir.cleanup()
 
@@ -12467,8 +12468,8 @@ class TestController(unittest.TestCase):
         file.local_size = 7
         file.state = ModelFile.State.DEFAULT
         self.controller._Controller__model.get_file.return_value = file
-        actual_settle = self.controller._Controller__cancel_and_settle_collision_claim_for_refresh
-        settle = self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = MagicMock()
+        actual_settle = self.controller._collisions.cancel_for_refresh
+        settle = self.controller._collisions.cancel_for_refresh = MagicMock()
         self.controller._Controller__command_processes.launch = MagicMock(
             return_value=SimpleNamespace(result_fields=lambda: {}),
         )
@@ -12485,9 +12486,9 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.lexists(claimed))
             self.assertTrue(os.path.lexists(sidecar))
             self.assertFalse(os.path.lexists(original))
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
         finally:
-            self.controller._Controller__cancel_and_settle_collision_claim_for_refresh = actual_settle
+            self.controller._collisions.cancel_for_refresh = actual_settle
             actual_settle()
             self._wait_for_collision_restoration()
             temp_dir.cleanup()
@@ -17066,8 +17067,8 @@ class TestController(unittest.TestCase):
                 )
                 self._settle_collision_compare()
                 self.assertEqual(3, calls)
-            executor = self.controller._Controller__collision_compare_executor
-            self.controller._Controller__shutdown_collision_compare_worker()
+            executor = self.controller._collisions._executor
+            self.controller._collisions.shutdown()
             # The normal shutdown schedules restoration without waiting.
             executor.shutdown(wait=True)
 
@@ -17113,7 +17114,7 @@ class TestController(unittest.TestCase):
                                  self.controller._Controller__move_from_staging("release"))
 
             compare.assert_called_once()
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
 
     def test_collision_compare_exit_cancels_active_worker_without_retaining_state(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -17144,7 +17145,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("release"))
                 self.assertTrue(compare_started.wait(1))
-                future = self.controller._Controller__collision_compare_future
+                future = self.controller._collisions.comparison
                 exit_started = time.monotonic()
                 self.controller.exit()
                 self.assertLess(time.monotonic() - exit_started, 1)
@@ -17152,11 +17153,11 @@ class TestController(unittest.TestCase):
                 future.result(timeout=1)
                 self._wait_for_collision_restoration()
 
-            self.assertIsNone(self.controller._Controller__collision_compare_executor)
-            self.assertIsNone(self.controller._Controller__collision_compare_future)
-            self.assertIsNone(self.controller._Controller__collision_compare_key)
-            self.assertIsNone(self.controller._Controller__collision_compare_result)
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNone(self.controller._collisions._executor)
+            self.assertIsNone(self.controller._collisions.comparison)
+            self.assertIsNone(self.controller._collisions.terminal_key)
+            self.assertIsNone(self.controller._collisions.terminal_outcome)
+            self.assertIsNone(self.controller._collisions.claim)
             self.assertTrue(os.path.exists(source))
             self.assertEqual([], [entry for entry in os.listdir(os.path.dirname(source))
                                   if entry.startswith(".seedsync-retire-")])
@@ -17584,26 +17585,26 @@ class TestController(unittest.TestCase):
             Path(claimed).write_bytes(b"old-generation")
             Path(destination).write_bytes(b"final")
             collision_claim.write_sidecar(claimed + ".json", "movie.mkv", None)
-            self.controller._Controller__collision_compare_epoch = 1
+            self.controller._collisions.epoch = 1
             future_sentinel = MagicMock()
             claim_sentinel = collision_claim.CollisionClaim("new", "claim", "destination", None, None, None, None)
-            self.controller._Controller__collision_compare_future = future_sentinel
-            self.controller._Controller__collision_compare_claim = claim_sentinel
+            self.controller._collisions.comparison = future_sentinel
+            self.controller._collisions.claim = claim_sentinel
             receipt = collision_claim.CollisionClaim(
                 original, claimed, destination, collision_claim.current_key(claimed, destination),
                 claimed + ".json", None, None,
             )
-            cancellation = _CollisionSettlement(receipt, 1)
-            self.controller._Controller__collision_compare_lock = Lock()
-            self.controller._Controller__collision_settlement = cancellation
-            self.controller._Controller__restore_cancelled_collision_claim(cancellation)
+            cancellation = PendingSettlement(receipt, 1)
+            self.controller._collisions.lock = Lock()
+            self.controller._collisions.settlement = cancellation
+            self.controller._collisions.restore_cancelled(cancellation)
             self.assertFalse(cancellation.settled.done())
 
             self.assertFalse(os.path.exists(original))
             self.assertEqual(b"old-generation", Path(claimed).read_bytes())
             self.assertTrue(os.path.exists(receipt.sidecar))
-            self.assertIs(future_sentinel, self.controller._Controller__collision_compare_future)
-            self.assertIs(claim_sentinel, self.controller._Controller__collision_compare_claim)
+            self.assertIs(future_sentinel, self.controller._collisions.comparison)
+            self.assertIs(claim_sentinel, self.controller._collisions.claim)
 
     def test_stale_callback_retains_durable_pair_for_owner_aware_recovery(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -17617,26 +17618,26 @@ class TestController(unittest.TestCase):
             Path(claimed).write_bytes(b"old-generation")
             Path(destination).write_bytes(b"final")
             collision_claim.write_sidecar(claimed + ".json", "movie.mkv", "movies")
-            self.controller._Controller__collision_compare_epoch = 2
+            self.controller._collisions.epoch = 2
             future_sentinel = MagicMock()
             claim_sentinel = collision_claim.CollisionClaim("new", "claim", "destination", None, None, None, None)
-            self.controller._Controller__collision_compare_future = future_sentinel
-            self.controller._Controller__collision_compare_claim = claim_sentinel
+            self.controller._collisions.comparison = future_sentinel
+            self.controller._collisions.claim = claim_sentinel
             receipt = collision_claim.CollisionClaim(
                 original, claimed, destination, collision_claim.current_key(claimed, destination),
                 claimed + ".json", "movies", None,
             )
-            cancellation = _CollisionSettlement(receipt, 1)
-            self.controller._Controller__collision_compare_lock = Lock()
-            self.controller._Controller__collision_settlement = cancellation
-            self.controller._Controller__restore_cancelled_collision_claim(cancellation)
+            cancellation = PendingSettlement(receipt, 1)
+            self.controller._collisions.lock = Lock()
+            self.controller._collisions.settlement = cancellation
+            self.controller._collisions.restore_cancelled(cancellation)
             self.assertFalse(cancellation.settled.done())
 
             self.assertFalse(os.path.exists(original))
             self.assertTrue(os.path.exists(claimed))
             self.assertTrue(os.path.exists(claimed + ".json"))
-            self.assertIs(future_sentinel, self.controller._Controller__collision_compare_future)
-            self.assertIs(claim_sentinel, self.controller._Controller__collision_compare_claim)
+            self.assertIs(future_sentinel, self.controller._collisions.comparison)
+            self.assertIs(claim_sentinel, self.controller._collisions.claim)
             self.assertEqual((os.path.basename(original),), self._recover_merge_children(stage, "movies"))
             self.assertEqual(b"old-generation", Path(original).read_bytes())
             self.assertEqual(b"final", Path(destination).read_bytes())
@@ -17838,9 +17839,9 @@ class TestController(unittest.TestCase):
                 self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                  self.controller._Controller__move_from_staging("release"))
                 self.assertTrue(started.wait(1))
-                self.assertFalse(self.controller._Controller__cancel_and_settle_collision_claim_for_refresh())
+                self.assertFalse(self.controller._collisions.cancel_for_refresh())
                 self._wait_for_collision_restoration()
-                self.assertTrue(self.controller._Controller__cancel_and_settle_collision_claim_for_refresh())
+                self.assertTrue(self.controller._collisions.cancel_for_refresh())
 
             self.assertTrue(os.path.exists(source))
             self.assertEqual([], [entry for entry in os.listdir(os.path.dirname(source))
@@ -17868,12 +17869,12 @@ class TestController(unittest.TestCase):
 
             self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                              self.controller._Controller__move_from_staging("release"))
-            claim = self.controller._Controller__collision_compare_claim
-            future = self.controller._Controller__collision_compare_future
+            claim = self.controller._collisions.claim
+            future = self.controller._collisions.comparison
             self.assertIsNotNone(claim)
             self.assertIsNotNone(future)
             future.result(timeout=5)
-            self.controller._Controller__request_collision_restore(claim).result(timeout=2)
+            self.controller._collisions.request_restore(claim).result(timeout=2)
 
             tokens = accumulator._ProgressiveScanAccumulator__move_invalidations_by_root
             self.assertEqual({58}, {generation for generation, status, _ in tokens[(None, "release")].values()
@@ -17953,7 +17954,7 @@ class TestController(unittest.TestCase):
                                   if entry.startswith(".seedsync-retire-")])
 
     def test_active_collision_compare_predicate_tracks_claimed_root(self):
-        self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
+        self.controller._collisions.claim = collision_claim.CollisionClaim(
             os.path.join("C:\\temporary", "incomplete", "release", "movie.mkv"),
             os.path.join("C:\\temporary", "incomplete", "release", ".seedsync-retire-token"),
             os.path.join("C:\\temporary", "final", "release", "movie.mkv"),
@@ -17974,15 +17975,15 @@ class TestController(unittest.TestCase):
             Path(original).write_bytes(b"new-generation")
             Path(claimed).write_bytes(b"old-generation")
             Path(destination).write_bytes(b"final")
-            self.controller._Controller__collision_compare_epoch = 2
+            self.controller._collisions.epoch = 2
             receipt = collision_claim.CollisionClaim(
                 original, claimed, destination, collision_claim.current_key(claimed, destination), None, None, None,
             )
-            cancellation = _CollisionSettlement(receipt, 1)
-            self.controller._Controller__collision_compare_lock = Lock()
-            self.controller._Controller__collision_compare_claim = receipt
-            self.controller._Controller__collision_settlement = cancellation
-            self.controller._Controller__restore_cancelled_collision_claim(cancellation)
+            cancellation = PendingSettlement(receipt, 1)
+            self.controller._collisions.lock = Lock()
+            self.controller._collisions.claim = receipt
+            self.controller._collisions.settlement = cancellation
+            self.controller._collisions.restore_cancelled(cancellation)
             self.assertFalse(cancellation.settled.done())
 
             self.assertEqual(b"new-generation", Path(original).read_bytes())
@@ -18163,8 +18164,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_remote_path_pair_ids.add("fixture-pair")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
-        self.controller._Controller__collision_compare_claim = None
-        self.controller._Controller__collision_compare_future = None
+        self.controller._collisions.claim = None
+        self.controller._collisions.comparison = None
         self.controller._Controller__has_current_local_root_scan_proof = lambda _file: True
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id, origin="manual")
@@ -18254,8 +18255,8 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__reconciled_remote_path_pair_ids.add("fixture-pair")
                 self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
                 self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
-                self.controller._Controller__collision_compare_claim = None
-                self.controller._Controller__collision_compare_future = None
+                self.controller._collisions.claim = None
+                self.controller._collisions.comparison = None
                 self.controller._Controller__has_current_local_root_scan_proof = lambda _file: True
                 callback = MagicMock()
                 command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id, origin="manual")
@@ -21129,7 +21130,7 @@ class TestController(unittest.TestCase):
         root = model.get_file(ModelFile.build_file_id("release", "pair-a"))
         intent = DeferredQueueIntent(Controller.Command(Controller.Command.Action.QUEUE, root.file_id),
                                      root.file_id, "pair-a", scoped_rescan_attempts=1)
-        self.addCleanup(self.controller._Controller__shutdown_collision_compare_worker)
+        self.addCleanup(self.controller._collisions.shutdown)
         return root, intent, builder, scanner, final, staging
 
     def _drive_incomplete_collision_batch(self, root, intent):
@@ -21138,7 +21139,7 @@ class TestController(unittest.TestCase):
             outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
             if outcome[0] == "reject" or outcome[1] == "collision_equal_scoped_rescan":
                 break
-            future = getattr(self.controller, "_Controller__collision_compare_future", None)
+            future = self.controller._collisions.comparison
             if future is not None:
                 future.result(timeout=5)
         return outcome
@@ -21161,9 +21162,9 @@ class TestController(unittest.TestCase):
         outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
         self.assertEqual(("deferred", "comparison_pending"), outcome[:2])
         self.assertIsNone(builder._ModelBuilder__cached_model)
-        self.assertEqual(root.file_id, self.controller._Controller__collision_compare_claim[6])
+        self.assertEqual(root.file_id, self.controller._collisions.claim[6])
         self.controller._Controller__lftp.queue.assert_not_called()
-        self.controller._Controller__collision_compare_future.result(timeout=5)
+        self.controller._collisions.comparison.result(timeout=5)
         self.controller._Controller__deferred_queue_intents[root.file_id] = intent
         self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
         self._wait_for_collision_restoration()
@@ -21470,16 +21471,16 @@ class TestController(unittest.TestCase):
         root, intent, _, _, _, staging = self._prepare_incomplete_collision_batch()
         outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
         self.assertEqual(("deferred", "comparison_pending"), outcome[:2])
-        claim = self.controller._Controller__collision_compare_claim
+        claim = self.controller._collisions.claim
         self.assertEqual(root.file_id, claim[6])
         wrong_intent = DeferredQueueIntent(intent.command, root.file_id, "pair-b")
         self.assertFalse(self.controller._Controller__deferred_collision_claim_match(wrong_intent))
-        self.controller._Controller__collision_compare_future.result(timeout=5)
+        self.controller._collisions.comparison.result(timeout=5)
         self.controller._Controller__deferred_queue_intents[root.file_id] = intent
         self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
         self._wait_for_collision_restoration()
         self.controller._Controller__process_commands()
-        self.assertIsNone(self.controller._Controller__collision_compare_claim)
+        self.assertIsNone(self.controller._collisions.claim)
         self.assertTrue(Path(claim[0]).exists())
         self.assertFalse(Path(claim[1]).exists())
         self.assertFalse(Path(claim[4]).exists())
@@ -21503,7 +21504,7 @@ class TestController(unittest.TestCase):
                         outcome = self._drive_incomplete_collision_batch(root, intent)
                 else:
                     self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
-                    self.controller._Controller__collision_compare_future.result(timeout=5)
+                    self.controller._collisions.comparison.result(timeout=5)
                     destination.write_bytes(b"conflict")
                     outcome = self._drive_incomplete_collision_batch(root, intent)
                     self.controller._Controller__cancel_matching_deferred_collision_claim(intent)
@@ -21592,7 +21593,7 @@ class TestController(unittest.TestCase):
 
             self.controller._Controller__process_commands()
             self.assertEqual(0, self.controller._Controller__lftp.queue.call_count)
-            future = self.controller._Controller__collision_compare_future
+            future = self.controller._collisions.comparison
             if future is not None:
                 future.result(timeout=5)
             self.controller._Controller__process_commands()
@@ -21651,13 +21652,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pair_staging_paths = {pair.id: staging}
         self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
         self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
-        self.controller._Controller__collision_compare_lock = Lock()
-        self.controller._Controller__collision_compare_cancel_event = threading.Event()
+        self.controller._collisions.lock = Lock()
+        self.controller._collisions.cancelled = threading.Event()
         future = Future()
         if future_done:
             future.set_result(("equal", None, None))
-        self.controller._Controller__collision_compare_future = future
-        self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
+        self.controller._collisions.comparison = future
+        self.controller._collisions.claim = collision_claim.CollisionClaim(
             original, claimed, destination, collision_claim.current_key(claimed, destination),
             sidecar, pair.id, file.file_id,
         )
@@ -21684,8 +21685,8 @@ class TestController(unittest.TestCase):
             self.assertIsNotNone(intent)
             self.assertEqual("auto_queue", intent.command.origin)
         finally:
-            self.controller._Controller__collision_compare_future.set_result(("equal", None, None))
-            self.controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+            self.controller._collisions.comparison.set_result(("equal", None, None))
+            self.controller._collisions.cancel_for_refresh()
             self._wait_for_collision_restoration()
             temp_dir.cleanup()
 
@@ -21704,7 +21705,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(original))
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(sidecar))
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNone(self.controller._collisions.claim)
             callback.on_failure.assert_called_once()
         finally:
             temp_dir.cleanup()
@@ -21729,7 +21730,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(original))
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(sidecar))
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNone(self.controller._collisions.claim)
             callback.on_failure.assert_called_once()
             callback.on_success.assert_not_called()
         finally:
@@ -21764,7 +21765,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(original))
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(sidecar))
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNone(self.controller._collisions.claim)
             callback.on_failure.assert_called_once()
             callback.on_success.assert_not_called()
         finally:
@@ -21831,12 +21832,12 @@ class TestController(unittest.TestCase):
             self.assertIsNotNone(retained)
             self.assertEqual("collision", retained.phase)
             self.controller._Controller__has_fresh_local_root_scan_proof.assert_called()
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
             self.assertTrue(os.path.exists(claimed))
             self.assertTrue(os.path.exists(sidecar))
         finally:
-            self.controller._Controller__collision_compare_future.set_result(("equal", None, None))
-            self.controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+            self.controller._collisions.comparison.set_result(("equal", None, None))
+            self.controller._collisions.cancel_for_refresh()
             self._wait_for_collision_restoration()
             temp_dir.cleanup()
 
@@ -21856,7 +21857,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(original))
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(sidecar))
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNone(self.controller._collisions.claim)
             callback.on_failure.assert_called_once()
         finally:
             temp_dir.cleanup()
@@ -21936,7 +21937,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(original))
             self.assertFalse(os.path.exists(claimed))
             self.assertFalse(os.path.exists(sidecar))
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNone(self.controller._collisions.claim)
         finally:
             temp_dir.cleanup()
 
@@ -21987,7 +21988,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__deferred_queue_intents[pair_file.file_id] = DeferredQueueIntent(
                 command, pair_file.file_id, pair_file.path_pair_id,
             )
-            self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
+            self.controller._collisions.claim = collision_claim.CollisionClaim(
                 legacy_original, legacy_claimed, legacy_destination,
                 None, None, None, None,
             )
@@ -21998,7 +21999,7 @@ class TestController(unittest.TestCase):
             self.assertIn(pair_file.file_id, self.controller._Controller__deferred_queue_intents)
             self.assertTrue(self.controller._Controller__deferred_queue_intents[pair_file.file_id].stop_requested)
             self.assertTrue(os.path.exists(legacy_claimed))
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
         finally:
             temp_dir.cleanup()
 
@@ -22047,23 +22048,23 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
             self.controller.queue_command(
                 Controller.Command(Controller.Command.Action.STOP, file.file_id)
             )
             self.controller._Controller__process_commands()
-            cancellation = self.controller._Controller__collision_settlement
+            cancellation = self.controller._collisions.settlement
             if cancellation is not None:
                 cancellation.settled.result(timeout=2)
             self.controller._Controller__process_commands()
 
             self.controller._Controller__lftp.queue.assert_not_called()
             self.assertTrue(os.path.exists(staging_leaf))
-            self.assertIsNone(self.controller._Controller__collision_compare_claim)
-            self.assertIsNone(self.controller._Controller__collision_compare_future)
+            self.assertIsNone(self.controller._collisions.claim)
+            self.assertIsNone(self.controller._collisions.comparison)
             self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             queue_callback.on_failure.assert_called_once()
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
 
     def test_queue_preflight_only_reuses_same_scope_clear_model_before_new_claim(self):
         root = ModelFile("sample-directory", True)
@@ -22086,7 +22087,7 @@ class TestController(unittest.TestCase):
 
         # A newly pending private comparison can invalidate clear model
         # evidence even though it has yet to produce a scan-visible collision.
-        self.controller._Controller__collision_compare_future = Future()
+        self.controller._collisions.comparison = Future()
         self.assertEqual(("reject", "collision_claim_identity_unknown", None, clear),
                          preflight(root, command, None, collision=clear))
         read_collision.assert_called_once_with(root.file_id)
@@ -22136,7 +22137,7 @@ class TestController(unittest.TestCase):
             queue_command.add_callback(queue_callback)
             self.controller.queue_command(queue_command)
             self.controller._Controller__process_commands()
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
 
             stop_callback = MagicMock()
             stop_command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
@@ -22149,9 +22150,9 @@ class TestController(unittest.TestCase):
             ):
                 self.controller._Controller__process_commands()
                 intent = self.controller._Controller__deferred_queue_intents[file.file_id]
-                cancellation = self.controller._Controller__collision_settlement
+                cancellation = self.controller._collisions.settlement
                 cancellation.attempt.result(timeout=2)
-                self.assertIs(cancellation.claim, self.controller._Controller__collision_compare_claim)
+                self.assertIs(cancellation.claim, self.controller._collisions.claim)
                 self.assertFalse(cancellation.settled.done())
                 intent.stop_settlement.deadline = 0.0
                 self.controller._Controller__process_commands()
@@ -22185,7 +22186,7 @@ class TestController(unittest.TestCase):
             stop_callback.on_success.assert_not_called()
             retry_callback.on_success.assert_not_called()
             retry_callback.on_failure.assert_called_once()
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
 
     @unittest.skipUnless(os.name == "posix", "requires native collision claim identity")
     def test_deferred_stop_requires_the_original_inode_when_private_name_is_missing(self):
@@ -22195,8 +22196,8 @@ class TestController(unittest.TestCase):
                 controller = self.controller
                 self.assertEqual(("deferred", "comparison_pending"),
                                  controller._Controller__queue_collision_preflight(root, intent.command, intent)[:2])
-                claim = controller._Controller__collision_compare_claim
-                controller._Controller__collision_compare_executor.submit(lambda: None).result(timeout=2)
+                claim = controller._collisions.claim
+                controller._collisions._executor.submit(lambda: None).result(timeout=2)
                 original, private, sidecar = (Path(claim[index]) for index in (0, 1, 4))
                 owned = private.stat()
                 retained = private.with_name("externally-retained.fixture")
@@ -22211,7 +22212,7 @@ class TestController(unittest.TestCase):
                 stop.add_callback(callback)
                 controller.queue_command(stop)
                 controller._Controller__process_commands()
-                cancellation = controller._Controller__collision_settlement
+                cancellation = controller._collisions.settlement
                 self.assertIs(claim, cancellation.claim)
                 if returned_original:
                     cancellation.settled.result(timeout=2)
@@ -22233,12 +22234,11 @@ class TestController(unittest.TestCase):
                     self.assertEqual(b"foreign staged replacement", original.read_bytes())
                     self.assertTrue(os.path.samestat(owned, retained.stat()))
                     self.assertTrue(sidecar.exists())
-                    self.assertIs(claim, controller._Controller__collision_compare_claim)
-                controller._Controller__shutdown_collision_compare_worker()
+                    self.assertIs(claim, controller._collisions.claim)
+                controller._collisions.shutdown()
                 # The ambiguous fixture remains quarantined; it belongs to
                 # this subtest and must not become the next fixture's claim.
-                controller._Controller__collision_compare_claim = None
-                controller._Controller__collision_compare_future = None
+                del controller._collisions
                 controller._Controller__deferred_queue_intents.pop(root.file_id, None)
                 controller._Controller__persist.stopped_file_names.discard(root.file_id)
 
@@ -24387,7 +24387,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
             self.controller._Controller__reconciled_local_path_pair_ids = set()
             self.controller._Controller__reconciled_remote_path_pair_ids = set()
-            self.controller._Controller__collision_compare_claim = None
+            self.controller._collisions.claim = None
 
             def proof_reader(_file, _intent, diagnostic):
                 proof_calls.append(enabled)
@@ -26291,14 +26291,14 @@ class TestController(unittest.TestCase):
                         )
                     ])
                 elif case == "active_compare":
-                    self.controller._Controller__collision_compare_claim = collision_claim.CollisionClaim(
+                    self.controller._collisions.claim = collision_claim.CollisionClaim(
                         os.path.join("/local/incomplete", "release", "episode.mkv"),
                         os.path.join("/local/incomplete", "release", ".seedsync-retire-token"),
                         os.path.join("/local", "release", "episode.mkv"),
                         None, os.path.join("/local/incomplete", "release", ".seedsync-retire-token.json"),
                         None, None,
                     )
-                    self.controller._Controller__collision_compare_future = SimpleNamespace(
+                    self.controller._collisions.comparison = SimpleNamespace(
                         done=lambda: False
                     )
                 self.controller._Controller__move_from_staging = MagicMock(
@@ -26381,7 +26381,7 @@ class TestController(unittest.TestCase):
             self.assertFalse(os.path.exists(source_tree))
             self.assertEqual(b"same", Path(destination_leaf).read_bytes())
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     def test_manual_retry_move_authoritative_collision_mismatch_retains_max(self):
@@ -26409,7 +26409,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(source_leaf))
             self.assertEqual(b"target", Path(destination_leaf).read_bytes())
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     def test_manual_retry_move_authoritative_collision_missing_or_empty_source_retains_max(self):
@@ -26431,11 +26431,11 @@ class TestController(unittest.TestCase):
                         self.controller._Controller__persist.move_failure_counts[release.file_id],
                     )
                 finally:
-                    self.controller._Controller__shutdown_collision_compare_worker()
+                    self.controller._collisions.shutdown()
                     temp_dir.cleanup()
 
     def test_manual_retry_move_collision_nested_clean_sibling_schedules_and_settles(self):
-        self.addCleanup(self.controller._Controller__shutdown_collision_compare_worker)
+        self.addCleanup(self.controller._collisions.shutdown)
         mtime_ns = 1_786_400_003_000_000_000
         remote_root = SystemFile("release", 20, True)
         remote_clean = SystemFile("a-clean", 10, True)
@@ -26525,7 +26525,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(destination_clean))
             self.assertFalse(os.path.exists(source_clean))
             self.assertTrue(os.path.exists(source_tree))
-            self.assertIsNotNone(self.controller._Controller__collision_compare_claim)
+            self.assertIsNotNone(self.controller._collisions.claim)
             self.assertEqual(
                 Controller._Controller__MAX_MOVE_FAILURES,
                 self.controller._Controller__persist.move_failure_counts[release.file_id],
@@ -26615,7 +26615,7 @@ class TestController(unittest.TestCase):
             self.assertFalse(os.path.exists(source))
             self.assertEqual(b"same", Path(destination).read_bytes())
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     def test_manual_retry_move_root_file_collision_mismatch_restores_and_retains_max(self):
@@ -26641,7 +26641,7 @@ class TestController(unittest.TestCase):
             )
             self.assertTrue(os.path.exists(source))
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     def test_manual_retry_move_root_file_missing_source_without_claim_retains_max(self):
@@ -26658,7 +26658,7 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__persist.move_failure_counts[release.file_id],
             )
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     def test_manual_retry_move_collision_source_disappearing_after_proof_retains_max(self):
@@ -26685,7 +26685,7 @@ class TestController(unittest.TestCase):
             )
             self.assertTrue(os.path.exists(source_tree))
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     def test_manual_retry_move_collision_source_disappearing_after_merge_entry_retains_max(self):
@@ -26720,7 +26720,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(source_tree))
             self.assertFalse(os.path.exists(source_leaf))
         finally:
-            self.controller._Controller__shutdown_collision_compare_worker()
+            self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models")

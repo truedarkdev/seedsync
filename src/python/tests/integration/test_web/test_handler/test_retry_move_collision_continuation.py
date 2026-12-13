@@ -22,7 +22,7 @@ from tests.integration.test_web.test_handler.test_retry_move_finalized_root impo
 
 def _advance_retry_collision_settlement(controller, scanner):
     controller._Controller__process_commands()
-    settlement = controller._Controller__collision_settlement
+    settlement = controller._collisions.settlement
     if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
         scanner.run_loop()
         controller._Controller__updater.update()
@@ -60,8 +60,8 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         remote_scan = controller._Controller__remote_scan_process
 
         def finish_collision_worker():
-            executor = controller._Controller__collision_compare_executor
-            controller._Controller__shutdown_collision_compare_worker()
+            executor = controller._collisions._executor
+            controller._collisions.shutdown()
             if executor is not None:
                 executor.shutdown(wait=True)
 
@@ -282,7 +282,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             with ThreadPoolExecutor(max_workers=1) as request_worker:
                 response = retry_request(request_worker)
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
-            assert controller._Controller__collision_compare_claim is None
+            assert controller._collisions.claim is None
             assert len(list(stage.rglob('*.bin'))) == 22
             assert persist.move_failure_counts[file_id] == terminal_count
             return
@@ -292,7 +292,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             if step:
                 rescan()
                 if step == 1:
-                    active_claim = controller._Controller__collision_compare_claim
+                    active_claim = controller._collisions.claim
                     effective_root = builder._ModelBuilder__build_effective_local_files()[file_id]
                     observed_leaves = tuple(leaf.name for season in effective_root.iter_children()
                                             for release in season.iter_children() for leaf in release.iter_children())
@@ -311,11 +311,11 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 if scenario in ('other-owner', 'source-changed', 'extra-stage'):
                     assert statuses == (409, 'Final move requires current collision-free coverage'), emitted
                     assert Path(private).is_file() and Path(sidecar).is_file() and not Path(source).exists()
-                    assert controller._Controller__collision_compare_claim is active_claim
+                    assert controller._collisions.claim is active_claim
                 else:
                     expected_status = (500, 'Final move failed') if scenario == 'unequal' else (409, 'Move retry is temporarily unavailable')
                     assert statuses == expected_status, emitted
-                    assert controller._Controller__collision_compare_claim is None
+                    assert controller._collisions.claim is None
                     assert Path(source).read_bytes() == staged_payload
                     assert not Path(private).exists() and not Path(sidecar).exists()
                     assert len(list(stage.rglob('*.bin'))) == 22
@@ -325,15 +325,15 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 break
             assert statuses == (409, 'Move retry is temporarily unavailable'), (step, statuses, emitted, initial)
             assert persist.move_failure_counts[file_id] == terminal_count
-            assert controller._Controller__collision_compare_claim is not None, (step, emitted)
-            future = controller._Controller__collision_compare_future
+            assert controller._collisions.claim is not None, (step, emitted)
+            future = controller._collisions.comparison
             expected_comparison = 'mismatch' if scenario == 'unequal' else 'equal'
             assert future.result(timeout=8)[0] == expected_comparison
             controller._Controller__process_commands()
-            assert controller._Controller__collision_compare_claim is not None
+            assert controller._collisions.claim is not None
             assert file_id in persist.move_failure_counts
             if step == 0 and scenario != 'equal':
-                source, private, _, _, _ = controller._Controller__collision_compare_claim[:5]
+                source, private, _, _, _ = controller._collisions.claim[:5]
                 mode_path = Path(private)
                 staged_payload = mode_path.read_bytes()
                 if scenario == 'other-owner':
@@ -465,7 +465,7 @@ def _exercise_expired_idle_retry(
         callback = command.callbacks[0]
         callback.on_success = Mock(wraps=callback.on_success)
         callback.on_failure = Mock(wraps=callback.on_failure)
-        comparison_before = controller._Controller__collision_compare_claim
+        comparison_before = controller._collisions.claim
         statuses_before = controller._Controller__last_lftp_statuses
         if comparison_before is not None and ordinary_held:
             late_local_transition()
@@ -476,7 +476,7 @@ def _exercise_expired_idle_retry(
         if not callback.wait(0) and controller._Controller__retry_moves.census_owner is command:
             assert callback.on_success.call_count + callback.on_failure.call_count == 0
             assert controller._Controller__retry_moves.census_owner is command
-            assert controller._Controller__collision_compare_claim is comparison_before
+            assert controller._collisions.claim is comparison_before
             assert stage.exists()
             if existing_poll is None:
                 backend._status_with_private_census.assert_not_called()
@@ -497,7 +497,7 @@ def _exercise_expired_idle_retry(
                 controller._Controller__process_commands()
                 assert callback.wait(0)
                 assert controller._Controller__retry_moves.census_owner is None
-                assert controller._Controller__collision_compare_claim is None
+                assert controller._collisions.claim is None
                 assert controller._Controller__lftp_owner.status_future is existing_poll
             release.set()
             future = controller._Controller__lftp_owner.status_future
@@ -538,7 +538,7 @@ def _exercise_expired_idle_retry(
                 controller._Controller__pending_validation_file_ids.add(ModelFile.build_file_id('peer', 'pair-a'))
             if comparison_before is not None and scenario.startswith('renew-guard-held-late-'):
                 late_local_transition()
-                assert controller._Controller__collision_compare_claim is comparison_before
+                assert controller._collisions.claim is comparison_before
                 if scenario == 'renew-guard-held-late-overlap-scan':
                     controller._Controller__pending_completion_file_names.add((name + '/season', pair, None))
             if comparison_before is not None and scenario == 'renew-guard-held-rotated':
@@ -588,7 +588,7 @@ def _exercise_expired_idle_retry(
                         if call.kwargs.get('caller') == 'manual_move_retry']
             for index in range(22):
                 assert (response.status_code, response.text) == (409, 'Move retry is temporarily unavailable')
-                future = controller._Controller__collision_compare_future
+                future = controller._collisions.comparison
                 assert future.result(timeout=3)[0] == 'equal'
                 assert rescan().state is ModelFile.State.MOVE_FAILED
                 with patch.object(scanner, 'force_scan', wraps=scanner.force_scan) as requested_scan:
@@ -599,7 +599,7 @@ def _exercise_expired_idle_retry(
                     assert len(counted) == 1 and counted[0].args == (json.loads(file_id)[0],)
             assert (response.status_code, response.text) == (200, 'Move retry completed')
             assert callback_counts == [1] * 24
-            assert controller._Controller__collision_compare_claim is None and not stage.exists()
+            assert controller._collisions.claim is None and not stage.exists()
             assert file_id not in controller._Controller__persist.move_failure_counts
             assert rescan().state is ModelFile.State.DOWNLOADED
             backend._status_with_private_census.assert_called_once()
@@ -613,11 +613,11 @@ def _exercise_expired_idle_retry(
                 'renew-guard-claim-scan-unavailable'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
-            assert stage.exists() and controller._Controller__collision_compare_claim is None
+            assert stage.exists() and controller._collisions.claim is None
             assert file_id in controller._Controller__persist.move_failure_counts
         else:
             assert (response.status_code, response.text) == (409, 'Move retry is temporarily unavailable')
-            future = controller._Controller__collision_compare_future
+            future = controller._collisions.comparison
             assert future.result(timeout=3)[0] == 'equal'
             rescan()
             if held_renewal:
@@ -635,11 +635,11 @@ def _exercise_expired_idle_retry(
                             'renew-guard-held-late-overlap-scan', 'renew-guard-held-late-incomplete-census'):
                 assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
                 assert stage.exists() and file_id in controller._Controller__persist.move_failure_counts
-                assert controller._Controller__collision_compare_future is future
+                assert controller._collisions.comparison is future
             elif scenario == 'renew-guard-held-rotated':
                 assert (response.status_code, response.text) == (409, 'Retry Move comparison changed')
                 assert stage.exists() and file_id in controller._Controller__persist.move_failure_counts
-                assert controller._Controller__collision_compare_future is future
+                assert controller._collisions.comparison is future
             else:
                 assert (response.status_code, response.text) == (200, 'Move retry completed')
                 assert not stage.exists() and file_id not in controller._Controller__persist.move_failure_counts

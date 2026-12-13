@@ -72,7 +72,7 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
 
     def controller_turn():
         controller.process()
-        settlement = getattr(controller, "_Controller__collision_settlement", None)
+        settlement = controller._collisions.settlement
         if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
             scans[1].run_loop()
             controller._Controller__updater.update()
@@ -90,10 +90,10 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
             start = _settle_request(requests.submit(post, "retry_move", "collision", target), controller_turn)
             assert (start.status_code, start.text) == (409, "Move retry is temporarily unavailable")
-            claim = controller._Controller__collision_compare_claim
+            claim = controller._collisions.claim
             assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target
             assert Path(claim.private).stat().st_ino == original_ino and Path(claim.sidecar).is_file()
-            assert controller._Controller__collision_compare_future.result(timeout=2)[0] == "equal"
+            assert controller._collisions.comparison.result(timeout=2)[0] == "equal"
             scans[1].run_loop()
             controller.process()
             real_read_sidecar = collision_claim.read_sidecar
@@ -133,7 +133,7 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
                     for label, mutex in (
                         ("work_state", controller._Controller__work_state_lock),
                         ("persist", persist._ControllerPersist__lock),
-                        ("collision", controller._Controller__collision_compare_lock),
+                        ("collision", controller._collisions.lock),
                         ("scanner", scans[1].root_scan_admission_lock),
                     ):
                         available[label] = mutex.acquire(blocking=False)
@@ -174,7 +174,7 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
                         assert stop.status_code == 409
                         assert not retry.done() and Path(claim.private).stat().st_ino == original_ino
                     elif case == "refresh":
-                        assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                        assert not controller._collisions.cancel_for_refresh()
                         assert not retry.done() and Path(claim.private).stat().st_ino == original_ino
                     elif case == "shutdown":
                         controller.exit()
@@ -195,7 +195,7 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
                     if queue is not None and case != "shutdown":
                         _settle_request(queue, controller_turn)
                     if case == "shutdown":
-                        settlement = controller._Controller__collision_settlement
+                        settlement = controller._collisions.settlement
                         assert settlement.attempt.result(timeout=2).disposition == "cancelled"
                         retry_response = retry.result(timeout=2)
                     else:

@@ -415,10 +415,10 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
             controller.process()
             time.sleep(0.01)
         assert [code for code, _ in first_results] == [409]
-        claim = controller._Controller__collision_compare_claim
+        claim = controller._collisions.claim
         assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target_id
         assert Path(claim.private).stat().st_ino == original_inode and Path(claim.sidecar).is_file()
-        assert controller._Controller__collision_compare_future.result(timeout=2)[0] == ("equal" if equal else "mismatch")
+        assert controller._collisions.comparison.result(timeout=2)[0] == ("equal" if equal else "mismatch")
         scans[1].run_loop()
         controller.process()
         file = controller._Controller__model.get_file(target_id)
@@ -445,7 +445,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                 for label, mutex in (
                     ("work_state", controller._Controller__work_state_lock),
                     ("persist", persist._ControllerPersist__lock),
-                    ("collision", controller._Controller__collision_compare_lock),
+                    ("collision", controller._collisions.lock),
                     ("scanner", scans[1].root_scan_admission_lock),
                 ):
                     available[label] = mutex.acquire(blocking=False)
@@ -484,7 +484,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                     controller.process()
                     assert not retry_results and Path(claim.private).stat().st_ino == original_inode
                 elif case == "refresh":
-                    assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                    assert not controller._collisions.cancel_for_refresh()
                     assert not retry_results and Path(claim.private).stat().st_ino == original_inode
                 elif case == "shutdown":
                     controller.exit()
@@ -503,17 +503,17 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                     scans[2].run_loop()
                     controller._Controller__updater.update()
                     controller.process()
-                    assert controller._Controller__collision_settlement.cancelled.is_set()
+                    assert controller._collisions.settlement.cancelled.is_set()
             finally:
                 release.set()
                 work.result(timeout=5)
             deadline = time.monotonic() + 2
             if case == "shutdown":
-                settlement = controller._Controller__collision_settlement
+                settlement = controller._collisions.settlement
                 assert settlement.attempt.result(timeout=2).disposition == "cancelled"
             while not retry_results and time.monotonic() < deadline:
                 controller.process()
-                settlement = controller._Controller__collision_settlement
+                settlement = controller._collisions.settlement
                 if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
                     scans[1].run_loop()
                     controller._Controller__updater.update()
@@ -538,7 +538,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
             if case == "stop":
                 assert len(stop_results) == 1
             if case == "refresh":
-                assert controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                assert controller._collisions.cancel_for_refresh()
             assert destination.stat().st_ino == final_inode and hashlib.sha256(destination.read_bytes()).hexdigest() == destination_digest
     finally:
         release.set()
@@ -629,7 +629,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                 for label, mutex in (
                     ("work_state", controller._Controller__work_state_lock),
                     ("persist", controller._Controller__persist._ControllerPersist__lock),
-                    ("collision", controller._Controller__collision_compare_lock),
+                    ("collision", controller._collisions.lock),
                 ):
                     available[label] = mutex.acquire(blocking=False)
                     if available[label]:
@@ -831,17 +831,17 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
         destination_id = destination.stat()
         with patch.object(collision_claim, "compare_leaf", side_effect=held_compare), \
                 patch.object(collision_claim, "restore_source", held_restore):
-            assert controller._Controller__claim_and_compare_collision_leaf(
+            assert controller._collisions.compare_leaf(
                 str(source), str(destination), pair_id, _MoveMutationTracker(target_id),
             ) == "pending"
-            claim = controller._Controller__collision_compare_claim
+            claim = controller._collisions.claim
             assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target_id
             assert not source.exists()
             if held_phase != "comparison":
                 # The single worker has returned from both original compare
                 # callbacks, before cancellation is requested.
-                controller._Controller__collision_compare_executor.submit(lambda: None).result(timeout=2)
-                assert controller._Controller__collision_compare_future.done()
+                controller._collisions._executor.submit(lambda: None).result(timeout=2)
+                assert controller._collisions.comparison.done()
                 assert not entered.is_set()
             queue = _collision_command(Controller.Command.Action.QUEUE, target_id, queue_failures)
             controller._Controller__deferred_queue_intents[target_id] = DeferredQueueIntent(queue, target_id, pair_id)
@@ -853,7 +853,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                     work.result(timeout=1)
                     assert not stop_results and target_id in controller._Controller__persist.stopped_file_names
                     assert Path(claim.private).read_bytes() == contents
-                    collision_lock = controller._Controller__collision_compare_lock
+                    collision_lock = controller._collisions.lock
                     collision_available = collision_lock.acquire(blocking=False)
                     if collision_available:
                         collision_lock.release()
@@ -895,7 +895,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                     release.set()
             if held_phase == "restore_retries_after_conflict":
                 assert restore_refused.wait(2)
-                assert controller._Controller__collision_compare_claim is claim
+                assert controller._collisions.claim is claim
                 assert Path(claim.private).read_bytes() == contents and Path(claim.sidecar).is_file()
                 assert source.read_bytes() == b"independent staged bytes" and not stop_results
                 source.unlink()
@@ -945,7 +945,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
 
     def apply_after_restore():
         apply_entered.set()
-        assert controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+        assert controller._collisions.cancel_for_refresh()
         assert os.path.samestat(original_id, source.stat()) and source.read_bytes() == contents
         refresh.append(time.monotonic())
 
@@ -961,11 +961,11 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=apply_after_restore), \
                 ThreadPoolExecutor(max_workers=1) as processing:
             try:
-                assert controller._Controller__claim_and_compare_collision_leaf(
+                assert controller._collisions.compare_leaf(
                     str(source), str(destination), "pair-a", _MoveMutationTracker(target_id),
                 ) == "pending"
                 assert compare_entered.wait(2)
-                claim = controller._Controller__collision_compare_claim
+                claim = controller._collisions.claim
                 assert not source.exists() and os.path.samestat(original_id, os.stat(claim.private))
                 controller.refresh_path_pairs()
                 first_turn = processing.submit(controller.process)
@@ -987,7 +987,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 assert restore_entered.wait(2)
                 assert not release_restore.is_set() and not refresh and not source.exists()
                 assert controller._has_active_collision_comparison("collision", "pair-a")
-                for lock in (controller._Controller__collision_compare_lock, controller._Controller__work_state_lock,
+                for lock in (controller._collisions.lock, controller._Controller__work_state_lock,
                              controller._Controller__model_lock, controller._Controller__command_flow_lock,
                              controller._Controller__persist._ControllerPersist__lock):
                     assert lock.acquire(blocking=False), "held refresh restoration retained shared state"
@@ -998,7 +998,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 )
                 controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
                 controller.process()
-                assert controller._Controller__collision_settlement.claim is claim
+                assert controller._collisions.settlement.claim is claim
                 assert intent.stop_settlement.callbacks is not None
                 assert not stop_results and not cancelled_queue
                 start = time.monotonic()
@@ -1058,23 +1058,23 @@ def test_cancellation_joins_already_admitted_terminal_restore(tmp_path):
 
     try:
         original_inode = source.stat().st_ino
-        assert controller._Controller__claim_and_compare_collision_leaf(
+        assert controller._collisions.compare_leaf(
             str(source), str(destination), "pair-a", _MoveMutationTracker(target_id),
         ) == "pending"
-        claim = controller._Controller__collision_compare_claim
-        assert controller._Controller__collision_compare_future.result(timeout=2)[0] == "mismatch"
+        claim = controller._collisions.claim
+        assert controller._collisions.comparison.result(timeout=2)[0] == "mismatch"
         with patch.object(collision_claim, "restore_source", side_effect=held_restore), \
                 ThreadPoolExecutor(max_workers=1) as processing:
-            work = processing.submit(controller._Controller__settle_collision_claim_for_tree,
+            work = processing.submit(controller._collisions.settle_for_tree,
                                      str(source.parent), str(destination.parent))
             try:
                 assert entered.wait(2)
-                lock = controller._Controller__collision_compare_lock
+                lock = controller._collisions.lock
                 assert lock.acquire(blocking=False), "normal collision settlement retained shared state"
                 lock.release()
-                receipt = controller._Controller__request_collision_restore(claim)
+                receipt = controller._collisions.request_restore(claim)
                 assert not receipt.done() and not source.exists()
-                assert controller._Controller__collision_settlement.attempt is None
+                assert controller._collisions.settlement.attempt is None
             finally:
                 release.set()
             assert work.result(timeout=2) == "terminal"
@@ -1082,7 +1082,7 @@ def test_cancellation_joins_already_admitted_terminal_restore(tmp_path):
         assert restore_attempts == [claim.private]
         assert source.stat().st_ino == original_inode and source.read_bytes() == contents
         assert destination.read_bytes() == b"nonmatching Final bytes"
-        assert controller._Controller__collision_compare_claim is None
+        assert controller._collisions.claim is None
         assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
     finally:
         release.set()
@@ -1158,7 +1158,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
             work = processing.submit(reach_settlement)
             try:
                 assert held.wait(2), f"target never reached terminal custody: {target_results!r}"
-                claim = controller._Controller__collision_compare_claim
+                claim = controller._collisions.claim
                 if retired_before_hold:
                     assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
                     assert controller._Controller__move_from_staging("collision/completed.bin", "pair-a") \
@@ -1177,7 +1177,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 for label, mutex in (
                     ("work_state", controller._Controller__work_state_lock),
                     ("persist", controller._Controller__persist._ControllerPersist__lock),
-                    ("collision", controller._Controller__collision_compare_lock),
+                    ("collision", controller._collisions.lock),
                     ("scanner", scans[1].root_scan_admission_lock),
                 ):
                     available[label] = mutex.acquire(blocking=False)
@@ -1212,7 +1212,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 assert not release.is_set() and not target_results and not source.exists()
                 print(f"settlement {operation} {peer_pair} peer_queue_ms={(peer_results[0][1] - start) * 1000:.1f} "
                       f"versions={versions} locks={available!r}")
-                settlement = controller._Controller__collision_settlement
+                settlement = controller._collisions.settlement
                 fences = controller._Controller__progressive_local_scan_state._ProgressiveScanAccumulator__move_invalidations_by_root
                 scans[1].force_scan("pair-a", caller="queue_rescan")
                 scans[1].run_loop()
@@ -1232,7 +1232,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                     controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
                     controller.process()
                     assert not stop_results and not target_results and not source.exists()
-                    assert controller._Controller__collision_settlement is settlement
+                    assert controller._collisions.settlement is settlement
                     assert controller._Controller__deferred_queue_intents[target_id].stop_settlement.callbacks is not None
                 if scenario == "refresh":
                     controller.refresh_path_pairs()

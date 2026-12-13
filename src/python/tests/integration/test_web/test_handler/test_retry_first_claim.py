@@ -299,7 +299,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
 
     def controller_turn():
         controller.process()
-        settlement = getattr(controller, "_Controller__collision_settlement", None)
+        settlement = controller._collisions.settlement
         if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
             scans[1].run_loop()
             controller._Controller__updater.update()
@@ -316,7 +316,6 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
             assert len(builder.get_staging_collision_relative_paths(target)) == 2
         initial_peer_bytes = None
         if first_walk:
-            controller._Controller__ensure_collision_worker_state()
             initial_peer_bytes = controller.get_model_root_updates(peer_pair, [peer])["records"][0]["transferred_size"]
 
         with patch.object(controller, "queue_command", side_effect=detect_queue), \
@@ -327,9 +326,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
             if final_merge:
                 first = _settle_request(requests.submit(post, "retry_move", "collision", target), controller_turn)
                 assert (first.status_code, first.text) == (409, "Move retry is temporarily unavailable")
-                prior = controller._Controller__collision_compare_claim
+                prior = controller._collisions.claim
                 assert isinstance(prior, collision_claim.CollisionClaim) and Path(prior.private).stat().st_ino == original_ino
-                assert controller._Controller__collision_compare_future.result(timeout=2)[0] == "equal"
+                assert controller._collisions.comparison.result(timeout=2)[0] == "equal"
                 scans[1].run_loop()
                 controller_turn()
 
@@ -337,7 +336,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
             shutdown_on_rejection = case == "final-merge-nested-rejected-shutdown"
             executor_rejection = shutdown_on_rejection or case == "final-merge-nested-executor-rejected"
             if executor_rejection or empty_submit_rejection:
-                used_executor = controller._Controller__collision_compare_executor
+                used_executor = controller._collisions._executor
                 normal_submit = used_executor.submit
                 closed_executor = ThreadPoolExecutor(max_workers=1)
                 closed_executor.shutdown()
@@ -467,7 +466,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     if shutdown_on_rejection:
                         assert rejected.wait(2)
                         work.result(timeout=1)
-                        settlement = controller._Controller__collision_settlement
+                        settlement = controller._collisions.settlement
                         assert settlement.attempt is None and settlement.scope.merge_sync.is_current()
                         assert not held.is_set() and not retry.done()
                         controller.exit()
@@ -483,9 +482,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     assert source.exists() is not final_merge and target not in persist.downloaded_file_names
                     if executor_rejection:
                         assert retry.result(timeout=1).status_code == 409
-                        settlement = controller._Controller__collision_settlement
+                        settlement = controller._collisions.settlement
                         assert controller._Controller__move_attempt_reservations[target] is settlement.scope.retired.authority
-                        assert controller._Controller__collision_compare_executor is not used_executor
+                        assert controller._collisions._executor is not used_executor
                     else:
                         assert not retry.done()
                     peer_started = time.monotonic()
@@ -500,7 +499,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         ("work_state", controller._Controller__work_state_lock),
                         ("model", controller._Controller__model_lock),
                         ("persist", persist._ControllerPersist__lock),
-                        ("collision", controller._Controller__collision_compare_lock),
+                        ("collision", controller._collisions.lock),
                         ("scanner", scans[1].root_scan_admission_lock),
                     ):
                         available[label] = mutex.acquire(blocking=False)
@@ -556,7 +555,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     if case in ("final-merge-nested-mount-scan-expired-admitted",
                                 "final-merge-nested-mount-scan-stop",
                                 "final-merge-nested-mount-scan-refresh") or stop_before_commit or stop_after_permit:
-                        settlement = controller._Controller__collision_settlement
+                        settlement = controller._collisions.settlement
                         authority = settlement.scope.retired.authority
                         # Model elapsed admission time without slowing the live worker or HTTP waiter.
                         object.__setattr__(authority, "deadline", time.monotonic() - 1)
@@ -608,10 +607,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         stop = _settle_request(requests.submit(post, "stop", "collision", target), controller_turn)
                         assert stop.status_code == 409 and not retry.done()
                     elif case in ("refresh", "first-merge-walk-refresh"):
-                        assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                        assert not controller._collisions.cancel_for_refresh()
                         assert not retry.done()
                     elif case in ("shutdown", "final-merge-shutdown"):
-                        executor = controller._Controller__collision_compare_executor
+                        executor = controller._collisions._executor
                         controller.exit()
                         assert retry.result(timeout=2).status_code == 503
                     elif case in ("final-merge-replaced", "final-merge-late-replaced", "final-merge-nested-replaced",
@@ -623,7 +622,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         final_ino = destination.stat().st_ino
                         digest = hashlib.sha256(destination.read_bytes()).hexdigest()
                     elif case == "final-merge-refresh":
-                        assert not controller._Controller__cancel_and_settle_collision_claim_for_refresh()
+                        assert not controller._collisions.cancel_for_refresh()
                         assert not retry.done()
                     elif case == "final-merge-nested-mount-scan-refresh":
                         controller.refresh_path_pairs(wait=False)
@@ -634,7 +633,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         # The isolated fixture has no persisted path-pair config to reapply.
                         barriers.enter_context(patch.object(controller, "_Controller__apply_path_pair_refresh"))
                     elif case == "final-merge-nested-mount-scan-new-floor":
-                        settlement = controller._Controller__collision_settlement
+                        settlement = controller._collisions.settlement
                         scans[1].force_scan("pair-a")
                         scans[1].run_loop()
                         assert scans[1].root_scan_authority_snapshot("pair-a")[2] > settlement.scope.empty_merge_floor
@@ -735,10 +734,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                                 _settle_request(retry, controller_turn))
                     if executor_rejection:
                         deadline = time.monotonic() + 2
-                        while controller._Controller__collision_settlement is not None and time.monotonic() < deadline:
+                        while controller._collisions.settlement is not None and time.monotonic() < deadline:
                             controller_turn()
                             time.sleep(0.01)
-                        assert controller._Controller__collision_settlement is None
+                        assert controller._collisions.settlement is None
                     expected_status = {
                         "final-merge": 200,
                         "final-merge-error": 500,
@@ -864,10 +863,10 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
 
                 retry_response = _settle_request(retry, controller_turn)
                 assert (retry_response.status_code, retry_response.text) == (409, "Move retry is temporarily unavailable")
-                claim = controller._Controller__collision_compare_claim
+                claim = controller._collisions.claim
                 assert isinstance(claim, collision_claim.CollisionClaim) and claim.file_id == target
                 assert Path(claim.private).stat().st_ino == original_ino and Path(claim.sidecar).is_file()
-                assert controller._Controller__collision_compare_future.result(timeout=2)[0] == "equal"
+                assert controller._collisions.comparison.result(timeout=2)[0] == "equal"
                 if multiple_collisions:
                     assert not source.exists() and target not in persist.downloaded_file_names
                     assert (later_stage / "next.bin").read_bytes() == (later_final / "next.bin").read_bytes()

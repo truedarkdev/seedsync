@@ -88,7 +88,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         source = scanner(LocalScanner(str(remote), path_pair_id=pair, use_temp_file=False))
         controller._Controller__local_scan_process = local
         controller._Controller__remote_scan_process = source
-        fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
+        fixture.addCleanup(controller._collisions.shutdown)
         backend = Lftp.__new__(Lftp)
         backend.logger = controller.logger
         backend._Lftp__last_status_poll_healthy = True

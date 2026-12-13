@@ -392,7 +392,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             controller._Controller__context.config.file_path = str(config / "settings.cfg")
             controller._Controller__sync_private_move_copies()
             fixture.addCleanup(controller._Controller__copy_ownership.close)
-        fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
+        fixture.addCleanup(controller._collisions.shutdown)
         persist = controller._Controller__persist
         count = Controller._Controller__MAX_MOVE_FAILURES
         persist.stopped_file_names.update({file_id, sibling_id})
@@ -2240,7 +2240,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         controller._Controller__local_scan_process = local
         controller._Controller__remote_scan_process = remote_scan
         controller._Controller__active_scan_process = active
-        fixture.addCleanup(controller._Controller__shutdown_collision_compare_worker)
+        fixture.addCleanup(controller._collisions.shutdown)
         persist = controller._Controller__persist
         count = Controller._Controller__MAX_MOVE_FAILURES
         persist.stopped_file_names.add(sibling_id)

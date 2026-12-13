@@ -105,7 +105,7 @@ def _prepare_stop_peer(controller, model, builder, stopped_id, accepted, jobs, *
         return _StopPeerProgress(
             peer_id, pair, jobs[peer_id], overlay, accepted, source_tokens, peer_custody,
             controller._Controller__command_flow_sequence, controller._Controller__path_pair_refresh_generation,
-            controller._Controller__collision_compare_epoch,
+            controller._collisions.epoch,
         )
     return None
 
@@ -114,7 +114,7 @@ def _current_stop_peer(controller, model, builder, witness, *, allow_counterless
     if (witness is None or witness.accepted.rows is not controller._Controller__last_lftp_statuses
             or witness.command_sequence != controller._Controller__command_flow_sequence
             or witness.path_generation != controller._Controller__path_pair_refresh_generation
-            or witness.collision_epoch != controller._Controller__collision_compare_epoch
+            or witness.collision_epoch != controller._collisions.epoch
             or not 0 <= monotonic_ns() - witness.accepted.accepted_ns < 1_000_000_000):
         return {}
     key = witness.file_id
