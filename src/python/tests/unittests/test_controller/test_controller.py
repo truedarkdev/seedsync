@@ -6426,6 +6426,50 @@ class TestController(unittest.TestCase):
         )
         self.assertIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
 
+    def test_interrupted_drain_requeues_prior_delete_and_keeps_its_duplicate_owner(self):
+        file = ModelFile("parked", False)
+        file.path_pair_id, file.local_size = "pair", 10
+        self.controller._Controller__path_pairs_by_id = {"pair": SimpleNamespace(local_path="/local")}
+        self._set_command_processes([MagicMock() for _ in range(Controller._MAX_CONCURRENT_COMMAND_PROCESSES)])
+
+        def resolve(name):
+            if name == file.file_id:
+                return file
+            raise ModelError("missing")
+
+        self.controller._Controller__model.get_file.side_effect = resolve
+        queued = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+        queued.add_callback(MagicMock())
+        self.controller.queue_command(queued)
+        failing = Controller.Command(Controller.Command.Action.EXTRACT, "missing")
+        callback = MagicMock()
+        callback.on_failure.side_effect = RuntimeError("handler disconnected")
+        failing.add_callback(callback)
+        self.controller.queue_command(failing)
+
+        with self.assertRaisesRegex(RuntimeError, "handler disconnected"):
+            self.controller._Controller__process_commands()
+        callback.on_failure.assert_called_once()
+        duplicate = Controller.Command(queued.action, queued.filename)
+        waiter = MagicMock()
+        duplicate.add_callback(waiter)
+        self.controller.queue_command(duplicate)
+        self.assertIs(queued.callbacks[-1], waiter)
+        self.assertEqual([queued], list(self.controller._Controller__command_queue.queue))
+        self.assertFalse(self.controller._Controller__pending_command_dispatch_file_ids)
+
+    def test_unavailable_log_sink_does_not_consume_queue_failure(self):
+        self.controller._Controller__model.get_file.side_effect = ModelError("missing")
+        command = Controller.Command(Controller.Command.Action.QUEUE, "missing")
+        callback = MagicMock()
+        command.add_callback(callback)
+        self.controller.queue_command(command)
+        self.controller.logger.info.side_effect = OSError("log unavailable")
+        self.controller.logger.warning.side_effect = OSError("log unavailable")
+        self.controller._Controller__process_commands()
+        callback.on_failure.assert_called_once_with("File 'missing' not found", 404)
+        callback.on_success.assert_not_called()
+
     def test_process_commands_reports_not_found_as_404(self):
         self.controller._Controller__model.get_file.side_effect = ModelError("missing")
 
@@ -26919,7 +26963,7 @@ class TestController(unittest.TestCase):
                                                  return_value=alias))
                 controller.queue_command(command)
 
-                error = RuntimeError("target handoff failed")
+                error = (KeyboardInterrupt if case == "log_error" else RuntimeError)("target handoff failed")
                 find = stack.enter_context(patch.object(controller, "_Controller__find_command_model_file",
                                                        return_value=None if case == "missing" else file))
                 if case == "resolve_error":
@@ -26931,7 +26975,7 @@ class TestController(unittest.TestCase):
                         bind.side_effect = error
                 if case == "log_error":
                     stack.enter_context(patch.object(controller.logger, "info", side_effect=error))
-                with self.assertRaisesRegex(RuntimeError, str(error)) if case.endswith("_error") else nullcontext():
+                with self.assertRaisesRegex(type(error), str(error)) if case.endswith("_error") else nullcontext():
                     controller._Controller__process_commands()
 
                 self.assertEqual({canonical_id, peer_id}, set(owner))

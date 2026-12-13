@@ -71,6 +71,24 @@ def test_parked_starts_keep_distinct_scope_receipts_and_release_exact_fences(mon
     assert list(starts.resume(4, in_drain, reject)) == []
 
 
+def test_interrupted_receipt_iteration_keeps_unconsumed_commands():
+    starts = PendingAuxiliaryStarts()
+    worker = Mock()
+    worker.dispatch.return_value = AuxiliaryStartReceipt(_process(), Future())
+    worker.started.return_value = True
+    for name in ("first", "second"):
+        file = SimpleNamespace(file_id=name, path_pair_id="a", full_path=name)
+        assert starts.offer(name, file, worker, set(), Mock(), timeout=10) is None
+    ids = set()
+    resumed = starts.resume(0, ids, Mock())
+    assert next(resumed) == ("first", "first")
+    assert ids == {"first"}
+    assert starts.file_ids() == {"second"}
+    assert list(starts.resume(0, ids, Mock())) == [("second", "second")]
+    assert list(resumed) == []
+    assert not starts.file_ids()
+
+
 def test_parked_starts_report_expired_or_refused_before_resuming_ready_work(monkeypatch):
     monkeypatch.setattr("controller.auxiliary_process.monotonic", lambda: 0.0)
     starts = PendingAuxiliaryStarts()

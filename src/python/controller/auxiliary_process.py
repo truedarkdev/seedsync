@@ -89,13 +89,21 @@ class PendingAuxiliaryStarts(Generic[_Command]):
             ready = False if now >= start.deadline else start.ready()
             if ready is None:
                 continue
-            del self._pending[command]
-            drain_ids.add(start.file_id)
             if ready:
-                resumed.append((command, start.file_id))
+                resumed.append((command, start))
             else:
+                del self._pending[command]
+                drain_ids.add(start.file_id)
                 reject(command)
-        return iter(resumed)
+
+        def take_ready():
+            for command, start in resumed:
+                if self._pending.get(command) is start:
+                    del self._pending[command]
+                    drain_ids.add(start.file_id)
+                    yield command, start.file_id
+
+        return take_ready()
 
     def control_scope(
             self, file: ModelFile, drain_ids: set[str], reject: Callable[[_Command], None], *, stop: bool,

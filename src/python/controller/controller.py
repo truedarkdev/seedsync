@@ -151,6 +151,7 @@ from . import command_trace
 from .archive_trace import ArchiveTrace
 from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
+from .command_drain import CommandDrain
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents,
@@ -8597,18 +8598,6 @@ class Controller:
             if self.__command_processes.admissions.park(command):
                 deferred_commands.append(command)
 
-    def __requeue_deferred_commands(self, deferred_commands: list[Command]) -> None:
-        with self.__command_state_lock():
-            for command in deferred_commands:
-                self.__command_processes.admissions.requeue(command)
-                self.__command_queue.put(command)
-
-    def __requeue_ready_delete_proofs(self, drain_file_ids: set[str]) -> None:
-        with self.__command_state_lock():
-            for command, proof in self.__command_processes.admissions.take_proofs(resume=True):
-                drain_file_ids.add(proof.file_id)
-                self.__command_queue.put(command)
-
     def __cancel_local_delete_proofs(self) -> None:
         with self.__command_state_lock():
             proofs = self.__command_processes.admissions.take_proofs(resume=False)
@@ -10437,12 +10426,13 @@ class Controller:
 
     def __process_commands(self):
         """Fence every dequeued command until this drain has finished."""
-        drain_file_ids: set[str] = set()
         work_lock_attempt_ns = command_trace.now_ns()
         # The relocation barrier sees either a parked owner or the completed
         # drain, including its reservation cleanup.
         with self.__work_state_lock:
             work_lock_acquired_ns = command_trace.now_ns()
+            drain = CommandDrain(self.__command_queue, self.__command_state_lock(),
+                                 self.__command_processes.admissions, self.__auxiliary_starts)
             try:
                 self.__settle_collision_preparation()
                 self.__harvest_collision_settlement()
@@ -10451,16 +10441,9 @@ class Controller:
                     for command, result in updater.startup_stage_reads.advance_folders(self.wake_process):
                         command.saved_folder_result = result
                         self.__command_queue.put(command)
-                self.__process_commands_impl(drain_file_ids, work_lock_attempt_ns, work_lock_acquired_ns)
+                self.__process_commands_impl(drain, work_lock_attempt_ns, work_lock_acquired_ns)
             finally:
-                parked = self.__auxiliary_starts.file_ids()
-                parked.update(getattr(self, "_Controller__folder_writes", ()))
-                with self.__command_state_lock():
-                    admissions = self.__command_processes.admissions
-                    parked.update(proof.file_id for command, proof in admissions.parked_proofs()
-                                  if command.auto_purge is None)
-                    admissions.release_dispatches()
-                self.__pending_command_dispatch_file_ids.difference_update(drain_file_ids - parked)
+                drain.finish(self.__pending_command_dispatch_file_ids, getattr(self, "_Controller__folder_writes", ()))
 
     @staticmethod
     def __auxiliary_unavailable(command: Command) -> str:
@@ -11558,7 +11541,7 @@ class Controller:
         self.__finish_queue_launch(launch, stopped_queue_lifecycle_ids, fail)
 
     def __process_commands_impl(
-            self, drain_file_ids: set[str], work_lock_attempt_ns: Optional[int] = None,
+            self, drain: CommandDrain, work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
     ):
         def _notify_failure(_command: Controller.Command,
@@ -11578,14 +11561,15 @@ class Controller:
                 self.__retry_moves.finish(_command)
             if _command.origin == "startup_recovery":
                 self.__retire_startup_folder_presentation(_command.filename)
-            if retry_move_reason is None:
-                self.logger.warning("Command failed. {}".format(_msg))
-            elif retry_move_authority is not None:
-                self.logger.warning("Command failed. %s [retry_move_admission=%s retry_move_authority=%s]",
-                                    _msg, retry_move_reason,
-                                    json.dumps(retry_move_authority, sort_keys=True, separators=(",", ":")))
-            else:
-                self.logger.warning("Command failed. %s [retry_move_admission=%s]", _msg, retry_move_reason)
+            with suppress(Exception):
+                if retry_move_reason is None:
+                    self.logger.warning("Command failed. {}".format(_msg))
+                elif retry_move_authority is not None:
+                    self.logger.warning("Command failed. %s [retry_move_admission=%s retry_move_authority=%s]",
+                                        _msg, retry_move_reason,
+                                        json.dumps(retry_move_authority, sort_keys=True, separators=(",", ":")))
+                else:
+                    self.logger.warning("Command failed. %s [retry_move_admission=%s]", _msg, retry_move_reason)
             is_queue = _command.action is Controller.Command.Action.QUEUE
             if is_queue:
                 queue_file_id = _file.file_id if _file is not None else _command.filename
@@ -11613,20 +11597,18 @@ class Controller:
         def _reject_auxiliary_start(command: Controller.Command) -> None:
             _notify_failure(command, self.__auxiliary_unavailable(command), 503)
 
-        deferred_commands: list[Controller.Command] = []
         # Queue commands are drained before the next model refresh. Retain
         # accepted identities until their authoritative lifecycle is observed
         # (or bounded reconciliation expires an unobserved acknowledgement).
         self.__reconcile_queue_dispatch_pending()
         joined_queue_commands = self.__prepare_deferred_queue_retries()
-        self.__requeue_ready_delete_proofs(drain_file_ids)
+        drain.resume_delete_proofs()
         pending_queue_dispatches = self.__pending_queues
-        stopped_queue_lifecycle_ids: set[str] = set()
         finish_old_writes = self.__has_pending_folder_write_admission() and (
             getattr(self, "_Controller__path_pair_refresh_requested", False) or
             getattr(self, "_Controller__lftp_reconfigure_requested", False)
         )
-        self.__resume_folder_queue_launches(drain_file_ids, stopped_queue_lifecycle_ids, _notify_failure)
+        self.__resume_folder_queue_launches(drain.file_ids, drain.stopped, _notify_failure)
         # Commands already queued keep precedence over proof and copy settlement.
         retry_moves = self.__retry_moves
         for continuation in retry_moves.continuations(
@@ -11634,20 +11616,7 @@ class Controller:
                 status_pending=self.__lftp_owner.status_future is not None,
         ):
             self.__command_queue.put(continuation)
-        resumed_commands = None
-        while True:
-            if resumed_commands is None and not self.__command_queue.empty():
-                command, resumed_id = self.__command_queue.get(), None
-            else:
-                # Resolve Stops already in the ingress queue before a newly
-                # ready receipt can authorize a dispatch.
-                if resumed_commands is None:
-                    resumed_commands = self.__auxiliary_starts.resume(
-                        time.monotonic(), drain_file_ids, _reject_auxiliary_start,
-                    )
-                if (resumed := next(resumed_commands, None)) is None:
-                    break
-                command, resumed_id = resumed
+        for command, resumed_id in drain.commands(_reject_auxiliary_start):
             checked_overlap = bool(self.__folder_writes)
             target_generation = self.__model.structure_generation
             file = self.__find_command_model_file(command.filename) if checked_overlap else None
@@ -11683,7 +11652,8 @@ class Controller:
             bound = True
             try:
                 timing = command_trace.dequeue(command, work_lock_attempt_ns, work_lock_acquired_ns)
-                self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
+                with suppress(Exception):
+                    self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
                 if not checked_overlap or target_generation != self.__model.structure_generation:
                     target_generation = self.__model.structure_generation
                     file = self.__find_command_model_file(command.filename)
@@ -11718,7 +11688,7 @@ class Controller:
                     and command.origin == "manual" and file.is_dir):
                 # Let the requested configuration advance once the already
                 # reserved writes finish. Later Queue actions use that mapping.
-                deferred_commands.append(command)
+                drain.deferred.append(command)
                 continue
             retry_copy = command.retry_move_copy
             own_native = retry_copy.native_placement if retry_copy is not None and \
@@ -11732,7 +11702,7 @@ class Controller:
                          self.__retry_root_overlaps(move.authority, file.file_id) for move in self.__manual_retry_moves())):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)
                 continue
-            if not self.__begin_command_dispatch(file.file_id, file.path_pair_id, drain_file_ids):
+            if not self.__begin_command_dispatch(file.file_id, file.path_pair_id, drain.file_ids):
                 _notify_failure(command, "Path pair relocation is in progress", 409, file)
                 continue
             preparation = self._collisions.preparation
@@ -11757,7 +11727,7 @@ class Controller:
                 continue
             auxiliary = command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE)
             if not auxiliary and self.__auxiliary_starts.control_scope(
-                    file, drain_file_ids, _reject_auxiliary_start, stop=command.action == Controller.Command.Action.STOP,
+                    file, drain.file_ids, _reject_auxiliary_start, stop=command.action == Controller.Command.Action.STOP,
             ):
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
@@ -11787,12 +11757,12 @@ class Controller:
                         continue
                     file = current
                 self.__dispatch_queue_command(
-                    command, file, joined_handoff, stopped_queue_lifecycle_ids, _notify_failure,
+                    command, file, joined_handoff, drain.stopped, _notify_failure,
                 )
                 continue
 
             elif command.action == Controller.Command.Action.STOP:
-                self.__process_stop_command(command, file, pending_queue_dispatches, stopped_queue_lifecycle_ids,
+                self.__process_stop_command(command, file, pending_queue_dispatches, drain.stopped,
                                             _notify_failure)
                 continue
 
@@ -11801,7 +11771,7 @@ class Controller:
                     continue
 
             elif command.action == Controller.Command.Action.DELETE_LOCAL:
-                self.__process_delete_local(command, file, deferred_commands, _notify_failure)
+                self.__process_delete_local(command, file, drain.deferred, _notify_failure)
                 continue
 
             elif command.action == Controller.Command.Action.RETRY_MOVE:
@@ -11809,19 +11779,17 @@ class Controller:
                     _notify_failure(command, failure.message, failure.status, file,
                                     retry_move_reason=failure.reason, retry_move_authority=failure.authority)
 
-                if not retry_moves.run(command, file, deferred_commands, fail_retry):
+                if not retry_moves.run(command, file, drain.deferred, fail_retry):
                     continue
 
             elif command.action == Controller.Command.Action.DELETE_REMOTE:
-                self.__process_delete_remote(command, file, deferred_commands, _notify_failure)
+                self.__process_delete_remote(command, file, drain.deferred, _notify_failure)
                 continue
 
             # Only commands accepted in this drain reach the direct reply.
             CommandReply().publish_dispatch(
                 command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
             )
-
-        self.__requeue_deferred_commands(deferred_commands)
 
     def __log_memory_usage(self) -> None:
         sample_memory_and_performance(
