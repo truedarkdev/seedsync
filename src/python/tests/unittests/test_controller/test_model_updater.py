@@ -36,7 +36,7 @@ from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, 
 from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from controller.model_builder import _RecentLiveTransferSnapshot
-from controller.persist_keys import KEY_SEP
+from controller.persist_keys import KEY_SEP, stale_marker_ids
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.pending_completion_floor import PendingFloorEvidence, published_completion_floor_reason
@@ -10914,7 +10914,7 @@ class TestModelUpdater(unittest.TestCase):
             retained_failure_id: controller._Controller__MAX_MOVE_FAILURES,
         }
 
-        with patch.object(ModelUpdater, "_safe_stale_marker_ids", wraps=ModelUpdater._safe_stale_marker_ids) as stale:
+        with patch("controller.model_updater.stale_marker_ids", wraps=stale_marker_ids) as stale:
             ModelUpdater(controller).update()
 
         marker_snapshots = [call.args[0] for call in stale.call_args_list]
@@ -20938,7 +20938,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual(
             {stale},
-            ModelUpdater._safe_stale_marker_ids(
+            stale_marker_ids(
                 {active, stale}, {active}, set(), set(),
             ),
         )
@@ -20967,7 +20967,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({child.file_id}, found)
         self.assertEqual(
             {other_pair, malformed, child.full_path},
-            ModelUpdater._safe_stale_marker_ids(markers, active | found, {pending}, pairs),
+            stale_marker_ids(markers, active | found, {pending}, pairs),
         )
 
     def test_rendered_lifecycle_marker_presence_uses_census_for_unresolvable_rendered_paths(self):

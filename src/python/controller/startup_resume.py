@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Map
 from common import Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from lftp import Lftp, LftpJobStatus
-from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
@@ -349,24 +348,6 @@ class SavedFolderQueueStatus(LftpJobStatus):
     def __init__(self, sequence: int, name: str, progress: VerifiedSavedFolderProgress | None):
         super().__init__(-sequence, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.QUEUED, name, "")
         self.progress = progress
-
-
-def startup_recovery_paths(file_ids: Iterable[str], pair_id: PairId) -> set[str]:
-    if pair_id is None:
-        return set(file_ids)
-    paths = set()
-    for file_id in file_ids:
-        if not isinstance(file_id, str):
-            continue
-        try:
-            decoded = json.loads(file_id)
-        except ValueError:
-            continue
-        if isinstance(decoded, list) and len(decoded) == 2 and decoded[0] == pair_id:
-            path = decoded[1]
-            if isinstance(path, str) and ModelFile.build_file_id(path, pair_id) == file_id:
-                paths.add(path)
-    return paths
 
 
 def eligible_saved_folder(name: str, source: SystemFile | None, blocked_paths: AbstractSet[str]) -> bool:

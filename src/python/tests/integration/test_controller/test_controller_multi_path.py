@@ -935,6 +935,50 @@ class TestControllerMultiPath(unittest.TestCase):
         self._process_until(lambda: final.is_file() and final.stat().st_size == size, "Rclone payload did not reach Final")
         self.assertEqual(bytes([255]) * size, final.read_bytes())
 
+    def test_authenticated_manual_folder_queue_clears_only_its_persisted_stop_scope(self):
+        name, leaf, size = "selected-folder", "payload.bin", 96 * 1024
+        selected, peer = self.movies_pair_id, self.tv_pair_id
+        for remote in (self.remote_movies, self.remote_tv):
+            source = Path(remote, name)
+            source.mkdir()
+            self._write_file(source, leaf, size)
+            self._allow_group_access(remote)
+
+        file_id = ModelFile.build_file_id(name, selected)
+        selected_markers = {file_id, ModelFile.build_file_id(f"{name}/{leaf}", selected)}
+        protected = {
+            ModelFile.build_file_id(name, peer),
+            ModelFile.build_file_id(f"{name}/{leaf}", peer),
+            ModelFile.build_file_id(f"{name}-sibling/{leaf}", selected),
+            ModelFile.build_file_id(f"{name}/../{leaf}", selected),
+            json.dumps([selected, f"{name}/{leaf}"]),
+            selected + "\x1f" + name,
+            name,
+        }
+        saved_state = str(Path(self.work_dir, "manual-stop-markers.json"))
+        self.controller_persist.stopped_file_names.update(selected_markers | protected)
+        self.controller_persist.to_file(saved_state)
+        self.controller_persist = ControllerPersist.from_file(saved_state)
+        controller = self.controller = Controller(self.context, self.controller_persist,
+                                                  controller_persist_path=saved_state)
+        controller.start()
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (selected, peer)),
+                            "Both native source pairs must reconcile")
+        app = self._authenticated_delete_app()
+        query = urlencode({"file_id": file_id, "path_pair_id": selected})
+        with ThreadPoolExecutor(max_workers=1) as http:
+            queued = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+            self._process_until(queued.done, "Authenticated folder Queue did not return")
+            response = queued.result()
+            self.assertEqual(200, response.status_int, response.text)
+
+        self.assertEqual(protected, self.controller_persist.stopped_file_names)
+        self.assertEqual(protected, ControllerPersist.from_file(saved_state).stopped_file_names)
+        final = Path(self.local_movies, name, leaf)
+        self._process_until(lambda: final.is_file() and final.stat().st_size == size, "Selected payload did not settle")
+        self.assertEqual(bytes([255]) * size, final.read_bytes())
+        self.assertFalse(Path(self.local_tv, name, leaf).exists())
+
     def test_native_startup_resumes_selected_checkpoints_once_with_current_scans(self):
         root_name, nested_name, size = "checkpoint.bin", "release/part.bin", 768 * 1024
         targets = (
@@ -944,7 +988,12 @@ class TestControllerMultiPath(unittest.TestCase):
         )
         checkpoints = {}
         stopped_id = ModelFile.build_file_id(root_name, self.movies_pair_id)
-        self.controller_persist.stopped_file_names.add(stopped_id)
+        legacy_markers = {
+            json.dumps([self.tv_pair_id, root_name]),
+            self.tv_pair_id + "\x1f" + root_name,
+            ModelFile.build_file_id("other/" + root_name, self.tv_pair_id),
+        }
+        self.controller_persist.stopped_file_names.update({stopped_id, *legacy_markers})
         for pair, remote, final, name, resume in targets:
             directory, leaf = os.path.split(name)
             source = os.path.join(remote, name)
@@ -978,6 +1027,9 @@ class TestControllerMultiPath(unittest.TestCase):
             submitted.append(file_id)
             return native_queue(backend, name, is_dir, **kwargs)
 
+        saved_state = os.path.join(self.work_dir, "startup-markers.json")
+        self.controller_persist.to_file(saved_state)
+        self.controller_persist = ControllerPersist.from_file(saved_state)
         with patch.object(Lftp, "queue", verify_resume):
             self._start_controller()
             controller = self.controller
@@ -993,7 +1045,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self._process_until(settled, "Native recovery did not place the exact selected checkpoints")
             self.assertEqual(expected, owners)
             self.assertCountEqual(expected, submitted)
-            self.assertIn(stopped_id, self.controller_persist.stopped_file_names)
+            self.assertEqual({stopped_id, *legacy_markers}, self.controller_persist.stopped_file_names)
             for file_id, source, stage, final, original, resume in checkpoints.values():
                 if resume:
                     with open(source, "rb") as source_file, open(final, "rb") as payload:

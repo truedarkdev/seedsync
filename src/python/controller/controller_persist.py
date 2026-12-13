@@ -5,10 +5,9 @@ import logging
 import math
 import os
 import re
-import uuid
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from itertools import count
+import itertools
 from threading import Event, Lock
 from typing import Callable, Iterator, cast
 
@@ -16,7 +15,7 @@ from common import Constants, Persist, PersistError, overrides
 from model import ModelFile
 
 from .observed_lock import ObservedLock, lock_caller_site
-from .persist_keys import KEY_SEP
+from .persist_keys import KEY_SEP, canonical_scoped_parts, legacy_scoped_parts
 
 
 @dataclass(eq=False, frozen=True)
@@ -54,7 +53,7 @@ class ControllerPersist(Persist):
 
     def __init__(self):
         self.__lock = ObservedLock("persist_state", logging.getLogger(__name__), reentrant=True)
-        self.__write_order = count(1)
+        self.__write_order = itertools.count(1)
         self.__replace_lock = Lock()
         self.__replacements: dict[str, _PersistReplacement] = {}
         self.downloaded_file_names: set[str] = set()
@@ -219,33 +218,13 @@ class ControllerPersist(Persist):
     @staticmethod
     def _canonical_file_id(key: str, default_path_pair_id: str | None) -> str | None:
         """Convert legacy keys only at this startup persistence boundary."""
-        try:
-            parsed = json.loads(key)
-        except (TypeError, ValueError):
-            parsed = None
-        if (
-            isinstance(parsed, list)
-            and len(parsed) == 2
-            and isinstance(parsed[0], str)
-            and isinstance(parsed[1], str)
-            and key == ModelFile.build_file_id(parsed[1], parsed[0])
-        ):
+        if canonical_scoped_parts(key) is not None:
             return key
-        if KEY_SEP in key:
-            path_pair_id, name = key.split(KEY_SEP, 1)
-            return ModelFile.build_file_id(name, path_pair_id) if path_pair_id else None
-        # Only the UUID-colon form was a legacy scope encoding. A regular
-        # filename containing a colon must remain unambiguous input, not scope.
-        if len(key) > 37 and key[36] == ":":
-            try:
-                uuid.UUID(key[:36])
-            except ValueError:
-                pass
-            else:
-                return ModelFile.build_file_id(key[37:], key[:36])
-        # Bare history is unsafe after path pairs exist. It can bind only to
-        # the deterministic v0.8.6/default-config Default supplied by caller.
-        if default_path_pair_id is not None:
+        legacy = legacy_scoped_parts(key)
+        if legacy is not None:
+            return ModelFile.build_file_id(legacy[1], legacy[0])
+        # Bare history can bind only to a known migrated Default pair.
+        if default_path_pair_id is not None and KEY_SEP not in key:
             return ModelFile.build_file_id(key, default_path_pair_id)
         return None
 
@@ -280,33 +259,26 @@ class ControllerPersist(Persist):
                     canonical[normalized] = value
         return canonical
 
-    @classmethod
-    def _canonical_resume_source_id(cls, key: str) -> str | None:
+    @staticmethod
+    def _canonical_resume_source_id(key: str) -> str | None:
         """Accept canonical scoped IDs and the unscoped/default canonical ID.
 
         Resume sources are written only after a confirmed controller start, so
         a bare key here is not historical path-pair marker input: it is the
         deterministic ModelFile identity for the default Path Pair.
         """
-        canonical = cls._canonical_file_id(key, None)
-        if canonical == key:
-            return canonical
-        if KEY_SEP in key:
+        if canonical_scoped_parts(key) is not None:
+            return key
+        if KEY_SEP in key or legacy_scoped_parts(key) is not None:
             return None
-        if len(key) > 37 and key[36] == ":":
-            try:
-                uuid.UUID(key[:36])
-            except ValueError:
-                pass
-            else:
-                return None
+        if not key.lstrip().startswith("["):
+            return key
         try:
-            parsed = json.loads(key)
-        except (TypeError, ValueError):
-            parsed = None
-        if isinstance(parsed, list):
+            return None if isinstance(json.loads(key), list) else key
+        except ValueError:
+            return key
+        except RecursionError:
             return None
-        return key if key == ModelFile.build_file_id(key, None) else None
 
     def canonicalize_file_identities(self, default_path_pair_id: str | None = None) -> bool:
         """Perform one phase of the restart-safe canonical marker migration.

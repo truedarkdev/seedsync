@@ -24,11 +24,11 @@ from controller.effective_local_source import (
     inspect_split_source_presence, matches_exact_remote_leaf, merge_split_local_tree, prove_split_source,
 )
 from controller.scan import LocalScanner, MultiPathLocalScanner
+from controller.persist_keys import model_marker_ids
 from controller.model_builder import (
     _RecentLiveTransferSnapshot, _TransferState,
 )
 from controller.retained_transfer_progress import RetainedProgressEviction, coalesce_resumed_progress
-from controller.model_updater import ModelUpdater
 from controller.startup_resume import (
     SavedFolderQueueStatus, SavedFolderRequest, SavedFolderSource, VerifiedSavedFolderProgress,
 )
@@ -4049,7 +4049,7 @@ class TestModelBuilder(unittest.TestCase):
 
         # The updater must not pass an ambiguous bare name into ModelBuilder,
         # where name-based matching would otherwise apply it to both pairs.
-        filtered_marker = ModelUpdater._filter_keys_for_model_builder(
+        filtered_marker = model_marker_ids(
             persisted_marker,
             {"movies", "tv"},
         )

@@ -12,7 +12,10 @@ from unittest.mock import MagicMock, patch
 from common import PersistError
 from controller import ControllerPersist
 from controller.controller_persist import FolderIntentWrite
-from controller.persist_keys import KEY_SEP, persist_key, strip_persist_key
+from controller.persist_keys import (
+    KEY_SEP, canonical_scoped_parts, has_persist_marker, marker_paths_for_pair, persist_key, strip_persist_key,
+)
+from model import ModelFile
 
 
 class TestControllerPersist(unittest.TestCase):
@@ -555,6 +558,34 @@ class TestControllerPersist(unittest.TestCase):
         dct = json.loads(serialization_result["content"])
         self.assertIn("transaction", dct["downloaded"])
         self.assertIn("transaction", dct["extracted"])
+
+    def test_canonical_scoped_marker_round_trips_only_exact_encoding(self):
+        pair, path = "pair-a", 'folder/aquarium-"雪".mkv'
+        canonical = ModelFile.build_file_id(path, pair)
+        self.assertEqual((pair, path), canonical_scoped_parts(canonical))
+        malformed = (
+            json.dumps([pair, path]), json.dumps([pair, path], ensure_ascii=False, separators=(",", ":")),
+            persist_key(pair, path), path, "[", '[null,"file"]', '["pair-a",2]', "[" * 10000,
+        )
+        for marker in malformed:
+            with self.subTest(marker=marker[:60]):
+                self.assertIsNone(canonical_scoped_parts(marker))
+        self.assertEqual({path}, marker_paths_for_pair(
+            [canonical, ModelFile.build_file_id(path, "pair-b"), *malformed], pair,
+        ))
+
+    def test_exact_persist_marker_lookup_does_not_iterate_the_marker_set(self):
+        class NonIterableMarkers(set):
+            def __iter__(self):
+                raise AssertionError("an exact marker lookup must not scan the set")
+
+        name = "directory/file.bin"
+        marker = ModelFile.build_file_id(name, "pair-a")
+        markers = NonIterableMarkers({marker})
+        self.assertTrue(has_persist_marker(markers, name, "pair-a"))
+        self.assertFalse(has_persist_marker(markers, name, "pair-b"))
+        self.assertFalse(has_persist_marker(markers, name, None))
+        self.assertTrue(has_persist_marker(NonIterableMarkers({name}), name, None))
 
     def test_persist_key_helpers(self):
         self.assertEqual("plain-name", persist_key(None, "plain-name"))

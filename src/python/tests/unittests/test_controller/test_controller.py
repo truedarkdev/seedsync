@@ -72,7 +72,7 @@ from controller.folder_write_lifecycle import FolderWrites
 from controller.download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartMetadataListener,
 )
-from controller.persist_keys import KEY_SEP, persist_key
+from controller.persist_keys import KEY_SEP, discard_stopped_subtree, persist_key
 from controller.stop_command import StopRoute
 from common import AppError, Config, Constants, MultiprocessingLogger, PathPairError, PathPairManager
 from common.performance_diagnostics import (
@@ -8723,6 +8723,41 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.queue.assert_not_called()
         callback.on_success.assert_called_once_with()
 
+    def test_idempotent_nested_queue_does_not_clear_same_named_root_stop(self):
+        controller = self.controller
+        pair = "pair-a"
+        parent = ModelFile("folder", True)
+        child = ModelFile("same.bin", False)
+        top_level = ModelFile(child.name, False)
+        parent.path_pair_id = child.path_pair_id = top_level.path_pair_id = pair
+        child.remote_size = 10
+        child.state = ModelFile.State.DOWNLOADING
+        parent.add_child(child)
+        model = Model()
+        model.add_file(parent)
+        model.add_file(top_level)
+        controller._Controller__model = model
+        controller._Controller__model_lock = threading.RLock()
+        controller._Controller__path_pairs_by_id = {
+            pair: SimpleNamespace(remote_path="/remote/pair-a", local_path="/local/pair-a")
+        }
+        markers = {
+            top_level.file_id, ModelFile.build_file_id(child.name, "peer-pair"),
+            ModelFile.build_file_id("folder/another.bin", pair),
+        }
+        controller._Controller__persist.stopped_file_names = set(markers)
+        callback = MagicMock()
+        command = Controller.Command(Controller.Command.Action.QUEUE, child.file_id)
+        command.add_callback(callback)
+
+        controller.queue_command(command)
+        controller._Controller__process_commands()
+
+        callback.on_success.assert_called_once_with()
+        callback.on_failure.assert_not_called()
+        controller._Controller__lftp.queue.assert_not_called()
+        self.assertEqual(markers, controller._Controller__persist.stopped_file_names)
+
     def test_repeated_whole_folder_queue_preserves_stopped_child(self):
         controller = self.controller
         file = ModelFile("folder", True)
@@ -11620,22 +11655,20 @@ class TestController(unittest.TestCase):
             ModelFile.build_file_id("root/../outside.bin", "pair-a"),
             ModelFile.build_file_id("root//ambiguous.bin", "pair-a"),
             ModelFile.build_file_id("root\\alias.bin", "pair-a"),
+            ModelFile.build_file_id("root/invalid\x00name.bin", "pair-a"),
         }
         malformed = '["pair-a", "root/nested/leaf.bin"]'
         markers = selected | retained | {malformed}
-        self.controller._Controller__persist.stopped_file_names = set(markers)
-
-        self.controller._Controller__clear_stopped_subtree(root)
-
-        self.assertEqual(retained | {malformed}, self.controller._Controller__persist.stopped_file_names)
+        self.assertEqual(2, discard_stopped_subtree(markers, root.full_path, root.path_pair_id))
+        self.assertEqual(retained | {malformed}, markers)
 
         default_root = ModelFile("plain", True)
         default_root.path_pair_id = None
         default_selected = {"plain", "plain/child/leaf.bin"}
         ambiguous = '["pair-a","plain/child/leaf.bin"]'
-        self.controller._Controller__persist.stopped_file_names = default_selected | {"plainish/file", ambiguous}
-        self.controller._Controller__clear_stopped_subtree(default_root)
-        self.assertEqual({"plainish/file", ambiguous}, self.controller._Controller__persist.stopped_file_names)
+        markers = default_selected | {"plainish/file", ambiguous}
+        self.assertEqual(2, discard_stopped_subtree(markers, default_root.full_path, default_root.path_pair_id))
+        self.assertEqual({"plainish/file", ambiguous}, markers)
 
     def test_real_delete_then_accepted_manual_root_queue_resumes_only_its_subtree(self):
         with tempfile.TemporaryDirectory() as temp_dir:

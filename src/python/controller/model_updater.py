@@ -153,6 +153,7 @@ from .scan.source_settlement import (
     OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
     collect_local_root_sources, completed_pair_sources,
 )
+from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .validate import ValidateProcess
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
@@ -5585,22 +5586,22 @@ class ModelUpdater(_ControllerCoreAccess):
         max_move_failures = getattr(controller, "_Controller__MAX_MOVE_FAILURES", 4)
         path_pair_ids = set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys())
         controller._Controller__model_builder.set_downloaded_files(
-            self._filter_keys_for_model_builder(controller._Controller__persist.downloaded_file_names, path_pair_ids)
+            model_marker_ids(controller._Controller__persist.downloaded_file_names, path_pair_ids)
         )
         downloaded_timestamps = getattr(persist, "downloaded_timestamps", {})
         controller._Controller__model_builder.set_downloaded_timestamps({
             file_id: timestamp
             for file_id, timestamp in downloaded_timestamps.items()
-            if self._normalize_scoped_persist_key(file_id, path_pair_ids) == file_id
+            if model_marker_parts(file_id, path_pair_ids) is not None
         })
         controller._Controller__model_builder.set_extracted_files(
-            self._filter_keys_for_model_builder(
+            model_marker_ids(
                 controller._Controller__persist.extracted_file_names,
                 path_pair_ids,
             )
         )
         controller._Controller__model_builder.set_stopped_files(
-            self._filter_keys_for_model_builder(
+            model_marker_ids(
                 controller._Controller__persist.stopped_file_names,
                 path_pair_ids,
             )
@@ -5614,10 +5615,10 @@ class ModelUpdater(_ControllerCoreAccess):
             set_display_floors({
                 file_id: floor
                 for file_id, floor in persisted_display_floors.items()
-                if self._normalize_scoped_persist_key(file_id, path_pair_ids) == file_id
+                if model_marker_parts(file_id, path_pair_ids) is not None
             })
         if hasattr(persist, "move_failure_counts"):
-            canonical_move_failure_ids = self._filter_keys_for_model_builder(
+            canonical_move_failure_ids = model_marker_ids(
                 set(move_failure_counts), path_pair_ids
             )
             controller._Controller__model_builder.set_move_failed_files(
@@ -5628,78 +5629,11 @@ class ModelUpdater(_ControllerCoreAccess):
             )
         if hasattr(persist, "final_move_succeeded_file_names"):
             controller._Controller__model_builder.set_final_move_succeeded_files(
-                self._filter_keys_for_model_builder(
+                model_marker_ids(
                     controller._final_move_succeeded_files_for_model(),
                     path_pair_ids,
                 )
             )
-
-    @staticmethod
-    def _filter_keys_for_model_builder(keys: set[str], path_pair_ids: set[str]) -> set[str]:
-        return {
-            key for key in keys
-            if ModelUpdater._normalize_scoped_persist_key(key, path_pair_ids) == key
-        }
-
-    @staticmethod
-    def _canonical_scoped_persist_key(key: str) -> str | None:
-        if not isinstance(key, str):
-            return None
-        try:
-            parsed = json.loads(key)
-        except (TypeError, ValueError):
-            parsed = None
-        if (
-            isinstance(parsed, list)
-            and len(parsed) == 2
-            and isinstance(parsed[0], str)
-            and isinstance(parsed[1], str)
-            and key == ModelFile.build_file_id(parsed[1], parsed[0])
-        ):
-            return key
-
-        return None
-
-    @classmethod
-    def _normalize_scoped_persist_key(cls, key: str, path_pair_ids: set[str]) -> str | None:
-        """Accept canonical active model identities at runtime, and nothing else."""
-        canonical = cls._canonical_scoped_persist_key(key)
-        if canonical is not None:
-            parsed_pair_id = json.loads(canonical)[0]
-            return canonical if parsed_pair_id in path_pair_ids else None
-        if not path_pair_ids and key == ModelFile.build_file_id(key, None):
-            return key
-        return None
-
-    @classmethod
-    def _safe_stale_marker_ids(
-        cls,
-        markers: set[str],
-        active_model_ids: set[str],
-        pending_ids: set[str],
-        path_pair_ids: set[str],
-    ) -> set[str]:
-        stale: set[str] = set()
-        for marker in markers:
-            normalized_marker = cls._normalize_scoped_persist_key(marker, path_pair_ids)
-            if normalized_marker is not None:
-                if normalized_marker not in active_model_ids and normalized_marker not in pending_ids:
-                    stale.add(marker)
-                continue
-            canonical_marker = cls._canonical_scoped_persist_key(marker)
-            if canonical_marker is not None:
-                path_pair_id = json.loads(canonical_marker)[0]
-                # Disabled/removed pairs are retained as canonical history so
-                # re-enabling the same pair restores only its own state.
-                if path_pair_id not in path_pair_ids:
-                    continue
-                if canonical_marker not in active_model_ids and canonical_marker not in pending_ids:
-                    stale.add(marker)
-                continue
-            # Legacy KEY_SEP/UUID-colon/bare forms cannot be matched after the
-            # persistence boundary, even when their basename appears live.
-            stale.add(marker)
-        return stale
 
     @classmethod
     def _rendered_lifecycle_marker_ids(
@@ -5716,23 +5650,25 @@ class ModelUpdater(_ControllerCoreAccess):
         # batch before falling back to one walk for the remaining markers.
         remaining_child_probes = 256
         for marker in markers:
-            file_id = cls._normalize_scoped_persist_key(marker, path_pair_ids)
-            if file_id is None or file_id in active_model_ids or file_id in pending_ids:
+            if marker in active_model_ids or marker in pending_ids:
+                continue
+            parts = model_marker_parts(marker, path_pair_ids)
+            if parts is None:
                 continue
             if type(model) is Model and remaining_child_probes:
-                pair_id, path = json.loads(file_id) if path_pair_ids else (None, file_id)
-                root_name, sep, tail = path.partition(os.sep) if isinstance(path, str) else ("", "", "")
+                pair_id, path = parts
+                root_name, sep, tail = path.partition(os.sep)
                 root_id = ModelFile.build_file_id(root_name, pair_id)
                 if sep and model.has_root_file(root_id):
                     found, remaining_child_probes = rendered_descendant_matches(
-                        model.get_file(root_id), tail.split(os.sep), file_id, require_unique=False,
+                        model.get_file(root_id), tail.split(os.sep), marker, require_unique=False,
                         child_probes=remaining_child_probes,
                     )
                     if found:
-                        present.add(file_id)
+                        present.add(marker)
                         continue
             # An indexed miss does not prove absence for irregular rendered paths.
-            unresolved.add(file_id)
+            unresolved.add(marker)
         if unresolved:
             present.update(cls._rendered_descendant_file_ids(model, unresolved))
         return present
@@ -8340,13 +8276,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 raw_recovered_ids = getattr(latest_local_scan, "managed_extract_file_ids", [])
                 if isinstance(raw_recovered_ids, (list, tuple, set)):
                     recovered_items = cast(list[object] | tuple[object, ...] | set[object], raw_recovered_ids)
+                    recovery_pair_ids = set(getattr(controller, "_Controller__path_pairs_by_id", {}))
                     recovered_extracted_file_ids = [
                         file_id for file_id in recovered_items
-                        if isinstance(file_id, str)
-                        and self._normalize_scoped_persist_key(
-                            file_id,
-                            set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys()),
-                        ) == file_id
+                        if isinstance(file_id, str) and model_marker_parts(file_id, recovery_pair_ids) is not None
                     ]
                 persist.extracted_file_names.update(recovered_extracted_file_ids)
             if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
@@ -8804,7 +8737,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if callable(recorder) and terminal_extract_ids:
             recorder(terminal_extract_ids, set())
         model_builder.set_stopped_files(
-            self._filter_keys_for_model_builder(
+            model_marker_ids(
                 persist.stopped_file_names,
                 set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys()),
             )
@@ -9242,7 +9175,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
             )
             protected_file_ids.update(
-                self._filter_keys_for_model_builder(
+                model_marker_ids(
                     persist.stopped_file_names,
                     enabled_path_pair_ids,
                 )
@@ -12153,7 +12086,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        stale_move_failure_ids = self._safe_stale_marker_ids(
+                        stale_move_failure_ids = stale_marker_ids(
                             set(persist.move_failure_counts),
                             active_model_ids,
                             pending_ids,
@@ -12174,7 +12107,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        remove_downloaded_file_names = self._safe_stale_marker_ids(
+                        remove_downloaded_file_names = stale_marker_ids(
                             set(persist.downloaded_file_names),
                             lifecycle_active_model_ids,
                             pending_ids,
@@ -12194,7 +12127,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         model_builder.set_downloaded_timestamps({
                             file_id: timestamp
                             for file_id, timestamp in downloaded_timestamps.items()
-                            if self._normalize_scoped_persist_key(file_id, enabled_path_pair_ids) == file_id
+                            if model_marker_parts(file_id, enabled_path_pair_ids) is not None
                         })
 
                     downloaded_timestamps = getattr(persist, "downloaded_timestamps", {})
@@ -12203,7 +12136,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        stale_downloaded_timestamp_ids = self._safe_stale_marker_ids(
+                        stale_downloaded_timestamp_ids = stale_marker_ids(
                             set(downloaded_timestamps),
                             lifecycle_active_model_ids,
                             pending_ids,
@@ -12215,7 +12148,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         model_builder.set_downloaded_timestamps({
                             file_id: timestamp
                             for file_id, timestamp in downloaded_timestamps.items()
-                            if self._normalize_scoped_persist_key(file_id, enabled_path_pair_ids) == file_id
+                            if model_marker_parts(file_id, enabled_path_pair_ids) is not None
                         })
 
                     with _ModelFinalizationBreadcrumbSpan(
@@ -12223,7 +12156,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        stale_extracted_file_names = self._safe_stale_marker_ids(
+                        stale_extracted_file_names = stale_marker_ids(
                             set(persist.extracted_file_names),
                             active_model_ids,
                             pending_ids,
@@ -12242,7 +12175,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     ), _ModelUpdateDurationSpan(
                             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        stale_final_move_succeeded_file_names = self._safe_stale_marker_ids(
+                        stale_final_move_succeeded_file_names = stale_marker_ids(
                             set(persist.final_move_succeeded_file_names),
                             lifecycle_active_model_ids,
                             pending_ids,

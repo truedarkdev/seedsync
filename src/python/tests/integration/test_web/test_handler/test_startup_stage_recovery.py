@@ -14,6 +14,7 @@ from webtest import TestApp as WebTestApp
 
 from common import Config
 from controller import Controller
+from controller.persist_keys import marker_paths_for_pair
 from controller.queue_admission import QueueSubmission
 from controller.queue_trace import startup_dispatch_trace
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
@@ -22,7 +23,7 @@ from controller.startup_resume import (
     SavedFolderReadResult, SavedFolderRequest, SavedFolderSource, StartupCheckpoint, classify_startup_checkpoint,
     eligible_saved_folder,
     index_startup_sources,
-    plan_startup_checkpoints, start_startup_stage_listing, startup_recovery_paths, verify_folder_stage,
+    plan_startup_checkpoints, start_startup_stage_listing, verify_folder_stage,
 )
 from model import ModelFile
 from system import SystemFile
@@ -47,7 +48,7 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
     peer_saved = SystemFile(saved.name, 16, True)
     peer_saved.path_pair_id = peer.path_pair_id
     peer_saved.add_child(SystemFile("peer.bin", 16, False, mtime_ns=peer.mtime_ns))
-    intended = frozenset(startup_recovery_paths(
+    intended = frozenset(marker_paths_for_pair(
         [ModelFile.build_file_id(saved.name, "selected"), '["selected", "legacy"]', "malformed"], "selected",
     ))
     assert intended == {saved.name}
@@ -82,7 +83,7 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
     assert eligible_saved_folder(saved.name, saved, {"legacy/part.bin"})
     assert not eligible_saved_folder(saved.name, saved, {"SAVED\\retained.bin"})
     assert not eligible_saved_folder(saved.name, source, set())
-    assert startup_recovery_paths([source.name, '["selected", "legacy"]'], None) == {
+    assert marker_paths_for_pair([source.name, '["selected", "legacy"]'], None) == {
         source.name, '["selected", "legacy"]',
     }
 

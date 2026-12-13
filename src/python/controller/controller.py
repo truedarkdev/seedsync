@@ -137,12 +137,13 @@ from .startup_config import (
     missing_startup_fields, require_runtime_bool, require_runtime_int, require_runtime_path, runtime_bool_or_default,
     runtime_int_or_default, runtime_str_or_default, startup_passwords,
 )
+from .persist_keys import discard_stopped_subtree, has_persist_marker, marker_paths_for_pair
 from .startup_resume import (
     FileResumePermission, SavedFolderProof, SavedFolderRequest,
     SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
     VerifiedSavedFolderProgress,
     eligible_saved_folder, file_resume_permission, index_startup_sources,
-    plan_startup_checkpoints, safe_recovery_staging_entry, startup_recovery_paths,
+    plan_startup_checkpoints, safe_recovery_staging_entry,
 )
 from . import command_trace
 from .archive_trace import ArchiveTrace
@@ -1770,12 +1771,11 @@ class Controller:
         file_id = file.file_id
         idempotent = operation_sequence is None
         # A transport-less acknowledgement preserves descendant Stop markers.
-        stop_key = ModelFile.build_file_id(file.name, file.path_pair_id) if idempotent else file_id
         stopped = self.__persist.stopped_file_names
-        stopped.discard(stop_key)
+        stopped.discard(file_id)
         cleared = None if idempotent else 0
         if clear_descendants:
-            cleared = self.__clear_stopped_subtree(file)
+            cleared = discard_stopped_subtree(stopped, file.full_path, file.path_pair_id)
             writer = getattr(self, "_Controller__persist_controller_state", None)
             if writer is not None and (stopped_marked or cleared) and \
                     file_id in getattr(self.__persist, "folder_resume_intents", {}):
@@ -1783,7 +1783,7 @@ class Controller:
                     writer()
                 except (OSError, ValueError, TypeError):
                     self.logger.warning("Could not save folder restart after clearing Stop markers", exc_info=True)
-        marked = stop_key in stopped
+        marked = file_id in stopped
         self.__record_transfer_stop_breadcrumb(
             file_id, source="queue", marker_before=stopped_marked, marker_after=marked,
             backend_outcome="pending" if not idempotent and self.__uses_async_lftp_owner() else "success",
@@ -5295,59 +5295,11 @@ class Controller:
         pair_directory = hashlib.sha256(pair.id.encode("utf-8")).hexdigest()[:16]
         return os.path.join(self.__staging_path, pair_directory)
 
-    @staticmethod
-    def __persist_key_candidates(name: str, path_pair_id: Optional[str] = None) -> set[str]:
-        return {ModelFile.build_file_id(name, path_pair_id)}
-
-    @staticmethod
-    def __has_persist_key(keys: set[str], name: str, path_pair_id: Optional[str] = None) -> bool:
-        if not keys:
-            return False
-        return bool(keys.intersection(Controller.__persist_key_candidates(name, path_pair_id)))
-
-    @staticmethod
-    def __clear_persist_key(keys: set[str], name: str, path_pair_id: Optional[str] = None) -> None:
-        keys.difference_update(Controller.__persist_key_candidates(name, path_pair_id))
-
-    def __clear_stopped_subtree(self, root: ModelFile) -> int:
-        """Clear canonical Stop markers within one explicitly queued directory."""
-        root_path = root.full_path
-        descendant_prefix = root_path + "/"
-        path_pair_id = root.path_pair_id
-        stopped = self.__persist.stopped_file_names
-        cleared = 0
-        for key in tuple(stopped):
-            path: Optional[str] = None
-            if path_pair_id is None:
-                # Default-pair IDs are plain paths. Leave JSON-looking values
-                # alone because they may be malformed or ambiguous identities.
-                if key.startswith("["):
-                    continue
-                path = key
-            else:
-                try:
-                    identity = json.loads(key)
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(identity, list) or len(identity) != 2 or \
-                        identity[0] != path_pair_id or not isinstance(identity[1], str) or \
-                        ModelFile.build_file_id(identity[1], path_pair_id) != key:
-                    continue
-                path = identity[1]
-            if not isinstance(path, str) or "\\" in path or any(
-                    component in ("", ".", "..") for component in path.split("/")
-            ):
-                continue
-            if path == root_path or path.startswith(descendant_prefix):
-                stopped.discard(key)
-                cleared += 1
-        return cleared
-
     def __is_previously_downloaded(self, name: str, path_pair_id: Optional[str] = None) -> bool:
-        return Controller.__has_persist_key(self.__persist.downloaded_file_names, name, path_pair_id)
+        return has_persist_marker(self.__persist.downloaded_file_names, name, path_pair_id)
 
     def __is_explicitly_stopped(self, name: str, path_pair_id: Optional[str] = None) -> bool:
-        return Controller.__has_persist_key(self.__persist.stopped_file_names, name, path_pair_id)
+        return has_persist_marker(self.__persist.stopped_file_names, name, path_pair_id)
 
     def __get_staging_path(self, path_pair_id: Optional[str] = None) -> Optional[str]:
         if path_pair_id:
@@ -9096,7 +9048,7 @@ class Controller:
         busy_ids.update(self.__deferred_queue_intents)
         busy_ids.update(self.__child_resumes)
         busy_ids.update(file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None)
-        return startup_recovery_paths(busy_ids, path_pair_id)
+        return marker_paths_for_pair(busy_ids, path_pair_id)
 
     def __write_folder_resume_intent(
             self, file_id: str, identity: Optional[tuple[str, str]], *, stopped_id: Optional[str] = None,
@@ -9211,7 +9163,7 @@ class Controller:
         self.__startup_recovery_done = False
 
     def _startup_recovery_saved_folders(self, pair_id: Optional[str]) -> frozenset[str]:
-        return frozenset(startup_recovery_paths(
+        return frozenset(marker_paths_for_pair(
             getattr(self.__persist, "folder_resume_intents", {}), pair_id,
         ))
 
@@ -9314,7 +9266,7 @@ class Controller:
                 retry_scopes.add(path_pair_id)
                 continue
             owned_paths = self.__startup_recovery_owned_paths(path_pair_id)
-            stopped_paths = startup_recovery_paths(self.__persist.stopped_file_names, path_pair_id)
+            stopped_paths = marker_paths_for_pair(self.__persist.stopped_file_names, path_pair_id)
 
             def permits_legacy(name: str, identity: tuple[int, int]) -> bool:
                 return self.__allow_legacy_file_resume(ModelFile.build_file_id(name, path_pair_id), False, identity)
@@ -10780,7 +10732,7 @@ class Controller:
         if auto_purge is not None and not busy:
             busy = (completion or file_id in self.__pending_extract_file_ids or file_id in self.__pending_validation_file_ids
                     or any(self.__pending_completion_overlaps_scope(path, file.full_path)
-                           for path in startup_recovery_paths(owned_ids, file.path_pair_id)))
+                           for path in marker_paths_for_pair(owned_ids, file.path_pair_id)))
         if busy:
             fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
             return
@@ -11596,7 +11548,7 @@ class Controller:
                     any(map(overlaps, self.__deferred_move_file_ids))
             if moving:
                 return _QueueStagingAuthority.CHANGED
-            stopped = startup_recovery_paths(self.__persist.stopped_file_names, pair)
+            stopped = marker_paths_for_pair(self.__persist.stopped_file_names, pair)
             current = self.__saved_folder_request(file, stopped)
             if current is not None:
                 if proof.request.matches(current):
@@ -11634,7 +11586,7 @@ class Controller:
         folder_resume_progress = None
         collision = QueueCollisionObservation()
         if command.origin == "startup_recovery":
-            stopped_paths = startup_recovery_paths(
+            stopped_paths = marker_paths_for_pair(
                 self.__persist.stopped_file_names, file.path_pair_id,
             )
             busy_paths = self.__startup_recovery_owned_paths(file.path_pair_id, file.file_id)
@@ -12641,9 +12593,7 @@ class Controller:
         self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
         self.__persist.resume_source_identities.pop(file_id, None)
         if event_file is not None:
-            Controller.__clear_persist_key(
-                self.__persist.downloaded_file_names, event_file.full_path, event_file.path_pair_id,
-            )
+            self.__persist.downloaded_file_names.discard(event_file.file_id)
             self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
             self.__persist.final_move_succeeded_file_names.discard(file_id)
             getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file_id)
