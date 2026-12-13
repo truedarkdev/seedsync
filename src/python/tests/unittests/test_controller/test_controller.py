@@ -8100,7 +8100,7 @@ class TestController(unittest.TestCase):
                     self.controller.clear_extracted_marker.call_count,
                 )
             )
-            return True
+            return Controller.MoveFromStagingResult.COMPLETED
 
         self.controller._Controller__move_from_staging = MagicMock(side_effect=move_from_staging)
         diff_models.return_value = [
