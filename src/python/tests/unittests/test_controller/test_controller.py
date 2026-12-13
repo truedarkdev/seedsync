@@ -18183,7 +18183,7 @@ class TestController(unittest.TestCase):
             claim = os.path.join(source_parent, ".seedsync-retire-" + "f" * 48)
             os.makedirs(claim)
 
-            self.controller._Controller__cleanup_empty_retired_source_claims(source_parent)
+            stage_publication.cleanup_empty_retired_claims(None, source_parent, self.controller.logger, trace)
 
             snapshot = trace.snapshot()
             self.assertEqual(1, snapshot["entry_count"])
@@ -18220,7 +18220,7 @@ class TestController(unittest.TestCase):
             os.makedirs(sidecar); Path(sidecar + ".json").write_bytes(b"reserved")
             os.makedirs(removed)
 
-            self.controller._Controller__cleanup_empty_retired_source_claims(temp_dir)
+            stage_publication.cleanup_empty_retired_claims(None, temp_dir, self.controller.logger, trace)
 
             entries = {
                 entry["details"]["reason"]: entry
@@ -18294,7 +18294,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
 
-            with patch("controller.controller._EMPTY_RETIRED_DIRECTORY_TREE_LIMIT", 2):
+            with patch("controller.stage_publication._EMPTY_RETIRED_DIRECTORY_TREE_LIMIT", 2):
                 self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED,
                                  self.controller._Controller__move_from_staging("Example Directory"))
 
@@ -18311,7 +18311,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
 
-            with patch("controller.controller._EMPTY_RETIRED_DIRECTORY_TREE_LIMIT", 2):
+            with patch("controller.stage_publication._EMPTY_RETIRED_DIRECTORY_TREE_LIMIT", 2):
                 self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED,
                                  self.controller._Controller__move_from_staging("Example Directory"))
 

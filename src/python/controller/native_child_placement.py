@@ -139,6 +139,8 @@ class NativeChildPlacement:
 
     def prepare(self, lane: MoveCopyAttempt, operation: Callable[[], PreparedNativeRename], *,
                 anchored: tuple[tuple[str, str, str, str], ExitStack] | None = None) -> bool:
+        if self._preparation_lane is not None:
+            return False
         self._preparation = lane.run_native_child(operation)
         if self._preparation is None:
             return False

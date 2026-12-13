@@ -83,12 +83,16 @@ def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
     lane = MoveCopyAttempt(owner, scope.file_id, lambda: True)
     try:
         with ExitStack() as anchors:
+            parent = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY)
+            anchors.callback(os.close, parent)
             assert move.prepare(lane, lambda: move.binding.prepare(original), anchored=(paths, anchors))
         assert ready.wait(2)
         assert move.poll() is NativeChildStep.PREPARED
         record = retirement_journal.read(binding.path)
         assert record is not None
         move.reject_rename(OSError(errno.ENOTSUP, "native rename unavailable"))
+        assert not move.prepare(lane, lambda: pytest.fail("rejection cannot schedule another intent"))
+        assert os.path.samestat(os.fstat(parent), source.parent.stat())
         if case == "missing":
             os.unlink(binding.path)
         ready.clear()
@@ -115,8 +119,45 @@ def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
             assert not os.path.exists(binding.path)
         assert not destination.exists() and os.path.samestat(original, source.stat())
         assert source.read_bytes() == b"fixture data"
+        assert os.path.samestat(os.fstat(parent), source.parent.stat())
     finally:
         owner.close()
+        move.close()
+    with pytest.raises(OSError) as closed:
+        os.fstat(parent)
+    assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native parent descriptors")
+def test_duplicate_native_preparation_preserves_the_original_retry_anchors(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    paths = tuple(str(tmp_path / path) for path in ("stage", "final", "stage/root/leaf.bin", "final/root/leaf.bin"))
+    move = NativeChildPlacement(scope.bind(str(tmp_path / "settings.cfg"), "/remote", paths))
+    pending, submissions = Future(), []
+
+    def submit(operation):
+        submissions.append(operation)
+        return pending if len(submissions) == 1 else None
+
+    lane = SimpleNamespace(run_native_child=submit)
+    with ExitStack() as first, ExitStack() as duplicate:
+        first_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        first.callback(os.close, first_fd)
+        duplicate_fd = os.dup(first_fd)
+        duplicate.callback(os.close, duplicate_fd)
+        assert move.prepare(lane, lambda: pytest.fail("fixture controls the worker result"), anchored=(paths, first))
+        try:
+            assert not move.prepare(lane, lambda: pytest.fail("duplicate intent submitted"), anchored=(paths, duplicate))
+            assert move.poll() is NativeChildStep.WAITING and len(submissions) == 1
+            pending.set_exception(OSError(errno.EIO, "unexpected preparation failure"))
+            with pytest.raises(OSError, match="unexpected preparation failure"):
+                move.poll()
+            with pytest.raises(OSError) as closed:
+                os.fstat(first_fd)
+            assert closed.value.errno == errno.EBADF
+            assert os.path.samestat(os.fstat(duplicate_fd), tmp_path.stat())
+        finally:
+            move.close()
 
 
 def _record(scope, directory):

@@ -2539,7 +2539,9 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         staged_sibling.write_bytes(remote_sibling.read_bytes())
         os.utime(staged_sibling, ns=(remote_sibling.stat().st_atime_ns, remote_sibling.stat().st_mtime_ns))
         paths = controller._Controller__resolve_safe_final_move_paths(sibling, PAIR)
-        binding = controller._Controller__native_child_binding(NativeChildScope(PAIR, sibling), paths)
+        config_path = controller._Controller__retirement_config_path()
+        assert config_path is not None and paths is not None
+        binding = NativeChildScope(PAIR, sibling).bind(config_path, controller._Controller__retirement_remote_path(PAIR), paths)
         prepared = binding.prepare(staged_sibling.stat())
         assert prepared.record is not None
         placement_publication.rename_no_replace(str(staged_sibling), str(final_sibling))

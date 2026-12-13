@@ -24,6 +24,7 @@ from common.path_pair import PathPair
 from controller import placement_publication
 from controller import Controller, retirement_journal
 from controller import controller as controller_module
+from controller import stage_publication
 from controller.controller_persist import ControllerPersist
 from controller.model_updater import _PendingCompletionPublication
 from controller.move_copy_ownership import MoveCopyAttempt
@@ -1126,9 +1127,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         resolved = None if isinstance(path, int) else Path(os.path.realpath(path))
                         if no_legacy_claims and resolved == config and not entered.is_set():
                             frame = sys._getframe(1)
-                            while frame is not None and frame.f_code.co_filename != controller_module.__file__:
+                            while frame is not None and frame.f_code is not stage_publication.cleanup_empty_retired_claims.__code__:
                                 frame = frame.f_back
-                            if frame is not None and frame.f_code.co_name == "__cleanup_empty_retired_source_claims":
+                            if frame is not None:
                                 cleanup_entered.set()
                                 entered.set()
                                 assert release.wait(5), "native legacy cleanup config scandir barrier expired"

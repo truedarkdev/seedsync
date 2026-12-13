@@ -24,6 +24,61 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 requires_native_retirement = pytest.mark.skipif(sys.platform != "linux", reason="requires native hard-link recovery")
 
 
+def test_cleanup_trace_rejects_unknown_labels_and_bounds_counts(monkeypatch):
+    trace = Mock(spec=["record"])
+    rows = [
+        retirement_journal.LegacyCleanupResult("private-source", "skipped", "private-reason"),
+        retirement_journal.LegacyCleanupResult("private-source", "private-outcome", "sidecar"),
+        retirement_journal.LegacyCleanupResult("private-source", "skipped", "sidecar",
+                                                directory_count=-1, candidate_count=10000, sidecar_present=True),
+    ]
+    monkeypatch.setattr(retirement_journal, "cleanup_empty_legacy_claims", lambda *args, **kwargs: iter(rows))
+    stage_publication.cleanup_empty_retired_claims(None, "example", getLogger(__name__), trace)
+    assert trace.record.call_count == 1
+    assert "private" not in repr(trace.record.call_args)
+    assert trace.record.call_args.args[2] == {
+        "schema": "retirement_cleanup.v1", "outcome": "skipped", "reason": "sidecar",
+        "directory_count": 0, "candidate_count": 128, "sidecar_present": True,
+    }
+
+
+def test_stage_reuses_entry_journal_and_keeps_custody_when_cleanup_diagnostics_fail(tmp_path, monkeypatch):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    source, destination = stage / "item", final / "item"
+    source.write_bytes(b"complete contents")
+    claim = stage / (".seedsync-retire-" + "f" * 48)
+    claim.mkdir()
+    logger = getLogger(__name__)
+    registry = CollisionWork(lambda: None, logger)
+    scanner = SimpleNamespace(generation=3)
+    trace = Mock(spec=["record"], record=Mock(side_effect=RuntimeError("fixture trace failure")))
+    report = MoveReport(logger, None, "item", None, str(stage), str(final), ModelFile.build_file_id("item", None))
+    move = stage_publication.StagePublication(
+        "item", None, tuple(map(str, (stage, final, source, destination))), None,
+        LocalMovePublication("item", None, begin=None, finish=None, pending=None, bind=None, record=None),
+        report, breadcrumb_trace=trace,
+    )
+    bindings = []
+    replay = placement_publication.replay_stage_retirement
+
+    def observe(src, dst, retirement, *args, **kwargs):
+        bindings.append(retirement)
+        return replay(src, dst, retirement, *args, **kwargs)
+
+    monkeypatch.setattr(placement_publication, "replay_stage_retirement", observe)
+    assert move.prepare_retirement(str(tmp_path / "settings.cfg"), "/remote", scanner) is None
+    assert not claim.exists()
+    assert move.missing_source(registry, collision_proof=False, retired=None) is None
+    assert move.publish(scanner, registry, collision_proof=False, merge=lambda: pytest.fail("unexpected merge"),
+                        planned=None, retired=None) is Controller.MoveFromStagingResult.COMPLETED
+    assert move.completed_scan_due(lambda **event: trace.record("controller", event["message"], event["details"]()))
+    assert len(bindings) == 2 and bindings[0] is bindings[1] and bindings[0].replay_at_entry
+    assert not source.exists() and destination.read_bytes() == b"complete contents"
+    assert {call.args[1] for call in trace.record.call_args_list} >= {"retirement_cleanup", "final_move_before_local_scan"}
+
+
 @requires_native_retirement
 @pytest.mark.parametrize("arrival", ["directory", "symlink", "ambiguous"])
 def test_direct_placement_checks_the_exact_parent_even_when_a_sibling_creates_it(tmp_path, monkeypatch, arrival):
@@ -312,7 +367,7 @@ def test_missing_stage_settles_only_its_exact_completed_comparison(tmp_path, cha
             "leaf", pair, (str(source.parent), str(final.parent), str(source), str(final)),
             None, _publication(_ProgressiveScanAccumulator()), Mock(spec=MoveReport),
         )
-        result = move.missing_source(None, collisions, collision_proof=True, retired=None)
+        result = move.missing_source(collisions, collision_proof=True, retired=None)
         if change == "unchanged":
             assert result is Controller.MoveFromStagingResult.ALREADY_COMPLETED
             assert collisions.claim is None

@@ -132,7 +132,7 @@ from .retry_move import (
     RetryMoveAdmissionSnapshot, RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
 )
 from .retry_root_proof import (
-    RetryStageRename, RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
+    RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
 )
 from .storage_geometry import (
     backing_directory, configured_transfer_paths, configured_transfers_overlap, ensure_placement_parent,
@@ -354,14 +354,6 @@ _QUEUE_TRACE_MAX_EPOCH = 2_147_483_647
 
 
 _COLLISION_CLAIM_SCAN_LIMIT = 128
-_EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT = 128
-_EMPTY_RETIRED_DIRECTORY_TREE_LIMIT = 1024
-_RETIREMENT_CLEANUP_OUTCOMES = frozenset(("removed", "retained", "skipped", "bounded"))
-_RETIREMENT_CLEANUP_REASONS = frozenset((
-    "empty_tree", "sidecar", "not_directory", "symlink_reparse", "mount",
-    "cross_device", "nonempty", "scan_bound", "tree_bound", "scan_error",
-    "race", "rmdir_error",
-))
 
 
 class _PlacementHistory(Enum):
@@ -4093,41 +4085,17 @@ class Controller:
             breadcrumb_trace=getattr(self.__context, "breadcrumb_trace", None),
             copy_placement=automatic.copy_placement if automatic is not None else None,
         )
-        native_scope = native_directory = None
-        retirement_enabled = retirement_journal_enabled and move.pending_final is None
-        if (retirement_enabled and path_pair_id is not None
-                and isinstance(move.captured_stage, RetryStageRename) and move.captured_stage.directory_digest is not None
-                and self.__retirement_config_path()):
-            native_scope = NativeChildScope(path_pair_id, name)
-            native_directory = self.__native_child_binding(native_scope, resolved)
-        retirement = None
-        if retirement_enabled:
+        if retirement_journal_enabled and move.pending_final is None:
+            read_copy = (partial(self.__check_copy_retirement, name, path_pair_id, automatic.directory_recovery_source)
+                         if automatic is not None and path_pair_id is not None else None)
             try:
-                roots = staging_path, final_path
-                journal_path, retirement_context = self.__retirement_binding(
-                    name, path_pair_id, src, dst, roots,
-                )
-                retirement = placement_publication.RetirementBinding(
-                    journal_path, retirement_context, roots, replay_at_entry=True,
-                )
-                prepare = None
-                if (automatic is not None and path_pair_id is not None and os.path.basename(name) == name
-                        and isinstance(self.__local_scan_process, ScannerProcess)):
-                    lane = automatic.copy_placement.directory_recovery_attempt()
-                    if lane is not None:
-                        prepare = lambda: self.__check_copy_retirement(
-                            lane, name, path_pair_id, CopyRecoveryPaths(src, dst, journal_path, roots, retirement_context),
-                            automatic.directory_recovery_source(),
-                        )
-                replay = move.replay(retirement, getattr(self.__local_scan_process, "generation", None), prepare=prepare)
-            except (OSError, ValueError, TypeError, KeyError, _MovePublicationDeferred):
+                config, remote = self.__retirement_config_path(), self.__retirement_remote_path(path_pair_id)
+            except (OSError, ValueError, TypeError, KeyError):
                 return MoveFromStagingResult.DEFERRED
+            replay = move.prepare_retirement(config, remote, self.__local_scan_process, read_copy)
             if replay is not None:
                 return replay
-            if not move.native_only:
-                self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
-        missing = move.missing_source(retirement, self._collisions,
-                                     collision_proof=require_collision_proof, retired=retired_collision)
+        missing = move.missing_source(self._collisions, collision_proof=require_collision_proof, retired=retired_collision)
         if missing is not None:
             return missing
         if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
@@ -4175,8 +4143,7 @@ class Controller:
                 return MoveFromStagingResult.DEFERRED
             if anchored_paths is None and not ensure_placement_parent(final_path, name):
                 return MoveFromStagingResult.FAILED
-            if native_scope is not None and native_directory is not None and \
-                    not move.admit_native_directory(native_children, native_scope, native_directory):
+            if not move.admit_native_directory(native_children):
                 return MoveFromStagingResult.DEFERRED
 
             def merge() -> directory_merge.DirectoryMerge:
@@ -4188,22 +4155,15 @@ class Controller:
                     resume=dict(receipt.remaining_children) if receipt is not None else None,
                 )
 
-            result = move.publish(retirement, self.__local_scan_process, self._collisions,
+            result = move.publish(self.__local_scan_process, self._collisions,
                                   collision_proof=require_collision_proof, merge=merge, planned=merge_preflight,
                                   retired=retired_collision)
             if isinstance(result, RetryCollisionSettlement):
                 return self.__schedule_stage_merge(move, result)
-            if result is not MoveFromStagingResult.COMPLETED:
-                return result
-            scan_deferred = isinstance(automatic_move_boundary, _ChildPublicationBoundary) and \
-                automatic_move_boundary.defer_completed_scan()
-            report.moved(self.__record_breadcrumb, scan_deferred)
-            if not scan_deferred:
-                if path_pair_id is None:
-                    force_scan_with_caller(self.__local_scan_process, caller="final_move")
-                else:
-                    force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
-            return MoveFromStagingResult.COMPLETED
+            if result is MoveFromStagingResult.COMPLETED and move.completed_scan_due(self.__record_breadcrumb):
+                args = () if path_pair_id is None else (path_pair_id,)
+                force_scan_with_caller(self.__local_scan_process, *args, caller="final_move")
+            return result
         except _MovePublicationDeferred as error:
             return move.defer(error)
         except OSError as error:
@@ -4241,20 +4201,20 @@ class Controller:
     def __retirement_binding(
             self, name: str, path_pair_id: Optional[str], src: str, dst: str,
             retirement_roots: tuple[str, str]) -> tuple[str, list]:
-        file_id = ModelFile.build_file_id(name, path_pair_id)
-        path = retirement_journal.marker_path(self.__retirement_config_path(), file_id, src)
-        context = retirement_journal.placement_context(file_id, self.__retirement_remote_path(path_pair_id),
-                                                       src, dst, retirement_roots)
-        return path, context
+        return retirement_journal.placement_journal(
+            self.__retirement_config_path(), ModelFile.build_file_id(name, path_pair_id),
+            self.__retirement_remote_path(path_pair_id), src, dst, retirement_roots,
+        )
 
     def __placement_peer_roots(self, pair_id: str) -> tuple[str | None, ...]:
         return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
                      for root in (self.__get_staging_path(key), pair.local_path))
 
     def __check_copy_retirement(
-            self, lane: MoveCopyAttempt, name: str, pair_id: str, paths: CopyRecoveryPaths,
-            publication_source: CopyRecoverySource | None,
+            self, name: str, pair_id: str, source: Callable[[], CopyRecoverySource | None],
+            lane: MoveCopyAttempt, paths: CopyRecoveryPaths,
     ) -> retirement_journal.PreparedCopyRecovery | None:
+        publication_source = source()
         scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *paths.roots))
         fence = self._placement_fence(scope)
         file_id = fence.child_id
@@ -4425,13 +4385,6 @@ class Controller:
     def _retirement_recovery_file_ids(self, model: object) -> Optional[set[str]]:
         """Discover keyed journals independently of staging scan presence."""
         return self._retirement_recovery_from_names(model, self._retirement_journal_names())
-
-    def __native_child_binding(
-            self, scope: NativeChildScope, paths: tuple[str, str, str, str],
-    ) -> retirement_journal.NativeRenameBinding:
-        config_path = self.__retirement_config_path()
-        assert config_path
-        return scope.bind(config_path, self.__retirement_remote_path(scope.pair_id), paths)
 
     @property
     def __native_children(self) -> NativeChildRecovery[_NativeChildAuthority]:
@@ -4793,66 +4746,6 @@ class Controller:
         src, dst = resolved[2:]
         path, context = self.__retirement_binding(name, path_pair_id, src, dst, resolved[:2])
         retirement_journal.reset_settled(path, context, placement_publication.sync_directory_if_supported)
-
-    def __record_retirement_cleanup_breadcrumb(
-            self, identity: str, outcome: str, reason: str,
-            directory_count: int = 0, candidate_count: int = 1,
-            sidecar_present: bool = False,
-    ) -> None:
-        """Record bounded, identity-free evidence for private claim cleanup."""
-        if outcome not in _RETIREMENT_CLEANUP_OUTCOMES or reason not in _RETIREMENT_CLEANUP_REASONS:
-            return
-        if not isinstance(identity, str) or not identity:
-            return
-        if type(directory_count) is not int:
-            directory_count = 0
-        if type(candidate_count) is not int:
-            candidate_count = 0
-        directory_count = max(0, min(directory_count, _EMPTY_RETIRED_DIRECTORY_TREE_LIMIT))
-        candidate_count = max(0, min(candidate_count, _EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT))
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        level = "info" if outcome == "removed" else "warning"
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "retirement.cleanup", level):
-            return
-        try:
-            self.__record_breadcrumb(
-                stage="retirement_cleanup",
-                message="retirement_cleanup",
-                details={
-                    "schema": "retirement_cleanup.v1",
-                    "outcome": outcome,
-                    "reason": reason,
-                    "directory_count": directory_count,
-                    "candidate_count": candidate_count,
-                    "sidecar_present": bool(sidecar_present),
-                },
-                event_type="diagnostic",
-                corr_id=opaque_trace_correlation(identity),
-                trace_scope="flow",
-                category="retirement.cleanup",
-                level=level,
-            )
-        except Exception:
-            self.logger.debug("Ignoring retirement cleanup breadcrumb failure", exc_info=True)
-
-    def __cleanup_empty_retired_source_claims(self, source_parent: str) -> None:
-        for result in retirement_journal.cleanup_empty_legacy_claims(
-                self.__retirement_config_path(), source_parent,
-                scan_limit=_EMPTY_RETIRED_DIRECTORY_SCAN_LIMIT, tree_limit=_EMPTY_RETIRED_DIRECTORY_TREE_LIMIT,
-                contains_mount=placement_publication.has_linux_mountpoint_at_or_below, sync_parent=placement_publication.sync_directory_if_supported,
-        ):
-            self.__record_retirement_cleanup_breadcrumb(
-                result.path, result.outcome, result.reason, result.directory_count, result.candidate_count,
-                result.sidecar_present,
-            )
-            if result.reason == "scan_bound":
-                self.logger.warning(
-                    "Skipping empty retired-source cleanup in '%s': bounded scan limit reached", source_parent,
-                )
-            elif result.outcome == "removed":
-                self.logger.info("Removed empty retired staging claim '%s' after completed publication", result.path)
-            elif result.error is not None:
-                self.logger.warning("Retained private source cleanup claim '%s': %s", result.path, result.error)
 
     def __prepare_collision_claim(
             self, owner: CollisionPreparation, staging: str, final: str,

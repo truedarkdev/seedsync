@@ -81,6 +81,11 @@ def placement_context(
             [os.path.abspath(root) for root in roots]]
 
 
+def placement_journal(config: str | None, file_id: str, remote: str | None,
+                      source: str, final: str, roots: tuple[str, str]) -> tuple[str, list]:
+    return marker_path(config, file_id, source), placement_context(file_id, remote, source, final, roots)
+
+
 def _config_directory(config_path: str | None) -> str | None:
     return os.path.dirname(os.path.abspath(config_path)) if isinstance(config_path, str) and config_path else None
 

@@ -46,7 +46,10 @@ def test_held_native_inventory_read_does_not_block_independent_stage_growth(tmp_
     exact = _inode_hash(staged_child)
     scope = NativeChildScope(PAIR, ROOT + "/" + CHILD)
     marker = tmp_path / scope.marker_name
-    binding = controller._Controller__native_child_binding(scope, (str(stage), str(final), str(staged_child), str(final_child)))
+    config_path = controller._Controller__retirement_config_path()
+    assert config_path is not None
+    binding = scope.bind(config_path, controller._Controller__retirement_remote_path(PAIR),
+                         (str(stage), str(final), str(staged_child), str(final_child)))
     prepared = binding.prepare(staged_child.stat())
     assert prepared.record is not None
     placement_publication.rename_no_replace(str(staged_child), str(final_child))

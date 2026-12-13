@@ -406,7 +406,9 @@ class TestRetirementRecovery(unittest.TestCase):
                 legacy.mkdir()
                 if uncertainty:
                     journal.write_text("{}", encoding="utf-8")
-                self.controller._Controller__cleanup_empty_retired_source_claims(str(source.parent))
+                stage_publication.cleanup_empty_retired_claims(
+                    self.controller._Controller__retirement_config_path(), str(source.parent), self.controller.logger, None,
+                )
                 self.assertTrue(claim.exists())
                 self.assertEqual(uncertainty, legacy.exists())
 
