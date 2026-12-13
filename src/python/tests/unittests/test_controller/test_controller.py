@@ -4872,6 +4872,41 @@ class TestController(unittest.TestCase):
         self.controller._Controller__updater.update.assert_not_called()
         self.controller._Controller__log_memory_usage.assert_not_called()
 
+    def test_process_releases_persist_before_reaping_and_memory_observation(self):
+        persist = self.controller._Controller__persist = ControllerPersist()
+        self.controller._Controller__started = True
+        self.controller._Controller__updater.update = MagicMock()
+        observed = []
+
+        def observe(label):
+            def probe():
+                with persist.try_state_transaction() as acquired:
+                    observed.append((label, acquired))
+
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+
+        self.controller._Controller__reap_idle_auxiliary_workers = lambda: observe("reap")
+        self.controller._Controller__log_memory_usage = lambda: observe("memory")
+        self.controller.process()
+        self.assertEqual([("reap", True), ("memory", True)], observed)
+
+    def test_process_lineage_failure_preserves_update_and_original_error(self):
+        self.controller._Controller__started = True
+        context = self.controller._Controller__context
+        trace = context.breadcrumb_trace = MagicMock()
+        trace.is_effectively_enabled.side_effect = RuntimeError("trace unavailable")
+        self.controller._poll_trace.correlation = "lftp-poll:" + "a" * 16
+        update = self.controller._Controller__updater.update = MagicMock()
+        self.controller.process()
+        update.assert_called_once_with()
+        update.side_effect = ValueError("update failed")
+        with self.assertRaisesRegex(ValueError, "update failed"):
+            self.controller.process()
+        trace.record_progress_lineage.assert_not_called()
+
     def test_process_holds_persist_transaction_across_controller_tick(self):
         persist = ControllerPersist()
         self.controller._Controller__persist = persist

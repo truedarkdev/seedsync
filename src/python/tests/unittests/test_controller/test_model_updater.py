@@ -74,7 +74,6 @@ from controller.model_updater import (
     _pop_scan_updates,
     _ModelFinalizationBreadcrumbSpan,
     _ModelUpdateDurationSpan,
-    _ModelUpdateStageTimer,
     _ModelUpdateTimedModelLock,
     _AutomaticMoveBoundary,
     _bounded_child_finalization_epoch,
@@ -89,6 +88,7 @@ from controller.scan.reconciliation import JointScanReconciler, ScanSideState, f
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from controller.scan.scanner_process import _scan_pair_trace_token
 from common.performance_diagnostics import (
+    StageTimer,
     CANDIDATE_LIFECYCLE_FALLBACK_REASON_EXCEPTION,
     CANDIDATE_PAIR_FALLBACK_REASON_AUTHORIZATION_REJECTED,
     CANDIDATE_UNRELATED_LIFECYCLE_REASON_RETRY,
@@ -2898,7 +2898,7 @@ class TestModelUpdater(unittest.TestCase):
                     raise RuntimeError("diagnostic failure")
 
         diagnostics = Diagnostics()
-        timer = _ModelUpdateStageTimer(diagnostics)
+        timer = StageTimer(diagnostics)
         timer.switch(DURATION_MODEL_UPDATE_STATE_PREPARATION)
         timer.switch(DURATION_MODEL_UPDATE_SCAN_INTAKE)
         timer.switch(DURATION_MODEL_UPDATE_BUILD_FINALIZATION)

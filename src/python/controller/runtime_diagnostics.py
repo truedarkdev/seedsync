@@ -2,20 +2,45 @@
 
 from __future__ import annotations
 
+import time
+from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Sized
 from datetime import datetime
 from functools import cache
 from queue import Queue
 from common.diagnostic_observation import ObservationLock, diagnostic_section, try_observe, utc_sample_time
-from common.performance_diagnostics import PerformanceDiagnosticsCollector
+from common.breadcrumb_trace import breadcrumb_effectively_enabled
+from common.performance_diagnostics import (
+    DURATION_CONTROLLER_PROCESS, PerformanceDiagnosticsCollector, StageTimer, begin_optional_duration,
+    finish_optional_duration,
+)
+from common.root_progress_trace import duration_bucket
 from lftp import LftpJobStatus
 from model import Model
 
 from .controller_persist import ControllerPersist
 from .memory_monitor import ControllerMemoryMonitor
+from .poll_trace import record
 
 
 STATUS_SCAN_LIMIT = 10_000
+
+
+@contextmanager
+def observe_cycle(context: object, correlation: str | None) -> Iterator[StageTimer]:
+    diagnostics = getattr(context, "performance_diagnostics", None)
+    started_ns = time.monotonic_ns()
+    started = begin_optional_duration(diagnostics, DURATION_CONTROLLER_PROCESS)
+    timer = StageTimer(diagnostics)
+    try:
+        yield timer
+    finally:
+        timer.finish()
+        trace = getattr(context, "breadcrumb_trace", None)
+        if correlation and breadcrumb_effectively_enabled(trace, "model.progress", "debug"):
+            elapsed_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
+            record(trace, correlation, "updater_decision", {"controller_cycle_duration_bucket": duration_bucket(elapsed_ms)})
+        finish_optional_duration(diagnostics, DURATION_CONTROLLER_PROCESS, started)
 
 
 def status_counts(

@@ -33,6 +33,7 @@ from common.breadcrumb_trace import opaque_trace_correlation, trace_session_dige
 from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_status_poll_correlation
 from common.root_progress_trace import (
     count_bucket,
+    duration_bucket,
     eta_bucket,
     percent_bucket,
     root_progress_tracer,
@@ -40,6 +41,7 @@ from common.root_progress_trace import (
     speed_bucket,
 )
 from common.performance_diagnostics import (
+    StageTimer,
     CANDIDATE_LIFECYCLE_FALLBACK_REASON_EXCEPTION,
     CANDIDATE_PAIR_FALLBACK_REASON_AUTHORIZATION_REJECTED,
     CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION,
@@ -1510,20 +1512,6 @@ def _record_lftp_poll_join_breadcrumb(
         pass
 
 
-def _progress_lineage_duration_bucket(duration_ms: int) -> str:
-    if duration_ms <= 4:
-        return "0-4"
-    if duration_ms <= 19:
-        return "5-19"
-    if duration_ms <= 99:
-        return "20-99"
-    if duration_ms <= 499:
-        return "100-499"
-    if duration_ms <= 1999:
-        return "500-1999"
-    return "2000+"
-
-
 def _progress_counter_bucket(value: object) -> str:
     """Return a fixed bucket for a progress counter without retaining bytes."""
     if type(value) is not int or value < 0:
@@ -2165,39 +2153,6 @@ def _filter_actionable_move_retry_ids(
         elif model_builder.has_complete_local_coverage(file_id):
             actionable_ids.append(file_id)
     return actionable_ids, collision_ids
-
-
-class _ModelUpdateStageTimer:
-    """Switch between fixed, bounded model-update diagnostic stages."""
-
-    def __init__(self, diagnostics: object | None) -> None:
-        self.__diagnostics = diagnostics
-        self.__metric: Optional[str] = None
-        self.__started_at: object = None
-
-    def switch(self, metric: str) -> None:
-        self.finish()
-        self.__metric = metric
-        diagnostics = self.__diagnostics
-        if diagnostics is None:
-            return
-        try:
-            self.__started_at = diagnostics.begin_duration(metric)
-        except Exception:
-            self.__started_at = None
-
-    def finish(self) -> None:
-        diagnostics = self.__diagnostics
-        metric = self.__metric
-        started_at = self.__started_at
-        self.__metric = None
-        self.__started_at = None
-        if diagnostics is None or metric is None or started_at is None:
-            return
-        try:
-            diagnostics.finish_duration(metric, started_at)
-        except Exception:
-            pass
 
 
 _MODEL_FINALIZATION_TRACE_CATEGORY = "model.finalization"
@@ -5756,7 +5711,7 @@ class ModelUpdater:
                 if lineage_cycle_started_ns is not None and current_lineage_correlation is not None:
                     _record_progress_lineage_summary(
                         controller, current_lineage_correlation,
-                        {"updater_cycle_duration_bucket": _progress_lineage_duration_bucket(
+                        {"updater_cycle_duration_bucket": duration_bucket(
                             max(0, (time.monotonic_ns() - lineage_cycle_started_ns) // 1_000_000),
                         )},
                     )
@@ -5776,7 +5731,7 @@ class ModelUpdater:
             ] = None,
     ) -> bool:
         diagnostics = getattr(getattr(self._controller, "_Controller__context", None), "performance_diagnostics", None)
-        stage_timer = _ModelUpdateStageTimer(diagnostics)
+        stage_timer = StageTimer(diagnostics)
         stage_timer.switch(DURATION_MODEL_UPDATE_STATE_PREPARATION)
         succeeded = False
         try:
@@ -5799,7 +5754,7 @@ class ModelUpdater:
             stage_timer.finish()
 
     def _update_once_impl(
-            self, stage_timer: _ModelUpdateStageTimer, *,
+            self, stage_timer: StageTimer, *,
             child_candidate_trace_enabled: bool = False,
             child_candidate_events: Optional[
                 list[tuple[dict[str, object], Optional[str], Optional[str]]]
@@ -8401,7 +8356,7 @@ class ModelUpdater:
                         prior_job_identities = identity_snapshot_builder()
                         if isinstance(prior_job_identities, dict):
                             direct_prior_job_identities = prior_job_identities
-                    direct_publish_timing["lock_wait_duration_bucket"] = _progress_lineage_duration_bucket(
+                    direct_publish_timing["lock_wait_duration_bucket"] = duration_bucket(
                         (time.monotonic_ns() - overlay_lock_started_ns) // 1_000_000,
                     )
                     direct_publish_started_ns = time.monotonic_ns()
@@ -8506,7 +8461,7 @@ class ModelUpdater:
                                 direct_published_overlays = accepted_overlays
                                 direct_published_job_identities = direct_job_identities
                                 direct_published_target_file_id = direct_target_file_id
-                    direct_publish_timing["publish_duration_bucket"] = _progress_lineage_duration_bucket(
+                    direct_publish_timing["publish_duration_bucket"] = duration_bucket(
                         (time.monotonic_ns() - direct_publish_started_ns) // 1_000_000,
                     )
                     overlay_admission_outcome = direct_outcome
@@ -8681,7 +8636,7 @@ class ModelUpdater:
                     "partial_build": "partial_build_duration_bucket",
                 }.get(phase)
                 if key is not None:
-                    active_delta_timing[key] = _progress_lineage_duration_bucket(duration_ms)
+                    active_delta_timing[key] = duration_bucket(duration_ms)
             partial_build = None
             partial_model = None
             prepared_roots = None

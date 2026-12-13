@@ -346,6 +346,26 @@ def finish_optional_duration(recorder: Any, metric: str, started_at: object) -> 
         pass
 
 
+class StageTimer:
+    """Observe successive non-overlapping stages without affecting the operation."""
+
+    def __init__(self, diagnostics: object | None) -> None:
+        self._diagnostics = diagnostics
+        self._metric: str | None = None
+        self._start: object = None
+
+    def switch(self, metric: str) -> None:
+        self.finish()
+        self._metric = metric
+        self._start = begin_optional_duration(self._diagnostics, metric)
+
+    def finish(self) -> None:
+        if self._metric is not None:
+            metric, self._metric = self._metric, None
+            finish_optional_duration(self._diagnostics, metric, self._start)
+            self._start = None
+
+
 class FixedDurationRecorder:
     """Child-only fixed-stage recorder with a pickle-safe aggregate snapshot."""
 

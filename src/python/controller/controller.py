@@ -185,7 +185,7 @@ from . import queue_staging
 from .queue_staging import QueueStagingLeaf
 from .pending_completion_floor import PendingCompletionProgress
 from .memory_monitor import ControllerMemoryMonitor
-from .runtime_diagnostics import runtime_counts, sample_memory_and_performance, status_counts
+from .runtime_diagnostics import observe_cycle, runtime_counts, sample_memory_and_performance, status_counts
 from .ownership_census import (
     OwnershipRoot, build_ownership_census, disabled_ownership_census,
     ownership_failure_kind, release_ownership_census_working_memory, snapshot_container,
@@ -200,7 +200,7 @@ from common.performance_diagnostics import (
     DURATION_CONTROLLER_CLEANUP_COMMANDS,
     DURATION_CONTROLLER_CONFIGURATION,
     DURATION_CONTROLLER_DIAGNOSTICS,
-    DURATION_CONTROLLER_PROCESS,
+    StageTimer,
     DURATION_CONTROLLER_PROCESS_COMMANDS,
     DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS,
     DURATION_MODEL_UPDATE,
@@ -249,35 +249,6 @@ class _PathPairTransferBackend(Protocol):
 
 class _PathPairRuntimeRestoreError(ControllerError):
     """Activation failed and the previous collaborators could not be restored."""
-
-
-class _ControllerProcessStageTimer:
-    """Attribute one controller tick to fixed, sequential child stages."""
-
-    def __init__(self, diagnostics: object | None) -> None:
-        self.__diagnostics = diagnostics
-        self.__metric: Optional[str] = None
-        self.__started_at: object = None
-
-    def switch(self, metric: str) -> None:
-        self.finish()
-        self.__metric = metric
-        try:
-            self.__started_at = self.__diagnostics.begin_duration(metric) \
-                if self.__diagnostics is not None else None
-        except Exception:
-            self.__started_at = None
-
-    def finish(self) -> None:
-        diagnostics, metric, started_at = self.__diagnostics, self.__metric, self.__started_at
-        self.__metric = None
-        self.__started_at = None
-        if diagnostics is None or metric is None or started_at is None:
-            return
-        try:
-            diagnostics.finish_duration(metric, started_at)
-        except Exception:
-            pass
 
 
 @dataclass(frozen=True)
@@ -2836,14 +2807,7 @@ class Controller:
         )
 
     def process(self):
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        lineage_correlation = self._poll_trace.correlation
-        lineage_started_ns = time.monotonic_ns()
-        try:
-            started_at = diagnostics.begin_duration(DURATION_CONTROLLER_PROCESS) if diagnostics is not None else None
-        except Exception:
-            started_at = None
-        try:
+        with observe_cycle(self.__context, self._poll_trace.correlation) as timer:
             native_publications: list[Callable[[], None]] = []
             delete_deliveries: list[Callable[[], None]] = []
             try:
@@ -2859,6 +2823,13 @@ class Controller:
                             corr_id="controller-persist",
                         )
                     self.__process_persist_transaction(native_publications, delete_deliveries)
+                # Reaping can join a worker. Neither that wait nor process sampling
+                # is part of the controller's atomic state change.
+                timer.switch(DURATION_CONTROLLER_AUXILIARY_REAP)
+                self.__reap_idle_auxiliary_workers()
+                timer.switch(DURATION_CONTROLLER_DIAGNOSTICS)
+                self.__log_memory_usage()
+                timer.finish()
             finally:
                 for deliver in delete_deliveries:
                     try:
@@ -2867,27 +2838,6 @@ class Controller:
                         self.logger.warning("Delete terminal callback failed", exc_info=True)
             for submit in native_publications:
                 submit()
-        finally:
-            trace = getattr(self.__context, "breadcrumb_trace", None)
-            recorder = getattr(trace, "record_progress_lineage", None)
-            enabled = getattr(trace, "is_effectively_enabled", None)
-            if callable(recorder) and callable(enabled) and enabled("model.progress", "debug") and \
-                    isinstance(lineage_correlation, str) and lineage_correlation.startswith("lftp-poll:") and \
-                    len(lineage_correlation) == len("lftp-poll:") + 16 and \
-                    all(character in "0123456789abcdef" for character in lineage_correlation[len("lftp-poll:"):]):
-                elapsed_ms = max(0, (time.monotonic_ns() - lineage_started_ns) // 1_000_000)
-                bucket = "0-4" if elapsed_ms <= 4 else "5-19" if elapsed_ms <= 19 else \
-                    "20-99" if elapsed_ms <= 99 else "100-499" if elapsed_ms <= 499 else \
-                    "500-1999" if elapsed_ms <= 1999 else "2000+"
-                try:
-                    recorder(lineage_correlation, "updater_decision", {"controller_cycle_duration_bucket": bucket})
-                except Exception:
-                    pass
-            if diagnostics is not None:
-                try:
-                    diagnostics.finish_duration(DURATION_CONTROLLER_PROCESS, started_at)
-                except Exception:
-                    pass
 
     def __process_persist_transaction(
             self, native_publications: list[Callable[[], None]], delete_deliveries: list[Callable[[], None]],
@@ -2898,7 +2848,7 @@ class Controller:
         :return:
         """
         diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        stage_timer = _ControllerProcessStageTimer(diagnostics)
+        stage_timer = StageTimer(diagnostics)
         try:
             stage_timer.switch(DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS)
             startup_validation_error = getattr(self, "_Controller__startup_validation_error", None)
@@ -2957,10 +2907,6 @@ class Controller:
             self.__retire_verified_final_folder_resumes()
             if diagnostic_roots:
                 self.__record_incoming_recovery_root_defaults(diagnostic_roots)
-            stage_timer.switch(DURATION_CONTROLLER_AUXILIARY_REAP)
-            self.__reap_idle_auxiliary_workers()
-            stage_timer.switch(DURATION_CONTROLLER_DIAGNOSTICS)
-            self.__log_memory_usage()
         finally:
             stage_timer.finish()
 
