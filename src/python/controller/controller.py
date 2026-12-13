@@ -83,7 +83,7 @@ from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
 )
 from .queue_admission import (
-    ChildQueueGuard, LftpQueueResult as _LftpQueueResult, QueueCollisionObservation, QueueGuard, QueueRoute,
+    ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueRoute,
     QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard,
     invoke_queue, observe_queue_collision, plan_queue,
 )
@@ -94,7 +94,7 @@ from .queue_retry import (
 )
 from .child_resume import (
     CensusRoots, ChildQueueSource, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
-    child_census_inventory, child_census_matches,
+    child_census_inventory,
 )
 from .queue_dispatch_registry import (
     PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows,
@@ -102,7 +102,7 @@ from .queue_dispatch_registry import (
 from .queue_dispatch import (
     FolderQueueAuthority as _FolderQueueAuthority, QueueLaunch as _QueueLaunch,
     QueueReservation, QueueTransfer, QueueTransportAdmission as _QueueTransportAdmission,
-    exclude_staging_leaves, recheck_staging_plan, source_identity as queue_source_identity,
+    bind_queue_worker, exclude_staging_leaves, recheck_staging_plan, source_identity as queue_source_identity,
 )
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
@@ -1263,6 +1263,16 @@ class Controller:
         queue_flow_id = _fractional_queue_flow_id(
             self, file_id, operation_sequence,
         ) if action == "queue" and isinstance(file_id, str) else None
+        def record_start() -> None:
+            if isinstance(file_id, str):
+                _record_fractional_queue_trace(
+                    self, file_id, "queue_worker_start", lambda: {
+                        "schema": "fractional_mtime_redownload.queue_worker.v1",
+                        "phase": "executor_start", "dispatch_mode": "async_future",
+                        "operation_sequence_present": type(operation_sequence) is int and operation_sequence > 0,
+                    }, flow_id=queue_flow_id,
+                )
+
         events = LftpQueueEvents(
             partial(self.__record_queue_executor_info, queue_flow_id) if queue_flow_id is not None else None,
             diagnostic_recorder,
@@ -1277,64 +1287,11 @@ class Controller:
 
         submitted_operation = operation
         guard = pending_dispatch.queue_guard if pending_dispatch is not None else None
-        child_context = None
-        if action == "queue" and isinstance(pending_dispatch, PendingQueueDispatch) and \
-                pending_dispatch.child_source is not None:
-            try:
-                child_context = (self.__child_census_roots(), pending_dispatch.name,
-                                 pending_dispatch.path_pair_id)
-            except Exception:
-                pass
         if action == "queue":
-            def queue_operation() -> _LftpQueueResult:
-                if events is not None:
-                    events.worker_started()
-                if isinstance(file_id, str):
-                    _record_fractional_queue_trace(
-                        self, file_id, "queue_worker_start", lambda: {
-                            "schema": "fractional_mtime_redownload.queue_worker.v1",
-                            "phase": "executor_start",
-                            "dispatch_mode": "async_future",
-                            "operation_sequence_present": type(operation_sequence) is int and
-                            operation_sequence > 0,
-                        }, flow_id=queue_flow_id,
-                    )
-                pre_census_clear = False
-                if child_context is not None and isinstance(self.__lftp, Lftp):
-                    try:
-                        statuses, healthy, complete = self.__lftp._status_with_private_census()
-                        matches = child_census_matches(statuses, *child_context)
-                        pre_census_clear = healthy is True and complete is True and matches == []
-                    except Exception:
-                        pass
-                if isinstance(guard, ChildQueueGuard):
-                    assert pending_dispatch is not None and file_id is not None
-                    if not pre_census_clear:
-                        return _LftpQueueResult(False, False, refusal=(
-                            "a complete transfer census did not exclude this child and its ancestors"
-                        ))
-                    if not self.__guarded_child_queue_current(file_id, pending_dispatch, guard):
-                        return _LftpQueueResult(False, False, refusal=(
-                            "the child Queue was superseded or its authority expired"
-                        ))
-                try:
-                    result = operation()
-                except BaseException as exc:
-                    if events is not None:
-                        events.worker_terminal("error", exc)
-                    raise
-                if events is not None:
-                    events.worker_terminal("returned")
-                if isinstance(result, _LftpQueueResult):
-                    return result
-                # Capture before this worker future completes. A later PTY
-                # operation must not overwrite the Queue breadcrumb outcome.
-                return _LftpQueueResult(
-                    result,
-                    getattr(self.__lftp, "last_command_timed_out", False) is True,
-                    pre_census_clear,
-                )
-            submitted_operation = queue_operation
+            submitted_operation = bind_queue_worker(
+                self.__lftp, operation, pending_dispatch, self.__child_census_roots, events, record_start,
+                lambda dispatch, claim: file_id is not None and self.__guarded_child_queue_current(file_id, dispatch, claim),
+            )
 
         context = getattr(self, "_Controller__context", None)
         observer = None

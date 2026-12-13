@@ -10,18 +10,21 @@ from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
 
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 
-from .queue_admission import LftpQueueResult, QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue
+from lftp import Lftp
+
+from .child_resume import CensusRoots, child_census_matches
+from .queue_admission import ChildQueueGuard, LftpQueueResult, QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_retry import StagingQueueScanWait
 from .startup_resume import FileResumePermission, FolderResumeProgress
 
 if TYPE_CHECKING:
     from model import ModelFile
-    from lftp import Lftp
     from system import SystemFile
     from transfer import RcloneTransferBackend
 
     from .command import Command
+    from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
     from .queue_admission import QueueCollisionObservation
@@ -143,6 +146,59 @@ class QueueTransfer:
                                  local_base_dir_path=self.staging_path, **options)
 
         return send
+
+
+def bind_queue_worker(
+        backend: Lftp | RcloneTransferBackend, operation: Callable[[], object],
+        dispatch: PendingQueueDispatch | None, read_roots: Callable[[], CensusRoots],
+        events: LftpQueueEvents | None, record_start: Callable[[], None],
+        child_current: Callable[[PendingQueueDispatch, ChildQueueGuard], bool],
+) -> Callable[[], LftpQueueResult]:
+    """Bind the submitted child scope, then check it on the same PTY turn as the send."""
+    guard = dispatch.queue_guard if dispatch is not None else None
+    census = None
+    if dispatch is not None and dispatch.child_source is not None:
+        try:
+            census = (read_roots(), dispatch.name, dispatch.path_pair_id)
+        except Exception:
+            pass
+
+    def send() -> LftpQueueResult:
+        cleared = False
+        if census is not None and isinstance(backend, Lftp):
+            try:
+                statuses, healthy, complete = backend._status_with_private_census()
+                cleared = healthy is True and complete is True and child_census_matches(statuses, *census) == []
+            except Exception:
+                pass
+        if isinstance(guard, ChildQueueGuard):
+            if not cleared:
+                return LftpQueueResult(False, False, refusal=(
+                    "a complete transfer census did not exclude this child and its ancestors"
+                ))
+            if dispatch is None or not child_current(dispatch, guard):
+                return LftpQueueResult(False, False, refusal="the child Queue was superseded or its authority expired")
+        result = operation()
+        if isinstance(result, LftpQueueResult):
+            return result
+        # The next PTY command can overwrite this flag.
+        return LftpQueueResult(result, getattr(backend, "last_command_timed_out", False) is True, cleared)
+
+    def queue_operation() -> LftpQueueResult:
+        if events is not None:
+            events.worker_started()
+        record_start()
+        try:
+            result = send()
+        except BaseException as exc:
+            if events is not None:
+                events.worker_terminal("error", exc)
+            raise
+        if events is not None:
+            events.worker_terminal("returned")
+        return result
+
+    return queue_operation
 
 
 class QueueReservation(Enum):

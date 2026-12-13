@@ -5,6 +5,7 @@ import os
 import json
 import logging
 from controller.model_query import ModelReads
+from controller.queue_admission import ChildQueueGuard, LftpQueueResult
 from controller import private_observation
 from contextlib import ExitStack, nullcontext
 import shutil
@@ -66,7 +67,7 @@ from controller.poll_trace import PollTrace
 from controller.process_wake import ProcessWake
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
-    _FolderStop, _LftpOperation, _LftpQueueResult, _StagingQueueScanWait,
+    _FolderStop, _LftpOperation, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
@@ -1799,6 +1800,25 @@ class TestController(unittest.TestCase):
             if entry.get("message") == "queue_executor_edge"
         ])
 
+    def test_child_census_refusal_finishes_one_queue_worker_without_backend_send(self):
+        owner = self.controller._Controller__lftp_owner
+        self.controller._Controller__lftp.backend_name = "lftp"
+        guard = ChildQueueGuard(MagicMock(), MagicMock(), False, True, MagicMock())
+        dispatch = PendingQueueDispatch(0.0, "folder/leaf", "pair", queue_guard=guard, child_source=MagicMock())
+        backend = MagicMock()
+        observed = []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            owner._executor = executor
+            with patch.object(self.controller, "_Controller__child_census_roots", side_effect=ValueError):
+                self.assertTrue(self.controller._Controller__submit_lftp_operation(
+                    "queue", backend, "folder/leaf", 1, dispatch, lambda event, fields: observed.append(event),
+                ))
+            receipt = tuple(owner.operations())[-1].future.result(timeout=2)
+        backend.assert_not_called()
+        self.assertFalse(receipt.result)
+        self.assertIn("complete transfer census", receipt.refusal)
+        self.assertEqual(["executor_start", "executor_return"], [e for e in observed if e.startswith("executor_")])
+
     def test_queue_lifecycle_recorder_failure_preserves_submission_and_backend_result(self):
         owner = self.controller._Controller__lftp_owner
         self.controller._Controller__lftp.backend_name = "lftp"
@@ -1926,7 +1946,7 @@ class TestController(unittest.TestCase):
                 "queue", lambda: True, "sample.bin", 1,
             ))
             submitted[0]()
-            future.set_result(_LftpQueueResult(True, False))
+            future.set_result(LftpQueueResult(True, False))
             self.controller._Controller__drain_lftp_operations()
 
         entries = [
@@ -2088,7 +2108,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(self.controller._Controller__submit_lftp_operation("queue", lambda: True, "second.bin", 2))
             for operation, future in zip(submitted, futures):
                 self.assertTrue(operation())
-                future.set_result(_LftpQueueResult(True, False))
+                future.set_result(LftpQueueResult(True, False))
             self.controller._Controller__drain_lftp_operations()
 
         entries = [
