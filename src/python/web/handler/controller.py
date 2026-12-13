@@ -190,8 +190,10 @@ class ControllerHandler(IHandler):
         wait_measurement: dict[str, int] | None = None,
         ingress_token: str | None = None,
         retry_move_guard: str | None = None,
+        delete_guard_name: str | None = None,
     ) -> tuple[WebResponseActionCallback, bool]:
         command = Controller.Command(action, file_name)
+        command.delete_guard_name = delete_guard_name
         if action is Controller.Command.Action.QUEUE and timeout is not None:
             command.queue_deadline_monotonic = time.monotonic() + timeout
         if retry_move_guard is not None:
@@ -277,6 +279,7 @@ class ControllerHandler(IHandler):
         file_name: str,
         file_id: str | None = None,
         path_pair_id: str | None = None,
+        *, for_delete: bool = False,
     ) -> tuple[str | None, str | None, HTTPResponse | None]:
         guard_response = self.__check_file_name_safe(file_name)
         if guard_response:
@@ -329,6 +332,11 @@ class ControllerHandler(IHandler):
                 status=400
             )
         if len(matches) == 1:
+            if for_delete:
+                guard_response = self.__check_file_name_safe(matches[0][0])
+                if guard_response:
+                    return None, None, guard_response
+                return matches[0][0], matches[0][1], None
             return file_name, matches[0][1], None
         return file_name, file_name, None
 
@@ -527,7 +535,8 @@ class ControllerHandler(IHandler):
         file_identifier, guard_name, error_response = self.__resolve_command_identifier(
             file_name,
             self.__query_param("file_id"),
-            self.__query_param("path_pair_id")
+            self.__query_param("path_pair_id"),
+            for_delete=True,
         )
         if error_response:
             return error_response
@@ -543,6 +552,7 @@ class ControllerHandler(IHandler):
         callback, completed = self.__execute_action(
             Controller.Command.Action.DELETE_LOCAL,
             file_identifier,
+            delete_guard_name=guard_name,
             timeout=self._ACTION_TIMEOUT,
             timing_context=timing_context,
         )
@@ -595,7 +605,8 @@ class ControllerHandler(IHandler):
         file_identifier, guard_name, error_response = self.__resolve_command_identifier(
             file_name,
             self.__query_param("file_id"),
-            self.__query_param("path_pair_id")
+            self.__query_param("path_pair_id"),
+            for_delete=True,
         )
         if error_response:
             return error_response
@@ -609,6 +620,7 @@ class ControllerHandler(IHandler):
         callback, completed = self.__execute_action(
             Controller.Command.Action.DELETE_REMOTE,
             file_identifier,
+            delete_guard_name=guard_name,
             timeout=self._ACTION_TIMEOUT
         )
         if not completed:
@@ -623,6 +635,7 @@ class ControllerHandler(IHandler):
         if command_action is None:
             return HTTPResponse(body="Unsupported bulk action '{}'".format(action), status=404)
         is_queue = command_action is Controller.Command.Action.QUEUE
+        is_delete = command_action in (Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE)
         handler_entry_ns = self.__command_timing_started() if is_queue else None
 
         payload_value = bottle.request.json
@@ -654,7 +667,8 @@ class ControllerHandler(IHandler):
                 identifier, guard_name, error_response = self.__resolve_command_identifier(
                     file_name,
                     file_id,
-                    path_pair_id
+                    path_pair_id,
+                    for_delete=is_delete,
                 )
                 if error_response:
                     return error_response
@@ -671,7 +685,7 @@ class ControllerHandler(IHandler):
             for file_name in filenames:
                 if not isinstance(file_name, str) or file_name == "":
                     return HTTPResponse(body="Bulk command filenames must be non-empty strings", status=400)
-                identifier, guard_name, error_response = self.__resolve_command_identifier(file_name)
+                identifier, guard_name, error_response = self.__resolve_command_identifier(file_name, for_delete=is_delete)
                 if error_response:
                     return error_response
                 assert identifier is not None
@@ -708,6 +722,7 @@ class ControllerHandler(IHandler):
                 else:
                     callback, completed = self.__execute_action(
                         command_action, identifier, timeout=self._ACTION_TIMEOUT,
+                        delete_guard_name=guard_name if is_delete else None,
                     )
                 if not completed:
                     failures.append("'{}': Operation timed out".format(display_name))

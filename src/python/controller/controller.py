@@ -1667,6 +1667,7 @@ class Controller:
             self.callbacks: List[Controller.Command.ICallback] = []
             self.duplicate_waiter_count = 0
             self.delete_identity = filename
+            self.delete_guard_name: Optional[str] = None
             self.lifecycle_token: Optional[tuple[int, int]] = None
             self.retry_move_guard: Optional[str] = None
             self.retry_move_census_deadline = (
@@ -5363,12 +5364,10 @@ class Controller:
                     file_ids.add(wrapper.file_id)
             with self.__command_queue.mutex:
                 queued_commands = list(self.__command_queue.queue)
-            for command in queued_commands:
-                if self.__command_targets_path_pair(command, pair_id):
-                    file_ids.add(command.filename)
-            for command in self.__deferred_delete_commands():
-                if self.__command_targets_path_pair(command, pair_id):
-                    file_ids.add(command.filename)
+            for command in queued_commands + self.__deferred_delete_commands():
+                target = self.__command_target(command)
+                if self.__command_targets_path_pair(target, pair_id):
+                    file_ids.add(target)
         return file_ids
 
     def _record_worker_dispatch(self, kind: str, file_id: str) -> None:
@@ -5400,11 +5399,16 @@ class Controller:
         with self.__work_state_lock:
             getattr(self, "_Controller__pending_command_dispatch_file_ids", set()).discard(file_id)
 
-    def __command_targets_path_pair(self, command: "Controller.Command", pair_id: Optional[str]) -> bool:
-        if self.__file_id_targets_path_pair(command.filename, pair_id):
+    def __command_target(self, command: "Controller.Command") -> str:
+        if self.__is_delete_command_action(command.action):
+            return self.__delete_command_identity(command)
+        return command.filename
+
+    def __command_targets_path_pair(self, target: str, pair_id: Optional[str]) -> bool:
+        if self.__file_id_targets_path_pair(target, pair_id):
             return True
         try:
-            file = self.__model.get_file(command.filename)
+            file = self.__model.get_file(target)
         except Exception:
             return False
         return getattr(file, "path_pair_id", None) == pair_id
@@ -13377,6 +13381,8 @@ class Controller:
         )
 
     def __canonical_delete_command_identity(self, command: "Controller.Command") -> str:
+        if command.delete_guard_name is not None:
+            return command.delete_identity
         identity = command.filename
         try:
             file = self.__model.get_file(command.filename)
@@ -16163,7 +16169,12 @@ class Controller:
                     pass
             self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
             try:
-                file = self.__get_command_model_file(command.filename)
+                target = self.__command_target(command)
+                file = self.__get_command_model_file(target)
+                if self.__is_delete_command_action(command.action) and (
+                        file.file_id != target or
+                        (command.delete_guard_name is not None and file.name != command.delete_guard_name)):
+                    raise ModelError("Delete target changed")
             except ModelError:
                 self.__command_timing_stamp(timing, "model_resolved_ns")
                 self.__record_command_breadcrumb(
