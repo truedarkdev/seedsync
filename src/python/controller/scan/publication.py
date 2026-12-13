@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -91,6 +92,30 @@ class ScanPublicationInput:
         if self.accumulator is not None:
             return self.accumulator.has_session_progressive_evidence()
         return not bool(getattr(self.result, "failed", False)) and bool(getattr(self.result, "files", ()))
+
+    def touched_keys(self) -> set[tuple[PairId, str]]:
+        if self.accumulator is not None:
+            return self.accumulator.touched_keys()
+        return {(file.path_pair_id, file.name) for file in self.result.files} if self.result is not None else set()
+
+    def reconciled_pairs(
+            self, previous: Iterable[PairId], *, progressive: bool, session_changed: bool,
+    ) -> set[PairId] | None:
+        result = self.result
+        if result is None and not session_changed:
+            return None
+        if progressive:
+            if self.accumulator is not None:
+                return self.accumulator.completed_pairs()
+            return set(getattr(result, "completed_path_pair_ids", set()))
+        scanned = getattr(result, "scanned_path_pair_ids", {None})
+        unknown = getattr(result, "unknown_path_pair_ids", set())
+        scanned = scanned if isinstance(scanned, set) else set()
+        unknown = unknown if isinstance(unknown, set) else set()
+        affected = {pair for pair in scanned | unknown if pair is None or isinstance(pair, str)}
+        healthy = not bool(getattr(result, "failed", False)) and bool(getattr(result, "is_scan_final", True)) and not unknown
+        covered = affected if healthy else set()
+        return (set(previous) - affected) | covered if bool(getattr(result, "is_targeted_scan", False)) else covered
 
 
 @dataclass(frozen=True)

@@ -1388,6 +1388,12 @@ class _ProgressiveScanAccumulator:
             for name, file in self.__authoritative_by_pair.get(pair_id, {}).items()
         }
 
+    def has_authoritative_presence(self, root: SystemFile | None) -> bool:
+        """Check the exact accepted object without asserting a complete pair."""
+        return root is not None and not self.has_root_move_invalidation(root.path_pair_id, root.name) and (
+            self.__authoritative_by_pair.get(root.path_pair_id, {}).get(root.name) is root
+        )
+
     def current_root_scan_sources(self, *, max_outcomes=None):
         """Return current-session accepted roots, or unknown if bounded work is exhausted."""
         if not isinstance(self.__session_token, str):

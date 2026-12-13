@@ -4,7 +4,7 @@ from unittest.mock import Mock
 from controller import queue_retry
 from controller.command import Command
 from controller.queue_retry import (
-    DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueWaiter,
+    DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, DeferredQueueWaiter,
     InitialScanDeadline, InitialScanHandoff, InitialScanWait,
     is_recoverable_initial_local_failure,
 )
@@ -235,7 +235,9 @@ def test_initial_handoff_retains_only_the_required_scan_state(monkeypatch):
     baselines = (("local", 2), ("remote", 4))
     joined = _intent(rescan_generations=baselines, joined_rescan_tokens={"local": ("local", 3)})
     joined.accept_scan_request("initial_rescan", 120.0)
-    assert joined.accept_initial_handoff(InitialScanHandoff(True))
+    retries = DeferredQueueRetries(DeferredQueueOwner((joined,)), Queue())
+    assert retries.ready(joined, joined.phase, InitialScanHandoff(True))
+    assert retries.handoff(joined.command).intent is joined
     assert joined.rescan_requested and joined.rescan_generations == baselines
     assert not joined.retry_failed_joined_scan("initial_remote_scan_failed", 120.0)
     assert joined.retry_failed_joined_scan("initial_local_scan_failed", 120.0)
@@ -248,7 +250,9 @@ def test_initial_handoff_retains_only_the_required_scan_state(monkeypatch):
         scoped = _intent(rescan_generations=baselines)
         scoped.accept_scan_request("initial_rescan", 120.0)
         assert scoped.scoped_rescan_attempts == 0
-        assert not scoped.accept_initial_handoff(InitialScanHandoff(False, pair_fallback=fallback))
+        retries = DeferredQueueRetries(DeferredQueueOwner((scoped,)), Queue())
+        assert retries.ready(scoped, scoped.phase, InitialScanHandoff(False, pair_fallback=fallback))
+        assert retries.handoff(scoped.command) is None
         assert scoped.phase == "collision" and scoped.rescan_generations is None
         assert not scoped.rescan_requested
         assert scoped.initial_scan_deadline.at == (130.0 if fallback else None)
@@ -294,8 +298,9 @@ def test_deferred_owner_expires_only_elapsed_ingress_and_reserves_replies_once()
     for item in (command, expired, stop, stale_peer, expired, fresh):
         ingress.put(item)
 
-    stops, queued = owner.retry_snapshot(ingress)
-    assert stops == {selected} and queued == {id(item) for item in (command, expired, stop, stale_peer, fresh)}
+    retries = DeferredQueueRetries(owner, ingress)
+    assert retries.stop_queued(intent)
+    assert not retries.ready(intent, "collision", None)  # Its original occurrence is already enqueued.
     assert owner.start_deadline_settlement(intent, InitialScanWait.EXPIRED, 1)
     waiters = owner.detach_expired(ingress, intent, 10)
     assert waiters == (expired,)
@@ -303,6 +308,64 @@ def test_deferred_owner_expires_only_elapsed_ingress_and_reserves_replies_once()
     assert owner.take_replies(ingress, (intent,)) == ()
     assert not owner.start_deadline_settlement(intent, InitialScanWait.EXPIRED, 1)
     assert tuple(ingress.queue) == (stop, stale_peer, fresh)
+
+
+def test_retry_turn_keeps_multiple_joined_carriers_and_restoration_independent():
+    selected, peer = '["one","selected"]', '["two","selected"]'
+    first, second = (DeferredQueueIntent(Command(Command.Action.QUEUE, key), key, pair, phase="initial_rescan",
+                                         joined_rescan_tokens={"local": ("local", 2)})
+                     for key, pair in ((selected, "one"), (peer, "two")))
+    owner = DeferredQueueOwner((first, second))
+    ingress = Queue()
+    ingress.put(first.command)
+    turn = DeferredQueueRetries(owner, ingress)
+    assert turn.ready(first, first.phase, InitialScanHandoff(True))
+    assert turn.ready(second, second.phase, InitialScanHandoff(False))
+    assert tuple(ingress.queue) == (first.command, second.command)
+    assert turn.handoff(first.command).intent is first
+    assert turn.handoff(second.command).intent is second
+    assert DeferredQueueRetries(owner, ingress).handoff(first.command) is None
+
+    replacement = DeferredQueueIntent(Command(Command.Action.QUEUE, selected), selected, "one")
+    owner.retain(replacement)
+    assert not owner.can_resume(first)
+    assert turn.direct_failure(first.command, None) is None
+    assert first.failure_notified and owner[selected] is replacement and not replacement.failure_notified
+    assert owner.can_resume(second)
+
+    blocked = Mock(return_value=DeferredQueueRetirement.RESTORING)
+    assert owner.retire(second, "stop_state_unknown", 409, blocked) is DeferredQueueRetirement.RESTORING
+    assert turn.direct_failure(second.command, peer) is None
+    assert second.failure_notified and owner[peer] is second
+    assert not owner.can_resume(second)
+    assert owner.take_replies(ingress, (second,)) == ()
+
+
+def test_joined_reservation_transfers_only_the_current_unstopped_attempt():
+    original, replacement = _intent(), _intent()
+    owner = DeferredQueueOwner((original,))
+    reserve = Mock(return_value=True)
+    owner.retain(replacement)
+    assert not owner.reserve_joined(original, reserve)
+    assert owner[original.file_id] is replacement
+    replacement.stop_requested = True
+    assert not owner.reserve_joined(replacement, reserve)
+    reserve.assert_not_called()
+    replacement.stop_requested = False
+    assert owner.reserve_joined(replacement, reserve)
+    reserve.assert_called_once_with()
+    assert replacement.file_id not in owner
+
+
+def test_direct_failure_returns_the_exact_stage_wait_for_restoration():
+    staged = _intent()
+    staged.staging_scan_wait = Mock()
+    owner = DeferredQueueOwner((staged,))
+    turn = DeferredQueueRetries(owner, Queue())
+    assert turn.direct_failure(Command(Command.Action.QUEUE, staged.file_id), staged.file_id) is None
+    assert not staged.failure_notified
+    assert turn.direct_failure(staged.command, None) is staged
+    assert staged.failure_notified and owner[staged.file_id] is staged
 
 
 def test_deferred_owner_batches_refresh_until_stop_reply_order_matters():

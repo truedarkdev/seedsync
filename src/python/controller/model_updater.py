@@ -140,12 +140,12 @@ from .scan.intake import (
     current_pair_scan_cohort, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
-from .scan.reconciliation import JointScanReconciler, ScanSideState, filter_remote_roots
+from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
 from .scan.authority_trace import (
     record_remote_root_membership, record_scan_join, record_settled_scan_authority, select_remote_root_joins,
 )
 from .scan.publication import (
-    ScanPublicationInput, ScanSidePublication, SettledScanFacts, SettledScanPublication, plan_joint_scan_publication,
+    ScanPublicationInput, ScanSidePublication, SettledScanFacts, SettledScanPublication,
     scan_authority_semantic_snapshot, scan_generation, scan_pair_count, scan_result_final,
     scan_side_publication, stamp_scan_authority_snapshot,
 )
@@ -6252,48 +6252,6 @@ class ModelUpdater(_ControllerCoreAccess):
             progressive=progressive_mode,
         )
         joint_authoritative = bool(getattr(controller, "_Controller__progressive_joint_authoritative", False))
-        final_event_pair_ids = local_scan_input.final_event_pairs | remote_scan_input.final_event_pairs
-        scoped_final_pair_ids = (
-            set(final_event_pair_ids) if joint_authoritative
-            and len(final_event_pair_ids) == 1 and callable(getattr(
-                type(model_builder), "build_authoritative_pair_roots", None
-            )) else None
-        )
-        # A compatibility builder or multi-pair final without the declared
-        # single-pair transaction never
-        # enters pair-scoped reconciliation.  Its established whole-source
-        # setters below therefore receive the reconciler's full authority,
-        # including retained unrelated pairs.
-
-        def side_state(
-                side: str, result: Optional[ScannerResult],
-                pair_ids: Optional[set[Optional[str]]] = None,
-        ) -> ScanSideState:
-            accumulator = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
-            if isinstance(accumulator, _ProgressiveScanAccumulator):
-                return ScanSideState(
-                    accumulator.snapshot_for_pairs(pair_ids), accumulator.authority_for_pairs(pair_ids),
-                    accumulator.incomplete_pairs(), accumulator.completed_pairs(),
-                )
-            if result is None or bool(getattr(result, "failed", False)):
-                incomplete = set(getattr(result, "scanned_path_pair_ids", {None})) if result is not None else set()
-                return ScanSideState({}, {}, incomplete, set())
-            snapshot = {(file.path_pair_id, file.name): file for file in result.files}
-            ids = set(getattr(result, "scanned_path_pair_ids", {None}))
-            return ScanSideState(snapshot, dict(snapshot), set(getattr(result, "unknown_path_pair_ids", set())), ids)
-
-        def side_touched_keys(
-            side: str, result: Optional[ScannerResult],
-        ) -> set[tuple[Optional[str], str]]:
-            accumulator = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
-            if isinstance(accumulator, _ProgressiveScanAccumulator):
-                return accumulator.touched_keys()
-            if result is None:
-                return set()
-            return {
-                (file.path_pair_id, file.name) for file in result.files
-            }
-
         if progressive_mode and progressive_scan_event_arrived:
             revoke_saved_progress = getattr(controller, "_revoke_changed_saved_folder_queue_progress", None)
             if callable(revoke_saved_progress) and (_pending_queue_attempts(controller) or (
@@ -6372,7 +6330,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 return len(selected) <= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT
 
             if progressive_mode:
-                for path_pair_id, root_name in side_touched_keys("local", result):
+                for path_pair_id, root_name in local_scan_input.touched_keys():
                     if not add(path_pair_id, root_name):
                         break
             else:
@@ -6386,20 +6344,6 @@ class ModelUpdater(_ControllerCoreAccess):
             local_scan_root_targets_cache = tuple(selected)
             return local_scan_root_targets_cache
 
-        joint_local_files: list[SystemFile] = []
-        joint_remote_files: list[SystemFile] = []
-        joint_unknown_local_ids: set[Optional[str]] = set()
-        joint_remote_excluded_keys: set[tuple[Optional[str], str]] = set()
-        progressive_joint_delta_keys: set[tuple[Optional[str], str]] = set()
-        progressive_remote_delta_keys: set[tuple[Optional[str], str]] = set()
-        remote_scoped_snapshot: object = None
-        remote_filtered_snapshot: object = None
-        lifecycle_local_snapshot: object = None
-        lifecycle_local_authority: object = None
-        lifecycle_local_incomplete: object = None
-        lifecycle_local_completed: object = None
-        lifecycle_remote_incomplete: object = None
-        lifecycle_remote_completed: object = None
         joint_root_shape_trace_enabled = progressive_mode and _controller_breadcrumb_effectively_enabled(
             controller, "scan.root_shape", "info",
         )
@@ -6587,65 +6531,45 @@ class ModelUpdater(_ControllerCoreAccess):
             if value is None or isinstance(value, str)
         }
         progressive_unknown_after_event = set(progressive_unknown_before_event)
-        if progressive_mode and joint_reconciler is not None:
-            # Standing authority is already represented by the builder after
-            # a progressive final publication.  Do not walk every retained
-            # root or re-submit the same file lists on idle ticks; a later
-            # event still re-enters reconciliation against the standing side.
-            if progressive_scan_event_arrived or not joint_authoritative:
-                local_side = side_state("local", latest_local_scan, scoped_final_pair_ids)
-                remote_side = side_state("remote", latest_remote_scan, scoped_final_pair_ids)
-                lifecycle_local_snapshot = local_side.snapshot
-                lifecycle_local_authority = local_side.authority
-                lifecycle_local_incomplete = local_side.incomplete
-                lifecycle_local_completed = local_side.completed
-                lifecycle_remote_incomplete = remote_side.incomplete
-                lifecycle_remote_completed = remote_side.completed
-                # Keep the already-computed accumulator view by reference for
-                # the post-publication diagnostic join; do not recopy or
-                # re-enumerate Builder's retained root buckets.
-                remote_scoped_snapshot = remote_side.snapshot
-                remote_side, joint_remote_excluded_keys = filter_remote_roots(
-                    remote_side, self._get_exclude_patterns(controller),
-                )
-                remote_filtered_snapshot = remote_side.snapshot
-                enabled_pair_ids = set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys())
-                if not enabled_pair_ids:
-                    enabled_pair_ids = {None}
-                progressive_remote_delta_keys = side_touched_keys("remote", latest_remote_scan)
-                progressive_joint_delta_keys = side_touched_keys("local", latest_local_scan) \
-                    | progressive_remote_delta_keys
-                record_joint_root_shape_boundary(
-                    "reconcile_delta_input", local_side.snapshot, remote_side.snapshot,
-                )
-                joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile(
-                    local_side, remote_side, enabled_pair_ids, touched_keys=progressive_joint_delta_keys,
-                    remote_excluded=joint_remote_excluded_keys,
-                )
-                record_joint_root_shape_boundary(
-                    "reconcile_delta_output", joint_local_files, joint_remote_files,
-                )
-        scan_plan = plan_joint_scan_publication(
-            local_scan_input, remote_scan_input, progressive=progressive_mode, authoritative=joint_authoritative,
+        # Idle authoritative turns need no source walk or exclusion filtering.
+        scan = reconcile_scan_publication(
+            joint_reconciler if progressive_mode else None, local_scan_input, remote_scan_input,
+            set(getattr(controller, "_Controller__path_pairs_by_id", {})) or {None},
+            self._get_exclude_patterns(controller) if progressive_mode and (
+                progressive_scan_event_arrived or not joint_authoritative
+            ) else "",
+            authoritative=joint_authoritative,
             first_published=bool(getattr(controller, "_Controller__progressive_joint_first_publication", False)),
-            unknown_pairs=joint_unknown_local_ids, selected_final_pairs=scoped_final_pair_ids,
-            changed_roots=bool(progressive_joint_delta_keys), has_roots=bool(joint_local_files or joint_remote_files),
+            pair_delta=callable(getattr(type(model_builder), "build_authoritative_pair_roots", None)),
         )
-        # The builder still completes this Local inventory when its final
-        # comparison skips rendering. A detached addition can adjust the set.
+        scan_plan, scoped_final_pair_ids = scan.plan, scan.selected_pairs
+        joint_local_files, joint_remote_files, joint_unknown_local_ids = scan.local_files, scan.remote_files, scan.unknown
+        progressive_joint_delta_keys, progressive_remote_delta_keys = scan.touched, scan.remote_touched
+        local_side, remote_side = scan.local, scan.remote
+        lifecycle_local_snapshot = local_side.snapshot if local_side is not None else None
+        lifecycle_local_authority = local_side.authority if local_side is not None else None
+        lifecycle_local_incomplete = local_side.incomplete if local_side is not None else None
+        lifecycle_local_completed = local_side.completed if local_side is not None else None
+        lifecycle_remote_incomplete = remote_side.incomplete if remote_side is not None else None
+        lifecycle_remote_completed = remote_side.completed if remote_side is not None else None
+        remote_scoped_snapshot = scan.remote_before_exclusions
+        remote_filtered_snapshot = remote_side.snapshot if remote_side is not None else None
+        if joint_root_shape_trace_enabled and local_side is not None and remote_side is not None:
+            record_joint_root_shape_boundary("reconcile_delta_input", local_side.snapshot, remote_side.snapshot)
+            if scan_plan.final and scan_plan.required:
+                # The selected result already contains every touched root.
+                # Preserve the diagnostic view without a second reconciliation.
+                record_joint_root_shape_boundary(
+                    "reconcile_delta_output",
+                    [file for file in joint_local_files if (file.path_pair_id, file.name) in scan.touched],
+                    [file for file in joint_remote_files if (file.path_pair_id, file.name) in scan.touched],
+                )
+                record_joint_root_shape_boundary("reconcile_final_input", local_side.snapshot, remote_side.snapshot)
+                record_joint_root_shape_boundary("reconcile_final_output", joint_local_files, joint_remote_files)
+            else:
+                record_joint_root_shape_boundary("reconcile_delta_output", joint_local_files, joint_remote_files)
         local_noop_inventory_completion_ids = set(scan_plan.local_noop_completion_pairs)
         local_accumulator = local_scan_input.accumulator
-        if progressive_mode and joint_reconciler is not None and scan_plan.final and scan_plan.required:
-            record_joint_root_shape_boundary(
-                "reconcile_final_input", local_side.snapshot, remote_side.snapshot,
-            )
-            joint_local_files, joint_remote_files, joint_unknown_local_ids = joint_reconciler.reconcile(
-                local_side, remote_side, enabled_pair_ids, completed_pairs=scoped_final_pair_ids,
-                remote_excluded=joint_remote_excluded_keys,
-            )
-            record_joint_root_shape_boundary(
-                "reconcile_final_output", joint_local_files, joint_remote_files,
-            )
         selected = None
         try:
             selected = private_observation.terminal_target()
@@ -7893,42 +7817,14 @@ class ModelUpdater(_ControllerCoreAccess):
             inventory_completion = getattr(model_builder, "record_local_inventory_completion", None)
             if callable(inventory_completion):
                 inventory_completion(local_noop_inventory_completion_ids)
-        def reconciled_pair_ids(
-                side: str, result: Optional[ScannerResult]) -> Optional[set[str | None]]:
-            session_changed = bool(getattr(
-                controller, "_Controller__progressive_{}_scan_session_changed".format(side), False
-            ))
-            if result is None and not session_changed:
-                return None
-            current = set(getattr(
-                controller, "_Controller__reconciled_{}_path_pair_ids".format(side), set()
-            ))
-            if progressive_mode:
-                accumulator = getattr(
-                    controller, "_Controller__progressive_{}_scan_state".format(side), None
-                )
-                if isinstance(accumulator, _ProgressiveScanAccumulator):
-                    return accumulator.completed_pairs()
-                return set(getattr(result, "completed_path_pair_ids", set())) if result is not None else set()
+        def reconciled_pair_ids(side: str, observation: ScanPublicationInput) -> Optional[set[str | None]]:
+            return observation.reconciled_pairs(
+                getattr(controller, f"_Controller__reconciled_{side}_path_pair_ids", ()), progressive=progressive_mode,
+                session_changed=bool(getattr(controller, f"_Controller__progressive_{side}_scan_session_changed", False)),
+            )
 
-            raw_scanned = getattr(result, "scanned_path_pair_ids", {None})
-            scanned = set(raw_scanned) if isinstance(raw_scanned, set) else set()
-            raw_unknown = getattr(result, "unknown_path_pair_ids", set())
-            unknown = set(raw_unknown) if isinstance(raw_unknown, set) else set()
-            affected = {
-                item for item in scanned | unknown if item is None or isinstance(item, str)
-            }
-            healthy = not bool(getattr(result, "failed", False)) \
-                and bool(getattr(result, "is_scan_final", True)) and not unknown
-            covered = affected if healthy else set()
-            if not bool(getattr(result, "is_targeted_scan", False)):
-                return covered
-            current.difference_update(affected)
-            current.update(covered)
-            return current
-
-        local_reconciled_ids = reconciled_pair_ids("local", latest_local_scan)
-        remote_reconciled_ids = reconciled_pair_ids("remote", latest_remote_scan)
+        local_reconciled_ids = reconciled_pair_ids("local", local_scan_input)
+        remote_reconciled_ids = reconciled_pair_ids("remote", remote_scan_input)
         if local_reconciled_ids is not None or remote_reconciled_ids is not None:
             recorder = getattr(controller, "_record_path_pair_reconciliation", None)
             if callable(recorder):
@@ -8645,18 +8541,19 @@ class ModelUpdater(_ControllerCoreAccess):
                 )
             else:
                 progressive_delta_eligible = not model_builder.has_changes() or unknown_overlay_only
-        if progressive_delta_eligible:
+        def publish_progressive_roots(keys: set[tuple[Optional[str], str]], *, after_full_build: bool = False) -> None:
+            nonlocal progressive_delta_applied
             progressive_local_delta_files = [
                 file for file in joint_local_files
-                if (file.path_pair_id, file.name) in progressive_joint_delta_keys
+                if (file.path_pair_id, file.name) in keys
             ]
             progressive_remote_delta_files = [
                 file for file in joint_remote_files
-                if (file.path_pair_id, file.name) in progressive_joint_delta_keys
+                if (file.path_pair_id, file.name) in keys
             ]
             delta_file_ids = {
                 ModelFile.build_file_id(name, path_pair_id)
-                for path_pair_id, name in progressive_joint_delta_keys
+                for path_pair_id, name in keys
             }
             held_delta_keys = self.__final_folder_presentations.selected_keys(delta_file_ids)
             held_local_sources = {
@@ -8676,7 +8573,16 @@ class ModelUpdater(_ControllerCoreAccess):
             )
 
             with controller._Controller__model_lock:
+                local_evidence, remote_evidence = local_scan_input.accumulator, remote_scan_input.accumulator
+                if after_full_build and (
+                        local_evidence is None or local_evidence is not local_move_scans()
+                        or local_evidence.session_token != _current_scan_session_token(controller, "local")
+                        or remote_evidence is None
+                        or remote_evidence.session_token != _current_scan_session_token(controller, "remote")
+                ):
+                    return
                 publication = StructuralRootInstall(model)
+                pending = pending_completion_file_ids() if after_full_build else set()
                 partial_file_ids = selected_root_membership(partial_model, delta_file_ids)
                 model_file_ids = selected_root_membership(model, delta_file_ids)
 
@@ -8704,6 +8610,16 @@ class ModelUpdater(_ControllerCoreAccess):
                             progressive_delta_eligible = False
                             model_builder.request_rebuild()
                             continue
+                        if after_full_build and (
+                                file_id in pending or new_file.explicitly_stopped
+                                or model.active_progress_overlay(file_id) is not None
+                                or controller._Controller__is_explicitly_stopped(new_file.full_path, new_file.path_pair_id)
+                                or local_evidence is None or scan.local is None
+                                or not local_evidence.has_authoritative_presence(
+                                    scan.local.authority.get((new_file.path_pair_id, new_file.name)),
+                                )
+                        ):
+                            continue
                         if file_id not in model_file_ids:
                             annotate_folder_move(new_file)
                             publication.add(new_file, structural_identity_for(new_file))
@@ -8730,13 +8646,16 @@ class ModelUpdater(_ControllerCoreAccess):
                                         floor_disposition,
                                     ),
                                 )
-                model.apply_authoritative_root_replacement(
-                    apply_progressive_delta, replacement_statuses,
-                    lambda file_id: getattr(
-                        controller, "_Controller__transfer_lifecycle_epochs", {},
-                    ).get(file_id, 0),
-                    cached_mirror_owners=cached_mirror_replacement_owners(),
-                )
+                if after_full_build:
+                    model.apply_with_active_progress_retained(apply_progressive_delta)
+                else:
+                    model.apply_authoritative_root_replacement(
+                        apply_progressive_delta, replacement_statuses,
+                        lambda file_id: getattr(
+                            controller, "_Controller__transfer_lifecycle_epochs", {},
+                        ).get(file_id, 0),
+                        cached_mirror_owners=cached_mirror_replacement_owners(),
+                    )
                 progressive_delta_applied = finish_partial_install(publication)
             if diagnostics is not None:
                 try:
@@ -8745,6 +8664,9 @@ class ModelUpdater(_ControllerCoreAccess):
                         diagnostics.increment("progressive_delta_publications")
                 except Exception:
                     pass
+
+        if progressive_delta_eligible:
+            publish_progressive_roots(progressive_joint_delta_keys)
 
         # A completed progressive pair may replace roots, so render it in
         # isolation and compose a temporary complete candidate from the live
@@ -11474,6 +11396,18 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__context.status.controller.latest_local_scan_time = latest_local_scan.timestamp
         if global_full_build_triggered:
             adopt_rendered_model()
+            # The full candidate owns the completed buckets. A disjoint Local
+            # presence wave can still update the live model from its own proof.
+            if (not progressive_delta_eligible and isinstance(model, Model)
+                    and any(adoption.remote is not None for adoption in pair_source_adoptions.values())
+                    and latest_local_scan is not None and not latest_local_scan.failed and not latest_local_scan.is_scan_final):
+                peer_keys = {
+                    (pair_id, name) for pair_id, name in scan.disjoint_local_presence(pair_source_adoptions)
+                    if ModelFile.build_file_id(name, pair_id) not in active_status_file_ids
+                    and name not in active_unscoped_lftp_status_names
+                }
+                if peer_keys:
+                    publish_progressive_roots(peer_keys, after_full_build=True)
         # Capture direct-overlay lineage only after the authoritative model
         # adoption/replacement boundary above. A fresh scan may retire the
         # status row and replace the base after direct publication; recording

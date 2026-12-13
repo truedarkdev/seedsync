@@ -1,11 +1,13 @@
 """Reconcile Local and Remote scanner authority independently of rendering."""
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 
 from common.exclude_patterns import filter_excluded_files
 from system import SystemFile
 
 from .authority import PairId
+from .publication import JointScanPublication, ScanPublicationInput, plan_joint_scan_publication
 
 
 RootKey = tuple[PairId, str]
@@ -18,6 +20,92 @@ class ScanSideState:
     authority: dict[RootKey, SystemFile | None]
     incomplete: set[PairId]
     completed: set[PairId]
+
+    @classmethod
+    def observe(cls, side: ScanPublicationInput, pairs: set[PairId] | None) -> "ScanSideState":
+        accumulator, result = side.accumulator, side.result
+        if accumulator is not None:
+            return cls(accumulator.snapshot_for_pairs(pairs), accumulator.authority_for_pairs(pairs),
+                       accumulator.incomplete_pairs(), accumulator.completed_pairs())
+        if result is None or bool(getattr(result, "failed", False)):
+            return cls({}, {}, set(getattr(result, "scanned_path_pair_ids", {None})) if result is not None else set(), set())
+        snapshot = {(file.path_pair_id, file.name): file for file in result.files
+                    if pairs is None or file.path_pair_id in pairs}
+        return cls(snapshot, dict(snapshot), set(getattr(result, "unknown_path_pair_ids", set())),
+                   set(getattr(result, "scanned_path_pair_ids", {None})))
+
+
+@dataclass(frozen=True)
+class ReconciledScan:
+    plan: JointScanPublication
+    local_files: list[SystemFile]
+    remote_files: list[SystemFile]
+    unknown: set[PairId]
+    touched: set[RootKey]
+    local_touched: set[RootKey]
+    remote_touched: set[RootKey]
+    selected_pairs: set[PairId] | None = None
+    local: ScanSideState | None = None
+    remote: ScanSideState | None = None
+    remote_before_exclusions: dict[RootKey, SystemFile] | None = None
+
+    def disjoint_local_presence(self, adopted_pairs: Collection[PairId]) -> set[RootKey]:
+        if not self.plan.partial or not self.plan.allowed or self.local is None or self.remote is None:
+            return set()
+        eligible_pairs = (self.local.incomplete & self.remote.completed) - self.remote.incomplete
+        return {key for key in self.local_touched
+                if key[0] in eligible_pairs and key[0] not in adopted_pairs and self.local.authority.get(key) is not None}
+
+
+def _unknown_pairs(local: ScanSideState, remote: ScanSideState, enabled: set[PairId]) -> set[PairId]:
+    return local.incomplete | remote.incomplete | (enabled - (local.completed & remote.completed))
+
+
+def reconcile_scan_publication(
+        reconciler: "JointScanReconciler | None", local: ScanPublicationInput, remote: ScanPublicationInput,
+        enabled_pairs: set[PairId], excludes: str, *, authoritative: bool, first_published: bool, pair_delta: bool,
+) -> ReconciledScan:
+    """Choose one reconciliation pass from the drain's joined coverage and change scope."""
+    progressive = reconciler is not None
+    if not progressive or authoritative and local.result is None and remote.result is None:
+        plan = plan_joint_scan_publication(
+            local, remote, progressive=progressive, authoritative=authoritative, first_published=first_published,
+            unknown_pairs=set(), selected_final_pairs=None, changed_roots=False, has_roots=False,
+        )
+        return ReconciledScan(plan, [], [], set(), set(), set(), set())
+
+    assert reconciler is not None
+    local_touched = local.touched_keys()
+    remote_touched = remote.touched_keys()
+    touched = local_touched | remote_touched
+    final_pairs = local.final_event_pairs | remote.final_event_pairs
+    requested = set(final_pairs) if authoritative and pair_delta and len(final_pairs) == 1 else None
+    touched_pairs = {pair_id for pair_id, _ in touched}
+    standing_final = local.final and remote.final
+    selected = requested if standing_final and requested is not None and touched_pairs <= requested else None
+    # On a partial tick keep the complete event's source and both halves of
+    # any peer's presence delta. A whole final must read every enabled pair.
+    read_pairs = requested | touched_pairs if requested is not None and not standing_final else selected
+    local_state = ScanSideState.observe(local, read_pairs)
+    remote_state = ScanSideState.observe(remote, read_pairs)
+    unknown = _unknown_pairs(local_state, remote_state, enabled_pairs)
+    plan = plan_joint_scan_publication(
+        local, remote, progressive=True, authoritative=authoritative, first_published=first_published,
+        unknown_pairs=unknown, selected_final_pairs=selected, changed_roots=bool(touched), has_roots=True,
+    )
+    if not plan.final:
+        selected = None
+    remote_before_exclusions = remote_state.snapshot
+    remote_state, excluded = filter_remote_roots(remote_state, excludes)
+    joint_final = plan.final and plan.required
+    local_files, remote_files, unknown = reconciler.reconcile(
+        local_state, remote_state, enabled_pairs, touched_keys=None if joint_final else touched,
+        completed_pairs=selected, remote_excluded=excluded,
+    )
+    if not local_files and not remote_files and (plan.first_partial or plan.partial):
+        plan = replace(plan, first_partial=False, partial=False, allowed=False)
+    return ReconciledScan(plan, local_files, remote_files, unknown, touched, local_touched, remote_touched,
+                          selected, local_state, remote_state, remote_before_exclusions)
 
 
 class JointScanReconciler:
@@ -81,8 +169,7 @@ class JointScanReconciler:
                 if remote_file is not None:
                     remote_files.append(remote_file)
 
-        unknown = local.incomplete | remote.incomplete | (enabled_pairs - (local.completed & remote.completed))
-        return local_files, remote_files, unknown
+        return local_files, remote_files, _unknown_pairs(local, remote, enabled_pairs)
 
     def prune_confirmed_local_deletion(
         self, pair_id: PairId, root_name: str, relative_path: tuple[str, ...],

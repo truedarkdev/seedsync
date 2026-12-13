@@ -9,7 +9,7 @@ from enum import Enum, auto
 import math
 from queue import Queue
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from .collision_claim import CollisionClaim
@@ -210,13 +210,6 @@ class DeferredQueueIntent:
             return handoff
         return wait
 
-    def accept_initial_handoff(self, handoff: InitialScanHandoff) -> bool:
-        """Return whether dispatch still needs the exact joined scanner fence."""
-        if self.joined_rescan_tokens or self.tracks_waiter_deadlines:
-            return True
-        self.reset_for_collision(clear_deadline=not handoff.pair_fallback)
-        return False
-
     def __post_init__(self) -> None:
         self._waiters = [(len(self.command.callbacks), _finite_time(self.command.queue_deadline_monotonic))]
 
@@ -307,10 +300,21 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
         self._intents[intent.file_id] = intent
 
     def claim(self, intent: DeferredQueueIntent) -> bool:
-        return self._intents.setdefault(intent.file_id, intent) is intent
+        return (not intent.stop_requested and not intent.failure_notified and
+                self._intents.setdefault(intent.file_id, intent) is intent)
+
+    def owns(self, intent: DeferredQueueIntent) -> bool:
+        return self._intents.get(intent.file_id) is intent
+
+    def can_resume(self, intent: DeferredQueueIntent) -> bool:
+        return self.owns(intent) and not intent.stop_requested and not intent.failure_notified
+
+    def reserve_joined(self, intent: DeferredQueueIntent, reserve: Callable[[], bool]) -> bool:
+        """Exchange this exact intent for a dispatch before leaving the scan fence."""
+        return self.can_resume(intent) and reserve() and self.discard(intent)
 
     def discard(self, intent: DeferredQueueIntent) -> bool:
-        if self._intents.get(intent.file_id) is not intent:
+        if not self.owns(intent):
             return False
         del self._intents[intent.file_id]
         return True
@@ -322,30 +326,18 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
         intent.reset_for_collision()
         return intent
 
-    def record_direct_failure(self, file_id: str, command: Command, *,
-                              target_resolved: bool) -> DeferredQueueIntent | None:
-        """Prevent later restoration from replying again. Stage waits also need immediate retirement."""
-        intent = self._intents.get(file_id)
-        if intent is None or intent.command is not command:
-            return None
-        staged = intent.staging_scan_wait is not None
-        if target_resolved or staged:
-            intent.reserve_failure_delivery()
-        return intent if staged else None
-
     def retire(self, intent: DeferredQueueIntent, reason: str, error_code: int,
                restore: Callable[[DeferredQueueIntent], DeferredQueueRetirement]) -> DeferredQueueRetirement:
-        if self._intents.get(intent.file_id) is not intent:
+        if not self.owns(intent):
             return DeferredQueueRetirement.BLOCKED
         intent.begin_retirement(reason)
         result = restore(intent)
-        if self._intents.get(intent.file_id) is not intent:
-            return DeferredQueueRetirement.BLOCKED
         if result is DeferredQueueRetirement.RETIRED:
-            del self._intents[intent.file_id]
-        else:
+            return result if self.discard(intent) else DeferredQueueRetirement.BLOCKED
+        if self.owns(intent):
             intent.retain_failure_for_restore(reason, error_code)
-        return result
+            return result
+        return DeferredQueueRetirement.BLOCKED
 
     def refresh_groups(self) -> Iterable[tuple[DeferredQueueIntent, ...]]:
         owned = tuple(self._intents.values())
@@ -353,22 +345,12 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
         return ((intent,) for intent in owned) if any(intent.stop_settlement is not None for intent in owned) else (owned,)
 
     def start_deadline_settlement(self, intent: DeferredQueueIntent, wait: InitialScanWait, interval: float) -> bool:
-        if self._intents.get(intent.file_id) is not intent or intent.stop_requested or intent.failure_notified:
+        if not self.can_resume(intent):
             return False
         if wait is InitialScanWait.GRACE:
             # A scanner result arriving after the command turn needs one publication turn.
             intent.initial_scan_deadline.grant_grace(interval)
         return True
-
-    @staticmethod
-    def retry_snapshot(ingress: Queue[Command]) -> tuple[set[str], set[int]]:
-        stops, queued = set(), set()
-        with ingress.mutex:
-            for command in ingress.queue:
-                queued.add(id(command))
-                if command.action is Command.Action.STOP:
-                    stops.add(command.filename)
-        return stops, queued
 
     @staticmethod
     def take_replies(ingress: Queue[Command], intents: Iterable[DeferredQueueIntent], *,
@@ -402,3 +384,60 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
                 ingress.queue.clear()
                 ingress.queue.extend(remaining)
         return tuple(waiters.values())
+
+
+class JoinedQueueHandoff(NamedTuple):
+    intent: DeferredQueueIntent
+    allow_local_root_proof: bool
+
+
+class DeferredQueueRetries:
+    """Keep retry ingress and exact joined scanner handoffs within one command turn."""
+
+    def __init__(self, owner: DeferredQueueOwner, ingress: Queue[Command]) -> None:
+        self._owner, self._ingress = owner, ingress
+        self._joined: dict[Command, JoinedQueueHandoff] = {}
+        self._queued: set[Command] = set()
+        if owner:
+            with ingress.mutex:
+                self._queued.update(ingress.queue)
+        self._stops = {command.filename for command in self._queued if command.action is Command.Action.STOP}
+
+    def __iter__(self) -> Iterator[DeferredQueueIntent]:
+        return (intent for intent in tuple(self._owner.values()) if self._owner.owns(intent))
+
+    def stop_queued(self, intent: DeferredQueueIntent) -> bool:
+        return intent.file_id in self._stops or intent.command.filename in self._stops
+
+    def ready(self, intent: DeferredQueueIntent, phase: str, handoff: InitialScanHandoff | None) -> bool:
+        """Schedule one retry and say whether to announce a scan rejoin."""
+        if not self._owner.can_resume(intent):
+            return False
+        if handoff is not None and phase == "initial_rescan":
+            if intent.joined_rescan_tokens or intent.tracks_waiter_deadlines:
+                self._joined[intent.command] = JoinedQueueHandoff(intent, handoff.allow_local_root_proof)
+            else:
+                intent.reset_for_collision(clear_deadline=not handoff.pair_fallback)
+                if intent.collision_leaf_batch is None:
+                    self._owner.discard(intent)
+        enqueued = intent.command not in self._queued
+        if enqueued:
+            self._ingress.put(intent.command)
+            self._queued.add(intent.command)
+        return ((handoff is not None and phase == "initial_rescan" and not handoff.pair_fallback)
+                or (enqueued and phase in ("initial_rescan", "rescan")))
+
+    def handoff(self, command: Command) -> JoinedQueueHandoff | None:
+        return self._joined.get(command)
+
+    def direct_failure(self, command: Command, file_id: str | None) -> DeferredQueueIntent | None:
+        """Reserve the command's failure and return any Stage wait needing restoration."""
+        intent = self._owner.get(command.filename if file_id is None else file_id)
+        staged = intent if intent is not None and intent.command is command and intent.staging_scan_wait is not None else None
+        if intent is not None and intent.command is command and (file_id is not None or staged is not None):
+            intent.reserve_failure_delivery()
+        if (joined := self._joined.get(command)) is not None:
+            joined.intent.reserve_failure_delivery()
+            if joined.intent is not staged and not joined.intent.stop_requested:
+                self._owner.discard(joined.intent)
+        return staged

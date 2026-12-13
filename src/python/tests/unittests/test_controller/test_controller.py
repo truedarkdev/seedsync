@@ -52,7 +52,7 @@ from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
 )
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
-from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, InitialScanWait
+from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanWait
 from controller.queue_dispatch import QueueStagingPlan
 from controller.startup_resume import (
     FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecoveryOwners, verify_folder_stage,
@@ -13747,7 +13747,8 @@ class TestController(unittest.TestCase):
         controller._Controller__deferred_queue_intents.retain(intent)
         controller._Controller__lftp.kill.return_value = True
         transfer_stopped, deferred_stopped = MagicMock(), MagicMock()
-        with patch.object(controller, "_Controller__prepare_deferred_queue_retries", return_value={}):
+        retries = DeferredQueueRetries(DeferredQueueOwner(), controller._Controller__command_queue)
+        with patch.object(controller, "_Controller__prepare_deferred_queue_retries", return_value=retries):
             request = Controller.Command(Controller.Command.Action.STOP, transfer.file_id)
             request.add_callback(transfer_stopped)
             controller.queue_command(request)
@@ -20478,6 +20479,9 @@ class TestController(unittest.TestCase):
     def test_joined_queue_replies_once_when_its_revision_is_superseded_inside_the_scan_fence(self):
         self._exercise_initial_queue_scan_join("superseded_dispatch")
 
+    def test_joined_queue_rechecks_exact_intent_before_reserving_under_scan_locks(self):
+        self._exercise_initial_queue_scan_join("superseded_intent")
+
     def test_expired_joined_queue_waiter_preserves_fresh_duplicate(self):
         self._exercise_initial_queue_scan_join("expired_joined_waiter_with_fresh_duplicate")
 
@@ -20777,6 +20781,31 @@ class TestController(unittest.TestCase):
                 callback.on_success.assert_not_called()
                 self.assertIs(registry[file.file_id], replacements[0])
                 self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                controller._Controller__lftp.queue.assert_not_called()
+                return
+            if interrupt == "superseded_intent":
+                intents = controller._Controller__deferred_queue_intents
+                proof = controller._Controller__current_local_root_scan_proof
+                retired = []
+
+                def retire_inside_fence(*args, **kwargs):
+                    result = proof(*args, **kwargs)
+                    if local.root_scan_admission_lock._is_owned() and not retired:
+                        self.assertTrue(remote.root_scan_admission_lock._is_owned())
+                        # The ready check also takes both locks. Wait until the
+                        # actual reservation has captured its dispatch revision.
+                        if controller._Controller__pending_queues.sequence(file.file_id) > 0:
+                            self.assertIs(intents[file.file_id], original_intent)
+                            retired.append(intents.discard(original_intent))
+                    return result
+
+                with patch.object(controller, "_Controller__current_local_root_scan_proof",
+                                  side_effect=retire_inside_fence):
+                    controller._Controller__process_commands()
+                self.assertEqual([True], retired)
+                self.assertNotIn(file.file_id, controller._Controller__pending_queues)
+                callback.on_failure.assert_called_once_with("Transfer is still pending or active; Queue was rejected", 409)
+                callback.on_success.assert_not_called()
                 controller._Controller__lftp.queue.assert_not_called()
                 return
             if interrupt == "stop_on_reentrant_expiry":
@@ -25198,7 +25227,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__has_fresh_local_root_scan_proof = reject_proof
         self.controller._Controller__retire_deferred_queue_intent = lambda *_args, **_kwargs: DeferredQueueRetirement.RETIRED
-        self.controller._Controller__notify_deferred_queue_failure = lambda *_args: None
+        self.controller._Controller__notify_queue_failure_callbacks = lambda *_args: None
 
         self.controller._Controller__prepare_deferred_queue_retries()
 

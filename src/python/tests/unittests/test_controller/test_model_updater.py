@@ -8876,6 +8876,99 @@ class TestModelUpdater(unittest.TestCase):
             inventory["pair-b"].file_count, inventory["pair-b"].size, inventory["pair-b"].state,
         ))
 
+    def test_ordinary_local_progress_is_not_hidden_by_unjoined_remote_final(self):
+        def result(session, generation, sizes, *, final=True):
+            roots = []
+            for pair_id, size in sizes.items():
+                root = SystemFile("file.bin", size)
+                root.path_pair_id = pair_id
+                roots.append(root)
+            ids = set(sizes)
+            return ScannerResult(
+                datetime.now(), roots, scanned_path_pair_ids=ids, generation=generation,
+                session_token=session, is_progress=True, is_scan_final=final,
+                completed_path_pair_ids=ids if final else set(), is_full_snapshot=final,
+                full_snapshot_path_pair_ids=ids if final else set(), is_targeted_scan=len(ids) == 1,
+            )
+
+        for remote_size, earlier_partial, late_stop, active in (
+                (7, False, False, False), (9, False, False, False), (7, True, False, False),
+                (7, False, True, False), (30, False, False, True),
+        ):
+            with self.subTest(remote_size=remote_size, earlier_partial=earlier_partial, late_stop=late_stop, active=active):
+                builder, model = ModelBuilder(), Model()
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, authoritative=False, model_builder=builder, model=model,
+                )
+                controller._Controller__path_pairs_by_id = {"selected": MagicMock(), "peer": MagicMock()}
+                local_batches = [[result("local", 1, {"selected": 7, "peer": 11})]]
+                remote_batches = [[result("remote", 1, {"selected": 7, "peer": 30})]]
+                if earlier_partial:
+                    local_batches.append([])
+                    remote_batches.append([result("remote", 2, {"selected": 9}, final=False)])
+                remote_final = result("remote", 2, {"selected": remote_size})
+                local_batches.append([result("local", 2, {"peer": 19}, final=False)])
+                remote_batches.append([remote_final])
+                if active:
+                    local_batches.extend([[], [result("local", 2, {"peer": 21})]])
+                    remote_batches.extend([[], []])
+                controller._Controller__local_scan_process = self._progressive_process("local", local_batches)
+                controller._Controller__remote_scan_process = self._progressive_process("remote", remote_batches)
+                updater = ModelUpdater(controller)
+                selected = ModelFile.build_file_id("file.bin", "selected")
+                peer = ModelFile.build_file_id("file.bin", "peer")
+
+                updater.update()
+                self.assertEqual(11, model.get_file(peer).local_size)
+                if active:
+                    status = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "file.bin", "")
+                    status.path_pair_id = "selected"
+                    status.total_transfer_state = LftpJobStatus.TransferState(12, 30, 40, 10, 2)
+                    controller._Controller__lftp.status.return_value = [status]
+                    controller._lftp_status.next_poll_at = datetime.min
+                    controller._lftp_status.idle_authoritative = False
+                if earlier_partial:
+                    updater.update()
+                    self.assertEqual(9, model.get_file(selected).remote_size)
+                    self.assertEqual(7, builder.get_remote_source_root(selected).size)
+
+                adopted = builder.adopt_applied_model
+                late_tokens = set()
+
+                def adopt_then_stop(*args, **kwargs):
+                    adopted(*args, **kwargs)
+                    if late_stop:
+                        controller._Controller__is_explicitly_stopped = lambda _, pair: pair == "peer"
+                    if earlier_partial:
+                        made_before = builder.pending_invalidation_token_ids()
+                        builder.request_rebuild()
+                        late_tokens.update(builder.pending_invalidation_token_ids() - made_before)
+
+                with patch.object(builder, "adopt_applied_model", side_effect=adopt_then_stop):
+                    updater.update()
+
+                self.assertEqual(11 if late_stop else 19, model.get_file(peer).local_size)
+                self.assertEqual(7, model.get_file(selected).local_size)
+                self.assertEqual(remote_size, model.get_file(selected).remote_size)
+                self.assertIs(builder.get_remote_source_root(selected), remote_final.files[0])
+                self.assertNotEqual(ModelFile.State.DOWNLOADED, model.get_file(peer).state)
+                # The earlier Remote partial opened a scope recheck. This
+                # fixture has admitted events but no native scanner cohort
+                # proving that the existing selected-pair overlay can retire.
+                self.assertEqual({"selected", "peer"} if earlier_partial else {"peer"},
+                                 builder.unknown_local_path_pair_ids_snapshot())
+                if earlier_partial:
+                    self.assertTrue(late_tokens)
+                    self.assertTrue(late_tokens.issubset(builder.pending_invalidation_token_ids()))
+                if active:
+                    self.assertEqual(12, model.get_file(selected).transferred_size)
+                    updater.update()
+                    self.assertEqual(19, model.get_file(peer).local_size)
+                    self.assertEqual(12, model.get_file(selected).transferred_size)
+                    updater.update()
+                    self.assertEqual(21, model.get_file(peer).local_size)
+                    self.assertEqual(set(), builder.unknown_local_path_pair_ids_snapshot())
+
     def test_multi_pair_progressive_final_completes_local_inventory_after_full_source_publication(self):
         """A healthy multi-pair final uses whole-source publication, not the single-pair delta."""
         builder = ModelBuilder()
