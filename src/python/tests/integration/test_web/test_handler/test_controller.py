@@ -703,6 +703,22 @@ class TestControllerHandler(BaseTestWebApp):
         self.assertEqual(Controller.Command.Action.EXTRACT, command.action)
         self.assertEqual("value\"with\"doublequote", command.filename)
 
+    def test_name_only_delete_carries_the_guarded_identity_through_single_and_bulk_requests(self):
+        file_id = ModelFile.build_file_id("same", "one")
+        self.controller.get_model_files.return_value = [self.__model_file("same", file_id, "one")]
+        sent = []
+
+        def accept(command):
+            sent.append((command.filename, command.delete_guard_name))
+            command.callbacks[0].on_success()
+
+        self.controller.queue_command.side_effect = accept
+        for action in ("delete_local", "delete_remote"):
+            self.test_app.delete("/server/command/" + action + "/same")
+            for payload in ({"filenames": ["same"]}, {"files": [{"name": "same"}]}):
+                self.test_app.post_json("/server/command/bulk/" + action, payload)
+        self.assertEqual([(file_id, "same")] * 6, sent)
+
     def test_delete_local(self):
         def side_effect(cmd: Controller.Command):
             cmd.callbacks[0].on_success()

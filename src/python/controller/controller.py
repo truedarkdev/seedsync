@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import cached_property, partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from weakref import ref
@@ -2739,13 +2740,11 @@ class Controller:
                     queued = tuple(self.__command_queue.queue)
             else:
                 queued = publication_controls.queued
-            for command in queued:
-                if self.__command_targets_path_pair(command, pair_id):
-                    file_ids.add(command.filename)
             deferred = processes.admissions.parked_commands() if publication_controls is None else publication_controls.deferred
-            for command in deferred:
-                if self.__command_targets_path_pair(command, pair_id):
-                    file_ids.add(command.delete_identity)
+            for command in chain(queued, deferred):
+                target = command.delete_identity if command.action in DELETE_ACTIONS else command.filename
+                if self.__command_targets_path_pair(target, pair_id):
+                    file_ids.add(target)
         return file_ids
 
     def _record_worker_terminal_ids(self, extract_ids: set[str], validation_ids: set[str]) -> None:
@@ -2761,11 +2760,11 @@ class Controller:
         drain_ids.add(file_id)
         return True
 
-    def __command_targets_path_pair(self, command: "Controller.Command", pair_id: Optional[str]) -> bool:
-        if self.__file_id_targets_path_pair(command.filename, pair_id):
+    def __command_targets_path_pair(self, target: str, pair_id: Optional[str]) -> bool:
+        if self.__file_id_targets_path_pair(target, pair_id):
             return True
         try:
-            file = self.__model.get_file(command.filename)
+            file = self.__model.get_file(target)
         except Exception:
             return False
         return getattr(file, "path_pair_id", None) == pair_id
@@ -7178,6 +7177,8 @@ class Controller:
         self.__persist.resume_source_identities.pop(file_id, None)
 
     def __canonical_delete_command_identity(self, command: Command) -> str:
+        if command.delete_guard_name is not None:
+            return command.filename
         try:
             file = self.__model.get_file(command.filename)
         except Exception:
@@ -9883,7 +9884,8 @@ class Controller:
         for command, resumed_id in drain.commands(_reject_auxiliary_start):
             checked_overlap = bool(self.__folder_writes)
             target_generation = self.__model.structure_generation
-            file = self.__find_command_model_file(command.filename) if checked_overlap else None
+            target = command.delete_identity if command.action in DELETE_ACTIONS else command.filename
+            file = self.__find_command_model_file(target) if checked_overlap else None
             if file is not None and self.__wait_for_overlapping_folder_queue(command, file):
                 continue
             if command.action in DELETE_ACTIONS:
@@ -9920,11 +9922,14 @@ class Controller:
                     self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
                 if not checked_overlap or target_generation != self.__model.structure_generation:
                     target_generation = self.__model.structure_generation
-                    file = self.__find_command_model_file(command.filename)
-                if (file is not None and command.action in DELETE_ACTIONS
-                        and command.delete_identity != file.file_id):
-                    with self.__command_state_lock():
-                        bound = self.__command_processes.admissions.bind_file(command, file.file_id)
+                    file = self.__find_command_model_file(target)
+                if file is not None and command.action in DELETE_ACTIONS:
+                    if command.delete_guard_name is not None and (
+                            file.name != command.delete_guard_name or file.file_id != target):
+                        file = None
+                    else:
+                        with self.__command_state_lock():
+                            bound = self.__command_processes.admissions.matches(command, file.file_id)
                 if bound:
                     command_trace.stamp(timing, "model_resolved_ns")
                     if ingress is not None and file is not None:

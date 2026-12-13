@@ -88,19 +88,21 @@ def test_proof_ready_and_cancelled_leases_keep_retry_order_and_exact_ownership(r
     assert owner.pending("second", Command.Action.DELETE_LOCAL)
 
 
-def test_late_identity_binding_keeps_current_canonical_lease():
+def test_alias_cannot_inherit_another_target_even_after_its_lease_is_released():
     owner = DeleteAdmissions()
     current, alias = _command('["pair","selected"]'), _command("selected")
     assert _admit(owner, current) is DeleteAdmissionKind.ENQUEUE
     assert _admit(owner, alias) is DeleteAdmissionKind.ENQUEUE
-    assert not owner.bind_file(_command(alias.delete_identity), current.delete_identity)
+    assert not owner.matches(_command(alias.delete_identity), current.delete_identity)
     assert owner.claim(alias)
-    assert not owner.bind_file(alias, current.delete_identity)
+    assert not owner.matches(alias, current.delete_identity)
     owner.release(current)
-    assert owner.bind_file(alias, current.delete_identity)
-    assert not owner.pending("selected", Command.Action.DELETE_LOCAL)
-    assert owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
+    assert not owner.matches(alias, current.delete_identity)
+    assert owner.matches(alias, alias.delete_identity)
+    assert owner.pending("selected", Command.Action.DELETE_LOCAL)
+    assert not owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
     owner.release_dispatches()
+    assert not owner.pending("selected", Command.Action.DELETE_LOCAL)
     assert not owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
 
 

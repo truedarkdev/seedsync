@@ -51,6 +51,7 @@ class Command:
         self.queue_deadline_monotonic: float | None = None
         self.saved_folder_result: SavedFolderReadResult | None = None
         self.delete_identity = filename
+        self.delete_guard_name: str | None = None
         self._placement_command: PlacementCommand | None = None
         self.auto_purge: AutoPurgeRequest | None = None
         self.local_delete_preparation: LocalDeletePreparation | None = None

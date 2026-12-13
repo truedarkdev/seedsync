@@ -2744,6 +2744,54 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({"active", "queued", "deferred"}, protected)
 
+    def test_delete_checked_by_web_cannot_follow_a_reused_legacy_name_or_id(self):
+        controller = self.controller
+        replacement = ModelFile("same", False)
+        replacement.path_pair_id = "two"
+        replacement.local_size = replacement.remote_size = 10
+        controller._Controller__model = model = Model()
+        model.add_file(replacement)
+        for target in ("same", replacement.file_id):
+            with self.subTest(target=target):
+                # An unscoped row disappeared, or the submitted name looks like another row's ID.
+                command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, target)
+                command.delete_guard_name = target
+                reply = MagicMock()
+                command.add_callback(reply)
+                controller.queue_command(command)
+                self.assertEqual(target, command.delete_identity)
+                with patch.object(controller, "_Controller__process_delete_local") as local:
+                    controller._Controller__process_commands()
+                local.assert_not_called()
+                reply.on_failure.assert_called_once()
+                self.assertEqual(404, reply.on_failure.call_args.args[1])
+
+    def test_delete_alias_keeps_admitted_pair_when_listing_changes(self):
+        controller = self.controller
+        first, second = ModelFile("same", False), ModelFile("same", False)
+        first.path_pair_id, second.path_pair_id = "one", "two"
+        for action in (Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE):
+            with self.subTest(action=action):
+                controller._Controller__model = model = Model()
+                model.add_file(first)
+                command = Controller.Command(action, first.name)
+                reply = MagicMock()
+                command.add_callback(reply)
+                controller.queue_command(command)
+                self.assertEqual(first.file_id, command.delete_identity)
+                model.remove_file(first.file_id)
+                model.add_file(second)
+                busy = controller._Controller__path_pair_busy_file_ids_locked("one")
+                with patch.object(controller, "_Controller__process_delete_local") as local, \
+                        patch.object(controller, "_Controller__process_delete_remote") as remote:
+                    controller._Controller__process_commands()
+                local.assert_not_called()
+                remote.assert_not_called()
+                self.assertIn(first.file_id, busy)
+                self.assertEqual(first.file_id, command.delete_identity)
+                reply.on_failure.assert_called_once()
+                self.assertFalse(controller._Controller__command_processes.admissions.owns(command))
+
     def test_parked_delete_protects_exact_legacy_and_configured_paths(self):
         controller = self.controller
         legacy = ModelFile("same", False)
@@ -27232,7 +27280,7 @@ class TestController(unittest.TestCase):
                     find.side_effect = error
                 if is_delete:
                     bind = stack.enter_context(patch.object(controller._Controller__command_processes.admissions,
-                                                           "bind_file", return_value=False))
+                                                           "matches", return_value=False))
                     if case == "bind_error":
                         bind.side_effect = error
                 if case == "log_error":

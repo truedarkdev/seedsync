@@ -131,21 +131,10 @@ class DeleteAdmissions:
         lease.phase = _Phase.DISPATCH
         return True
 
-    def bind_file(self, command: Command, file_id: str) -> bool:
-        old_key = self._key(command)
-        lease = self._waiting.get(old_key)
-        if lease is None or lease.command is not command or lease.phase is not _Phase.DISPATCH:
-            return False
-        key = file_id, command.action
-        if key == old_key:
-            return True
-        owner = self._native.get(key)
-        if key in self._waiting or (owner is not None and owner.accepts_callback_waiters):
-            return False
-        del self._waiting[old_key]
-        command.delete_identity = file_id
-        self._waiting[key] = lease
-        return True
+    def matches(self, command: Command, file_id: str) -> bool:
+        """A Delete cannot acquire a different file when a name is reused."""
+        lease = self._waiting.get((file_id, command.action))
+        return lease is not None and lease.command is command and lease.phase is _Phase.DISPATCH
 
     def owns(self, command: Command) -> bool:
         lease = self._waiting.get(self._key(command))
