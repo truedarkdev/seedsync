@@ -67,6 +67,7 @@ def test_reused_selected_proof_must_match_joined_receipt_on_each_turn():
 
     def reserve():
         assert local.root_scan_admission_lock._is_owned() and remote.root_scan_admission_lock._is_owned()
+        return True
 
     reservation = Mock(side_effect=reserve)
     intent = _intent(file)

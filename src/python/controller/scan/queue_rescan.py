@@ -179,7 +179,7 @@ class ScopedQueueScan:
 
     def handoff(
         self, intent: DeferredQueueIntent, evidence: QueueScanEvidence, *,
-        initial_timeout: float | None = None, reserve: Callable[[], None] | None = None,
+        initial_timeout: float | None = None, reserve: Callable[[], bool] | None = None,
     ) -> InitialScanHandoff | QueueScanBlocked | QueueScanFailed:
         """Decide readiness and initial retry progression before returning effects to the caller."""
         file, joined = evidence.file, intent.joined_rescan_tokens
@@ -211,7 +211,7 @@ class ScopedQueueScan:
 
     def _handoff(
         self, intent: DeferredQueueIntent, evidence: QueueScanEvidence, fresh_root: Callable[[], bool] | None,
-        selected: bool, fallback: bool, reserve: Callable[[], None] | None,
+        selected: bool, fallback: bool, reserve: Callable[[], bool] | None,
     ) -> InitialScanHandoff | QueueScanBlocked:
         if not intent.rescan_requested:
             return QueueScanBlocked("not_requested")
@@ -263,6 +263,6 @@ class ScopedQueueScan:
                     root = root if root is not None else evidence.current_root(file, allow_reconciled=True)
                     if root is None or root[1:] != receipts[0]:
                         return QueueScanBlocked("joined_local_root_unproven", proof=proof, pair_ready=True)
-                if reserve is not None:
-                    reserve()
+                if reserve is not None and not reserve():
+                    return QueueScanBlocked("initial_scan_authority_deadline", wait=InitialScanWait.EXPIRED)
         return InitialScanHandoff(fresh_root is not None, selected_root=selected)
