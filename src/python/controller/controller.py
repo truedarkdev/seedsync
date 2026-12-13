@@ -5904,14 +5904,21 @@ class Controller:
         with self.__command_state_lock():
             return self.__command_processes.admissions.pending(file_id, Controller.Command.Action.DELETE_LOCAL)
 
-    def __has_queued_queue_command(self, file_id: str) -> bool:
-        """Whether an exact Queue command owns the next command handoff."""
+    def __local_delete_overlaps_transfer(self, file: ModelFile) -> bool:
+        """A folder operation and a transfer underneath it share the same physical tree."""
+        owned = self.__pending_queues.keys() | self.__deferred_queue_intents.keys()
+        owned.update(ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names)
+        owned.update(
+            status.file_id for status in self._lftp_status.rows or ()
+            if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+        )
         with self.__command_queue.mutex:
-            return any(
-                command.action == Controller.Command.Action.QUEUE and
-                command.filename == file_id
-                for command in self.__command_queue.queue
-            )
+            owned.update(command.filename for command in self.__command_queue.queue
+                         if command.action == Controller.Command.Action.QUEUE)
+        return file.file_id in owned or any(
+            retry_paths_overlap(path, file.full_path)
+            for path in marker_paths_for_pair(owned, file.path_pair_id)
+        )
 
     def __defer_delete_command(self, command: Command, deferred_commands: list[Command]) -> None:
         with self.__command_state_lock():
@@ -7253,18 +7260,10 @@ class Controller:
                 self.__pending_auto_purge_file_ids.add(file_id)
                 fail(command, "Auto-purge is waiting for remote reconciliation", 409, file)
                 return
-        owned_ids = self.__pending_queues.keys() | self.__deferred_queue_intents.keys()
-        owned_ids.update(ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names)
-        owned_ids.update(
-            status.file_id for status in (self._lftp_status.rows or ())
-            if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-        )
-        busy = file_id in owned_ids or self.__has_queued_queue_command(file_id)
+        busy = self.__local_delete_overlaps_transfer(file)
         completion = not busy and self.__has_pending_completion_transaction(file_id)
-        if auto_purge is not None and not busy:
-            busy = (completion or file_id in self._pair_work.extracting or file_id in self._pair_work.validating
-                    or any(self.__pending_completion_overlaps_scope(path, file.full_path)
-                           for path in marker_paths_for_pair(owned_ids, file.path_pair_id)))
+        if auto_purge is not None:
+            busy = busy or completion or file_id in self._pair_work.extracting or file_id in self._pair_work.validating
         if busy:
             fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
             return
