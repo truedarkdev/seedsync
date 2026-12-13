@@ -5,6 +5,24 @@ from controller.root_move_retries import RootMoveRetries
 
 
 class TestRootMoveRetries(TestCase):
+    def test_move_retry_blockers_distinguish_budget_and_deadline(self):
+        retries = RootMoveRetries()
+        counts = {"target": 1}
+        now = datetime.now()
+        retries.due["target"] = now + timedelta(minutes=1)
+        self.assertIsNone(retries.blockers("peer", counts, 3))
+        waiting = retries.blockers("target", counts, 3)
+        self.assertEqual((False, True), waiting)
+        self.assertEqual("retry_not_due", waiting.reason)
+        counts["target"] = 3
+        blocked = retries.blockers("target", counts, 3)
+        self.assertEqual((True, True), blocked)
+        self.assertEqual("retry_limit_reached", blocked.reason)
+        retries.due["target"] = now - timedelta(seconds=1)
+        self.assertEqual((True, False), retries.blockers("target", counts, 3))
+        counts["target"] = 1
+        self.assertIsNone(retries.blockers("target", counts, 3))
+
     def test_move_retry_rebuild_gate_is_edge_triggered_and_rearms_after_future_due(self):
         gate = RootMoveRetries()
         now = datetime.now()

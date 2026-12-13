@@ -4,10 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 
 _Marker = tuple[int, datetime | None]
+
+
+class RootMoveRetryBlockers(NamedTuple):
+    failure_limit_reached: bool
+    retry_waiting: bool
+
+    @property
+    def reason(self) -> str:
+        return "retry_limit_reached" if self.failure_limit_reached else "retry_not_due"
 
 
 @dataclass
@@ -18,6 +27,11 @@ class RootMoveRetries:
     deferred: set[str] = field(default_factory=set)
     _issued: dict[str, _Marker] = field(default_factory=dict, init=False)
     _recovery: dict[str, _Marker] = field(default_factory=dict, init=False)
+
+    def blockers(self, file_id: str, counts: dict[str, int], limit: int) -> RootMoveRetryBlockers | None:
+        due = self.due.get(file_id)
+        blockers = RootMoveRetryBlockers(counts.get(file_id, 0) >= limit, due is not None and datetime.now() < due)
+        return blockers if any(blockers) else None
 
     def reset(self, file_id: str) -> None:
         self.due.pop(file_id, None)

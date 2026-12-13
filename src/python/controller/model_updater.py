@@ -163,7 +163,7 @@ from .scan.source_settlement import (
 )
 from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
 from .startup_resume import StartupStageBinding, StartupStageReads
-from .automatic_move import AutomaticMoveAttempts, AutomaticMoveOutcome, MoveReservationDenial
+from .automatic_move import AutomaticMoveAttempts, MoveReservationDenial
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
@@ -171,6 +171,7 @@ from .placement_completion import (
     DownloadCompletion, FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope, commit_terminal_markers,
 )
 from .placement_manifest import TreeManifest
+from .retry_move import MoveFromStagingResult
 from .settled_copy_recovery import CopyRecoverySource
 
 
@@ -9345,6 +9346,7 @@ class ModelUpdater:
             move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
             reserve_move = getattr(controller, "_reserve_move_attempt", None)
             release_move = getattr(controller, "_release_move_attempt", None)
+            confirm_retirement = getattr(controller, "_settled_regular_retirement_final_outcome", None)
             moves = AutomaticMoveAttempts(
                 reserve_move if callable(reserve_move) and callable(move_from_staging) else None,
                 release_move if callable(release_move) else None,
@@ -9545,38 +9547,95 @@ class ModelUpdater:
                             # Optional trace output cannot change model publication.
                             pass
 
+                def execute_automatic_move(
+                        file: ModelFile, trace_completion_gate: bool, quiet: bool,
+                ) -> MoveFromStagingResult | None:
+                    assert callable(move_from_staging)
+                    if trace_completion_gate:
+                        self._record_completion_gate_breadcrumb(
+                            file.file_id, "completion_gate_move_attempted",
+                            {"attempted": True},
+                            poll_correlation=lftp_status_poll_correlation,
+                        )
+                    move_callable = getattr(move_from_staging, "__func__", move_from_staging)
+                    boundary = None
+                    if retirement_discovery_unknown:
+                        move_result = MoveFromStagingResult.DEFERRED
+                    elif getattr(move_callable, "__qualname__", "").endswith(
+                            "Controller.__move_from_staging"):
+                        require_pending_regular = file.file_id in independent_authorized_ids
+                        if selected_pending_join is not None and file.file_id == selected_pending_id:
+                            try:
+                                private_observation.emit_terminal(file.file_id, "completion_move_boundary", {
+                                    "require_pending_regular": require_pending_regular,
+                                    "poll": lftp_status_poll_correlation,
+                                }, deduplicate=True)
+                            except Exception:
+                                pass
+                        boundary = _AutomaticMoveBoundary(
+                            self, controller, timed_model_lock, file,
+                            lftp_status_poll_correlation,
+                            require_pending_regular=require_pending_regular,
+                            native_only=file.file_id in peer_authorized_regular_ids,
+                        )
+                        move_result = move_from_staging(file.name, file.path_pair_id, automatic_move_boundary=boundary)
+                    else:
+                        move_result = move_from_staging(file.name, file.path_pair_id)
+                    if move_result == MoveFromStagingResult.COMPLETED and boundary is not None:
+                        try:
+                            receipt = boundary.final_publication
+                            if receipt is not None and final_sources is not None:
+                                final_sources.record(file.file_id, receipt)
+                        except Exception:
+                            # Presentation metadata is optional after a successful move.
+                            pass
+                        if file.is_dir and file.parent is None and isinstance(model, Model):
+                            try:
+                                move = boundary.publication_scope
+                                scans = local_move_scans()
+                                if move is not None and scans is not None:
+                                    remote, local = candidate_source_roots(file)
+                                    self.__final_folder_presentations.record_completed(
+                                        file.file_id, model.published_file(file.file_id), remote, local, move, scans,
+                                    )
+                            except Exception:
+                                controller.logger.debug("Ignoring completed folder presentation failure", exc_info=True)
+                    if quiet or file.file_id == selected_pending_id:
+                        record_pending_completion_move_result(file.file_id, move_result)
+                    if trace_completion_gate:
+                        try:
+                            self._record_completion_gate_breadcrumb(
+                                file.file_id, "completion_gate_move_result",
+                                {
+                                    "attempted": True,
+                                    "result": getattr(move_result, "name", "unknown").lower(),
+                                },
+                                poll_correlation=lftp_status_poll_correlation,
+                            )
+                        except Exception:
+                            # Optional result metadata cannot change move ownership.
+                            pass
+                    return move_result
+
                 def run_reserved_automatic_move(
                         file: ModelFile, trace_completion_gate: bool = False, *, quiet: bool = False,
                 ) -> None:
                     if selected_pending_join is not None and file.file_id == selected_pending_id:
                         selected_pending_join["move_visited"] = True
-                    if (
-                        moves.available and not moves.pre_admitted(file.file_id)
-                        and not retirement_discovery_unknown
-                        and file.parent is None
-                        and not file.is_dir
-                        and file.state == ModelFile.State.DOWNLOADED
-                        and file.complete_local_coverage is True
-                        and file.remote_size is not None
-                        and file.local_size == file.remote_size
-                    ):
-                        origin, final_mtime = candidate_local_source(file.file_id, file)
-                        if origin == "final":
-                            needs_recovery = file.file_id in retirement_recovery_ids
-                            confirm_settled = getattr(controller, "_settled_regular_retirement_final_outcome", None)
-                            settled = (
-                                confirm_settled(file.name, file.path_pair_id, file.remote_size, final_mtime)
-                                if needs_recovery and callable(confirm_settled) else None
-                            )
-                            if not needs_recovery or type(settled) is bool:
-                                publish_completed_download(
-                                    file, settled is True or file.file_id in persist.final_move_succeeded_file_names,
-                                )
-                                publish_final_move_pending(file, False)
-                                return
-                    with moves.running(file) as attempt:
-                        if isinstance(attempt, MoveReservationDenial):
-                            reason = attempt.value
+                    existing_final = moves.existing_final(
+                        file, candidate_local_source, confirm_retirement if callable(confirm_retirement) else None,
+                        retirement_known=not retirement_discovery_unknown, recovering=file.file_id in retirement_recovery_ids,
+                    )
+                    if existing_final is not None:
+                        publish_completed_download(
+                            file, existing_final is DownloadCompletion.PLACED or file.file_id in persist.final_move_succeeded_file_names,
+                        )
+                        publish_final_move_pending(file, False)
+                        return
+                    place = partial(execute_automatic_move, file, trace_completion_gate, quiet)
+                    with moves.execute(file, place, count_as_attempt=not quiet) as result:
+                        if isinstance(result, MoveReservationDenial):
+                            reason = result.value
                             if trace_completion_gate:
                                 self._record_completion_gate_breadcrumb(
                                     file.file_id, "completion_gate_move_deferred", {"reason": reason},
@@ -9589,92 +9648,19 @@ class ModelUpdater:
                             elif file.file_id == selected_pending_id:
                                 selected_pending_event(file.file_id, "move", "skipped", reason, "move_reservation")
                             return
-                        assert callable(move_from_staging)
-                        if trace_completion_gate:
-                            self._record_completion_gate_breadcrumb(
-                                file.file_id, "completion_gate_move_attempted",
-                                {"attempted": True},
-                                poll_correlation=lftp_status_poll_correlation,
-                            )
-                        move_callable = getattr(move_from_staging, "__func__", move_from_staging)
-                        boundary = None
-                        if retirement_discovery_unknown:
-                            move_result = controller.MoveFromStagingResult.DEFERRED
-                        elif getattr(move_callable, "__qualname__", "").endswith(
-                                "Controller.__move_from_staging"):
-                            require_pending_regular = file.file_id in independent_authorized_ids
-                            if selected_pending_join is not None and file.file_id == selected_pending_id:
-                                try:
-                                    private_observation.emit_terminal(file.file_id, "completion_move_boundary", {
-                                        "require_pending_regular": require_pending_regular,
-                                        "poll": lftp_status_poll_correlation,
-                                    }, deduplicate=True)
-                                except Exception:
-                                    pass
-                            boundary = _AutomaticMoveBoundary(
-                                self, controller, timed_model_lock, file,
-                                lftp_status_poll_correlation,
-                                require_pending_regular=require_pending_regular,
-                                native_only=file.file_id in peer_authorized_regular_ids,
-                            )
-                            move_result = move_from_staging(
-                                file.name,
-                                file.path_pair_id,
-                                automatic_move_boundary=boundary,
-                            )
-                        else:
-                            move_result = move_from_staging(
-                                file.name,
-                                file.path_pair_id,
-                            )
-                        if move_result == controller.MoveFromStagingResult.COMPLETED and boundary is not None:
-                            try:
-                                receipt = boundary.final_publication
-                                if receipt is not None and final_sources is not None:
-                                    final_sources.record(file.file_id, receipt)
-                            except Exception:
-                                # Presentation metadata is optional after a successful move.
-                                pass
-                            if file.is_dir and file.parent is None and isinstance(model, Model):
-                                try:
-                                    move = boundary.publication_scope
-                                    scans = local_move_scans()
-                                    if move is not None and scans is not None:
-                                        remote, local = candidate_source_roots(file)
-                                        self.__final_folder_presentations.record_completed(
-                                            file.file_id, model.published_file(file.file_id), remote, local, move, scans,
-                                        )
-                                except Exception:
-                                    controller.logger.debug("Ignoring completed folder presentation failure", exc_info=True)
-                        if quiet or file.file_id == selected_pending_id:
-                            record_pending_completion_move_result(file.file_id, move_result)
-                        if trace_completion_gate:
-                            try:
-                                self._record_completion_gate_breadcrumb(
-                                    file.file_id, "completion_gate_move_result",
-                                    {
-                                        "attempted": True,
-                                        "result": getattr(move_result, "name", "unknown").lower(),
-                                    },
-                                    poll_correlation=lftp_status_poll_correlation,
-                                )
-                            except Exception:
-                                # Optional result metadata cannot change move ownership.
-                                pass
-                        if move_result is None:
+                        if result is None:
                             return
-                        outcome = attempt.finish(move_result, quiet=quiet)
-                        if not quiet:
-                            attempted_move_file_ids.add(file.file_id)
-                        if outcome in (AutomaticMoveOutcome.RETRY, AutomaticMoveOutcome.DEFERRED):
-                            keep_completion_pending_after_failed_staging_move(file, outcome is AutomaticMoveOutcome.RETRY)
-                        elif outcome is AutomaticMoveOutcome.SAME_PATH:
-                            persist.resume_source_identities.pop(file.file_id, None)
-                            publish_completed_download(file, False)
+                        failed = result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT)
+                        if failed or result is MoveFromStagingResult.DEFERRED:
+                            keep_completion_pending_after_failed_staging_move(file, failed)
                         else:
-                            placed = outcome is AutomaticMoveOutcome.PLACED
+                            placed = result is MoveFromStagingResult.COMPLETED
+                            same_path = quiet and result is MoveFromStagingResult.NO_MOVE_APPLICABLE
+                            if same_path:
+                                persist.resume_source_identities.pop(file.file_id, None)
                             publish_completed_download(
-                                file, placed or file.file_id in persist.final_move_succeeded_file_names, placed,
+                                file, placed or (not same_path and file.file_id in persist.final_move_succeeded_file_names),
+                                placed,
                             )
 
                 terminalized_collision_file_ids: set[str] = set()
@@ -9867,7 +9853,6 @@ class ModelUpdater:
                         diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_CONSTRUCTION,
                 ):
                     model_diff = ModelDiffUtil.diff_models(model, new_model)
-                attempted_move_file_ids: set[str] = set()
                 pending_candidate_file_ids = pending_completion_file_ids()
                 diff_file_ids = {
                     candidate.file_id
@@ -10119,10 +10104,9 @@ class ModelUpdater:
                                 )
                                 continue
                             else:
-                                failure_count = persist.move_failure_counts.get(new_file.file_id, 0)
-                                retry_due = controller._root_retries.due.get(new_file.file_id)
-                                if failure_count >= controller._Controller__MAX_MOVE_FAILURES or (
-                                        retry_due is not None and datetime.now() < retry_due):
+                                if controller._root_retries.blockers(
+                                        new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
+                                ) is not None:
                                     record_prepublication_completion_deferred(
                                         new_file, "retry_or_failure_limit",
                                     )
@@ -10340,25 +10324,21 @@ class ModelUpdater:
 
                     if completion_proved and new_file is not None:
                         try:
-                            failure_count = persist.move_failure_counts.get(new_file.file_id, 0)
-                            retry_due = controller._root_retries.due.get(new_file.file_id)
-                            retry_blocked = new_file.file_id not in retirement_recovery_ids and (
-                                failure_count >= controller._Controller__MAX_MOVE_FAILURES or (
-                                    retry_due is not None and datetime.now() < retry_due
-                                )
+                            retry_blockers = None if new_file.file_id in retirement_recovery_ids else controller._root_retries.blockers(
+                                new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
                             )
                         except Exception:
                             moves.cancel_pre_admission(new_file)
                             raise
-                        if retry_blocked:
+                        if retry_blockers is not None:
                             moves.cancel_pre_admission(new_file)
                             if completion_trace_enabled:
                                 self._record_completion_gate_breadcrumb(
                                     new_file.file_id, "completion_gate_move_deferred",
                                     {
                                         "reason": "retry_or_failure_limit",
-                                        "failure_limit_reached": failure_count >= controller._Controller__MAX_MOVE_FAILURES,
-                                        "retry_waiting": retry_due is not None and datetime.now() < retry_due,
+                                        "failure_limit_reached": retry_blockers.failure_limit_reached,
+                                        "retry_waiting": retry_blockers.retry_waiting,
                                     },
                                     poll_correlation=lftp_status_poll_correlation,
                                 )
@@ -10435,24 +10415,18 @@ class ModelUpdater:
                                 CANDIDATE_UNRELATED_LIFECYCLE_REASON_PENDING_COMPLETION,
                             )
                         continue
-                    if file_id in attempted_move_file_ids:
+                    if moves.attempted(file_id):
                         record_pending_completion_move_decision(
                             file_id, "candidate", "skipped", "already_attempted",
                             "candidate_scope",
                         )
                         continue
-                    failure_count = persist.move_failure_counts.get(file_id, 0)
-                    if failure_count >= controller._Controller__MAX_MOVE_FAILURES and file_id not in retirement_recovery_ids:
+                    retry_blockers = None if file_id in retirement_recovery_ids else controller._root_retries.blockers(
+                        file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
+                    )
+                    if retry_blockers is not None:
                         record_pending_completion_move_decision(
-                            file_id, "candidate", "skipped", "retry_limit_reached",
-                            "candidate_scope",
-                        )
-                        continue
-                    retry_due = controller._root_retries.due.get(file_id)
-                    if retry_due is not None and datetime.now() < retry_due and file_id not in retirement_recovery_ids:
-                        record_pending_completion_move_decision(
-                            file_id, "candidate", "skipped", "retry_not_due",
-                            "candidate_scope",
+                            file_id, "candidate", "skipped", retry_blockers.reason, "candidate_scope",
                         )
                         continue
                     try:
