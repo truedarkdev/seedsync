@@ -2497,8 +2497,8 @@ class TestAutoQueue(unittest.TestCase):
 
         # noinspection PyTypeChecker
         auto_queue = AutoQueue(self.context, persist, self.controller)
-        auto_queue._AutoQueue__target_archive_trace_file_id = file_one.file_id
-        trace_logger = auto_queue._AutoQueue__target_archive_trace_logger
+        auto_queue._AutoQueue__archive_trace.selector = file_one.file_id
+        trace_logger = auto_queue._AutoQueue__archive_trace.logger
 
         with patch.object(trace_logger, "info") as trace_info:
             auto_queue.process()
@@ -2523,8 +2523,8 @@ class TestAutoQueue(unittest.TestCase):
 
         # noinspection PyTypeChecker
         auto_queue = AutoQueue(self.context, persist, self.controller)
-        auto_queue._AutoQueue__target_archive_trace_file_id = file_one.file_id
-        trace_logger = auto_queue._AutoQueue__target_archive_trace_logger
+        auto_queue._AutoQueue__archive_trace.selector = file_one.file_id
+        trace_logger = auto_queue._AutoQueue__archive_trace.logger
 
         with patch.object(trace_logger, "info") as trace_info:
             auto_queue.process()

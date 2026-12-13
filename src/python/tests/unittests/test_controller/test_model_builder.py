@@ -13024,7 +13024,7 @@ class TestModelBuilder(unittest.TestCase):
 
     def test_local_source_adoption_trace_distinguishes_selected_root_size_changes(self):
         root_id = ModelFile.build_file_id("selected-root.bin", "pair-a")
-        self.model_builder._ModelBuilder__target_archive_trace_file_id = root_id
+        self.model_builder._ModelBuilder__archive_trace.selector = root_id
         collector = self.__enable_local_source_adoption_trace()
         old_root = SystemFile("selected-root.bin", 4, False)
         old_root.path_pair_id = "pair-a"
@@ -14214,9 +14214,9 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_remote_files([remote_file])
         self.model_builder.set_local_files([local_file])
         self.model_builder.set_lftp_statuses([running_status])
-        self.model_builder._ModelBuilder__target_archive_trace_file_id = file_name
+        self.model_builder._ModelBuilder__archive_trace.selector = file_name
 
-        trace_logger = self.model_builder._ModelBuilder__target_archive_trace_logger
+        trace_logger = self.model_builder._ModelBuilder__archive_trace.logger
         with patch.object(trace_logger, "info") as trace_info:
             self.model_builder.build_model()
 
@@ -14235,8 +14235,8 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_remote_files([target, unrelated])
         target_id = ModelFile.build_file_id("archive.zip", "pair-a")
         unrelated_id = ModelFile.build_file_id("unrelated.bin", "pair-b")
-        self.model_builder._ModelBuilder__target_archive_trace_file_id = target_id
-        trace_logger = self.model_builder._ModelBuilder__target_archive_trace_logger
+        self.model_builder._ModelBuilder__archive_trace.selector = target_id
+        trace_logger = self.model_builder._ModelBuilder__archive_trace.logger
 
         with patch.object(trace_logger, "info") as trace_info:
             model = self.model_builder.build_model()
@@ -14254,11 +14254,11 @@ class TestModelBuilder(unittest.TestCase):
             unrelated = SystemFile("unrelated.bin", 50, False)
             unrelated.path_pair_id = "pair-b"
             builder.set_remote_files([target, unrelated])
-            builder._ModelBuilder__target_archive_trace_file_id = json.dumps(["pair-other", "archive.zip"])
-            trace_logger = builder._ModelBuilder__target_archive_trace_logger
+            builder._ModelBuilder__archive_trace.selector = json.dumps(["pair-other", "archive.zip"])
+            trace_logger = builder._ModelBuilder__archive_trace.logger
             if failure == "decoder":
                 with patch.object(
-                        builder, "_ModelBuilder__extract_trace_selector_name",
+                        builder._ModelBuilder__archive_trace, "_selector_name",
                         side_effect=RuntimeError("diagnostic decoder"),
                 ) as decode:
                     model = builder.build_model()
@@ -14295,7 +14295,7 @@ class TestModelBuilder(unittest.TestCase):
         remote = SystemFile("idle.bin", 10, False)
         remote.path_pair_id = "pair-a"
         self.model_builder.set_remote_files([remote])
-        trace_logger = self.model_builder._ModelBuilder__target_archive_trace_logger
+        trace_logger = self.model_builder._ModelBuilder__archive_trace.logger
         with patch.object(trace_logger, "info") as trace_info:
             model = self.model_builder.build_model()
         self.assertEqual({ModelFile.build_file_id("idle.bin", "pair-a")}, model.get_file_ids())

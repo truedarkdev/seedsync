@@ -40,6 +40,7 @@ from controller.persist_keys import KEY_SEP
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.pending_completion_floor import PendingFloorEvidence, published_completion_floor_reason
+from controller.archive_trace import ArchiveTrace
 from controller.model_updater import (
     ModelUpdater,
     _PendingCompletionPublication,
@@ -6837,8 +6838,6 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__MOVE_RETRY_DELAYS=(1, 2, 3, 4),
             _Controller__get_path_pair=MagicMock(return_value=None),
             _Controller__is_explicitly_stopped=MagicMock(return_value=False),
-            _Controller__is_target_archive_trace_enabled=MagicMock(return_value=False),
-            _Controller__find_target_archive_model_file=MagicMock(return_value=None),
             _Controller__should_auto_purge_local_file=MagicMock(return_value=False),
             _sync_final_move_succeeded_files_to_model=MagicMock(),
         )
@@ -6931,8 +6930,6 @@ class TestModelUpdater(unittest.TestCase):
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
-        controller._Controller__target_archive_trace_selector_matches_file = MagicMock(return_value=False)
-        controller._Controller__target_archive_trace_selector_matches_file = MagicMock(return_value=False)
         return controller
 
     def _make_active_delta_lineage_fixture(self):
@@ -7029,7 +7026,6 @@ class TestModelUpdater(unittest.TestCase):
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
-        controller._Controller__target_archive_trace_selector_matches_file = MagicMock(return_value=False)
         if stopped:
             controller._Controller__persist.stopped_file_names.add(file_id)
         return controller, live_model, file_id
@@ -10703,7 +10699,6 @@ class TestModelUpdater(unittest.TestCase):
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
-        controller._Controller__target_archive_trace_selector_matches_file = MagicMock(return_value=False)
         release_id = ModelFile.build_file_id("release.bin", "pair-a")
         controller._Controller__persist.display_progress_floors = {release_id: (29, 97, 30, 0, 30)}
 
@@ -11304,7 +11299,6 @@ class TestModelUpdater(unittest.TestCase):
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
-        controller._Controller__target_archive_trace_selector_matches_file = MagicMock(return_value=False)
 
         ModelUpdater(controller).update()
 
@@ -15798,7 +15792,6 @@ class TestModelUpdater(unittest.TestCase):
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
-        controller._Controller__target_archive_trace_selector_matches_file = MagicMock(return_value=False)
 
         # Exact local coverage can keep the rendered state Downloaded before
         # and after status retirement. The production failure is precisely
@@ -21152,6 +21145,20 @@ class TestModelUpdater(unittest.TestCase):
         )
 
     def test_update_adopts_live_model_cache_without_masking_later_invalidation(self):
+        self._exercise_extract_completion()
+
+    def test_extract_completion_is_independent_of_archive_trace_output(self):
+        for selected, failing in ((False, False), (True, False), (True, True)):
+            with self.subTest(selected=selected, failing=failing):
+                trace = ArchiveTrace(MagicMock(), "controller")
+                trace.selector = "root" if selected else None
+                if failing:
+                    trace.logger.info.side_effect = OSError("trace sink unavailable")
+                self._exercise_extract_completion(trace)
+                events = [json.loads(entry.args[1])["event"] for entry in trace.logger.info.call_args_list]
+                self.assertEqual(["extracted_marker_added"] if selected else [], events)
+
+    def _exercise_extract_completion(self, trace=None):
         builder = ModelBuilder()
         builder.set_base_logger(logging.getLogger("model-updater-cache-test"))
         live_model = Model()
@@ -21196,7 +21203,6 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__record_breadcrumb=MagicMock(),
             _Controller__trace_corr_id_from_files=MagicMock(return_value="cache-test"),
             _Controller__should_auto_purge_local_file=MagicMock(return_value=False),
-            _Controller__find_target_archive_model_file=MagicMock(return_value=None),
             _Controller__startup_recovery_done=True,
             _Controller__pending_completion_progress=new_completion_progress(),
             _Controller__pending_completion_file_names=set(),
@@ -21230,7 +21236,9 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp.status.return_value = []
         controller._Controller__lftp.last_status_poll_healthy = True
 
-        updater = ModelUpdater(controller)
+        if trace is not None:
+            live_model.add_file(ModelFile("root", False))
+        updater = ModelUpdater(controller, archive_trace=trace)
         updater.update()
 
         self.assertEqual(10, live_model.get_file("root").remote_size)
@@ -24979,9 +24987,6 @@ class TestModelUpdater(unittest.TestCase):
             controller.clear_extracted_marker = MagicMock()
             controller._mark_successful_final_move_handoff = MagicMock()
             controller._mark_current_process_final_publication = MagicMock()
-            controller._Controller__target_archive_trace_selector_matches_file = MagicMock(
-                return_value=False,
-            )
 
             def publication():
                 root = model.get_file("root")

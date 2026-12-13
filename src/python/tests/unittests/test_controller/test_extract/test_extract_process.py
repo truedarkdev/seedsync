@@ -311,9 +311,8 @@ class TestExtractProcess(unittest.TestCase):
 
     def test_extract_listener_logs_target_archive_trace_on_failure(self):
         process = ExtractProcess(out_dir_path="", local_path="")
-        process._ExtractProcess__target_archive_trace_file_id = "archive.zip"
-        process._ExtractProcess__target_archive_trace_logger = MagicMock()
-        process._ExtractProcess__target_archive_trace_last_signature = None
+        process._ExtractProcess__archive_trace.selector = "archive.zip"
+        process._ExtractProcess__archive_trace.logger = MagicMock()
         failed_queue = MagicMock()
 
         listener = ExtractProcess._ExtractProcess__ExtractListener(
@@ -325,8 +324,8 @@ class TestExtractProcess(unittest.TestCase):
 
         listener.extract_failed("archive.zip", False, file_id="archive.zip", path_pair_id="pair-1")
 
-        process._ExtractProcess__target_archive_trace_logger.info.assert_called_once()
-        payload = json.loads(process._ExtractProcess__target_archive_trace_logger.info.call_args[0][1])
+        process._ExtractProcess__archive_trace.logger.info.assert_called_once()
+        payload = json.loads(process._ExtractProcess__archive_trace.logger.info.call_args[0][1])
         self.assertEqual("extract_failed", payload["event"])
         self.assertEqual("archive.zip", payload["file_name"])
         failed_queue.put.assert_called_once()

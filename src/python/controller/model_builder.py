@@ -4,7 +4,7 @@ import os
 import logging
 from datetime import datetime, timezone
 from collections import Counter, OrderedDict, defaultdict, deque
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, cast
@@ -55,6 +55,7 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
+from .archive_trace import ArchiveTrace
 from .child_transfer_projection import (
     RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
 )
@@ -252,10 +253,7 @@ class ModelBuilder:
         self.logger = logging.getLogger("ModelBuilder")
         # Controller renders are private candidates for its separate live Model.
         self.__publish_rendered_roots = publish_rendered_roots
-        self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
-        self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
-        if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
-            self.__target_archive_trace_file_id = None
+        self.__archive_trace = ArchiveTrace(self.logger, "model_builder")
         # Scan authority is partitioned by path pair.  The previous flat maps
         # made an authoritative final scan of one pair walk every unrelated
         # pair merely to discover removals.  These are the only local/remote
@@ -357,12 +355,11 @@ class ModelBuilder:
         self.__model_publication_trace_last_enabled = False
         self.__model_publication_trace_epoch = 0
         self.__model_publication_trace_build_kind = "full"
-        self.__target_archive_trace_last_signature: Optional[str] = None
         self.__performance_diagnostics: object | None = None
 
     def set_base_logger(self, base_logger: logging.Logger) -> None:
         self.logger = base_logger.getChild("ModelBuilder")
-        self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
+        self.__archive_trace.logger = self.logger.getChild("TargetArchiveTrace")
 
     def set_performance_diagnostics(self, diagnostics: object | None) -> None:
         """Attach the shared fixed-counter diagnostics collector."""
@@ -1822,32 +1819,6 @@ class ModelBuilder:
         except Exception:
             self.logger.debug("Ignoring lifecycle persist breadcrumb failure", exc_info=True)
 
-    def __is_target_archive_trace_enabled(self) -> bool:
-        return self.__target_archive_trace_file_id is not None
-
-    @staticmethod
-    def __extract_trace_selector_name(identifier: Optional[str]) -> Optional[str]:
-        if identifier is None:
-            return None
-        try:
-            parsed_identifier = json.loads(identifier)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return identifier
-        if isinstance(parsed_identifier, list) and len(parsed_identifier) == 2 and \
-                isinstance(parsed_identifier[1], str):
-            return parsed_identifier[1]
-        return identifier
-
-    def __trace_target_archive_selector_matches_model_file(self, model_file: ModelFile, root_file_id: str) -> bool:
-        if not self.__is_target_archive_trace_enabled():
-            return False
-        if self.__target_archive_trace_file_id == model_file.file_id:
-            return True
-        if model_file.file_id != root_file_id:
-            return False
-        selector_name = self.__extract_trace_selector_name(self.__target_archive_trace_file_id)
-        return selector_name == model_file.name
-
     def __is_relevant_trace_file(
             self, model_file: ModelFile, is_stopped: Optional[bool] = None, *, file_id: Optional[str] = None,
     ) -> bool:
@@ -1899,20 +1870,6 @@ class ModelBuilder:
             return "live_transfer"
         return "scan_only"
 
-    def __trace_target_archive_event(self, event: str, payload: dict[str, object]) -> None:
-        if not self.__is_target_archive_trace_enabled():
-            return
-        trace_payload: dict[str, object] = {
-            "event": event,
-            "target_selector": self.__target_archive_trace_file_id,
-        }
-        trace_payload.update(payload)
-        signature = json.dumps(trace_payload, sort_keys=True)
-        if signature == self.__target_archive_trace_last_signature:
-            return
-        self.__target_archive_trace_last_signature = signature
-        self.__target_archive_trace_logger.info("target_archive_trace %s", signature)
-
     def __trace_target_archive_arbitration(self,
                                            model_file: ModelFile,
                                            root_file_id: str,
@@ -1925,10 +1882,10 @@ class ModelBuilder:
                                            status: Optional[LftpJobStatus],
                                            transfer_state: Optional[_TransferState],
                                            arbitration_source: str) -> None:
-        if not self.__trace_target_archive_selector_matches_model_file(model_file, root_file_id):
+        if not self.__archive_trace.matches(model_file.name, model_file.file_id, root=model_file.file_id == root_file_id):
             return
 
-        self.__trace_target_archive_event("arbitration", {
+        self.__archive_trace.emit("arbitration", {
             "model_source": "rebuilt",
             "source_kind": ModelBuilder.__summarize_target_archive_source(
                 arbitration_source,
@@ -4984,7 +4941,7 @@ class ModelBuilder:
                         prefix + "_" + name: count
                         for name, count in self.__local_source_root_counts(roots).items()
                     })
-                selected_root_id = self.__target_archive_trace_file_id
+                selected_root_id = self.__archive_trace.selector
                 if isinstance(selected_root_id, str) and selected_root_id:
                     details["selected_root_ref"] = opaque_trace_correlation(selected_root_id)
                     selected_roots: dict[str, Optional[SystemFile]] = {}
@@ -5089,7 +5046,7 @@ class ModelBuilder:
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
-        partial.__target_archive_trace_logger = self.__target_archive_trace_logger
+        partial.__archive_trace.logger = self.__archive_trace.logger
         partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
         partial.__stop_resume_trace_cycle_context = dict(self.__stop_resume_trace_cycle_context)
         partial.__stop_resume_trace_breadcrumb = self.__stop_resume_trace_breadcrumb
@@ -5324,7 +5281,7 @@ class ModelBuilder:
             return None
         selected_root_ids = next_local.keys() | next_remote.keys()
         partial = self.__new_partial_builder()
-        partial.__target_archive_trace_last_signature = self.__target_archive_trace_last_signature
+        partial.__archive_trace = copy(self.__archive_trace)
         partial.__performance_diagnostics = self.__performance_diagnostics
         partial.__local_files_by_pair = {path_pair_id: dict(next_local)}
         partial.__transient_final_sources = {
@@ -6987,7 +6944,7 @@ class ModelBuilder:
         file_id = ModelFile.build_file_id(source.name, pair)
         renderer = ModelBuilder(publish_rendered_roots=self.__publish_rendered_roots)
         renderer.logger = self.__build_dummy_model_logger()
-        renderer.__target_archive_trace_logger = renderer.logger
+        renderer.__archive_trace.logger = renderer.logger
         renderer.__local_root_paths = dict(self.__local_root_paths)
         renderer.__local_staging_paths = dict(self.__local_staging_paths)
         renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
@@ -7748,7 +7705,7 @@ class ModelBuilder:
                     arbitration_source,
                     rendered_children.inherited_remote_queued_count,
                 )
-            if self.__is_target_archive_trace_enabled():
+            if self.__archive_trace.enabled():
                 try:
                     self.__trace_target_archive_arbitration(
                         model_file,
@@ -8192,7 +8149,7 @@ class ModelBuilder:
                         _child_arbitration_source == "queued_by_root_state"
                         and _local_child is None
                         and _child_status is None
-                        and _child_file_id != self.__target_archive_trace_file_id
+                        and _child_file_id != self.__archive_trace.selector
                         and _child_file_id not in self.__active_file_ids
                         and _child_file_id not in self.__ambiguous_lftp_status_file_ids
                         and _child_file_id not in self.__recent_live_transfer_snapshots

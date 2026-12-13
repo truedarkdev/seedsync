@@ -7,12 +7,11 @@ import threading
 from datetime import datetime
 from typing import Callable, Optional, Protocol, cast
 import logging
-import os
-import json
 from collections import defaultdict, deque
 from _thread import LockType
 from multiprocessing.queues import Queue as MPQueue
 
+from ..archive_trace import ArchiveTrace
 from ..auxiliary_command_queue import AuxiliaryCommandQueue
 from .dispatch import ExtractDispatch, ExtractStatus, ExtractListener, ExtractDispatchError
 from .extract_request import ExtractRequest
@@ -176,11 +175,7 @@ class ExtractProcess(AppProcess):
         self.__failed_result_queue: Optional[MPQueue[ExtractFailedResult]] = multiprocessing.Queue()
         self.__dispatch: Optional[ExtractDispatch] = None
         self.__breadcrumb_trace = breadcrumb_trace
-        self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
-        if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
-            self.__target_archive_trace_file_id = None
-        self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
-        self.__target_archive_trace_last_signature: Optional[str] = None
+        self.__archive_trace = ArchiveTrace(self.logger, "extract_process", self.__breadcrumb_trace)
         self.__inflight_flow_ids_by_file_id: defaultdict[str, deque[str]] = defaultdict(deque)
         self.__inflight_flow_ids_by_name: defaultdict[str, deque[str]] = defaultdict(deque)
         # Child-only synchronization must not cross the spawn pickle boundary.
@@ -201,61 +196,10 @@ class ExtractProcess(AppProcess):
             local_path_fallback,
         ))
 
-    @staticmethod
-    def __extract_trace_selector_name(identifier: Optional[str]) -> Optional[str]:
-        if identifier is None:
-            return None
-        try:
-            parsed_identifier = json.loads(identifier)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return identifier
-        if isinstance(parsed_identifier, list):
-            parsed_items = cast(list[object], parsed_identifier)
-            try:
-                _, selector_name = parsed_items
-            except ValueError:
-                return identifier
-            if isinstance(selector_name, str):
-                return selector_name
-        return identifier
-
-    def __is_target_archive_trace_enabled(self) -> bool:
-        return self.__target_archive_trace_file_id is not None
-
-    def __target_archive_trace_selector_matches_name(self, file_name: str) -> bool:
-        if not self.__is_target_archive_trace_enabled():
-            return False
-        if self.__target_archive_trace_file_id == file_name:
-            return True
-        selector_name = self.__extract_trace_selector_name(self.__target_archive_trace_file_id)
-        return selector_name == file_name
-
-    def __trace_target_archive_event(
-            self, event: str,
-            payload: dict[str, object] | Callable[[], dict[str, object]],
-    ) -> None:
-        if not self.__is_target_archive_trace_enabled():
-            return
-        if self.__breadcrumb_trace is not None and not _breadcrumb_effectively_enabled(
-                self.__breadcrumb_trace, "extract_process", "info"):
-            return
-        if callable(payload):
-            payload = payload()
-        trace_payload: dict[str, object] = {
-            "event": event,
-            "target_selector": self.__target_archive_trace_file_id,
-        }
-        trace_payload.update(payload)
-        signature = json.dumps(trace_payload, sort_keys=True)
-        if signature == self.__target_archive_trace_last_signature:
-            return
-        self.__target_archive_trace_last_signature = signature
-        self.__target_archive_trace_logger.info("target_archive_trace %s", signature)
-
     @overrides(AppProcess)
     def run_init(self) -> None:
         self.__inflight_flow_ids_lock = threading.Lock()
-        self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
+        self.__archive_trace.logger = self.logger.getChild("TargetArchiveTrace")
         # Create dispatch inside the process
         self.__dispatch = ExtractDispatch(out_dir_path=self.__out_dir_path,
                                           local_path=self.__local_path,
@@ -369,8 +313,8 @@ class ExtractProcess(AppProcess):
                         file_id=model_file.file_id,
                         path_pair_id=model_file.path_pair_id,
                     )
-                    if self.__target_archive_trace_selector_matches_name(model_file.name):
-                        self.__trace_target_archive_event("extract_dispatch_blocked", lambda: {
+                    if self.__archive_trace.matches(model_file.name):
+                        self.__archive_trace.emit("extract_dispatch_blocked", lambda: {
                             "file_name": model_file.name,
                             "is_dir": model_file.is_dir,
                             "reason": str(e),
@@ -473,7 +417,7 @@ class ExtractProcess(AppProcess):
             self, event: str,
             payload: dict[str, object] | Callable[[], dict[str, object]],
     ) -> None:
-        self.__trace_target_archive_event(event, payload)
+        self.__archive_trace.emit(event, payload)
 
     def __track_inflight_flow_id(self, file: ModelFile, flow_id: Optional[str] = None) -> None:
         if flow_id is None:

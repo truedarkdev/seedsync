@@ -92,6 +92,7 @@ from transfer import RcloneTransferBackend
 
 from common.exclude_patterns import filter_excluded_files
 
+from .archive_trace import ArchiveTrace
 from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .active_progress_publication import (
     ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
@@ -4005,14 +4006,10 @@ class _ControllerCoreAccess:
     def _Controller__extract_status_matches_failed_result(
         self, status: ExtractStatus, failed_results: list[ExtractFailedResult]
     ) -> bool: ...
-    def _Controller__find_target_archive_model_file(
-        self, file_name: str, file_id: Optional[str] = None
-    ) -> Optional[ModelFile]: ...
     def _Controller__get_path_pair(self, path_pair_id: Optional[str]) -> Optional[PathPair]: ...
     def _Controller__is_explicitly_stopped(
         self, name: str, path_pair_id: Optional[str] = None
     ) -> bool: ...
-    def _Controller__is_target_archive_trace_enabled(self) -> bool: ...
     def _Controller__move_from_staging(
         self, name: str, path_pair_id: Optional[str] = None
     ) -> "Controller.MoveFromStagingResult": ...
@@ -4039,20 +4036,12 @@ class _ControllerCoreAccess:
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
     ) -> None: ...
     def _Controller__should_auto_purge_local_file(self, file: ModelFile) -> bool: ...
-    def _Controller__summarize_target_archive_file(self, file: ModelFile) -> dict[str, object]: ...
-    def _Controller__target_archive_trace_selector_matches_file(
-        self, file_id: str, file_name: str
-    ) -> bool: ...
     def _Controller__temp_diag(
         self, stage: str, file_id: Optional[str] = None, **payload: object
     ) -> None: ...
     def _Controller__trace_corr_id_from_files(
         self, files: Optional[Sequence[object]], fallback: str
     ) -> str: ...
-    def _Controller__trace_target_archive_event(
-        self, event: str, payload: dict[str, object]
-    ) -> None: ...
-    def notify_model_summary_changed(self) -> None: ...
 
 
 class ModelUpdater(_ControllerCoreAccess):
@@ -4069,7 +4058,8 @@ class ModelUpdater(_ControllerCoreAccess):
     # placements while keeping reconciliation bounded well below a full scan.
     _CHILD_RECONCILE_BATCH_SECONDS = 8.0
 
-    def __init__(self, controller: object) -> None:
+    def __init__(self, controller: object, *, archive_trace: ArchiveTrace | None = None) -> None:
+        self.__archive_trace = archive_trace
         from .controller import Controller as ControllerType
         if not isinstance(controller, (ControllerType, SimpleNamespace)):
             raise TypeError("ModelUpdater requires the controller core runtime boundary")
@@ -8727,15 +8717,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     corr_id="extract:aggregate",
                     trace_scope="aggregate",
                 )
-            if controller._Controller__is_target_archive_trace_enabled():
+            if self.__archive_trace is not None and self.__archive_trace.enabled():
                 for status in latest_extract_statuses.statuses:
-                    trace_target_file = controller._Controller__find_target_archive_model_file(status.name)
-                    if trace_target_file is not None:
-                        controller._Controller__trace_target_archive_event("extract_status", {
-                            "file": controller._Controller__summarize_target_archive_file(trace_target_file),
-                            "is_dir": status.is_dir,
-                            "state": getattr(status.state, "name", status.state),
-                        })
+                    self.__archive_trace.extraction(controller._Controller__model, status.name, status.is_dir, state=status.state)
         if latest_validation_statuses is not None:
             model_builder.set_validation_statuses(latest_validation_statuses.statuses)
             terminal_validation_ids = {
@@ -8786,12 +8770,8 @@ class ModelUpdater(_ControllerCoreAccess):
                         "is_dir": result.is_dir,
                         "path_pair_id": result.path_pair_id,
                     })
-                trace_target_file = controller._Controller__find_target_archive_model_file(result.name, result.file_id)
-                if trace_target_file is not None:
-                    controller._Controller__trace_target_archive_event("extracted_marker_added", {
-                        "file": controller._Controller__summarize_target_archive_file(trace_target_file),
-                        "is_dir": result.is_dir,
-                    })
+                if self.__archive_trace is not None:
+                    self.__archive_trace.extraction(controller._Controller__model, result.name, result.is_dir, file_id=result.file_id)
             model_builder.set_extracted_files(persist.extracted_file_names)
             if known_extracted_results and extract_trace_enabled:
                 controller._Controller__record_breadcrumb(
@@ -10994,13 +10974,8 @@ class ModelUpdater(_ControllerCoreAccess):
                             applied_builder_invalidation_tokens.add(invalidation_token)
                     controller._download_starts.complete(file.file_id)
                     controller.clear_extracted_marker(file)
-                    if controller._Controller__target_archive_trace_selector_matches_file(
-                        file.file_id,
-                        file.name,
-                    ):
-                        controller._Controller__trace_target_archive_event("downloaded_marker_added", {
-                            "file": controller._Controller__summarize_target_archive_file(file),
-                        })
+                    if self.__archive_trace is not None:
+                        self.__archive_trace.file_event("downloaded_marker_added", file)
                     discard_pending_completion_file(file.file_id)
 
                 pre_reserved_move_file_ids: set[str] = set()
@@ -12170,16 +12145,8 @@ class ModelUpdater(_ControllerCoreAccess):
                 if remove_extracted_file_names:
                     controller.logger.info("Removing from extracted list: {}".format(remove_extracted_file_names))
                     persist.extracted_file_names.difference_update(remove_extracted_file_names)
-                    if controller._Controller__is_target_archive_trace_enabled():
-                        for extracted_file_name in remove_extracted_file_names:
-                            if controller._Controller__target_archive_trace_selector_matches_file(
-                                extracted_file_name,
-                                extracted_file_name,
-                            ):
-                                controller._Controller__trace_target_archive_event("extracted_marker_removed", {
-                                    "file_name": extracted_file_name,
-                                    "file_id": ModelFile.build_file_id(extracted_file_name, None),
-                                })
+                    if self.__archive_trace is not None:
+                        self.__archive_trace.markers_removed("extracted_marker_removed", remove_extracted_file_names)
                     model_builder.set_extracted_files(persist.extracted_file_names)
 
                 if reconciliation_healthy:
@@ -12243,16 +12210,8 @@ class ModelUpdater(_ControllerCoreAccess):
                             downloaded_timestamps.pop(file_id, None)
                         persist.final_move_succeeded_file_names.difference_update(remove_downloaded_file_names)
                         controller._sync_final_move_succeeded_files_to_model()
-                        if controller._Controller__is_target_archive_trace_enabled():
-                            for downloaded_file_name in remove_downloaded_file_names:
-                                if controller._Controller__target_archive_trace_selector_matches_file(
-                                    downloaded_file_name,
-                                    downloaded_file_name,
-                                ):
-                                    controller._Controller__trace_target_archive_event("downloaded_marker_removed", {
-                                        "file_name": downloaded_file_name,
-                                        "file_id": ModelFile.build_file_id(downloaded_file_name, None),
-                                    })
+                        if self.__archive_trace is not None:
+                            self.__archive_trace.markers_removed("downloaded_marker_removed", remove_downloaded_file_names)
                         model_builder.set_downloaded_files(persist.downloaded_file_names)
                         model_builder.set_downloaded_timestamps({
                             file_id: timestamp

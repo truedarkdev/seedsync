@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pexpect
 
 from controller import collision_claim, directory_merge, placement_publication
+from controller.archive_trace import ArchiveTrace
 from controller.child_resume import ChildResumeOwner
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
@@ -220,9 +221,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__extract_worker = self._make_auxiliary_worker("extract")
         self.controller._Controller__validate_worker = self._make_auxiliary_worker("validate")
         self.controller._Controller__updater = MagicMock()
-        self.controller._Controller__target_archive_trace_logger = MagicMock()
-        self.controller._Controller__target_archive_trace_file_id = None
-        self.controller._Controller__target_archive_trace_last_signature = None
+        self.controller._Controller__archive_trace = ArchiveTrace(MagicMock(), "controller")
+        self.controller._Controller__archive_trace.selector = None
         self.controller._Controller__temp_diag_file_id = None
         self.controller._Controller__temp_diag_last_signature = None
         self.controller._Controller__staging_path = "/local/incomplete"
@@ -24935,9 +24935,20 @@ class TestController(unittest.TestCase):
         updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    def test_archive_log_failure_cannot_change_final_publication(self, publish):
+        self.controller._Controller__archive_trace.selector = "selected.bin"
+        logger = self.controller._Controller__archive_trace.logger
+        with patch("controller.controller.os.path.exists", return_value=True), \
+                patch.object(logger, "info", side_effect=OSError("trace sink unavailable")) as info:
+            result = self.controller._Controller__move_from_staging("selected.bin")
+        self.assertEqual(2, info.call_count)
+        publish.assert_called_once()
+        self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+
+    @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_move_from_staging_logs_target_archive_trace(self, move):
-        self.controller._Controller__target_archive_trace_file_id = "movie.mkv"
-        trace_logger = self.controller._Controller__target_archive_trace_logger
+        self.controller._Controller__archive_trace.selector = "movie.mkv"
+        trace_logger = self.controller._Controller__archive_trace.logger
 
         with patch("controller.controller.os.path.exists", return_value=True), \
                 patch.object(trace_logger, "info") as trace_info:

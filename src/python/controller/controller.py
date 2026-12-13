@@ -131,6 +131,7 @@ from .startup_resume import (
     plan_startup_checkpoints, safe_recovery_staging_entry, startup_recovery_paths,
 )
 from . import command_trace
+from .archive_trace import ArchiveTrace
 from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_reply import CommandReply, command_dequeued_details
@@ -846,8 +847,6 @@ class Controller:
     __startup_validation_error: Optional[str]
     __path_pair_runtime_error: Optional[str]
     __stop_resume_trace_cycle_id: int
-    __target_archive_trace_file_id: Optional[str]
-    __target_archive_trace_last_signature: Optional[str]
     __temp_diag_file_id: Optional[str]
     __temp_diag_last_signature: Optional[str]
 
@@ -1298,11 +1297,7 @@ class Controller:
         self.__pending_queues = QueueDispatchRegistry()
         self.__transfer_lifecycle_epochs: dict[str, int] = {}
         self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
-        self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
-        self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
-        if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
-            self.__target_archive_trace_file_id = None
-        self.__target_archive_trace_last_signature = None
+        self.__archive_trace = ArchiveTrace(self.logger, "controller", getattr(context, "breadcrumb_trace", None))
         self.__temp_diag_file_id = os.environ.get("SEEDSYNC_TEMP_DIAG_FILE_ID")
         if self.__temp_diag_file_id is not None and not self.__temp_diag_file_id.strip():
             self.__temp_diag_file_id = None
@@ -1547,7 +1542,7 @@ class Controller:
         self.__startup_recovered_path_pair_ids = set()
         self.__startup_recovery_owners = {}
         self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
-        self.__updater = ModelUpdater(self)
+        self.__updater = ModelUpdater(self, archive_trace=self.__archive_trace)
         self.__updater.sync_persist_to_all_builders()
 
         self.__started = False
@@ -5781,87 +5776,6 @@ class Controller:
             # Diagnostics must never alter transfer commands or model delivery.
             self.logger.debug("Ignoring stop/resume boundary breadcrumb failure", exc_info=True)
 
-    @staticmethod
-    def __extract_target_archive_trace_selector_name(identifier: Optional[str]) -> Optional[str]:
-        if identifier is None:
-            return None
-        try:
-            parsed_identifier = json.loads(identifier)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return identifier
-        if isinstance(parsed_identifier, list):
-            parsed_items = cast(list[object], parsed_identifier)
-            if len(parsed_items) == 2 and isinstance(parsed_items[1], str):
-                return parsed_items[1]
-        return identifier
-
-    def __is_target_archive_trace_enabled(self) -> bool:
-        if self.__target_archive_trace_file_id is None:
-            return False
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        return breadcrumb_trace is None or _breadcrumb_effectively_enabled(
-            breadcrumb_trace, "controller", "info",
-        )
-
-    def __target_archive_trace_selector_matches_file(self, file_id: str, file_name: str) -> bool:
-        if not self.__is_target_archive_trace_enabled():
-            return False
-        if self.__target_archive_trace_file_id == file_id or self.__target_archive_trace_file_id == file_name:
-            return True
-        selector_name = self.__extract_target_archive_trace_selector_name(self.__target_archive_trace_file_id)
-        return selector_name == file_name
-
-    @staticmethod
-    def __summarize_target_archive_file(file: ModelFile) -> dict[str, object]:
-        return {
-            "file_id": file.file_id,
-            "name": file.name,
-            "path_pair_id": file.path_pair_id,
-            "path_pair_name": file.path_pair_name,
-            "state": getattr(file.state, "name", file.state),
-            "is_dir": file.is_dir,
-            "local_size": file.local_size,
-            "remote_size": file.remote_size,
-            "is_extractable": file.is_extractable,
-        }
-
-    def __find_target_archive_model_file(
-        self, file_name: str, file_id: Optional[str] = None
-    ) -> Optional[ModelFile]:
-        try:
-            file_ids = self.__model.get_file_ids()
-        except AttributeError:
-            return None
-        for candidate_file_id in file_ids:
-            try:
-                file = self.__model.get_file(candidate_file_id)
-            except ModelError:
-                continue
-            if file_id is not None and file.file_id == file_id:
-                return file
-            if file.name == file_name and self.__target_archive_trace_selector_matches_file(file.file_id, file.name):
-                return file
-        return None
-
-    def __trace_target_archive_event(
-            self, event: str,
-            payload: dict[str, object] | Callable[[], dict[str, object]],
-    ) -> None:
-        if not self.__is_target_archive_trace_enabled():
-            return
-        if callable(payload):
-            payload = payload()
-        trace_payload: dict[str, object] = {
-            "event": event,
-            "target_selector": self.__target_archive_trace_file_id,
-        }
-        trace_payload.update(payload)
-        signature = json.dumps(trace_payload, sort_keys=True)
-        if signature == self.__target_archive_trace_last_signature:
-            return
-        self.__target_archive_trace_last_signature = signature
-        self.__target_archive_trace_logger.info("target_archive_trace %s", signature)
-
     def __record_breadcrumb(self,
                             stage: str,
                             message: str,
@@ -6731,9 +6645,9 @@ class Controller:
                     name,
                 )
                 return Controller.MoveFromStagingResult.DEFERRED
-        should_trace = self.__target_archive_trace_selector_matches_file(trace_file_id, name)
+        should_trace = self.__archive_trace.matches(name, trace_file_id) and self.__archive_trace.enabled()
         if should_trace:
-            self.__trace_target_archive_event("move_from_staging_attempt", {
+            self.__archive_trace.emit("move_from_staging_attempt", lambda: {
                 "file_id": trace_file_id,
                 "file_name": name,
                 "path_pair_id": path_pair_id,
@@ -6828,21 +6742,12 @@ class Controller:
                     final_path,
                 )
             if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "missing_source",
-                    "destination_exists": destination_exists,
-                })
+                self.__archive_trace.move_result(trace_file_id, name, "missing_source", destination_exists=destination_exists)
             return Controller.MoveFromStagingResult.ALREADY_COMPLETED if destination_exists \
                 else Controller.MoveFromStagingResult.FAILED
         if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
             if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "same_path",
-                })
+                self.__archive_trace.move_result(trace_file_id, name, "same_path")
             return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
         directory_admission_current = None
         try:
@@ -6886,11 +6791,7 @@ class Controller:
                     name, staging_path, final_path,
                 )
                 if should_trace:
-                    self.__trace_target_archive_event("move_from_staging_result", {
-                        "file_id": trace_file_id,
-                        "file_name": name,
-                        "result": "deferred_temp_files",
-                    })
+                    self.__archive_trace.move_result(trace_file_id, name, "deferred_temp_files")
                 return Controller.MoveFromStagingResult.DEFERRED
             if anchored_paths is None and not self.__ensure_safe_final_move_parent(final_path, name):
                 return Controller.MoveFromStagingResult.FAILED
@@ -6992,11 +6893,7 @@ class Controller:
                 except Exception:
                     self.logger.debug("Ignoring final-move lifecycle breadcrumb failure", exc_info=True)
             if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "moved",
-                })
+                self.__archive_trace.move_result(trace_file_id, name, "moved")
             if not scan_deferred:
                 if path_pair_id is None:
                     force_scan_with_caller(self.__local_scan_process, caller="final_move")
@@ -7025,11 +6922,7 @@ class Controller:
             if manual_move is not None and manual_move.pending_final_verification is not None:
                 manual_move.pending_final_verification.invalidation = publication.take_invalidation()
             if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "deferred_before_publication",
-                })
+                self.__archive_trace.move_result(trace_file_id, name, "deferred_before_publication")
             return Controller.MoveFromStagingResult.DEFERRED
         except FileExistsError as error:
             self.logger.warning(
@@ -7038,12 +6931,7 @@ class Controller:
                 error,
             )
             if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "destination_conflict",
-                    "error": str(error),
-                })
+                self.__archive_trace.move_result(trace_file_id, name, "destination_conflict", error=error)
             return Controller.MoveFromStagingResult.CONFLICT
         except OSError as error:
             self.logger.warning(
@@ -7054,12 +6942,7 @@ class Controller:
                 error
             )
             if should_trace:
-                self.__trace_target_archive_event("move_from_staging_result", {
-                    "file_id": trace_file_id,
-                    "file_name": name,
-                    "result": "failed",
-                    "error": str(error),
-                })
+                self.__archive_trace.move_result(trace_file_id, name, "failed", error=error)
             return Controller.MoveFromStagingResult.FAILED
         finally:
             if manual_move is not None and manual_move.directory_settlement_pending:
@@ -11472,7 +11355,7 @@ class Controller:
     def _update_model_compat(self) -> None:
         updater = getattr(self, "_Controller__updater", None)
         if not isinstance(updater, ModelUpdater):
-            updater = ModelUpdater(self)
+            updater = ModelUpdater(self, archive_trace=getattr(self, "_Controller__archive_trace", None))
             self.__updater = updater
         self.__sync_private_move_copies()
         updater.update()
@@ -12013,7 +11896,7 @@ class Controller:
             message, file_id=file.file_id, file_name=file.name, state=getattr(file.state, "name", file.state), **details,
         )
         if traced:
-            self.__trace_target_archive_event(message, {"file": self.__summarize_target_archive_file(file), **details})
+            self.__archive_trace.file_event(message, file, **details)
 
     def __dispatch_auxiliary_command(
             self, command: Command, file: ModelFile, fail: Callable[[Command, str, int, ModelFile | None], None],
@@ -12023,7 +11906,7 @@ class Controller:
             self.__trace_extract_command(
                 "extract_command_evaluating", file, local_size=file.local_size, remote_size=file.remote_size,
             )
-            traced = self.__target_archive_trace_selector_matches_file(file.file_id, file.name)
+            traced = self.__archive_trace.matches(file.name, file.file_id)
             states = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
         else:
             traced = False
@@ -13871,18 +13754,13 @@ class Controller:
 
     _Controller__active_extracting_file_tuple = __active_extracting_file_tuple
     _Controller__extract_status_matches_failed_result = __extract_status_matches_failed_result
-    _Controller__find_target_archive_model_file = __find_target_archive_model_file
     _Controller__get_path_pair = __get_path_pair
     _Controller__is_explicitly_stopped = __is_explicitly_stopped
-    _Controller__is_target_archive_trace_enabled = __is_target_archive_trace_enabled
     _Controller__move_from_staging = __move_from_staging
     _Controller__queue_delete_local_process = __queue_delete_local_process
     _Controller__record_breadcrumb = __record_breadcrumb
     _Controller__recover_interrupted_downloads = __recover_interrupted_downloads
     _Controller__set_active_scanner_files = __set_active_scanner_files
     _Controller__should_auto_purge_local_file = __should_auto_purge_local_file
-    _Controller__summarize_target_archive_file = __summarize_target_archive_file
-    _Controller__target_archive_trace_selector_matches_file = __target_archive_trace_selector_matches_file
     _Controller__temp_diag = __temp_diag
     _Controller__trace_corr_id_from_files = __trace_corr_id_from_files
-    _Controller__trace_target_archive_event = __trace_target_archive_event

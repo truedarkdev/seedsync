@@ -5,7 +5,6 @@ from abc import ABC, abstractmethod
 from typing import Callable, Optional, Protocol, cast
 import fnmatch
 from threading import Lock
-import os
 
 from common import overrides, Constants, Context, Persist, PersistError, Serializable
 from common.breadcrumb_trace import (
@@ -14,6 +13,7 @@ from common.breadcrumb_trace import (
 )
 from common.performance_diagnostics import DURATION_AUTO_QUEUE_PROCESS
 from model import IModelListener, ModelFile
+from .archive_trace import ArchiveTrace
 from .command import Command
 
 
@@ -219,11 +219,7 @@ class AutoQueue:
         self.logger = context.logger.getChild("AutoQueue")
         self.__performance_diagnostics = getattr(context, "performance_diagnostics", None)
         self.__breadcrumb_trace = getattr(context, "breadcrumb_trace", None)
-        self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
-        self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
-        if self.__target_archive_trace_file_id is not None and not self.__target_archive_trace_file_id.strip():
-            self.__target_archive_trace_file_id = None
-        self.__target_archive_trace_last_signature: Optional[str] = None
+        self.__archive_trace = ArchiveTrace(self.logger, "auto_queue", self.__breadcrumb_trace)
         self.__persist = persist
         self.__controller = controller
         self.__model_listener = AutoQueueModelListener()
@@ -263,53 +259,6 @@ class AutoQueue:
             self.logger.debug("Auto-Queue Patterns:")
             for pattern in self.__persist.patterns:
                 self.logger.debug("    {}".format(pattern.pattern))
-
-    @staticmethod
-    def __extract_trace_selector_name(identifier: Optional[str]) -> Optional[str]:
-        if identifier is None:
-            return None
-        try:
-            parsed_identifier = json.loads(identifier)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return identifier
-        if isinstance(parsed_identifier, list):
-            parsed_items = cast(list[object], parsed_identifier)
-            if len(parsed_items) == 2 and isinstance(parsed_items[1], str):
-                return parsed_items[1]
-        return identifier
-
-    def __is_target_archive_trace_enabled(self) -> bool:
-        return self.__target_archive_trace_file_id is not None
-
-    def __target_archive_trace_selector_matches_file(self, file: ModelFile) -> bool:
-        if not self.__is_target_archive_trace_enabled():
-            return False
-        if self.__target_archive_trace_file_id == file.file_id or self.__target_archive_trace_file_id == file.name:
-            return True
-        selector_name = self.__extract_trace_selector_name(self.__target_archive_trace_file_id)
-        return selector_name == file.name
-
-    def __trace_target_archive_event(
-            self, event: str,
-            payload: dict[str, object] | Callable[[], dict[str, object]],
-    ) -> None:
-        if not self.__is_target_archive_trace_enabled():
-            return
-        if self.__breadcrumb_trace is not None and not _breadcrumb_effectively_enabled(
-                self.__breadcrumb_trace, "auto_queue", "info"):
-            return
-        if callable(payload):
-            payload = payload()
-        trace_payload: dict[str, object] = {
-            "event": event,
-            "target_selector": self.__target_archive_trace_file_id,
-        }
-        trace_payload.update(payload)
-        signature = json.dumps(trace_payload, sort_keys=True)
-        if signature == self.__target_archive_trace_last_signature:
-            return
-        self.__target_archive_trace_last_signature = signature
-        self.__target_archive_trace_logger.info("target_archive_trace %s", signature)
 
     def process(self) -> None:
         diagnostics = self.__performance_diagnostics
@@ -492,14 +441,14 @@ class AutoQueue:
             )
 
             trace_target_file = None
-            if self.__is_target_archive_trace_enabled():
+            if self.__archive_trace.enabled():
                 model_files = current_files.values()
                 trace_target_file = next(
-                    (file for file in model_files if self.__target_archive_trace_selector_matches_file(file)),
+                    (file for file in model_files if self.__archive_trace.matches(file.name, file.file_id)),
                     None
                 )
                 if trace_target_file is None:
-                    self.__trace_target_archive_event("auto_extract_decision", lambda: {
+                    self.__archive_trace.emit("auto_extract_decision", lambda: {
                         "decision": "not_found",
                         "reason": "not_present_in_model",
                     })
@@ -552,7 +501,7 @@ class AutoQueue:
                         decision = "blocked"
                         reason = "filtered_out"
 
-                    self.__trace_target_archive_event("auto_extract_decision", lambda: {
+                    self.__archive_trace.emit("auto_extract_decision", lambda: {
                         "decision": decision,
                         "reason": reason,
                         "file": {
