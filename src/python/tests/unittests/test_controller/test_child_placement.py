@@ -1,11 +1,14 @@
 import errno
 import os
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from controller.child_placement import AnchoredChild, ChildPlacementSource, _sync_stage_after_settlement, open_parent, prepare
+from controller.child_placement import (
+    AnchoredChild, ChildPlacement, ChildPlacementSource, _prepare, _sync_stage_after_settlement, open_parent,
+)
+from controller.placement_commands import PlacementCommandScope
 from controller.placement_publication import MergedDirectorySync
 from controller.retry_move import MoveFromStagingResult
 
@@ -50,9 +53,16 @@ def test_child_does_not_substitute_a_leaf_for_its_resolved_path(tmp_path, name):
     source = stage / "folder/leaf"
     for candidate in (source, stage / name):
         candidate.write_bytes(b"fixture")
-    resolved = tuple(map(str, (stage, final, source, final / "folder/leaf")))
-    with ExitStack() as stack:
-        assert prepare(stack, name, resolved, None, lambda: False) is MoveFromStagingResult.FAILED
+    info = source.stat()
+    expected = ChildPlacementSource((info.st_size, info.st_mtime_ns // 1_000_000_000), (0, 0), 0)
+    assert expected.bind(info)
+    fence = Mock(scope=PlacementCommandScope("folder", name, "pair"))
+    fence.is_current.return_value = True
+    publish = Mock()
+    placement = ChildPlacement(fence, expected, None, None, None)
+    result = placement.publish((str(stage), str(final)), object(), Mock(), None, None, lambda *_: False, publish)
+    assert result is (MoveFromStagingResult.FAILED if "\\" in name else MoveFromStagingResult.DEFERRED)
+    publish.assert_not_called()
     assert source.read_bytes() == (stage / name).read_bytes() == b"fixture"
     assert not list(final.iterdir())
 
@@ -65,10 +75,10 @@ def test_offer_remains_bound_across_replacement_with_same_remote_metadata(tmp_pa
     source.write_bytes(b"one")
     stamp = source.stat().st_mtime_ns
     expected = ChildPlacementSource((3, stamp // 1_000_000_000), (0, 0), 0)
-    resolved = tuple(map(str, (stage, final, source, final / "folder/leaf")))
+    roots = str(stage), str(final)
     with ExitStack() as stack:
         def attempt():
-            return prepare(stack, "folder/leaf", resolved, expected, lambda: True)
+            return _prepare(stack, ("folder", "leaf"), roots, expected, lambda: True)
 
         anchor = attempt()
         assert isinstance(anchor, AnchoredChild)

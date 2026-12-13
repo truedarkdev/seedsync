@@ -126,10 +126,16 @@ def _prepare(
     stack.callback(os.close, src)
     source = f"/proc/self/fd/{src}/{leaf}"
     try:
-        if stat.S_ISLNK(os.lstat(source).st_mode):
+        initial = os.lstat(source)
+        if stat.S_ISLNK(initial.st_mode):
             return unavailable
+        # Reject a different leaf before creating any destination directories.
+        # The second bind below rechecks the same identity after opening Final.
+        if expected is not None and not expected.bind(initial):
+            return MoveFromStagingResult.DEFERRED
     except FileNotFoundError:
-        pass
+        if expected is not None:
+            return MoveFromStagingResult.DEFERRED
     dst = open_parent(final, components, create_final_parent)
     if dst is None:
         return unavailable
