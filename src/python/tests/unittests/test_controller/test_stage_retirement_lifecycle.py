@@ -70,9 +70,9 @@ def test_stage_reuses_entry_journal_and_keeps_custody_when_cleanup_diagnostics_f
     monkeypatch.setattr(placement_publication, "replay_stage_retirement", observe)
     assert move.prepare_retirement(str(tmp_path / "settings.cfg"), "/remote", scanner) is None
     assert not claim.exists()
-    assert move.missing_source(registry, collision_proof=False, retired=None) is None
-    assert move.publish(scanner, registry, collision_proof=False, merge=lambda: pytest.fail("unexpected merge"),
-                        planned=None, retired=None) is Controller.MoveFromStagingResult.COMPLETED
+    assert move.source_outcome(registry) is None
+    assert move.publish(scanner, registry, held_claim=lambda: pytest.fail("unexpected collision"), claim_leaf=None,
+                        planned=None, claim_limit=128) is Controller.MoveFromStagingResult.COMPLETED
     assert move.completed_scan_due(lambda **event: trace.record("controller", event["message"], event["details"]()))
     assert len(bindings) == 2 and bindings[0] is bindings[1] and bindings[0].replay_at_entry
     assert not source.exists() and destination.read_bytes() == b"complete contents"
@@ -357,22 +357,24 @@ def test_missing_stage_settles_only_its_exact_completed_comparison(tmp_path, cha
         collisions.comparison.result(timeout=3)
         claim = collisions.claim
         assert claim is not None and not source.exists()
-        if change == "replaced_final":
-            replacement = tmp_path / "replacement"
-            replacement.write_bytes(b"identical")
-            os.utime(replacement, (1000, 1000))
-            replacement.replace(final)
         pair = "other" if change == "other_pair" else "pair"
         move = stage_publication.StagePublication(
             "leaf", pair, (str(source.parent), str(final.parent), str(source), str(final)),
             None, _publication(_ProgressiveScanAccumulator()), Mock(spec=MoveReport),
         )
-        result = move.missing_source(collisions, collision_proof=True, retired=None)
+        admitted = move.admit_collision(collisions, ("",), claim)
+        assert admitted == (change != "other_pair")
+        if change == "replaced_final":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"identical")
+            os.utime(replacement, (1000, 1000))
+            replacement.replace(final)
         if change == "unchanged":
-            assert result is Controller.MoveFromStagingResult.ALREADY_COMPLETED
+            assert move.source_outcome(collisions) is Controller.MoveFromStagingResult.ALREADY_COMPLETED
             assert collisions.claim is None
         else:
-            assert result is Controller.MoveFromStagingResult.DEFERRED
+            if admitted:
+                assert move.source_outcome(collisions) is Controller.MoveFromStagingResult.DEFERRED
             assert collisions.claim is claim
             assert Path(claim.private).read_bytes() == b"identical"
         assert final.read_bytes() == b"identical"

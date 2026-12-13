@@ -16313,19 +16313,16 @@ class TestController(unittest.TestCase):
 
         def partial_merge(owner, src, dst, *, planned=None):
             self.assertIsNone(planned)
+            self.assertIsNone(owner._claim_leaf)
+            self.assertFalse(owner._defer_sync)
+            self.assertFalse(owner._resume)
             owner._tracker.mutated()
             return directory_merge.MoveFromStagingResult.CONFLICT
 
-        with patch.object(self.controller, "_Controller__directory_merge",
-                          wraps=self.controller._Controller__directory_merge) as factory, \
-                patch.object(directory_merge, "safe_existing_directory", return_value=True), \
+        with patch.object(directory_merge, "safe_existing_directory", return_value=True), \
                 patch.object(directory_merge.DirectoryMerge, "run", autospec=True, side_effect=partial_merge):
             self.assertEqual(Controller.MoveFromStagingResult.CONFLICT,
                              self.controller._Controller__move_from_staging("directory"))
-        factory.assert_called_once()
-        self.assertIsNone(factory.call_args.kwargs["retry_first_claim"])
-        self.assertFalse(factory.call_args.kwargs["defer_sync"])
-        self.assertIsNone(factory.call_args.kwargs["resume"])
         self.controller._Controller__updater.finish_final_move_local_root_invalidation.assert_called_once_with(
             "directory", None, 17, True,
         )
@@ -27388,14 +27385,18 @@ class TestController(unittest.TestCase):
         temp_dir, release, command, callback, source_tree, source_leaf, _ = \
             self._prepare_collision_retry_disk()
         try:
-            def remove_after_proof(*_args):
+            match = stage_publication.collision_sources_match
+
+            def remove_after_proof(*args):
+                self.assertTrue(match(*args))
                 os.unlink(source_leaf)
                 return True
 
-            with patch("controller.controller.collision_sources_match", side_effect=remove_after_proof):
+            with patch.object(stage_publication, "collision_sources_match", side_effect=remove_after_proof) as proof:
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
 
+            proof.assert_called_once()
             callback.on_failure.assert_called_once()
             self.assertEqual(500, callback.on_failure.call_args.args[1])
             self.assertEqual(

@@ -117,8 +117,7 @@ from .queue_collision import (
     decide_collision_preflight,
 )
 from .retry_collision_admission import (
-    RetryCollisionAdmission, RetryCollisionPaths, collision_leaf_destination, collision_sources,
-    collision_sources_match, equivalent_leaf,
+    RetryCollisionAdmission, RetryCollisionPaths, collision_sources, collision_sources_match,
 )
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
 from .pair_work import PairWork, pair_path, scoped_id
@@ -3835,24 +3834,6 @@ class Controller:
             self.logger.warning("Rejected unsafe final move path")
         return paths
 
-    def __directory_merge(
-            self, path_pair_id: str | None, tracker: _MoveMutationTracker | None,
-            boundary: placement_publication.PublicationFence | None = None,
-            *, required_sources: set[str] | None = None, retry_first_claim: RetryFirstClaim | None = None,
-            defer_sync: bool = False, resume: dict[str, tuple[str, ...]] | None = None,
-    ) -> directory_merge.DirectoryMerge:
-        copy = boundary.copy_placement if isinstance(boundary, _AutomaticMoveBoundary) else boundary
-        scratch = getattr(copy, "active_scratch_directory", None)
-        return directory_merge.DirectoryMerge(
-            path_pair_id, tracker, self.logger,
-            partial(stage_publication.publish_bound_stage, mutation_tracker=tracker, automatic_move_boundary=boundary,
-                    copy_placement=copy if isinstance(boundary, _AutomaticMoveBoundary) else None),
-            self._collisions, held_claim=self.__held_retry_move_claim,
-            claim_leaf=partial(self.__prepare_retry_first_claim, retry_first_claim) if retry_first_claim is not None else None,
-            scratch_directory=scratch if callable(scratch) else None, required_sources=required_sources,
-            defer_sync=defer_sync, resume=resume, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT,
-        )
-
     def __collision_move_relative_paths(self, file_id: str) -> tuple[str, ...] | None:
         collision_paths = getattr(self.__model_builder, "get_staging_collision_relative_paths", None)
         try:
@@ -3923,25 +3904,6 @@ class Controller:
 
         trace_file_id = ModelFile.build_file_id(name, path_pair_id)
         report = MoveReport(self.logger, self.__archive_trace, name, path_pair_id, staging_path, final_path, trace_file_id)
-        required_collision_sources = None
-        if require_collision_proof:
-            held = None
-            if retired_collision is None:
-                held = self._collisions.completed_claim(trace_file_id)
-                required_collision_sources = collision_sources(
-                    src, self.__collision_move_relative_paths(trace_file_id),
-                    held if held is self.__held_retry_move_claim() else None,
-                ) or None
-            else:
-                claim = retired_collision.claim
-                if claim.file_id != trace_file_id or collision_leaf_destination(src, dst, claim.original) != claim.destination \
-                        or not collision_claim.retired_collision_is_current(claim):
-                    return MoveFromStagingResult.DEFERRED
-                required_collision_sources = set(retired_collision.required_sources)
-            if required_collision_sources is None or not collision_sources_match(src, dst, required_collision_sources, held):
-                report.warn("Deferring collision retry of '%s': physical staging collision proof is unavailable")
-                return MoveFromStagingResult.DEFERRED
-        report.attempt(src, dst)
         automatic = automatic_move_boundary if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None
         updater = getattr(self, "_Controller__updater", None)
         scans = getattr(self, "_Controller__progressive_local_scan_state", None)
@@ -3956,7 +3918,14 @@ class Controller:
             name, path_pair_id, resolved, automatic_move_boundary, publication, report,
             breadcrumb_trace=getattr(self.__context, "breadcrumb_trace", None),
             copy_placement=automatic.copy_placement if automatic is not None else None,
+            retired_collision=retired_collision,
         )
+        if require_collision_proof:
+            relatives = self.__collision_move_relative_paths(trace_file_id) if retired_collision is None else None
+            claim = self.__held_retry_move_claim() if retired_collision is None else None
+            if not move.admit_collision(self._collisions, relatives, claim):
+                return MoveFromStagingResult.DEFERRED
+        report.attempt(src, dst)
         if retirement_journal_enabled and move.pending_final is None:
             read_copy = (partial(self.__check_copy_retirement, name, path_pair_id, automatic.directory_recovery_source)
                          if automatic is not None and path_pair_id is not None else None)
@@ -3967,12 +3936,8 @@ class Controller:
             replay = move.prepare_retirement(config, remote, self.__local_scan_process, read_copy)
             if replay is not None:
                 return replay
-        missing = move.missing_source(self._collisions, collision_proof=require_collision_proof, retired=retired_collision)
-        if missing is not None:
-            return missing
-        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
-            report.result("same_path")
-            return MoveFromStagingResult.NO_MOVE_APPLICABLE
+        if (source_outcome := move.source_outcome(self._collisions)) is not None:
+            return source_outcome
         try:
             # Re-resolve immediately before the mutation to narrow the window
             # for a path component to be replaced with a symlink.
@@ -3980,15 +3945,14 @@ class Controller:
                 current = self.__resolve_safe_final_move_paths(name, path_pair_id, exact_placement=True)
                 if current is None or current[2:] != (src, dst):
                     return MoveFromStagingResult.FAILED
-            if move.pending_final is None and (retry_first_claim is not None or retired_collision is not None) and \
-                    move.directory_merge():
-                if (retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux")
-                        and self.__prepare_next_retry_merge_claim(retry_first_claim, src, dst, required_collision_sources)):
-                    return MoveFromStagingResult.DEFERRED
-                if retired_collision is not None and (settlement := move.prepare_empty_merge(
-                        retired_collision, self.__local_scan_process, self._collisions, self._FINALIZED_RETRY_MAX_DEPTH,
-                )) is not None:
-                    return self.__schedule_stage_merge(move, settlement)
+            claim_leaf = partial(self.__prepare_retry_first_claim, retry_first_claim) if retry_first_claim is not None else None
+            settled = move.prepare_retry_merge(
+                self.__local_scan_process, self._collisions, claim_leaf, self._FINALIZED_RETRY_MAX_DEPTH,
+            )
+            if isinstance(settled, RetryCollisionSettlement):
+                return self.__schedule_stage_merge(move, settled)
+            if settled is not None:
+                return settled
             merge_preflight = None
             if not require_collision_proof and path_pair_id is not None and automatic is not None:
                 proof = move.plan_merge(
@@ -4018,18 +3982,9 @@ class Controller:
             if not move.admit_native_directory(native_children):
                 return MoveFromStagingResult.DEFERRED
 
-            def merge() -> directory_merge.DirectoryMerge:
-                receipt = retired_collision.merge_receipt if retired_collision is not None else None
-                return self.__directory_merge(
-                    path_pair_id, move.tracker, automatic_move_boundary, required_sources=required_collision_sources,
-                    retry_first_claim=retry_first_claim,
-                    defer_sync=retired_collision is not None and publication.invalidation is not None,
-                    resume=dict(receipt.remaining_children) if receipt is not None else None,
-                )
-
             result = move.publish(self.__local_scan_process, self._collisions,
-                                  collision_proof=require_collision_proof, merge=merge, planned=merge_preflight,
-                                  retired=retired_collision)
+                                  held_claim=self.__held_retry_move_claim, claim_leaf=claim_leaf,
+                                  planned=merge_preflight, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT)
             if isinstance(result, RetryCollisionSettlement):
                 return self.__schedule_stage_merge(move, result)
             if result is MoveFromStagingResult.COMPLETED and move.completed_scan_due(self.__record_breadcrumb):
@@ -5804,22 +5759,6 @@ class Controller:
             merge_roots=merge_roots,
         )
         return self.__prepare_collision_claim(owner, target.staging_root, target.final_root)
-
-    def __prepare_next_retry_merge_claim(
-            self, intent: RetryFirstClaim, stage: str, final: str, candidates: set[str],
-    ) -> bool:
-        source = min(candidates, key=lambda path: os.path.relpath(path, stage).split(os.sep))
-        destination = collision_leaf_destination(stage, final, source)
-        if destination is None:
-            return False
-        try:
-            source_stat, final_stat = os.lstat(source), os.lstat(destination)
-        except OSError:
-            return False
-        return (
-            equivalent_leaf(source_stat, final_stat) and self._collisions.cached_outcome(source, destination) is None and
-            self.__prepare_retry_first_claim(intent, source, destination, source_stat, final_stat, merge_roots=(stage, final))
-        )
 
     def __start_retry_collision_terminal(
             self, command: Command, file: ModelFile, collision: RetryMoveCollision,

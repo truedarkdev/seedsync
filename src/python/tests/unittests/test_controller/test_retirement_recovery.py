@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 import tempfile
 from threading import Event
@@ -21,6 +22,13 @@ from tests.unittests.test_controller import test_controller as controller_tests
 class TestRetirementRecovery(unittest.TestCase):
     _make_auxiliary_worker = controller_tests.TestController._make_auxiliary_worker
     _set_command_processes = controller_tests.TestController._set_command_processes
+
+    def directory_merge(self, tracker=None):
+        return directory_merge.DirectoryMerge(
+            None, tracker, self.controller.logger,
+            partial(stage_publication.publish_bound_stage, mutation_tracker=tracker), self.controller._collisions,
+            held_claim=self.controller._Controller__held_retry_move_claim, claim_limit=128,
+        )
 
     def setUp(self):
         controller_tests.TestController.setUp(self)
@@ -335,7 +343,7 @@ class TestRetirementRecovery(unittest.TestCase):
 
                 with patch.object(os, "scandir", side_effect=lambda path: observe_stage(path)
                                   if path == str(source) else native_scandir(path)):
-                    merge = self.controller._Controller__directory_merge(None, None)
+                    merge = self.directory_merge()
                     self.assertIs(directory_merge.MoveFromStagingResult.COMPLETED, merge.run(str(source), str(destination)))
                 self.assertEqual(3 if late_entry else 2, stage_reads)
                 self.assertFalse(source.exists())
@@ -623,7 +631,7 @@ class TestRetirementRecovery(unittest.TestCase):
                                          self.controller._Controller__move_from_staging("item"))
                         settle.assert_not_called()
                     else:
-                        merge = self.controller._Controller__directory_merge(None, tracker)
+                        merge = self.directory_merge(tracker)
                         self.assertIs(directory_merge.MoveFromStagingResult.COMPLETED, merge.run(str(source), str(destination)))
                         settle.assert_not_called()
                     self.assertEqual(2, copy.call_count)
