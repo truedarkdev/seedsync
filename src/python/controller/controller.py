@@ -5308,12 +5308,8 @@ class Controller:
                 return False
             if not self.__begin_prepared_collision_invalidation(owner):
                 return False
-            owner.future = self._collisions.executor().submit(
-                collision_claim.begin_comparison, owner.source, owner.destination, pair_id, file_id, owner.tracker,
-                owner.source_signature, owner.destination_signature, self.logger, owner.trace.record_claim,
-                cancelled=owner.cancelled, prepared=receipt,
-            )
-            owner.rename_admitted = True
+            if not self._collisions.start_rename(owner, receipt):
+                return False
         owner.future.add_done_callback(lambda _: self.wake_process())
         return True
 

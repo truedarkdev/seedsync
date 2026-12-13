@@ -263,8 +263,32 @@ class CollisionWork:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedsync-collision")
         return self._executor
 
+    def _submit(self, task: Callable, *args, **kwargs) -> Future | None:
+        """Submit under the ownership lock. A refused lane cannot serve the next turn."""
+        executor = self.executor()
+        try:
+            return executor.submit(task, *args, **kwargs)
+        except RuntimeError as error:
+            self._executor = None
+            # An accepted comparison must finish before restoration on a new lane.
+            executor.shutdown(wait=False, cancel_futures=self.comparison is None or self.comparison.done())
+            self.logger.warning("Collision worker refused submission: %s", error)
+            return None
+
     def _watch(self, future: Future) -> None:
         future.add_done_callback(lambda _: self.wake())
+
+    def start_rename(self, owner: CollisionPreparation, receipt: PreparedCollisionSidecar) -> bool:
+        """Called under the preparation lock and the current command and scan permits."""
+        future = self._submit(
+            collision_claim.begin_comparison, owner.source, owner.destination, owner.intent.path_pair_id,
+            owner.intent.file_id, owner.tracker, owner.source_signature, owner.destination_signature,
+            self.logger, owner.trace.record_claim, cancelled=owner.cancelled, prepared=receipt,
+        )
+        if future is None:
+            return False
+        owner.future, owner.rename_admitted = future, True
+        return True
 
     def start_preparation(self, owner: CollisionPreparation,
                           prepare: Callable[[], PreparedCollisionSidecar | None]) -> bool:
@@ -273,10 +297,13 @@ class CollisionWork:
                 return False
             self.preparation = owner
             try:
-                owner.future = future = self.executor().submit(prepare)
+                owner.future = future = self._submit(prepare)
             except Exception:
                 self.preparation = None
                 raise
+            if future is None:
+                self.preparation = None
+                return False
         self._watch(future)
         return True
 
@@ -326,18 +353,11 @@ class CollisionWork:
             with self.lock:
                 if self._closing or self.preparation is not owner or time.monotonic() < owner.retry_restore_at:
                     return None
-                executor = self.executor()
-                try:
-                    owner.restore = executor.submit(self.restore_preparation, owner)
-                except RuntimeError:
-                    # The preparation worker has returned. Keep its exact receipt
-                    # while the next restore attempt opens a new worker lane.
-                    self._executor = None
+                owner.restore = self._submit(self.restore_preparation, owner)
+                if owner.restore is None:
                     owner.retry_restore_at = time.monotonic() + _COLLISION_RETRY_SECONDS
-            if owner.restore is None:
-                executor.shutdown(wait=False)
-            else:
-                self._watch(owner.restore)
+                    return None
+            self._watch(owner.restore)
             return None
         if not retry and not intent.stop_requested and decision in (
                 RetryCollisionSettlement.SUPERSEDED, RetainCollisionClaim.FALLBACK):
@@ -369,9 +389,14 @@ class CollisionWork:
         self.terminal_outcome = None
         self.cancelled = cancelled
         mark("executor_create")
-        executor = self.executor()
         mark("executor_submit")
-        self.comparison = future = executor.submit(claim.compare, cancelled)
+        future = self._submit(claim.compare, cancelled)
+        if future is None:
+            # The rename already happened. Use the normal inconclusive-result
+            # path to restore that exact claim without caching a mismatch.
+            future = Future()
+            future.set_result(("unavailable", claim.source_signature, claim.destination_signature))
+        self.comparison = future
         mark("executor_callbacks")
 
         return lambda: self._watch(future)
@@ -423,11 +448,9 @@ class CollisionWork:
             comparison = self.comparison
             if executor is None and comparison is not None and not comparison.done():
                 return cancellation.settled
-            try:
-                cancellation.attempt = attempt = self.executor().submit(
-                    self.restore_cancelled, cancellation,
-                )
-            except RuntimeError:
+            cancellation.attempt = attempt = self._submit(self.restore_cancelled, cancellation)
+            if attempt is None:
+                cancellation.retry_at = time.monotonic() + _COLLISION_RETRY_SECONDS
                 return cancellation.settled
         self._watch(attempt)
         return cancellation.settled
@@ -594,10 +617,8 @@ class CollisionWork:
             )
             self.settlement = settlement
             if merge_sync is None:
-                try:
-                    attempt = self.executor().submit(self._perform_terminal, settlement, future, proof_refusal)
-                    settlement.attempt = attempt
-                except RuntimeError:
+                settlement.attempt = attempt = self._submit(self._perform_terminal, settlement, future, proof_refusal)
+                if attempt is None:
                     self.settlement = None
                     return False
         if merge_sync is not None:
@@ -632,26 +653,16 @@ class CollisionWork:
         with self.lock:
             if self._closing or not self.current(settlement) or settlement.attempt is not None:
                 return
-            executor = self.executor()
             scope = settlement.scope
-            empty_merge = scope.empty_merge if isinstance(scope, RetryCollisionSettlement) else None
-            try:
-                attempt = (executor.submit(empty_merge_job, settlement, scope) if empty_merge is not None
-                           else executor.submit(merge_sync.sync))
-                settlement.attempt = attempt
-            except RuntimeError as error:
-                # This lane owns the receipt and has no competing jobs in the executor.
-                if not settlement.retry_at:
-                    self.logger.warning("Retaining Retry Move merge durability after executor refusal: %s", error)
-                self._executor = None
+            empty = isinstance(scope, RetryCollisionSettlement) and scope.empty_merge is not None
+            settlement.attempt = attempt = (self._submit(empty_merge_job, settlement, scope) if empty
+                                            else self._submit(merge_sync.sync))
+            if attempt is None:
                 settlement.retry_at = time.monotonic() + _COLLISION_RETRY_SECONDS
-                attempt = None
-                if empty_merge is not None:
+                if empty:
                     settlement.cancelled.set()
-        if attempt is None:
-            executor.shutdown(wait=False, cancel_futures=True)
-        else:
-            attempt.add_done_callback(lambda _: self.wake())
+                return
+        self._watch(attempt)
 
     def shutdown(self) -> None:
         with self.lock:

@@ -277,3 +277,51 @@ def test_failed_terminal_attempt_notifies_once_and_restores_the_owned_leaf(tmp_p
         assert not list(tmp_path.glob(".seedsync-retire-*"))
     finally:
         owner.shutdown()
+
+
+def test_collision_preparation_visible_at_submit_and_cleared_on_refusal():
+    work = CollisionWork(lambda: None, logging.getLogger("test"))
+    owner = Mock()
+
+    def refuse(task):
+        assert work.preparation is owner
+        raise RuntimeError("no worker")
+
+    try:
+        with patch.object(work.executor(), "submit", side_effect=refuse):
+            assert not work.start_preparation(owner, Mock())
+        assert work.idle() and owner.future is None
+    finally:
+        work.shutdown()
+
+
+@pytest.mark.parametrize("refusal", ["compare", "restore"])
+def test_worker_refusal_keeps_claim_recoverable_and_allows_next_comparison(tmp_path, refusal):
+    source, final = tmp_path / "source", tmp_path / "final"
+    source.write_bytes(b"selected")
+    final.write_bytes(b"selected")
+    before = source.stat(), final.stat()
+    work = CollisionWork(lambda: None, logging.getLogger("test"))
+    try:
+        if refusal == "compare":
+            work.executor().shutdown()
+        assert work.compare_leaf(str(source), str(final)) == "pending"
+        work.comparison.result(timeout=3)
+        if refusal == "restore":
+            work.executor().shutdown()
+            settled = work.request_restore(work.claim)
+            assert not settled.done() and work.settlement.retry_at > 0
+            work.settlement.retry_at = 0
+            assert work.request_restore(work.claim) is settled
+            settled.result(timeout=3)
+        else:
+            assert work.settle_for_tree(str(source), str(final)) == "retry"
+        assert work.idle() and work.cached_outcome(str(source), str(final)) is None
+        assert source.stat().st_ino == before[0].st_ino and final.stat().st_ino == before[1].st_ino
+        assert not list(tmp_path.glob(".seedsync-retire-*"))
+        assert work.compare_leaf(str(source), str(final)) == "pending"
+        assert work.comparison.result(timeout=3)[0] == "equal"
+        assert work.settle_for_tree(str(source), str(final)) == "equal"
+        assert not source.exists() and final.stat().st_ino == before[1].st_ino
+    finally:
+        work.shutdown()
