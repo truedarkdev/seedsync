@@ -5116,6 +5116,11 @@ class _ProgressiveScanAccumulator:
     def authority(self) -> dict[tuple[Optional[str], str], Optional[SystemFile]]:
         return self.authority_for_pairs(None)
 
+    def still_present(self, source: Optional[SystemFile]) -> bool:
+        """Check the exact observation again after a model rebuild."""
+        return (source is not None
+                and self.__authoritative_by_pair.get(source.path_pair_id, {}).get(source.name) is source)
+
     def authority_for_pairs(
             self, pair_ids: Optional[set[Optional[str]]],
     ) -> dict[tuple[Optional[str], str], Optional[SystemFile]]:
@@ -12747,7 +12752,9 @@ class ModelUpdater(_ControllerCoreAccess):
         ):
             progressive_delta_eligible = True
 
-        def publish_progressive_roots(keys: set[tuple[Optional[str], str]]) -> None:
+        def publish_progressive_roots(
+                keys: set[tuple[Optional[str], str]], *, after_rebuild: bool = False,
+        ) -> None:
             nonlocal progressive_delta_eligible, progressive_delta_applied
             progressive_local_delta_files = [
                 file for file in joint_local_files
@@ -12777,6 +12784,13 @@ class ModelUpdater(_ControllerCoreAccess):
                 return 1 + sum(tree_file_count(child) for child in file.get_children())
 
             with controller._Controller__model_lock:
+                if after_rebuild and (
+                        not isinstance(local_accumulator, _ProgressiveScanAccumulator)
+                        or local_accumulator.session_token != _current_scan_session_token(controller, "local")
+                        or latest_remote_scan.session_token != _current_scan_session_token(controller, "remote")
+                ):
+                    return
+                pending = pending_completion_file_ids() if after_rebuild else set()
                 current_tree_count = getattr(model, "tree_file_count", 0)
                 next_tree_count = current_tree_count if type(current_tree_count) is int else 0
                 # A progressive wave may carry several roots.  Both lookups
@@ -12808,6 +12822,15 @@ class ModelUpdater(_ControllerCoreAccess):
                         if new_file.file_id != file_id:
                             progressive_delta_eligible = False
                             model_builder.request_rebuild()
+                            continue
+                        if after_rebuild and (
+                                file_id in pending or new_file.explicitly_stopped
+                                or model.active_progress_overlay(file_id) is not None
+                                or controller._Controller__is_explicitly_stopped(new_file.full_path, new_file.path_pair_id)
+                                or not local_accumulator.still_present(
+                                    local_authority.get((new_file.path_pair_id, new_file.name)),
+                                )
+                        ):
                             continue
                         annotate_folder_move(new_file)
                         if file_id not in model_file_ids:
@@ -12866,13 +12889,17 @@ class ModelUpdater(_ControllerCoreAccess):
                                 )
                                 next_tree_count += tree_file_count(new_file) - tree_file_count(old_file)
                                 progressive_delta_applied = True
-                model.apply_authoritative_root_replacement(
-                    apply_progressive_delta, replacement_statuses_by_file_id(),
-                    lambda file_id: getattr(
-                        controller, "_Controller__transfer_lifecycle_epochs", {},
-                    ).get(file_id, 0),
-                    cached_mirror_owners=cached_mirror_replacement_owners(),
-                )
+                if after_rebuild:
+                    # The rebuild has already reconciled active transfers.
+                    model.apply_with_active_progress_retained(apply_progressive_delta)
+                else:
+                    model.apply_authoritative_root_replacement(
+                        apply_progressive_delta, replacement_statuses_by_file_id(),
+                        lambda file_id: getattr(
+                            controller, "_Controller__transfer_lifecycle_epochs", {},
+                        ).get(file_id, 0),
+                        cached_mirror_owners=cached_mirror_replacement_owners(),
+                    )
                 if progressive_delta_applied:
                     model.set_tree_file_count(max(0, next_tree_count))
                     refresh_identities = getattr(
@@ -16564,7 +16591,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     and name not in active_unscoped_lftp_status_names
                 }
                 if disjoint_local_keys:
-                    publish_progressive_roots(disjoint_local_keys)
+                    publish_progressive_roots(disjoint_local_keys, after_rebuild=True)
         if render_state == "ready" and global_full_build_triggered:
             lane.finish(returned_committed)
         if metadata_due:

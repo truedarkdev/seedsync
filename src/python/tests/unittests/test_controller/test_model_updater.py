@@ -8612,12 +8612,13 @@ class TestModelUpdater(unittest.TestCase):
                 full_snapshot_path_pair_ids=ids if final else set(), is_targeted_scan=len(ids) == 1,
             )
 
-        for remote_size, prior_partial, active in (
-                (7, False, False), (9, False, False), (7, True, False), (30, False, True)):
-            with self.subTest(remote_size=remote_size, prior_partial=prior_partial, active=active):
-                self._check_disjoint_scan_progress(result, remote_size, prior_partial, active)
+        for remote_size, prior_partial, active, stopped in (
+                (7, False, False, False), (9, False, False, False), (7, True, False, False),
+                (30, False, True, False), (9, False, False, True)):
+            with self.subTest(remote_size=remote_size, prior_partial=prior_partial, active=active, stopped=stopped):
+                self._check_disjoint_scan_progress(result, remote_size, prior_partial, active, stopped)
 
-    def _check_disjoint_scan_progress(self, result, remote_size, prior_partial, active):
+    def _check_disjoint_scan_progress(self, result, remote_size, prior_partial, active, stopped):
         builder, model = ModelBuilder(), Model()
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, authoritative=False, model_builder=builder, model=model,
@@ -8649,9 +8650,19 @@ class TestModelUpdater(unittest.TestCase):
             updater.update()
             self.assertEqual(10, model.get_file(selected).remote_size)
         self.assertEqual(11, model.get_file(peer).local_size)
-        for _ in range(2):
+        adopt = builder.adopt_applied_model
+
+        def adopt_then_stop(*args, **kwargs):
+            adopt(*args, **kwargs)
+            if stopped:
+                controller._Controller__is_explicitly_stopped = lambda _, pair: pair == "peer"
+
+        with patch.object(builder, "adopt_applied_model", side_effect=adopt_then_stop):
             updater.update()
-            self.assertEqual(19, model.get_file(peer).local_size)
+        for tick in range(2):
+            if tick:
+                updater.update()
+            self.assertEqual(11 if stopped else 19, model.get_file(peer).local_size)
             self.assertEqual(30, model.get_file(peer).remote_size)
             self.assertEqual(7, model.get_file(selected).local_size)
             if active:
