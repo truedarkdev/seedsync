@@ -14,7 +14,6 @@ from contextlib import ExitStack, closing, nullcontext
 import copy
 import hashlib
 import json
-import logging
 import os
 import stat
 import time
@@ -24,11 +23,11 @@ from functools import cache, partial
 from itertools import islice
 from types import SimpleNamespace
 from enum import Enum
-from threading import Lock, RLock
+from threading import Lock
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
-from common import Constants, Context, PathPair
+from common import Constants
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_status_poll_correlation
 from common.root_progress_trace import (
@@ -88,7 +87,6 @@ from model import ActiveProgressOverlay, Model, ModelDiff, ModelDiffUtil, ModelE
 from model.file import rendered_descendant_matches
 from model.file_record import MODEL_FILE_STATE_NAMES
 from system import SystemFile
-from transfer import RcloneTransferBackend
 
 from common.exclude_patterns import filter_excluded_files
 
@@ -109,7 +107,7 @@ from .root_publication import (
     StructuralRootInstall, current_tree_file_count, rendered_node_count, selected_root_membership,
 )
 from .controller_persist import ControllerPersist
-from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
+from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractStatus
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
@@ -117,7 +115,7 @@ from .child_finalization import (
     child_finalization_authority, normalize_child_candidates,
 )
 from .lftp_status_intake import (
-    LftpStatusObservation, LftpStatusState, observe_status_poll, positive_running_mirror_identity,
+    LftpStatusObservation, observe_status_poll, positive_running_mirror_identity,
 )
 from .completion_retirement import (
     CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
@@ -125,7 +123,7 @@ from .completion_retirement import (
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .model_summary import model_record_visible_state
 from .pending_completion_floor import (
-    CapturedCompletionFloor, PendingCompletionProgress,
+    CapturedCompletionFloor,
     PendingCompletionPublication as _PendingCompletionPublication,
     PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence, PendingFloorProvenance,
     completion_job_identity, project_pending_completion_floor, published_completion_floor_reason,
@@ -156,7 +154,6 @@ from .scan.source_settlement import (
 )
 from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
 from .startup_resume import StartupStageBinding, StartupStageReads
-from .validate import ValidateProcess
 from .automatic_move import AutomaticMoveAttempts, AutomaticMoveOutcome, MoveReservationDenial
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
@@ -172,7 +169,6 @@ from .settled_copy_recovery import CopyRecoverySource
 # A full file-id selector is required; no paths or raw selector are persisted.
 if TYPE_CHECKING:
     from .controller import Controller
-    from .download_start_lifecycle import DownloadStartLifecycle
 
 
 _COMPLETION_GATE_LFTP_SOURCES = frozenset({
@@ -3406,117 +3402,7 @@ def _merge_targeted_legacy_scan_files(
     return list(cached.values())
 
 
-class _ControllerCoreAccess:
-    logger: logging.Logger
-    MoveFromStagingResult: type["Controller.MoveFromStagingResult"]
-    _Controller__context: Context
-    _Controller__persist: ControllerPersist
-    _Controller__model: Model
-    _Controller__model_builder: ModelBuilder
-    _Controller__stop_resume_trace_cycle_id: int
-    _Controller__path_pairs_by_id: dict[str, PathPair]
-    _Controller__active_scan_process: ScannerProcess
-    _Controller__local_scan_process: ScannerProcess
-    _Controller__remote_scan_process: ScannerProcess
-    @property
-    def extract_process(self) -> ExtractProcess: ...
-
-    @property
-    def validate_process(self) -> ValidateProcess: ...
-    _Controller__lftp: Lftp | RcloneTransferBackend
-    _Controller__active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
-    _Controller__active_extracting_file_names: list[tuple[str, Optional[str], Optional[str]]]
-    _Controller__active_scan_force_file_ids: set[str]
-    _Controller__active_scan_ready_file_ids: set[str]
-    _Controller__next_active_scan_force_at: Optional[datetime]
-    _Controller__prev_downloading_file_names: set[tuple[str, Optional[str], Optional[str]]]
-    _Controller__pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
-    _Controller__pending_completion_authority_rebuild_ids: set[str]
-    _Controller__active_scan_lftp_roots_awaiting: set[str]
-    _Controller__active_scan_lftp_roots_seen: set[str]
-    _Controller__pending_completion_progress: PendingCompletionProgress
-    _Controller__successful_final_move_handoff_file_ids: set[str]
-    _root_retries: RootMoveRetries
-    _Controller__move_attempt_lock: Lock
-    _Controller__move_attempt_reservations: dict[str, object]
-    _Controller__malformed_status_only_file_ids: set[str]
-    _Controller__pending_auto_purge_file_ids: set[str]
-    _lftp_status: LftpStatusState
-    _poll_trace: poll_trace.PollTrace
-    _Controller__startup_recovery_done: bool
-    _Controller__exclude_patterns: str
-    _Controller__model_lock: RLock
-    _Controller__MAX_MOVE_FAILURES: int
-    _Controller__MOVE_RETRY_DELAYS: tuple[int, ...]
-    _download_starts: DownloadStartLifecycle
-
-    def _get_lftp_status_snapshot(self) -> tuple[list[LftpJobStatus], bool] | None: ...
-    def _has_current_complete_lftp_membership(self, statuses: list[LftpJobStatus]) -> bool: ...
-
-    def _reconcile_pending_queue_dispatches_from_fresh_status(
-            self, statuses: list[LftpJobStatus],
-            idle_completion_proven_file_ids: Optional[set[str]] = None,
-            diagnostic_statuses: Optional[list[LftpJobStatus]] = None,
-            filtered_status_file_ids: Optional[set[str]] = None,
-            poll_correlation: Optional[str] = None,
-            retired_final_folder_file_ids: Optional[set[str]] = None,
-    ) -> set[tuple[str, Optional[str], Optional[str]]]: ...
-    def _confirm_fresh_healthy_download_starts(self, statuses: list[LftpJobStatus]) -> None: ...
-    def _record_download_completion(self, file: ModelFile) -> None: ...
-    def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None: ...
-    def _discard_pending_completion_admission(self, file_id: str) -> None: ...
-    def _mark_successful_final_move_handoff(self, file_id: str) -> None: ...
-    def _mark_current_process_final_publication(self, file_id: str) -> None: ...
-    def _final_move_succeeded_files_for_model(self) -> set[str]: ...
-    def _sync_final_move_succeeded_files_to_model(self) -> None: ...
-    def clear_extracted_marker(self, file: ModelFile) -> None: ...
-    def _reserve_move_attempt(self, file_id: str) -> Optional[object]: ...
-    def _release_move_attempt(self, file_id: str, token: object) -> None: ...
-    def _Controller__active_extracting_file_tuple(
-        self, status: ExtractStatus
-    ) -> tuple[str, Optional[str], Optional[str]]: ...
-    def _Controller__extract_status_matches_failed_result(
-        self, status: ExtractStatus, failed_results: list[ExtractFailedResult]
-    ) -> bool: ...
-    def _Controller__get_path_pair(self, path_pair_id: Optional[str]) -> Optional[PathPair]: ...
-    def _Controller__is_explicitly_stopped(
-        self, name: str, path_pair_id: Optional[str] = None
-    ) -> bool: ...
-    def _Controller__move_from_staging(
-        self, name: str, path_pair_id: Optional[str] = None
-    ) -> "Controller.MoveFromStagingResult": ...
-    def _Controller__queue_delete_local_process(
-        self, file: ModelFile, post_callback: Callable[[], None]
-    ) -> None: ...
-    def _Controller__record_breadcrumb(
-        self, stage: str, message: str, details: Optional[dict[str, object]] = None,
-        event_type: str = "diagnostic", file_id: Optional[str] = None,
-        path_pair_id: Optional[str] = None, path_pair_name: Optional[str] = None,
-        corr_id: Optional[str] = None, flow_id: Optional[str] = None,
-        trace_scope: str = "flow", category: Optional[str] = None,
-        level: Optional[str] = None,
-    ) -> None: ...
-    def _Controller__recover_interrupted_downloads(
-            self, remote_files: list[SystemFile], *, path_pair_ids: set[Optional[str]],
-            stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
-    ) -> None: ...
-    def _startup_recovery_stage_path(self, pair_id: Optional[str]) -> Optional[str]: ...
-    def _startup_recovery_saved_folders(self, pair_id: Optional[str]) -> frozenset[str]: ...
-    def is_path_pair_reconciled(self, pair_id: Optional[str]) -> bool: ...
-    def wake_process(self) -> None: ...
-    def _Controller__set_active_scanner_files(
-        self, active_files: list[tuple[str, Optional[str], Optional[str]]]
-    ) -> None: ...
-    def _Controller__should_auto_purge_local_file(self, file: ModelFile) -> bool: ...
-    def _Controller__temp_diag(
-        self, stage: str, file_id: Optional[str] = None, **payload: object
-    ) -> None: ...
-    def _Controller__trace_corr_id_from_files(
-        self, files: Optional[Sequence[object]], fallback: str
-    ) -> str: ...
-
-
-class ModelUpdater(_ControllerCoreAccess):
+class ModelUpdater:
     """Runs the per-tick model update loop for a controller instance."""
 
     # LFTP persists pget checkpoints every two seconds. Keep the active
@@ -3535,7 +3421,7 @@ class ModelUpdater(_ControllerCoreAccess):
         from .controller import Controller as ControllerType
         if not isinstance(controller, (ControllerType, SimpleNamespace)):
             raise TypeError("ModelUpdater requires the controller core runtime boundary")
-        self._controller = cast(_ControllerCoreAccess, controller)
+        self._controller = cast(ControllerType, controller)
         _ensure_progressive_scan_state(self._controller, "local")
         # Diagnostic-only dedupe. Correlations are opaque and this cache never
         # participates in completion, scan, or model authority.
@@ -4728,13 +4614,13 @@ class ModelUpdater(_ControllerCoreAccess):
 
     @staticmethod
     def _pending_completion_provenance(
-        controller: _ControllerCoreAccess, file_id: str,
+        controller: Controller, file_id: str,
     ) -> PendingFloorProvenance:
         return controller._Controller__pending_completion_progress.record(file_id).provenance()
 
     @staticmethod
     def _clear_pending_completion_progress_floor(
-        controller: _ControllerCoreAccess, file_id: str, *, invalidate: bool = False,
+        controller: Controller, file_id: str, *, invalidate: bool = False,
     ) -> None:
         """Consume the exact floor, optionally fencing later old-model counter seeding."""
         expected_identity = controller._Controller__pending_completion_progress.clear(file_id, invalidate=invalidate)
@@ -4755,7 +4641,7 @@ class ModelUpdater(_ControllerCoreAccess):
 
     @staticmethod
     def _invalidate_pending_completion_progress_floor(
-        controller: _ControllerCoreAccess, file_id: str,
+        controller: Controller, file_id: str,
     ) -> None:
         ModelUpdater._clear_pending_completion_progress_floor(controller, file_id, invalidate=True)
 
@@ -5063,7 +4949,7 @@ class ModelUpdater(_ControllerCoreAccess):
             pass
 
     @staticmethod
-    def _get_exclude_patterns(controller: _ControllerCoreAccess) -> str:
+    def _get_exclude_patterns(controller: Controller) -> str:
         exclude_patterns = getattr(controller, "_Controller__exclude_patterns", None)
         if isinstance(exclude_patterns, str):
             return exclude_patterns
