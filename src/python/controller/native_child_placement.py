@@ -200,7 +200,9 @@ class NativeChildPlacement:
         if self._publication is not None:
             return (not self._publication.done() or
                     not self._publication.cancelled() and self._publication.exception() is None and
-                    self._publication.result() in (NativeChildStep.PUBLISHED, NativeChildStep.HANDED_OFF))
+                    self._publication.result() in (
+                        NativeChildStep.PUBLISHED, NativeChildStep.HANDED_OFF, NativeChildStep.COMPLETED,
+                    ))
         if self._verification is not None:
             return (not self._verification.done() or
                     not self._verification.cancelled() and self._verification.exception() is None and

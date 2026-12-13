@@ -235,6 +235,10 @@ class ChildPublicationBoundary:
     def _scope_epoch_current(self) -> bool:
         return self._fence.is_current()
 
+    def child_scan_guard(self) -> Callable[[], bool]:
+        # A scan may outlive the placement. Retain only the epoch check.
+        return self._fence.is_current
+
     def active_scratch_directory(self) -> Optional[str]:
         return self._copy.scratch_directory() if self._copy is not None else None
 

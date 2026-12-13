@@ -105,7 +105,7 @@ from .root_publication import (
 )
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
-from .final_folder_presentation import FinalFolderPresentationHolds
+from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
     ChildFinalizationCandidate, active_child_transfers, child_batch_candidates,
@@ -5173,6 +5173,11 @@ class ModelUpdater(_ControllerCoreAccess):
         accumulator = _ensure_progressive_scan_state(self._controller, "local")
         accumulator.finish_root_invalidation(path_pair_id, root_name, token, mutated, completed_at)
 
+    def await_native_child_scan(
+            self, pair_id: str, root: str, child: str, session: str, token: int, current: Callable[[], bool],
+    ) -> None:
+        self.__final_folder_presentations.await_child_scan(pair_id, root, ChildScanWait(session, token, child, current))
+
     def confirm_local_delete(self, file_id: str, path_pair_id: Optional[str]) -> bool:
         """Fence one confirmed delete against the scanner's current session/work."""
         process = getattr(self._controller, "_Controller__local_scan_process", None)
@@ -6685,6 +6690,10 @@ class ModelUpdater(_ControllerCoreAccess):
                 # The child owns physical publication and its journal. This
                 # only keeps the existing Moving phase across a stale root diff.
                 file.final_move_active = settling(file) is True
+            if not file.final_move_active:
+                file.final_move_active = self.__final_folder_presentations.keep_moving(
+                    file.path_pair_id, file.name, local_move_scans(), controller._Controller__is_explicitly_stopped,
+                )
 
         def local_move_scans() -> Optional[_ProgressiveScanAccumulator]:
             scans = getattr(controller, "_Controller__progressive_local_scan_state", None)
@@ -9389,11 +9398,12 @@ class ModelUpdater(_ControllerCoreAccess):
                             progressive_delta_eligible = False
                             model_builder.request_rebuild()
                             continue
-                        annotate_folder_move(new_file)
                         if file_id not in model_file_ids:
+                            annotate_folder_move(new_file)
                             publication.add(new_file, structural_identity_for(new_file))
                         else:
                             old_file = model.get_file(file_id)
+                            annotate_folder_move(new_file, old_file)
                             if file_id in self.__final_folder_presentations:
                                 key = (new_file.path_pair_id, new_file.name)
                                 # A presence-only delta can carry a filtered
@@ -9989,7 +9999,7 @@ class ModelUpdater(_ControllerCoreAccess):
 
                     def apply_replacement_roots() -> None:
                         for old_file, new_file in replacement_roots:
-                            annotate_folder_move(new_file)
+                            annotate_folder_move(new_file, old_file)
                             if old_file != new_file:
                                 structural_identity = structural_identity_for(new_file)
                                 publication.update(

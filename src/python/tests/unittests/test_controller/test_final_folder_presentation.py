@@ -4,8 +4,9 @@ from weakref import ref
 import pytest
 
 from controller.controller import Controller
-from controller.final_folder_presentation import FinalFolderPresentationHolds, FinalPresentationSources
+from controller.final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds, FinalPresentationSources
 from controller.placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
+from controller.scan.progressive import _ProgressiveScanAccumulator
 from model import ModelFile
 from system import SystemFile
 
@@ -242,3 +243,36 @@ def test_record_requires_an_already_published_terminal_root_and_current_move_fen
     scans.current_fence = None
     holds.record_completed(complete.file_id, complete, remote, local, move, scans)
     assert not holds
+
+
+@pytest.mark.parametrize("release", ["session", "scope", "competing", "cancelled"])
+def test_child_scan_wait_follows_only_its_committed_fence(release):
+    holds = FinalFolderPresentationHolds()
+    scans = _ProgressiveScanAccumulator()
+    scans.set_session_token("original")
+    token = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 4)
+    current = True
+    child = ROOT_NAME + "/payload"
+    holds.await_child_scan(PAIR_ID, ROOT_NAME, ChildScanWait("original", token, child, lambda: current))
+
+    def moving(pair=PAIR_ID, root_name=ROOT_NAME, stopped=None):
+        return holds.keep_moving(pair, root_name, scans, lambda name, key: (name, key) == stopped)
+
+    assert not moving()
+    scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, token, True, STAMP)
+    assert not moving(pair="peer") and not moving(root_name="unrelated")
+    assert not moving(stopped=(child, PAIR_ID))
+    assert moving()
+    assert not holds.retire(scans, same_move)
+    if release == "session":
+        scans.set_session_token("replacement")
+    elif release == "scope":
+        current = False
+    elif release == "competing":
+        scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 5)
+    else:
+        scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, token, False)
+    assert not moving()
+    assert holds.retire(scans, same_move)
+    assert not holds
+    assert not holds.retire(scans, same_move)

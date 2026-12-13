@@ -308,6 +308,11 @@ class _ProgressiveScanAccumulator:
         entry = self.__move_invalidations_by_root.get((pair_id, root_name), {}).get(token)
         return entry is not None and entry[1] == "pending"
 
+    def has_committed_root_move(self, pair_id: str, root_name: str, token: int) -> bool:
+        entries = self.__move_invalidations_by_root.get((pair_id, root_name), {})
+        entry = entries.get(token)
+        return len(entries) == 1 and entry is not None and entry[1] == "committed" and entry[2] is not None
+
     def awaits_post_move_scan(
         self, pair_id: Optional[str], root_name: str, generation: int, token: int,
         completed_at: Optional[datetime] = None, *, allow_released: bool = False,

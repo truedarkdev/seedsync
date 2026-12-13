@@ -956,11 +956,20 @@ def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remo
 
             release.set()
             controller._Controller__lftp.status.return_value = []
-            process_until(lambda: recovery.find(CHILD_ID) is None,
-                          "the native child did not complete its exact held receipt")
+            def child_retired():
+                if not remote_reset:
+                    assert view()["visible"] == "moving", view()
+                return recovery.find(CHILD_ID) is None
+
+            process_until(child_retired, "the native child did not complete its exact held receipt")
         assert _inode_hash(destination) == expected and not source.exists()
         assert not _native_marker(tmp_path).exists()
         if not remote_reset:
+            assert view()["visible"] == "moving", view()
+            builder.request_rebuild()
+            controller.process()
+            assert view()["visible"] == "moving", view()
+            assert not view()["complete"] and not view()["explicit_stop"]
             scanners[1].force_scan(PAIR, caller="final_move")
             scanners[1].run_loop()
             process_until(lambda: view()["visible"] == "downloaded",

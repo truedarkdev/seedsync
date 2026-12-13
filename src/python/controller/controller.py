@@ -7509,6 +7509,13 @@ class Controller:
                     self.__updater.finish_final_move_local_root_invalidation(
                         scope.root, scope.pair_id, attempt.fence.token, completed, datetime.now(),
                     )
+                    if (completed and not scope.directory and attempt.publication_confirmed
+                            and attempt.authority is not None and attempt.fence.matches(scanner, session)
+                            and file_id in self.__persist.final_move_succeeded_file_names):
+                        self.__updater.await_native_child_scan(
+                            scope.pair_id, scope.root, scope.child, session, attempt.fence.token,
+                            attempt.authority.boundary.child_scan_guard(),
+                        )
                 # The invalidation may have hidden the only post-restart
                 # observation even when we proved that the native rename did not run.
                 owner.request_rescan(scope.pair_id)

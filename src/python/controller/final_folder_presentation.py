@@ -98,6 +98,8 @@ class LocalMoveScans(Protocol):
     @property
     def session_token(self) -> Optional[str]: ...
 
+    def has_committed_root_move(self, pair_id: str, root_name: str, token: int) -> bool: ...
+
     def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool: ...
 
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool: ...
@@ -124,14 +126,42 @@ def _published_folder_complete(file: object, file_id: str) -> bool:
     )
 
 
+@dataclass(slots=True)
+class ChildScanWait:
+    session: str
+    token: int
+    child: str
+    current: Callable[[], bool]
+    displayed: bool = False
+
+
 class FinalFolderPresentationHolds:
     """Single-writer presentation state. Scans and placement keep their own authority."""
 
     def __init__(self) -> None:
         self.__held: dict[str, _HeldFolder] = {}
+        self.__children: dict[tuple[str, str], ChildScanWait] = {}
 
     def __bool__(self) -> bool:
-        return bool(self.__held)
+        return bool(self.__held or self.__children)
+
+    def await_child_scan(self, pair_id: str, root: str, wait: ChildScanWait) -> None:
+        self.__children[pair_id, root] = wait
+
+    def keep_moving(self, pair_id: str, root: str, scans: Optional[LocalMoveScans],
+                    stopped: Callable[[str, str], bool]) -> bool:
+        wait = self.__pending_child(pair_id, root, scans)
+        if wait is None or stopped(wait.child, pair_id):
+            return False
+        wait.displayed = True
+        return True
+
+    def __pending_child(self, pair_id: str, root: str, scans: Optional[LocalMoveScans]) -> Optional[ChildScanWait]:
+        wait = self.__children.get((pair_id, root))
+        if (wait is not None and scans is not None and scans.session_token == wait.session and wait.current()
+                and scans.has_committed_root_move(pair_id, root, wait.token)):
+            return wait
+        return None
 
     def __contains__(self, file_id: str) -> bool:
         return file_id in self.__held
@@ -174,6 +204,10 @@ class FinalFolderPresentationHolds:
 
     def retire(self, scans: Optional[LocalMoveScans], current_binding: CurrentMoveBinding) -> bool:
         rebuild = False
+        for key in tuple(self.__children):
+            if self.__pending_child(*key, scans) is None:
+                wait = self.__children.pop(key)
+                rebuild = rebuild or wait.displayed
         for file_id, held in tuple(self.__held.items()):
             if not self.__current(file_id, held, scans, current_binding):
                 del self.__held[file_id]
