@@ -12,6 +12,9 @@ from controller import private_observation
 from model import ModelFile
 from lftp import LftpJobStatus
 from system.scanner import SystemScanner
+from tests.private_capture_fixture import (
+    private_capture_line_count, private_capture_paths, private_capture_session, reset_private_capture,
+)
 from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
 from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _UpdaterFixture
 from web.serialize.serialize_model import SerializeModel
@@ -32,7 +35,7 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
         env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture / "missing" if mode == "failing" else capture)}
-        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+        reset_private_capture()
         with patch.dict(os.environ, env), patch.object(
                 private_observation, "emit_terminal",
                 side_effect=OSError("synthetic failure") if mode == "producer_failure" else None,
@@ -88,7 +91,7 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
                 states.append(published.state.name)
                 serialized_states.append(SerializeModel._SerializeModel__model_file_to_json_dict(published)["state"])
             outcomes.append(states)
-        paths = list(capture.glob("status-join-*.jsonl"))
+        paths = list(private_capture_paths(capture))
         if mode == "enabled":
             assert len(paths) == 1
             raw = paths[0].read_text(encoding="utf-8")
@@ -126,17 +129,17 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
                            for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()))
     assert all(states == outcomes[0] for states in outcomes)
     assert outcomes[0] == ["DELETED", "DOWNLOADED", "DELETED"]
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_private_build_selection_failure_records_a_gap(tmp_path):
     target = ModelFile.build_file_id("synthetic", "pair-b")
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
-    with patch.dict(os.environ, env), patch.dict(private_observation._PRIVATE_STATUS_JOIN_STATE, {}, clear=True), \
+    with patch.dict(os.environ, env), private_capture_session(), \
             patch.object(private_observation, "terminal_target", side_effect=OSError("synthetic selector failure")):
         assert private_observation.EffectiveBuildObservation.start() is None
-    record = json.loads(next(tmp_path.glob("status-join-*.jsonl")).read_text(encoding="utf-8"))
+    record = json.loads(next(private_capture_paths(tmp_path)).read_text(encoding="utf-8"))
     assert record["phase"] == "capture_incomplete" and record["failed_phase"] == "terminal_effective_build"
 
 
@@ -153,10 +156,10 @@ def test_private_status_intake_stops_after_first_omitted_selected_row(tmp_path):
 
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
-    with patch.dict(os.environ, env), patch.dict(private_observation._PRIVATE_STATUS_JOIN_STATE, {}, clear=True):
+    with patch.dict(os.environ, env), private_capture_session():
         private_observation.record_status_intake(target, {}, previous=[selected] * 32,
                                                  raw=active_rows(), filtered=[unrelated])
-    record = json.loads(next(tmp_path.glob("status-join-*.jsonl")).read_text(encoding="utf-8"))
+    record = json.loads(next(private_capture_paths(tmp_path)).read_text(encoding="utf-8"))
     assert record["phase"] == "status_intake" and record["rows_capped"] is True
     assert len(record["previous"]) == len(record["raw"]) == 32
     assert all(row["state"] == "queued" for row in record["raw"])
@@ -172,14 +175,14 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
     (final / leaf).write_bytes(b"x" * 128)
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture)}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         from tests.unittests.test_controller.test_regular_root_proof import (
             test_regular_root_moves_while_unrelated_sibling_is_scanning as produce_regular_lineage,
         )
         begin = tmp_path / "begin"; begin.mkdir()
         produce_regular_lineage(begin)
-        beginning_end_sequence = int(private_observation._PRIVATE_STATUS_JOIN_STATE["count"])
+        beginning_end_sequence = private_capture_line_count(capture)
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)])
         remote = SystemScanner(str(final)).scan_single(leaf)
         remote.path_pair_id = pair
@@ -215,7 +218,7 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
         for _ in range(9000):
             controller._Controller__next_lftp_status_poll_at = datetime.min
             updater.update()
-        late_start_sequence = int(private_observation._PRIVATE_STATUS_JOIN_STATE["count"])
+        late_start_sequence = private_capture_line_count(capture)
         late = tmp_path / "late"; late.mkdir()
         produce_regular_lineage(late)
         publish_scan()
@@ -233,7 +236,7 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
             retirement_journal_enabled=False)
         assert result.name == "COMPLETED"
 
-    path = next(capture.glob("status-join-*.jsonl"))
+    path = next(private_capture_paths(capture))
     assert 2 * 1024 * 1024 < path.stat().st_size < 32 * 1024 * 1024
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     statuses = [row for row in rows if row["phase"] == "status_intake"]
@@ -270,24 +273,24 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
                    row["builder_object_match"] is True for row in segment)
     print("sustained_terminal_join_bytes={} status_ticks={} scan_generations={}".format(
         path.stat().st_size, len(statuses), [row["generation"] for row in scans]))
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_terminal_join_limit_reports_exhaustion(tmp_path):
     target = ModelFile.build_file_id("sample.bin", "pair-a")
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     assert private_observation._PRIVATE_STATUS_JOIN_LIMIT == 2 * 1024 * 1024
     assert private_observation._PRIVATE_TERMINAL_JOIN_LIMIT == 32 * 1024 * 1024
     with patch.dict(os.environ, env), patch.object(private_observation, "_PRIVATE_TERMINAL_JOIN_LIMIT", 1024):
         for _ in range(20):
             private_observation.emit_terminal(target, "test", {})
-    path = next(tmp_path.glob("status-join-*.jsonl"))
+    path = next(private_capture_paths(tmp_path))
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert rows[-1]["phase"] == "capture_limit" and rows[-1]["later_events_omitted"] is True
     assert path.stat().st_size <= 1024
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_path):
@@ -301,7 +304,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
         env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": selected,
                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(directory / "missing" if mode == "failing" else directory)}
-        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+        reset_private_capture()
         controller = _UpdaterFixture()._make_v092_pending_completion_controller(path_pair_id=pair)
         controller._Controller__reconciled_remote_path_pair_ids.clear()
         builder = controller._Controller__model_builder
@@ -324,7 +327,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
                              bool(controller._Controller__pending_completion_file_names), tuple(order),
                              builder.has_verified_complete_staging_remote_identity.call_count,
                              builder.has_complete_local_coverage.call_count))
-        paths = list(directory.glob("status-join-*.jsonl"))
+        paths = list(private_capture_paths(directory))
         if mode == "enabled":
             rows = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
             assert [row["sequence"] for row in rows] == list(range(len(rows)))
@@ -342,7 +345,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
                            if row["phase"] == "terminal_pending_outcome")
     assert all(outcome == outcomes[0] for outcome in outcomes)
     assert outcomes[0][:4] == (0, 1, False, ("reserve", "move", "complete", "release"))
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
@@ -352,11 +355,11 @@ def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
     controller._Controller__pending_completion_file_names = {(name, pair, None)}
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         ModelUpdater(controller).update()
         ModelUpdater(controller).update()
-    rows = [json.loads(line) for path in tmp_path.glob("status-join-*.jsonl")
+    rows = [json.loads(line) for path in private_capture_paths(tmp_path)
             for line in path.read_text(encoding="utf-8").splitlines()]
     reports = [row for row in rows if row["phase"] == "terminal_pending_outcome"]
     assert len(reports) == 1
@@ -366,7 +369,7 @@ def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
     assert report["candidate_visited"] is False
     assert report["authority_visited"] is False
     assert report["move_visited"] is False
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_pending_join_deduplicates_and_reports_capture_limit(tmp_path):
@@ -374,7 +377,7 @@ def test_pending_join_deduplicates_and_reports_capture_limit(tmp_path):
     controller, _ = _UpdaterFixture()._make_progressive_update_controller(None, local_scan=None)
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env), patch.object(private_observation, "_PRIVATE_TERMINAL_JOIN_LIMIT", 1400):
         for poll in range(8):
             private_observation.emit_terminal(target, "pending_outcome",
@@ -382,12 +385,12 @@ def test_pending_join_deduplicates_and_reports_capture_limit(tmp_path):
         for value in range(30):
             private_observation.emit_terminal(target, "pending_outcome",
                                                        {"poll": str(value), "state": str(value)}, deduplicate=True)
-    rows = [json.loads(line) for path in tmp_path.glob("status-join-*.jsonl")
+    rows = [json.loads(line) for path in private_capture_paths(tmp_path)
             for line in path.read_text(encoding="utf-8").splitlines()]
     assert sum(row.get("state") == "unchanged" for row in rows) == 1
     assert rows[-1]["phase"] == "capture_limit"
     assert rows[-1]["later_events_omitted"] is True
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_selected_pending_join_records_diff_prepublication_deferral(tmp_path):
@@ -402,10 +405,10 @@ def test_selected_pending_join_records_diff_prepublication_deferral(tmp_path):
     controller._Controller__model_builder.request_rebuild()
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         ModelUpdater(controller).update()
-    rows = [json.loads(line) for path in tmp_path.glob("status-join-*.jsonl")
+    rows = [json.loads(line) for path in private_capture_paths(tmp_path)
             for line in path.read_text(encoding="utf-8").splitlines()]
     report = next(row for row in rows if row["phase"] == "terminal_pending_outcome")
     assert report["diff_visited"] is True
@@ -414,4 +417,4 @@ def test_selected_pending_join_records_diff_prepublication_deferral(tmp_path):
     assert any(event["reason"] == "completion_authority_missing" for event in report["events"])
     assert report["move_visited"] is False
     controller._Controller__move_from_staging.assert_not_called()
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()

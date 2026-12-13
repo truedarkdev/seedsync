@@ -7,6 +7,7 @@ import time
 import argparse
 import os
 import logging
+from contextlib import suppress
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Optional, Type, TypeVar, cast
@@ -27,6 +28,7 @@ from controller import Controller, ControllerJob, ControllerPersist, AutoQueue, 
 from controller.download_start_lifecycle import DownloadStartMetadataListener
 from web import MigrationWebRuntime, WebAppJob, WebAppBuilder
 from controller.notifier import NotificationService
+from controller.private_status_writer import process_capture
 from web.auth_store import ApiKeyStore, append_api_key_store_history
 from web.handler.historical_log import create_historical_log_handler
 from migration import BackupRestoreError, MigrationCoordinator, MigrationDecision
@@ -321,9 +323,14 @@ class Seedsync:
         )
 
     def run(self):
+        private_capture = process_capture()
+        private_episode = private_capture.begin()
         try:
             return self._run_with_exclusion()
         finally:
+            if private_episode:
+                with suppress(Exception):
+                    private_capture.close()
             try:
                 # Keep the runtime exclusion until the recorder has reached
                 # terminal or truthful incomplete closure.  Releasing it

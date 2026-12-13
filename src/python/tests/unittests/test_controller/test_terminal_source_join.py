@@ -15,6 +15,7 @@ import bottle
 import pytest
 
 import controller.model_updater as updater
+from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from controller import private_observation
 from controller.model_updater import _pop_scan_updates
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
@@ -26,7 +27,7 @@ from web.handler.model_api import ModelApiHandler
 
 
 def rows(directory):
-    return [json.loads(line) for path in directory.glob('status-join-*.jsonl')
+    return [json.loads(line) for path in private_capture_paths(directory)
             for line in path.read_text(encoding='utf-8').splitlines()]
 
 
@@ -43,7 +44,7 @@ def test_nested_selected_tree_survives_scanner_intake(tmp_path, side):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, str(stage), path_pair_id=pair)])
         process = ScannerProcess(scanner, 0, False)
@@ -71,7 +72,7 @@ def test_fingerprint_only_scan_does_not_claim_selected_leaf_absence(tmp_path):
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
     scan = SimpleNamespace(files=[], scanned_path_pair_ids={pair}, unknown_path_pair_ids=set(),
                            completed_path_pair_ids={pair}, unchanged_root_fingerprints_by_pair={pair: {'root': 'digest'}})
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         private_observation.record_scan(scan, 'remote')
     intake = next(row for row in rows(tmp_path) if row['phase'] == 'terminal_remote_scan_intake')
@@ -85,7 +86,7 @@ def test_unknown_pair_without_root_is_not_absent(tmp_path):
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
     scan = SimpleNamespace(files=[], scanned_path_pair_ids={pair}, unknown_path_pair_ids={pair},
                            completed_path_pair_ids=set(), unchanged_root_fingerprints_by_pair={})
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         private_observation.record_scan(scan, 'local')
     intake = next(row for row in rows(tmp_path) if row['phase'] == 'terminal_local_scan_intake')
@@ -151,7 +152,7 @@ def test_remote_scanner_actual_decode_through_process_intake(tmp_path):
     output = subprocess.check_output([sys.executable, scanfs, str(remote)])
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env), patch('controller.scan.remote_scanner.Sshcp') as ssh:
         ssh.return_value.shell.return_value = output
         ssh.return_value.shell_stream = None
@@ -271,7 +272,7 @@ def test_real_scanner_ipc_and_parent_admission(tmp_path, mode, execution):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'disabled' else '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         local = LocalScanner(str(final), True, str(stage), path_pair_id=pair)
         scanner = MultiPathLocalScanner([local]) if execution == 'inline' else local
@@ -332,7 +333,7 @@ def test_real_scanner_ipc_and_parent_admission(tmp_path, mode, execution):
             assert source['staging']['candidate_outcome'] == 'not_observed'
         raw = json.dumps(actual)
         assert name not in raw and pair not in raw and str(tmp_path) not in raw
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_source_identity_keeps_wide_integers_and_reports_stat_failure(tmp_path):
@@ -394,7 +395,7 @@ def test_hidden_witness_uses_full_existing_manifest_only(tmp_path, mode):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'disabled' else '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env), patch('os.scandir', side_effect=counted_scandir):
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, path_pair_id=pair)])
         process = ScannerProcess(scanner, 0, False)
@@ -435,7 +436,7 @@ def test_hidden_witness_uses_full_existing_manifest_only(tmp_path, mode):
                        for item in witness['hidden_candidates']) <= 1024
     if mode == 'disabled':
         assert attempts == []
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 def test_sse_actual_rendered_envelope_survives_background_and_failure(tmp_path):
@@ -447,7 +448,7 @@ def test_sse_actual_rendered_envelope_survives_background_and_failure(tmp_path):
     handler = ModelApiHandler(owner)
     payload = {'records': [{'file_id': target, 'path_pair_id': pair, 'state': 'downloaded',
                             'local_size': 2**53 + 1}], 'model_version': 3}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     with patch.dict(os.environ, env):
         render = lambda: handler._ModelApiHandler__sse('scoped', 'model-page', payload, 3, 7, pair, 7)
         first = render()
@@ -463,7 +464,7 @@ def test_sse_actual_rendered_envelope_survives_background_and_failure(tmp_path):
     assert all(row['local_size'] == str(2**53 + 1) and row['state'] == 'downloaded' for row in emitted)
     assert first == last and result[-1]['phase'] == 'capture_incomplete'
     assert name not in json.dumps(result) and pair not in json.dumps(result)
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 @pytest.mark.parametrize('mode', ['disabled', 'enabled', 'failure', 'selector_failure'])
@@ -477,7 +478,7 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'disabled' else '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     fixture = TestModelApi()
     fixture.setUp()
     controller = fixture.controller
@@ -552,7 +553,7 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
             assert sink[-1]['failed_phase'] == 'terminal_scoped_sse_produced'
         raw = json.dumps(sink)
         assert name not in raw and pair not in raw and str(tmp_path) not in raw
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
 
 
 @pytest.mark.parametrize("mode", ["enabled", "failure", "disabled"])
@@ -603,7 +604,7 @@ def test_selected_effective_build_records_nested_source_and_publication(tmp_path
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
         "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
     }
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     remote_process = None
     stream_calls = []
     try:
@@ -754,7 +755,7 @@ def test_selected_regular_scanner_stat_to_publication(tmp_path, mode):
         "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": (ModelFile.build_file_id("root", "other-pair")
             if mode == "unselected" else "invalid" if mode == "malformed" else target),
     }
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     remote_process = None
     stream_calls = []
     try:
@@ -963,7 +964,7 @@ def test_selected_regular_final_and_staging_stat_at_actual_admission(tmp_path, k
     controller = SimpleNamespace(logger=logging.getLogger("test"),
         _Controller__context=SimpleNamespace(breadcrumb_trace=None),
         _Controller__path_pairs_by_id={pair: object()})
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     from system import SystemScanner
     original_create = SystemScanner._SystemScanner__create_system_file
     class WideStat:

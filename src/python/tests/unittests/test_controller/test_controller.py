@@ -104,6 +104,7 @@ from web.serialize.serialize_model import SerializeModel
 from transfer import RcloneTransferError
 from ssh import RemoteRemovePermissionError
 from web.handler.controller import ControllerHandler, WebResponseActionCallback
+from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from tests.pending_completion_fixture import (
     bind_automatic_placement_observation, completion_progress_field, new_completion_progress, seed_completion_progress,
 )
@@ -25247,7 +25248,7 @@ class TestController(unittest.TestCase):
         results = []
         for mode in ("disabled", "enabled", "failing", "unselected", "producer_failure"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+                reset_private_capture()
                 stage = os.path.join(directory, "stage")
                 final = os.path.join(directory, "final")
                 capture = os.path.join(directory, "capture")
@@ -25271,7 +25272,7 @@ class TestController(unittest.TestCase):
                     )
                 results.append(result)
                 self.assertTrue(os.path.isfile(dst))
-                paths = list(Path(capture).glob("status-join-*.jsonl"))
+                paths = list(private_capture_paths(Path(capture)))
                 if mode == "enabled":
                     self.assertEqual(1, len(paths))
                     raw = paths[0].read_text(encoding="utf-8")
@@ -25296,7 +25297,7 @@ class TestController(unittest.TestCase):
                 else:
                     self.assertEqual([], paths)
         self.assertEqual([Controller.MoveFromStagingResult.COMPLETED] * 5, results)
-        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+        reset_private_capture()
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_archive_log_failure_cannot_change_final_publication(self, publish):

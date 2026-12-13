@@ -7,15 +7,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import controller.model_updater as updater
-from controller import private_observation
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from model import ModelFile
+from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from controller import ModelBuilder
 from system import SystemFile
 
 
 def rows(directory):
-    return [json.loads(line) for path in directory.glob("status-join-*.jsonl")
+    return [json.loads(line) for path in private_capture_paths(directory)
             for line in path.read_text(encoding="utf-8").splitlines()]
 
 
@@ -85,7 +85,7 @@ def test_root_retry_gate(tmp_path, kind):
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
         "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
     }
-    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+    reset_private_capture()
     remote_process = None
     stream_calls = []
     try:

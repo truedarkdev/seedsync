@@ -9,7 +9,7 @@ import pytest
 
 from controller.scan.multi_path_active_scanner import MultiPathActiveScanner
 from controller.scan.scanner_process import ScannerProcess
-from controller import private_observation
+from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from model import ActiveProgressOverlay, ModelFile
 import tests.unittests.test_web.test_handler.test_model_api as web_fixture
 from web.handler.model_api import ModelApiHandler
@@ -27,7 +27,7 @@ def test_scoped_timeline_uses_actual_materialization_and_serialization(tmp_path)
                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID":
                    ModelFile.build_file_id("item.bin", "pair-b") if mode == "unselected" else target,
                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture if mode != "failing" else capture / "missing")}
-        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+        reset_private_capture()
         with patch.dict(os.environ, env):
             root = fixture._file("item.bin", "pair-a")
             root.state = ModelFile.State.DOWNLOADING
@@ -52,7 +52,7 @@ def test_scoped_timeline_uses_actual_materialization_and_serialization(tmp_path)
             outcomes.append(rendered)
             stream.close()
         if mode == "enabled":
-            rows = [json.loads(line) for line in next(capture.glob("status-join-*.jsonl")).read_text().splitlines()]
+            rows = [json.loads(line) for line in next(private_capture_paths(capture)).read_text().splitlines()]
             projection = next(row for row in rows if row["phase"] == "terminal_scoped_projection")
             emitted = next(row for row in rows if row["phase"] == "terminal_scoped_sse_produced" and
                            row.get("projection_ref") == projection["projection_ref"])
@@ -72,8 +72,8 @@ def test_scoped_timeline_uses_actual_materialization_and_serialization(tmp_path)
             assert enqueue["origin_global_version"] == dequeue["origin_global_version"]
             assert target not in json.dumps(rows)
         if mode == "unselected":
-            assert not list(capture.glob("status-join-*.jsonl"))
-        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
+            assert not list(private_capture_paths(capture))
+        reset_private_capture()
     assert outcomes[0] == outcomes[1] == outcomes[2] == outcomes[3]
 
 

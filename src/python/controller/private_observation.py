@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import secrets
 import stat
@@ -13,25 +12,22 @@ import time
 from contextlib import contextmanager, suppress
 from enum import Enum
 from functools import lru_cache
-from threading import Lock, get_ident
+from threading import get_ident
 from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence, TYPE_CHECKING, TypeVar, cast
 
-from common import Constants
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from lftp import LftpJobStatus
 from model import Model, ModelError, ModelFile
 from system import SystemFile
 
+from .private_status_writer import CaptureDestination, encode_record, process_capture
+
 if TYPE_CHECKING:
     from .scan import ScannerResult
 
 
-_PRIVATE_STATUS_JOIN_LOCK = Lock()
-_PRIVATE_STATUS_JOIN_STATE: dict[str, object] = {}
 _PRIVATE_STATUS_JOIN_LIMIT = 2 * 1024 * 1024
 _PRIVATE_TERMINAL_JOIN_LIMIT = 32 * 1024 * 1024
-_SCHEMA = "seedsync.private-status-join.v1"
-_LOG = logging.getLogger(Constants.SERVICE_NAME + ".PrivateObservation")
 
 TerminalSelection = tuple[str, str, str]
 _Node = TypeVar("_Node", SystemFile, ModelFile)
@@ -75,7 +71,7 @@ def emit_terminal(target: str, phase: str, details: dict[str, object], *, dedupl
     if selected is None or selected[0] != target:
         return
     with observe_phase(target, "terminal_" + phase):
-        fingerprint = hashlib.sha256(_encode({key: value for key, value in details.items() if key != "poll"})).digest() \
+        fingerprint = hashlib.sha256(encode_record({key: value for key, value in details.items() if key != "poll"})).digest() \
             if deduplicate else None
         payload = {"thread": str(get_ident()), **cast(dict[str, object], _terminal_sizes(details))}
         _record(target, "terminal_" + phase, payload, _PRIVATE_TERMINAL_JOIN_LIMIT, fingerprint=fingerprint)
@@ -93,73 +89,19 @@ def emit_status(target: str, phase: str, details: dict[str, object]) -> None:
             _record(target, phase, details, _status_limit(target))
 
 
-def _warn(message: str) -> None:
-    with suppress(Exception):
-        _LOG.warning(message)
-
-
-def _encode(record: dict[str, object]) -> bytes:
-    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-
-
 def _record(target: str, phase: str, details: dict[str, object], limit: int, *,
             fingerprint: bytes | None = None, end: bool = False) -> None:
-    # One writer owns ordering, dedup and explicit stream termination.
-    with _PRIVATE_STATUS_JOIN_LOCK:
-        state = _PRIVATE_STATUS_JOIN_STATE
-        pid = os.getpid()
-        if state.get("pid") != pid:
-            state.clear()
-            state.update(pid=pid, count=0, size=0, stopped=False, fingerprints={})
-        if state["stopped"]:
-            return
-        previous = cast(dict[str, bytes], state["fingerprints"])
-        if fingerprint is not None:
-            if state.get("pending_join_target") != target:
-                state["pending_join_target"] = target
-                previous.clear()
-            if previous.get(phase) == fingerprint:
-                return
-        envelope = {"schema": _SCHEMA, "sequence": state["count"],
-                    "monotonic_ns": str(time.monotonic_ns()), "wall_ns": str(time.time_ns()),
-                    "target_ref": opaque_trace_correlation(target), "phase": phase}
-        payload_metadata = {key: details[key] for key in envelope if key in details}
-        record = {**details, **envelope}
-        if payload_metadata:
-            record["payload_metadata"] = payload_metadata
-        data = _encode(record)
-        size = cast(int, state["size"])
-        if size + len(data) > limit - 512:
-            data = _encode({"schema": _SCHEMA, "phase": "capture_limit",
-                            "sequence": state["count"], "later_events_omitted": True})
-            end = True
-        try:
-            if "path" not in state:
-                path = os.path.join(os.environ["SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"],
-                                    "status-join-{}.jsonl".format(secrets.token_hex(12)))
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
-                state["path"] = path
-            with open(cast(str, state["path"]), "ab") as stream:
-                stream.write(data)
-            state.update(size=size + len(data), count=cast(int, state["count"]) + 1, stopped=end)
-            if fingerprint is not None:
-                previous[phase] = fingerprint
-            return
-        except Exception:
-            state["stopped"] = True
-    _warn("Private status join capture failed; coverage is incomplete")
+    directory = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR")
+    if directory:
+        process_capture().record(CaptureDestination(directory, opaque_trace_correlation(target), limit),
+                                 phase, details, fingerprint=fingerprint, end=end)
 
 
 def incomplete(target: str, phase: str) -> None:
     """End a selected stream when a required producer observation failed."""
-    if target == status_target():
-        try:
+    with suppress(Exception):
+        if target == status_target():
             _record(target, "capture_incomplete", {"failed_phase": phase}, _status_limit(target), end=True)
-        except Exception:
-            with _PRIVATE_STATUS_JOIN_LOCK:
-                _PRIVATE_STATUS_JOIN_STATE["stopped"] = True
-        _warn("Private status join capture incomplete; producer record failed")
 
 
 @contextmanager

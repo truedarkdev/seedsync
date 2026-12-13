@@ -13,7 +13,6 @@ from common.path_pair import PathPair
 from controller import placement_completion, placement_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
-from controller import private_observation
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
 from controller.placement_completion import MoveBinding
 from controller.move_copy_ownership import AutomaticCopyPlacement
@@ -24,6 +23,7 @@ from model import Model, ModelFile
 from model.diff import ModelDiffUtil
 from system import SystemFile
 from system.scanner import SystemScanner
+from tests.private_capture_fixture import private_capture_paths, private_capture_session
 from tests.unittests.test_controller.test_model_updater import TestModelUpdater as _UpdaterFixture
 from tests.unittests.test_controller.test_controller import TestController as _ControllerFixture
 from tests.pending_completion_fixture import completion_progress_field
@@ -415,7 +415,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             publication_errors.append(error)
             raise
     try:
-        with patch.dict(os.environ,env), patch.dict(private_observation._PRIVATE_STATUS_JOIN_STATE, {}, clear=True), \
+        with patch.dict(os.environ,env), private_capture_session(), \
                 patch.object(updater_module, "_pending_regular_proof_current", side_effect=current_proof), \
                 patch.object(active_scanner, "set_pending_regular_requests", side_effect=set_requests), \
                 patch.object(SystemScanner,'scan_single_if_present',block), \
@@ -499,7 +499,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     assert file_id not in retained
                 assert final_stat.st_size == 10 and (final/name).read_bytes() == b'0123456789'
                 assert not (stage/name).exists()
-                rows = [json.loads(line) for path in capture.glob('status-join-*.jsonl')
+                rows = [json.loads(line) for path in private_capture_paths(capture)
                         for line in path.read_text(encoding='utf-8').splitlines()]
                 assert any(row.get('phase') == 'terminal_completion_proof_path' and row.get('path') == 'journal'
                            for row in rows)
@@ -542,7 +542,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 assert process.is_alive()
             assert candidates, 'candidate not rendered'
             assert ('DOWNLOADED', True) in candidates, candidates
-            rows=[json.loads(line) for path in capture.glob('status-join-*.jsonl')
+            rows=[json.loads(line) for path in private_capture_paths(capture)
                   for line in path.read_text(encoding='utf-8').splitlines()]
             outcomes=[row for row in rows if row.get('phase')=='terminal_pending_outcome']
             if diagnostic_mode == 'enabled' and case in ('success', 'source_ordinary'):
